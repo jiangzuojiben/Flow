@@ -1,0 +1,424 @@
+// Core Domain Models synthesizing Orca (Worktrees, Chat|CLI Sessions, Gates, Bots)
+// and T3 Code (Event-Projected State, Provider Adapters, Plans, JSON + .ts Workflows)
+
+export type AgentProviderId = "claude" | "codex" | "gemini" | "mock";
+export type SessionSurfaceMode = "chat" | "cli";
+export type PermissionPolicy = "plan_readonly" | "worktree_write";
+
+export interface AgentCliHealth {
+  providerId: AgentProviderId;
+  displayName: string;
+  installed: boolean;
+  binaryPath?: string;
+  version?: string;
+  supportsStructuredChat: boolean;
+  supportsInteractiveCli: boolean;
+  supportsSessionResume: boolean;
+}
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  repoPath: string;
+  defaultBranch: string;
+  isGitRepo: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorktreeRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  branch: string;
+  path: string;
+  baseRef: string;
+  baseCommit: string;
+  isMainCheckout: boolean;
+  parentWorktreeId?: string;
+  status: "ready" | "busy" | "dirty" | "archived";
+  comment?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChangedFileEntry {
+  path: string;
+  status: "M" | "A" | "D" | "R" | "U" | "?";
+  additions: number;
+  deletions: number;
+}
+
+export interface WorktreeDiffSnapshot {
+  worktreeId: string;
+  branch: string;
+  baseCommit: string;
+  headCommit: string;
+  isClean: boolean;
+  changedFiles: ChangedFileEntry[];
+  unifiedDiff: string;
+  capturedAt: string;
+}
+
+export interface TerminalSessionRecord {
+  id: string;
+  worktreeId: string;
+  title: string;
+  shell: string;
+  cwd: string;
+  pid?: number;
+  linkedAgentSessionId?: string;
+  status: "running" | "exited";
+  exitCode?: number;
+  cols: number;
+  rows: number;
+  createdAt: string;
+}
+
+// Forward-compatible Session / Plan / Workflow / TeamWork types for Steps 2-5
+export interface SessionToolEvent {
+  id: string;
+  name: string;
+  summary: string;
+  status: "running" | "done" | "error";
+  outputPreview?: string;
+}
+
+export interface SessionMessageRecord {
+  id: string;
+  sessionId: string;
+  role: "user" | "assistant" | "system";
+  source: "chat" | "cli_imported";
+  externalId?: string;
+  content: string;
+  thinking?: string;
+  toolEvents: SessionToolEvent[];
+  status: "streaming" | "completed" | "aborted" | "error";
+  createdAt: string;
+}
+
+export type AgentStreamEvent =
+  | { type: "session_init"; providerSessionId: string; transcriptPath?: string }
+  | { type: "thinking_delta"; text: string }
+  | { type: "text_delta"; text: string }
+  | { type: "tool_activity"; tool: SessionToolEvent }
+  | { type: "turn_done"; outputText: string; exitCode: number; durationMs: number }
+  | { type: "turn_error"; message: string };
+
+export interface AgentSessionRecord {
+  id: string;
+  projectId: string;
+  worktreeId: string;
+  title: string;
+  providerId: AgentProviderId;
+  model?: string;
+  surface: SessionSurfaceMode; // Orca-style seamless Chat | CLI toggle
+  policy: PermissionPolicy;
+  providerSessionId?: string; // Underlying CLI session UUID for --resume
+  transcriptPath?: string;
+  activeTerminalId?: string;
+  cliStartedAt?: string;
+  status: "idle" | "running" | "waiting_gate" | "error";
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type PlanDecisionAction = "pending" | "take" | "skip" | "needs_work";
+
+export interface PlanStepItem {
+  id: string;
+  order: number;
+  title: string;
+  description: string;
+  targetFiles: string[];
+  verificationCommand?: string;
+  decision: PlanDecisionAction;
+  reviewerNote?: string;
+}
+
+export interface PlanRecord {
+  id: string;
+  projectId: string;
+  worktreeId: string;
+  arenaGroupId?: string;
+  parentPlanId?: string;
+  version: number;
+  title: string;
+  prompt: string;
+  providerId: AgentProviderId;
+  strategyLabel?: string;
+  baseCommit: string;
+  summary: string;
+  steps: PlanStepItem[];
+  risks: string[];
+  status: "draft" | "reviewing" | "approved" | "executing" | "completed" | "superseded";
+  raceWorktreeId?: string;
+  raceStatus?: "idle" | "running" | "passed" | "failed";
+  raceVerifyCommand?: string;
+  raceVerifyOutput?: string;
+  raceDiffSummary?: string;
+  compiledDagJson?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PlanDecisionsExport {
+  exportedAt: string;
+  planId: string;
+  version: number;
+  title: string;
+  providerId: AgentProviderId;
+  baseCommit: string;
+  summary: {
+    total: number;
+    reviewed: number;
+    take: number;
+    skip: number;
+    needsWork: number;
+    pending: number;
+  };
+  decisions: Array<{
+    stepId: string;
+    order: number;
+    title: string;
+    decision: PlanDecisionAction;
+    note?: string;
+  }>;
+}
+
+export type WorkflowKind = "json_dag" | "ts_code";
+
+export type WorkflowNodeKind =
+  | "agent_task"
+  | "shell_verify"
+  | "decision_gate"
+  | "team_round"
+  | "code_step";
+
+export interface WorkflowNodeDef {
+  id: string;
+  title: string;
+  kind: WorkflowNodeKind;
+  dependsOn: string[];
+  worktreeStrategy?: "inherit" | "isolated_child";
+  position?: { x: number; y: number };
+  config: {
+    providerId?: AgentProviderId;
+    policy?: PermissionPolicy;
+    prompt?: string;
+    command?: string;
+    question?: string;
+    choices?: string[];
+    description?: string;
+    targetFiles?: string[];
+    [key: string]: unknown;
+  };
+}
+
+export interface WorkflowDefinitionRecord {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  kind: WorkflowKind;
+  version: number;
+  filePath?: string;
+  nodes: WorkflowNodeDef[];
+  tsSource?: string;
+  sourcePlanId?: string;
+  validationError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type WorkflowNodeRunStatus =
+  | "pending"
+  | "ready"
+  | "running"
+  | "waiting_gate"
+  | "completed"
+  | "failed"
+  | "skipped";
+
+export interface WorkflowNodeRunState {
+  nodeId: string;
+  title: string;
+  kind: WorkflowNodeKind;
+  dependsOn: string[];
+  worktreeStrategy?: "inherit" | "isolated_child";
+  status: WorkflowNodeRunStatus;
+  worktreeId?: string;
+  gateId?: string;
+  output?: unknown;
+  outputPreview?: string;
+  error?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
+export type WorkflowRunStatus =
+  | "running"
+  | "waiting_gate"
+  | "paused"
+  | "completed"
+  | "stopped"
+  | "failed"
+  | "canceled";
+
+export interface WorkflowRunRecord {
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  workflowKind: WorkflowKind;
+  projectId: string;
+  worktreeId: string;
+  title: string;
+  status: WorkflowRunStatus;
+  input: Record<string, unknown>;
+  nodes: WorkflowNodeRunState[];
+  result?: unknown;
+  stopReason?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DecisionGateRecord {
+  id: string;
+  projectId: string;
+  sourceType: "workflow" | "plan" | "teamwork" | "session";
+  sourceId: string;
+  title: string;
+  question: string;
+  options: Array<{
+    id: string;
+    label: string;
+    description?: string;
+    recommended?: boolean;
+  }>;
+  evidenceSummary?: string;
+  status: "needs_you" | "resolved" | "canceled";
+  resolution?: {
+    optionId: string;
+    note?: string;
+    resolvedAt: string;
+  };
+  createdAt: string;
+}
+
+export type BotRoleType =
+  | "coordinator"
+  | "architect"
+  | "implementer"
+  | "reviewer"
+  | "qa"
+  | "custom";
+
+export interface RoleBotRecord {
+  id: string;
+  name: string;
+  role: BotRoleType;
+  providerId: AgentProviderId;
+  model?: string;
+  policy: PermissionPolicy;
+  systemPrompt: string;
+  memoryRules: string[];
+  isBuiltin: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamPipelineRoundRecord {
+  roundNumber: number;
+  writerSummary: string;
+  verifyCommand: string;
+  verifyPassed: boolean;
+  verifyOutput: string;
+  diffSummary: string;
+  reviewerVerdict: "approved" | "changes_requested" | "policy_violation";
+  blockers: string[];
+  reviewerReport: string;
+  completedAt: string;
+}
+
+export interface TeamReviewPipelineRecord {
+  id: string;
+  projectId: string;
+  worktreeId: string;
+  title: string;
+  objective: string;
+  allowedScope?: string;
+  verifyCommand: string;
+  coordinatorBotId: string;
+  writerBotId: string;
+  reviewerBotId: string;
+  maxReworkRounds: number;
+  currentRound: number;
+  status: "running" | "approved" | "escalated_gate" | "failed" | "canceled";
+  gateId?: string;
+  rounds: TeamPipelineRoundRecord[];
+  finalReport?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TeamDeliverableKind = "plan" | "decision_gate" | "report";
+
+export interface TeamRoomRecord {
+  id: string;
+  projectId: string;
+  worktreeId: string;
+  name: string;
+  topic: string;
+  moderatorBotId: string;
+  memberBotIds: string[];
+  maxRounds: number;
+  currentRound: number;
+  deliverableKind: TeamDeliverableKind;
+  status: "idle" | "running" | "converged" | "escalated_gate";
+  deliverablePlanId?: string;
+  deliverableGateId?: string;
+  deliverableSummary?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamRoomMessageRecord {
+  id: string;
+  roomId: string;
+  round: number;
+  senderType: "human" | "bot" | "system";
+  senderBotId?: string;
+  senderName: string;
+  senderRole?: BotRoleType;
+  mentionedBotIds: string[];
+  content: string;
+  createdAt: string;
+}
+
+export interface DomainEventRecord {
+  seq: number;
+  id: string;
+  type: string;
+  entityId: string;
+  payload: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface AppStateSnapshot {
+  projects: ProjectRecord[];
+  worktrees: WorktreeRecord[];
+  terminals: TerminalSessionRecord[];
+  agentSessions: AgentSessionRecord[];
+  plans: PlanRecord[];
+  workflows: WorkflowDefinitionRecord[];
+  workflowRuns: WorkflowRunRecord[];
+  roleBots: RoleBotRecord[];
+  teamPipelines: TeamReviewPipelineRecord[];
+  teamRooms: TeamRoomRecord[];
+  decisionGates: DecisionGateRecord[];
+  installedAgents: AgentCliHealth[];
+  recentEvents: DomainEventRecord[];
+}

@@ -1,0 +1,179 @@
+import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import * as pty from "node-pty";
+import type { TerminalSessionRecord } from "@flow/shared";
+
+const MAX_SCROLLBACK_CHARS = 200_000;
+
+interface ManagedPtyInstance {
+  record: TerminalSessionRecord;
+  ptyProcess: pty.IPty;
+  scrollback: string;
+}
+
+export interface PtyEvents {
+  onOutput: (terminalId: string, chunk: string) => void;
+  onExit: (terminalId: string, exitCode: number) => void;
+  onLifecycleChange: () => void;
+}
+
+function resolveDefaultShell(): { file: string; args: string[] } {
+  if (process.platform === "win32") {
+    try {
+      execFileSync("where.exe", ["pwsh.exe"], { stdio: "ignore", windowsHide: true });
+      return { file: "pwsh.exe", args: ["-NoLogo"] };
+    } catch {
+      return { file: "powershell.exe", args: ["-NoLogo"] };
+    }
+  }
+  return { file: process.env.SHELL || "/bin/bash", args: [] };
+}
+
+export class PtySessionManager {
+  private sessions = new Map<string, ManagedPtyInstance>();
+
+  constructor(private readonly events: PtyEvents) {}
+
+  createSession(params: {
+    worktreeId: string;
+    cwd: string;
+    title?: string;
+    command?: string;
+    cols?: number;
+    rows?: number;
+    linkedAgentSessionId?: string;
+  }): TerminalSessionRecord {
+    const id = randomUUID();
+    const cols = Math.max(20, params.cols ?? 110);
+    const rows = Math.max(8, params.rows ?? 30);
+    const shell = resolveDefaultShell();
+
+    const ptyProcess = pty.spawn(shell.file, shell.args, {
+      name: "xterm-256color",
+      cols,
+      rows,
+      cwd: params.cwd,
+      useConpty: process.platform === "win32",
+      env: {
+        ...(process.env as Record<string, string>),
+        TERM: "xterm-256color",
+        COLORTERM: "truecolor",
+        FLOW_WORKTREE_ID: params.worktreeId,
+        FLOW_WORKTREE_PATH: params.cwd,
+        FLOW_TERMINAL_ID: id,
+      },
+    });
+
+    const record: TerminalSessionRecord = {
+      id,
+      worktreeId: params.worktreeId,
+      title: params.title?.trim() || `Terminal (${shell.file.replace(/\.exe$/i, "")})`,
+      shell: shell.file,
+      cwd: params.cwd,
+      pid: ptyProcess.pid,
+      linkedAgentSessionId: params.linkedAgentSessionId,
+      status: "running",
+      cols,
+      rows,
+      createdAt: new Date().toISOString(),
+    };
+
+    const instance: ManagedPtyInstance = {
+      record,
+      ptyProcess,
+      scrollback: "",
+    };
+    this.sessions.set(id, instance);
+
+    ptyProcess.onData((data) => {
+      instance.scrollback += data;
+      if (instance.scrollback.length > MAX_SCROLLBACK_CHARS) {
+        instance.scrollback = instance.scrollback.slice(-MAX_SCROLLBACK_CHARS);
+      }
+      this.events.onOutput(id, data);
+    });
+
+    ptyProcess.onExit(({ exitCode }) => {
+      instance.record.status = "exited";
+      instance.record.exitCode = exitCode;
+      this.events.onExit(id, exitCode);
+      this.events.onLifecycleChange();
+    });
+
+    if (params.command?.trim()) {
+      const lineBreak = process.platform === "win32" ? "\r" : "\n";
+      setTimeout(() => {
+        if (instance.record.status === "running") {
+          ptyProcess.write(`${params.command!.trim()}${lineBreak}`);
+        }
+      }, 150);
+    }
+
+    this.events.onLifecycleChange();
+    return record;
+  }
+
+  getScrollback(terminalId: string): string {
+    return this.sessions.get(terminalId)?.scrollback ?? "";
+  }
+
+  write(terminalId: string, data: string): void {
+    const session = this.sessions.get(terminalId);
+    if (session && session.record.status === "running") {
+      session.ptyProcess.write(data);
+    }
+  }
+
+  resize(terminalId: string, cols: number, rows: number): void {
+    const session = this.sessions.get(terminalId);
+    if (session && session.record.status === "running" && cols > 5 && rows > 2) {
+      session.record.cols = cols;
+      session.record.rows = rows;
+      try {
+        session.ptyProcess.resize(cols, rows);
+      } catch {
+        // Ignore transient ConPTY resize race
+      }
+    }
+  }
+
+  closeSession(terminalId: string): void {
+    const session = this.sessions.get(terminalId);
+    if (!session) return;
+    if (session.record.status === "running") {
+      try {
+        if (process.platform === "win32" && session.record.pid) {
+          // Kill entire Windows process tree cleanly without triggering node-pty's conpty_console_list_agent AttachConsole race
+          execFileSync("taskkill.exe", ["/PID", String(session.record.pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+        } else {
+          session.ptyProcess.kill();
+        }
+      } catch {
+        // Process already exited
+      }
+    }
+    this.sessions.delete(terminalId);
+    this.events.onLifecycleChange();
+  }
+
+  closeForWorktree(worktreeId: string): void {
+    for (const [id, session] of this.sessions.entries()) {
+      if (session.record.worktreeId === worktreeId) {
+        this.closeSession(id);
+      }
+    }
+  }
+
+  listSessions(): TerminalSessionRecord[] {
+    return Array.from(this.sessions.values()).map((s) => ({ ...s.record }));
+  }
+
+  disposeAll(): void {
+    for (const id of Array.from(this.sessions.keys())) {
+      this.closeSession(id);
+    }
+  }
+}

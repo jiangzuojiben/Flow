@@ -1,0 +1,31 @@
+{
+  "name": "flow-ade",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Multi-Agent ADE combining Orca seamless Chat/CLI & TeamWork with T3 Code Event-Projected Runtime & Workflows",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "tsx watch apps/server/src/index.ts",
+    "build": "npm run build -w @flow/shared && npm run build -w @flow/server && npm run build -w @flow/desktop",
+    "start": "npm run build && electron apps/desktop/dist-electron/main.cjs",
+    "typecheck": "tsc -b packages/shared apps/server apps/desktop",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.0",
+    "electron": "^35.1.5",
+    "esbuild": "^0.25.2",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.2",
+    "vitest": "^3.1.1"
+  }
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+dist-electron/
+.flow-data/
+.flow-worktrees/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
