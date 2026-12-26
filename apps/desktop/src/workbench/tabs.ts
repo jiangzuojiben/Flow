@@ -24,7 +24,7 @@ export type Tab = DraftTab
   | { id: string; kind: "session" }
   | { id: string; kind: "terminal"; title?: string }
   | { id: string; kind: "diff"; path: string }
-  | { id: string; kind: "file"; path: string; line?: number };
+  | { id: string; kind: "file"; path: string; line?: number; column?: number };
 export type Direction = "right" | "down";
 export type Group = { tabs: Tab[]; active: string; previous?: string };
 export type Layout = {

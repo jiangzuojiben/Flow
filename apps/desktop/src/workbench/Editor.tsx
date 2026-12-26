@@ -154,13 +154,16 @@ export function Editor({ wt, tab, focused }: {
   useEffect(() => {
     const editor = view.current;
     if (!loaded || !editor || !tab.line) return;
-    const pos = editor.state.doc.line(Math.max(1, Math.min(tab.line, editor.state.doc.lines))).from;
+    if (preview) { setPreview(false); return; }
+    const line = editor.state.doc.line(Math.max(1, Math.min(tab.line, editor.state.doc.lines)));
+    const pos = line.from + Math.max(0, Math.min((tab.column ?? 1) - 1, line.length));
     editor.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: "center" }) });
-    // A search result requests a single jump, not a permanent cursor position.
+    if (focused) editor.focus();
+    // Consume a jump once so switching tabs preserves subsequent cursor movement.
     useDesk.getState().update(wt.id, l => ({ ...l, groups: l.groups.map(group => ({
-      ...group, tabs: group.tabs.map(t => t.id === tab.id ? { ...tab, line: undefined } : t),
+      ...group, tabs: group.tabs.map(t => t.id === tab.id ? { ...tab, line: undefined, column: undefined } : t),
     })) }));
-  }, [tab.line, loaded]);
+  }, [tab.line, tab.column, loaded, preview, focused]);
   useEffect(() => {
     const editor = view.current;
     if (!focused || !loaded || !editor) return;

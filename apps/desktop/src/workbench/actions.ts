@@ -88,9 +88,9 @@ export function removeWorktree(wt: WorktreeRecord) {
   });
 }
 
-export function openFile(wtId: string, path: string, line?: number) {
+export function openFile(wtId: string, path: string, line?: number, column?: number) {
   flow().selectWorktree(wtId);
-  desk().open(wtId, { kind: "file", id: "file:" + path, path, line });
+  desk().open(wtId, { kind: "file", id: "file:" + path, path, line, column });
 }
 
 export function openDiff(wtId: string, path: string) {
