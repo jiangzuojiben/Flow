@@ -1,11 +1,11 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { Check, GitBranch } from "lucide-react";
 import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, importProject, openFile, openRoom, show, useOverlay, type Overlay } from "./actions";
-import { defaults, useDesk } from "./desk";
+import { AGENT_CATALOG, canLaunch } from "@flow/shared";
 import { providerNames, tabName, worktreeName } from "./tabs";
-import { AgentIcon, Avatar, mascotCount, Modal } from "./ui";
+import { Avatar, mascotCount, Modal } from "./ui";
 import { Search } from "./Search";
 import { Timeline } from "./Chat";
 import { OrcaProjects } from "./OrcaProjects";
@@ -13,6 +13,7 @@ import { GitCommit } from "./GitCommit";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
 import { shortcutList } from "./shortcuts";
 
+const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
 const close = () => show(null);
 function Form({ title, children, accept, submit, danger = false, disabled, width }: {
   title: string; children: ReactNode; accept: string; submit: () => void | Promise<void>;
@@ -44,59 +45,6 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
         </button>
       </footer>
     </form>
-  </Modal>;
-}
-
-function Settings() {
-  const prefs = useDesk(s => s.prefs);
-  const agents = useFlowStore(s => s.snapshot.installedAgents);
-  const configure = desk().configure;
-  return <Modal title="设置" width={540} close={close}>
-    <div className="form-body setting-list">
-      <h3>聊天</h3>
-      <label>新聊天使用的智能体
-        <select value={prefs.preferred} onChange={e => configure({ preferred: e.target.value as AgentProviderId })}>
-          {agents.map(a => <option key={a.providerId} disabled={!a.installed} value={a.providerId}>{providerNames[a.providerId]}</option>)}
-        </select>
-      </label>
-      <label>新聊天的权限
-        <select value={prefs.policy} onChange={e => configure({ policy: e.target.value as PermissionPolicy })}>
-          <option value="worktree_write">工作区可写</option><option value="plan_readonly">只读规划</option>
-        </select>
-      </label>
-      <label>发送快捷键
-        <select value={prefs.sendWithMod ? "mod" : "enter"} onChange={e => configure({ sendWithMod: e.target.value === "mod" })}>
-          <option value="enter">Enter</option><option value="mod">Ctrl + Enter</option>
-        </select>
-      </label>
-      <label>在本机保留未发送的文字草稿
-        <input type="checkbox" checked={prefs.rememberDrafts} onChange={e => configure({ rememberDrafts: e.target.checked })}/>
-      </label>
-      <h3>外观</h3>
-      <label>显示导航栏<input type="checkbox" checked={prefs.rail} onChange={e => configure({ rail: e.target.checked })}/></label>
-      <label>编辑器自动换行<input type="checkbox" checked={prefs.wrapLines} onChange={e => configure({ wrapLines: e.target.checked })}/></label>
-      <label>窗口缩放 · {Math.round(prefs.zoom * 100)}%
-        <input type="range" min={0.8} max={1.5} step={0.1} value={prefs.zoom} onChange={e => configure({ zoom: Number(e.target.value) })}/>
-      </label>
-      <label>聊天字号 · {prefs.chatFont} px
-        <input type="range" min={12} max={20} value={prefs.chatFont} onChange={e => configure({ chatFont: Number(e.target.value) })}/>
-      </label>
-      <label>终端字号 · {prefs.terminalFont} px
-        <input type="range" min={10} max={22} value={prefs.terminalFont} onChange={e => configure({ terminalFont: Number(e.target.value) })}/>
-      </label>
-      <h3>本机智能体</h3>
-      {agents.map(a => <div key={a.providerId} className="agent-info" title={a.binaryPath}>
-        <AgentIcon id={a.providerId}/>{a.displayName}<span>{a.installed ? a.version === "installed" ? "已安装" : a.version : "未安装"}</span>
-      </div>)}
-      <footer>
-        <button className="secondary" onClick={() => configure({
-          ...defaults, avatars: prefs.avatars, pinned: prefs.pinned, policy: prefs.policy, preferred: prefs.preferred,
-          sendWithMod: prefs.sendWithMod, rememberDrafts: prefs.rememberDrafts, botsHeight: undefined,
-        })}>重置布局</button>
-        <button className="secondary" onClick={() => show({ type: "shortcuts" })}>键盘快捷键</button>
-        <button className="primary" onClick={close}>完成</button>
-      </footer>
-    </div>
   </Modal>;
 }
 
@@ -180,10 +128,13 @@ function Rename({ tab, wtId }: Extract<Overlay, { type: "rename" }>) {
 
 const roleNames = { coordinator: "主管", architect: "架构师", implementer: "实现工程师", reviewer: "评审员", qa: "测试", custom: "自定义" };
 function BotForm({ bot }: { bot?: RoleBotRecord }) {
-  const agents = useFlowStore(s => s.snapshot.installedAgents);
+  const inventory = useFlowStore(s => s.snapshot.installedAgents);
+  const agents = inventory.filter(a => a.providerId === bot?.providerId ||
+    AGENT_CATALOG[a.providerId].chat === "native" && canLaunch(a, "chat"));
+  const chosen = desk().createDraft(flow().snapshot).providerId;
   const [name, setName] = useState(bot?.name ?? "");
   const [role, setRole] = useState<BotRoleType>(bot?.role ?? "custom");
-  const [providerId, setProvider] = useState(bot?.providerId ?? desk().createDraft(flow().snapshot).providerId);
+  const [providerId, setProvider] = useState(bot?.providerId ?? (agents.some(a => a.providerId === chosen) ? chosen : agents[0]?.providerId ?? "mock"));
   const [policy, setPolicy] = useState<PermissionPolicy>(bot?.policy ?? "plan_readonly");
   const [model, setModel] = useState(bot?.model || "");
   const [prompt, setPrompt] = useState(bot?.systemPrompt || "");
@@ -213,7 +164,7 @@ function BotForm({ bot }: { bot?: RoleBotRecord }) {
     </div>
     <div className="form-pair">
       <label>智能体<select value={providerId} onChange={e => { setProvider(e.target.value as AgentProviderId); setModel(""); }}>
-        {agents.map(a => <option key={a.providerId} value={a.providerId} disabled={!a.installed}>{providerNames[a.providerId]}</option>)}
+        {agents.map(a => <option key={a.providerId} value={a.providerId} disabled={!canLaunch(a, "chat")}>{providerNames[a.providerId]}</option>)}
       </select></label>
       <label>权限<select value={policy} onChange={e => setPolicy(e.target.value as PermissionPolicy)}>
         <option value="plan_readonly">只读规划</option><option value="worktree_write">工作区可写</option>
@@ -293,7 +244,7 @@ export function Dialogs() {
     case "newFile": return <FileForm {...overlay}/>;
     case "commit": return <GitCommit wt={overlay.wt}/>;
     case "review": return <ReviewForm scope={overlay.scope} edit={overlay.edit}/>;
-    case "settings": return <Settings/>;
+    case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent} target={overlay.agent}/></Suspense>;
     case "newWorktree": return <WorktreeForm project={overlay.project} initialBase={overlay.baseRef}/>;
     case "editWorktree": {
       const project = flow().snapshot.projects.find(p => p.id === overlay.wt.projectId);

@@ -42,19 +42,34 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
   const snap = useFlowStore(s => s.snapshot);
   const unread = useActivity(s => s.unread);
   const pending = gates.filter(g => g.status === "needs_you");
-  const [filter, setFilter] = useState(pending.length || !unread.length ? "pending" : "unread");
+  const count = pending.length + (snap.agentApprovals?.length ?? 0);
+  const [filter, setFilter] = useState(count || !unread.length ? "pending" : "unread");
+  const approvals = filter === "unread" ? [] : snap.agentApprovals ?? [];
   const shown = filter === "pending" ? pending : filter === "all" ? gates : [];
   const chats = [...snap.agentSessions, ...snap.teamRooms].filter(s =>
     filter === "unread" ? unread.includes(s.id) : filter === "all")
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return <div className="inbox">
     <div className="scope-tabs">
-      <button aria-pressed={filter === "pending"} onClick={() => setFilter("pending")}>需要你{pending.length ? " " + pending.length : ""}</button>
+      <button aria-pressed={filter === "pending"} onClick={() => setFilter("pending")}>需要你{count ? " " + count : ""}</button>
       <button aria-pressed={filter === "unread"} onClick={() => setFilter("unread")}>未读{unread.length ? " " + unread.length : ""}</button>
       <button aria-pressed={filter === "all"} onClick={() => setFilter("all")}>全部</button>
       <span className="spacer"/>
       {!!unread.length && <button onClick={() => markRead()}>全部标为已读</button>}
     </div>
+    {approvals.map(request => {
+      const chat = snap.agentSessions.find(s => s.id === request.sessionId);
+      if (!chat) return null;
+      const project = snap.projects.find(p => p.id === chat.projectId);
+      return <button key={request.id} className="activity-row" onClick={() => openChat(chat.worktreeId, chat.id)}>
+        <AgentIcon id={chat.providerId} size={20}/>
+        <span className="activity-caption">
+          <strong className="truncate">{request.title}</strong>
+          <span className="truncate">{chat.title}</span>
+        </span>
+        <small className="truncate">{project?.name}</small><time>{request.questions ? "等待回答" : "等待审批"}</time><Bell size={14}/>
+      </button>;
+    })}
     {shown.map(g => <Decision gate={g} key={g.id}/>)}
     {chats.map(chat => {
       const room = "topic" in chat;
@@ -73,7 +88,7 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
         {unread.includes(chat.id) && <span className="message-dot" title="有未读消息"/>}
       </button>;
     })}
-    {!shown.length && !chats.length &&
+    {!shown.length && !chats.length && !approvals.length &&
       <div className="chat-empty"><div className="empty-icon"><Check/></div>
         <h2>{filter === "pending" ? "暂无待处理事项" : filter === "unread" ? "没有未读消息" : "暂无活动"}</h2>
       </div>}

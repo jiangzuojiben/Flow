@@ -1,6 +1,9 @@
-import { useState } from "react";
-import { Check, ChevronDown, LockKeyhole, Pencil, Settings2 } from "lucide-react";
-import type { AgentCliHealth } from "@flow/shared";
+import { useEffect, useState } from "react";
+import { Check, ChevronDown } from "lucide-react";
+import { PermissionMenu, fullAccessWarning } from "./AgentPermissionMenu";
+import { show } from "./actions";
+import { agentPreferences } from "./desk";
+import { agentPermissions, agentPolicy, canLaunch, permissionLabels, type AgentCliHealth } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { type ChatConfig, effortNames, providerNames } from "./tabs";
 import { Action, AgentIcon, Popup } from "./ui";
@@ -13,14 +16,15 @@ type Props = {
 };
 
 export function PermissionPicker({ config, change, busy }: Omit<Props, "draft">) {
-  const read = config.policy === "plan_readonly";
-  return <Popup label={"权限 · " + (read ? "只读规划" : "工作区可写")} above width={245}
-    disabled={busy} trigger={read ? <LockKeyhole/> : <Settings2/>}>
-    <div className="menu-title">权限</div>
-    <Action icon={<LockKeyhole/>} checked={read} onClick={() => change({ policy: "plan_readonly" })}>只读规划</Action>
-    <Action icon={<Pencil/>} checked={!read} onClick={() => change({ policy: "worktree_write" })}>允许修改工作区</Action>
-    <p className="menu-note">下一轮开始时传给本地智能体。普通终端不受此设置限制。</p>
-  </Popup>;
+  return <PermissionMenu compact value={config.policy} label={"权限 · " + permissionLabels[config.policy]}
+    busy={busy} options={agentPermissions(config.providerId, "chat")} onChange={policy => {
+      if (!policy || policy === config.policy) return;
+      if (policy === "full-access") show({
+        type: "confirm", title: "允许此会话完全访问？", message: fullAccessWarning,
+        accept: "启用完全访问", run: () => change({ policy }),
+      });
+      else change({ policy });
+    }}/>;
 }
 
 function modelInfo(config: ChatConfig, agent?: AgentCliHealth) {
@@ -31,10 +35,13 @@ function modelInfo(config: ChatConfig, agent?: AgentCliHealth) {
 }
 
 export function ModelPicker({ config, change, draft, busy }: Props) {
-  const agents = useFlowStore(s => s.snapshot.installedAgents);
+  const snap = useFlowStore(s => s.snapshot);
+  const settings = agentPreferences(snap);
+  const agents = snap.installedAgents.filter(a => canLaunch(a, "chat"));
   const agent = agents.find(a => a.providerId === config.providerId);
   const { model, effort, name } = modelInfo(config, agent);
   const [custom, setCustom] = useState(config.model ?? "");
+  useEffect(() => { setCustom(config.model ?? ""); }, [config.providerId, config.model]);
   return <Popup label="模型和推理强度" above align="end" width={296} className="model-trigger" disabled={busy}
     trigger={<>
       <AgentIcon id={config.providerId} size={12}/>
@@ -46,10 +53,16 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
         <div className="provider-switch">
           {agents.map(a => <button key={a.providerId} title={a.displayName + (a.installed ? "" : " · 未安装")}
             disabled={!a.installed} aria-pressed={a.providerId === config.providerId}
-            onClick={() => { change({ providerId: a.providerId, model: "", effort: "" }); setCustom(""); }}>
+            onClick={() => {
+              const profile = settings.profiles[a.providerId];
+              change({ providerId: a.providerId, model: profile?.model ?? "", effort: profile?.effort ?? "",
+                policy: agentPolicy(settings, a.providerId, "chat") });
+              setCustom(profile?.model ?? "");
+            }}>
             <AgentIcon id={a.providerId}/>{a.providerId === "mock" ? "Mock" : providerNames[a.providerId]}
           </button>)}
-        </div><hr/></>}
+        </div>
+        <Action onClick={() => show({ type: "settings" })}>管理智能体</Action><hr/></>}
       <div className="menu-title">{agent?.displayName} · 模型</div>
       <div className="model-list">
         <Action checked={!config.model} onClick={() => change({ model: "", effort: "" })}>使用 CLI 默认值</Action>

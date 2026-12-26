@@ -251,7 +251,7 @@ export function WorkflowStudio({
   workflowRuns,
   decisionGates,
 }: WorkflowStudioProps) {
-  const { dispatchCommand, selectWorktree, setActiveNav } = useFlowStore();
+  const { dispatchCommand, selectWorktree, setActiveNav, snapshot } = useFlowStore();
 
   const projectWorkflows = useMemo(
     () => workflows.filter((w) => w.projectId === worktree.projectId),
@@ -1033,10 +1033,11 @@ export function WorkflowStudio({
                               }
                               className="mt-1 w-full rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-100"
                             >
-                              <option value="mock">Flow Mock</option>
-                              <option value="claude">Claude Code</option>
-                              <option value="codex">OpenAI Codex</option>
-                              <option value="gemini">Gemini CLI</option>
+                              {snapshot.installedAgents.filter(a => ["mock", "claude", "codex", "gemini"].includes(a.providerId) &&
+                                (a.enabled !== false || a.providerId === inspectedDraftNode.config.providerId)).map(a =>
+                                <option key={a.providerId} value={a.providerId} disabled={!a.installed || a.enabled === false}>
+                                  {a.providerId === "mock" ? "Flow Mock" : a.displayName}
+                                </option>)}
                             </select>
                           </div>
 

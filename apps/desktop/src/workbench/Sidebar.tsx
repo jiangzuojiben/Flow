@@ -12,7 +12,7 @@ import { useDesk } from "./desk";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
 } from "./actions";
 import { projectWorktrees, worktreeName, type DraftTab } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
@@ -37,6 +37,7 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
     <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加项目</Action>
     {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
     <Action icon={<GitBranch/>} hint="Ctrl N" onClick={() => createWorktree()}>新建工作区</Action>
+    <Action icon={<CircleDot/>} hint="Ctrl ⇧ U" onClick={() => newAgent()}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat()}>新建聊天</Action>
     <Action icon={<SquareTerminal/>} hint="Ctrl T" onClick={() => report(newTerminal())}>新建终端</Action>
     <hr/>
@@ -48,7 +49,7 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
       {prefs.rail ? "隐藏" : "显示"}导航栏
     </Action>
     <hr/>
-    <Action icon={<Settings/>} onClick={() => show({ type: "settings" })}>设置</Action>
+    <Action icon={<Settings/>} hint="Ctrl ," onClick={() => show({ type: "settings" })}>设置</Action>
     <Action hint="Ctrl /" onClick={() => show({ type: "shortcuts" })}>键盘快捷键</Action>
   </Popup>;
 }
@@ -94,7 +95,8 @@ export function revealWorktree(wt: WorktreeRecord, focus = false) {
 export function Rail() {
   const active = useFlowStore(s => s.activeNav);
   const unread = useActivity(s => s.unread.length);
-  const pending = useFlowStore(s => s.snapshot.decisionGates.filter(g => g.status === "needs_you").length);
+  const pending = useFlowStore(s => s.snapshot.decisionGates.filter(g => g.status === "needs_you").length +
+    (s.snapshot.agentApprovals?.length ?? 0));
   const selectedId = useFlowStore(s => s.selectedWorktreeId);
   const reveal = () => {
     const wt = flow().snapshot.worktrees.find(w => w.id === selectedId);
@@ -262,6 +264,7 @@ function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
     </div>
     <div className="row-tools">
       <Popup label={name + " 的工作区操作"} align="end" className="icon-btn row-menu" trigger={<Ellipsis/>}>
+        <Action icon={<CircleDot/>} onClick={() => { flow().selectWorktree(wt.id); newAgent(); }}>新建智能体</Action>
         <Action icon={<MessageSquarePlus/>} onClick={() => { flow().selectWorktree(wt.id); newChat(); }}>新建聊天</Action>
         <Action icon={<SquareTerminal/>} onClick={() => { flow().selectWorktree(wt.id); report(newTerminal()); }}>新建终端</Action>
         <hr/>

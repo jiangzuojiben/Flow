@@ -1,9 +1,9 @@
 import { describe, expect, test } from "vitest";
-import type { AppStateSnapshot } from "@flow/shared";
+import type { AgentCliHealth, AppStateSnapshot } from "@flow/shared";
 import { fileQuery, matchingFiles } from "./fileSearch";
 import {
   activeTab, emptyLayout, mergeGroups, moveTab, openTab, reconcile, removeTab,
-  replaceDraft, splitTab, tabName, workspaceShortcuts, type DraftTab, type Layout,
+  replaceDraft, splitTab, surfaceAction, tabName, workspaceShortcuts, type DraftTab, type Layout,
 } from "./tabs";
 
 const draft = (id = "draft"): DraftTab => ({ kind: "draft", id, policy: "worktree_write", providerId: "codex" });
@@ -15,6 +15,22 @@ const snapshot = (...ids: string[]) => ({
 const ids = (l: Layout) => l.groups.map(g => g.tabs.map(t => t.id));
 
 describe("workbench tabs", () => {
+  test("distinguishes a native resume from a separate tab when switching agent surfaces", () => {
+    const agent: AgentCliHealth = {
+      providerId: "codex", displayName: "Codex", installed: true,
+      supportsInteractiveCli: true, supportsSessionResume: true, supportsStructuredChat: true,
+    };
+    const chat = { ...snapshot("chat").agentSessions[0], policy: "ask" as const, providerSessionId: "native" };
+    expect(surfaceAction(chat, agent)).toMatchObject({ target: "cli", separate: false });
+    expect(surfaceAction(chat, { ...agent, supportsSessionResume: false })).toMatchObject({
+      target: "cli", separate: true, label: "新建 CLI 标签页",
+    });
+    expect(surfaceAction({ ...chat, surface: "cli" }, agent)).toMatchObject({ target: "chat", separate: false });
+    expect(surfaceAction({ ...draft(), providerId: "pi", policy: "plan_readonly" })).toMatchObject({
+      compatible: false, separate: true,
+    });
+  });
+
   test("workspace numbers follow project order, folds and pins", () => {
     const snap = {
       projects: [{ id: "a" }, { id: "b" }, { id: "c" }],

@@ -3,7 +3,7 @@ import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Paperclip, Plus, Server, Slash, Square, SquareTerminal, X,
 } from "lucide-react";
-import type { AgentSessionRecord, WorktreeRecord } from "@flow/shared";
+import { agentPermissions, canLaunch, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk, blankPrompt } from "./desk";
 import { checkLimits, imageSource, readAttachments } from "./attachments";
@@ -11,10 +11,11 @@ import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
   notice, report, show, switchSurface,
 } from "./actions";
-import { providerNames, type DraftTab } from "./tabs";
+import { providerNames, surfaceAction, type DraftTab } from "./tabs";
 import { Action, IconButton, Popup } from "./ui";
 import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
+import { AgentPrompt } from "./AgentPrompt";
 import { PromptQueue } from "./PromptQueue";
 import { useComposerField } from "./useComposerField";
 import { matchingFiles, useFiles } from "./useFiles";
@@ -43,10 +44,14 @@ export function Composer({ wt, chat, focused }: Props) {
   const running = !draft && chat.status === "running";
   const queued = running || !draft && !!chat.queue?.items.length;
   const hasContent = !!prompt.text.trim() || !!prompt.attachments.length;
-  const unavailable = snapshot.installedAgents.find(a => a.providerId === chat.providerId)?.installed === false;
-  const allowImages = chat.providerId === "codex" || chat.providerId === "mock";
+  const agent = snapshot.installedAgents.find(a => a.providerId === chat.providerId);
+  const unavailable = agent && !canLaunch(agent, "chat");
+  const allowImages = supportsImages(chat.providerId, agent);
+  const permissions = agentPermissions(chat.providerId, "chat");
+  const unsupportedPolicy = !permissions.includes(chat.policy);
+  const approval = snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
-  const disabled = !connected || unavailable || !hasContent || sending || reading > 0 || unsupported;
+  const disabled = !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
   const update = (next: Partial<typeof prompt>) => {
@@ -62,7 +67,9 @@ export function Composer({ wt, chat, focused }: Props) {
   const files = useFiles(mention ? wt.id : undefined);
   const choices = mention
     ? matchingFiles(files.paths, token.slice(1), 10).map(path => [path, ""])
-    : actions.filter(([cmd]) => cmd.startsWith(token.toLowerCase()));
+    : actions.filter(([cmd]) => cmd.startsWith(token.toLowerCase()) &&
+      (cmd !== "/plan" || permissions.includes("plan_readonly")) &&
+      (cmd !== "/write" || permissions.includes("worktree_write")));
   const showHints = Boolean(token) && (mention || choices.length > 0);
 
   useEffect(() => {
@@ -105,7 +112,7 @@ export function Composer({ wt, chat, focused }: Props) {
   };
   const send = async () => {
     if (disabled) return;
-    if (actions.some(([cmd]) => cmd === text.trim()) && token === text.trim()) return choose(token);
+    if (choices.some(([cmd]) => cmd === text.trim()) && token === text.trim() && !mention) return choose(token);
     input.current?.focus({ preventScroll: true });
     setSending(true);
     let id = chat.id;
@@ -155,9 +162,14 @@ export function Composer({ wt, chat, focused }: Props) {
   };
 
   return <div className="composer-wrap">
+    {approval && <AgentPrompt key={approval.id} request={approval}/>}
     {!draft && <PromptQueue session={chat}/>}
-    {unsupported && <div className="composer-alert">请切回 Codex 聊天或移除图片。</div>}
-    {unavailable && <div className="composer-alert">未检测到 {providerNames[chat.providerId]} CLI，请安装后重启 Flow，或切换智能体。</div>}
+    {unsupported && <div className="composer-alert">请切换到支持图片的智能体，或移除图片。</div>}
+    {unsupportedPolicy && <div className="composer-alert">
+      {providerNames[chat.providerId]} 不支持“{permissionLabels[chat.policy]}”。请更换智能体或在下方选择权限。
+    </div>}
+    {unavailable && <div className="composer-alert">{providerNames[chat.providerId]} {agent.enabled === false ? "已停用" : "当前不可用"}。
+      <button className="underline" onClick={() => show({ type: "settings", agent: chat.providerId })}>检查智能体设置</button></div>}
     <div className={"composer" + (dragging ? " dropping" : "")}
       onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
       onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
@@ -211,10 +223,10 @@ export function Composer({ wt, chat, focused }: Props) {
       <div className="spacer"/>
       <Popup label="当前智能体" align="end" above className="context-provider"
         trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
-        <div className="menu-title">本机 · {chat.policy === "plan_readonly" ? "只读规划" : "工作区可写"}</div>
-        <Action icon={<SquareTerminal/>} hint="Ctrl ⇧ J" disabled={running || sending || unavailable}
-          onClick={() => report(switchSurface(wt.id, tab))}>切换至 CLI</Action>
-        <Action icon={<LockKeyhole/>} onClick={() => show({ type: "settings" })}>智能体设置</Action>
+        <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>
+        <Action icon={<SquareTerminal/>} hint="Ctrl ⇧ J" disabled={running || sending || unavailable || !agent?.supportsInteractiveCli}
+          onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, agent).label}</Action>
+        <Action icon={<LockKeyhole/>} onClick={() => show({ type: "settings", agent: chat.providerId })}>智能体设置</Action>
         <Action icon={<CircleHelp/>} onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
       </Popup>
     </div>

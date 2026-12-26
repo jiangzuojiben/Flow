@@ -11,6 +11,19 @@ let managedServerProcess: ChildProcess | null = null;
 let stoppingServer = false;
 let startupFailed = false;
 let powerBlocker: number | undefined;
+let keepsDisplayOn = false;
+
+function keepAwake(enabled: boolean, display = false) {
+  if (powerBlocker !== undefined && (!enabled || keepsDisplayOn !== display)) {
+    powerSaveBlocker.stop(powerBlocker);
+    powerBlocker = undefined;
+  }
+  if (enabled && powerBlocker === undefined) {
+    keepsDisplayOn = display;
+    powerBlocker = powerSaveBlocker.start(display ? "prevent-display-sleep" : "prevent-app-suspension");
+  }
+  return powerBlocker !== undefined;
+}
 const isWindowTest = process.env.FLOW_E2E === "1";
 let serverUrl = process.env.FLOW_SERVER_URL || "http://127.0.0.1:" + (process.env.FLOW_SERVER_PORT || "4317");
 app.setName("Flow");
@@ -82,14 +95,9 @@ function registerIpcHandlers(): void {
     }
     return listLocalOrcaProjects();
   });
-  ipcMain.handle("flow:keep-awake", (_event, enabled: boolean) => {
-    if (enabled && powerBlocker === undefined) {
-      powerBlocker = powerSaveBlocker.start("prevent-app-suspension");
-    } else if (!enabled && powerBlocker !== undefined) {
-      powerSaveBlocker.stop(powerBlocker);
-      powerBlocker = undefined;
-    }
-    return powerBlocker !== undefined;
+  ipcMain.handle("flow:keep-awake", (event, enabled: boolean, display?: boolean) => {
+    if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return false;
+    return keepAwake(enabled === true, display === true);
   });
   ipcMain.handle("flow:zoom", (event, zoom: number) => {
     if (!Number.isFinite(zoom)) return;
@@ -115,6 +123,20 @@ function registerIpcHandlers(): void {
       return null;
     }
     return result.filePaths[0];
+  });
+
+  ipcMain.handle("flow:pick-agent-executable", async () => {
+    if (!mainWindow) return null;
+    const result = await dialog.showOpenDialog(mainWindow, {
+      title: "选择智能体可执行文件",
+      properties: ["openFile"],
+      filters: process.platform === "win32" ? [{ name: "可执行文件", extensions: ["exe", "cmd", "bat", "com"] }] : [],
+    });
+    return result.canceled ? null : result.filePaths[0] ?? null;
+  });
+
+  ipcMain.handle("flow:settings-chrome", (_event, open: boolean) => {
+    if (process.platform !== "darwin") mainWindow?.setTitleBarOverlay({ color: open ? "#2a2a2a" : "#151515" });
   });
 
   ipcMain.handle("flow:open-in-explorer", async (_event, targetPath: string) => {
@@ -167,7 +189,8 @@ async function createMainWindow(): Promise<void> {
   });
 
   const win = mainWindow;
-  win.once("closed", () => { mainWindow = null; });
+  win.webContents.on("render-process-gone", () => keepAwake(false));
+  win.once("closed", () => { keepAwake(false); mainWindow = null; });
   configureBrowserTabs(win.webContents, serverUrl, process.env.FLOW_RENDERER_URL);
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);

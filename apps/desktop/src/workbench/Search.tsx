@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import type { MessageMatch } from "@flow/shared";
+import { AGENT_CATALOG, agentSurface, canLaunch, type MessageMatch } from "@flow/shared";
 import { CornerDownLeft, FileText, FolderOpen, GitBranch, Globe, House, MessageSquare, Plus, Search as SearchIcon, Settings, SquareTerminal, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { addProject, botChat, createRoom, createWorktree, desk, flow, newBrowser, newChat, newTerminal, openChat, openFile, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
+import { addProject, botChat, createRoom, createWorktree, desk, flow, newAgent, newBrowser, newChat, newTerminal, openChat, openFile, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
+import { agentPreferences } from "./desk";
 import { worktreeName } from "./tabs";
 import { matchingFiles, useFiles } from "./useFiles";
 import { fileQuery } from "./fileSearch";
@@ -87,13 +88,35 @@ export function Search({ scope: start }: { scope?: SearchScope }) {
   if (!scope) rows.push(
     { label: "添加本地项目", hint: "项目", icon: <FolderOpen/>, run: () => report(addProject()) },
     { label: "新建工作区", hint: "Ctrl N", icon: <GitBranch/>, run: () => createWorktree() },
+    { label: "新建智能体", hint: "Ctrl ⇧ U", icon: <Plus/>, run: () => newAgent() },
     { label: "新建聊天", hint: "智能体", icon: <Plus/>, run: () => newChat() },
     { label: "新建群聊", hint: "Bots", icon: <Users/>, run: createRoom },
     { label: "新建浏览器标签", hint: "Ctrl ⇧ B", icon: <Globe/>, run: () => newBrowser() },
     { label: "新建终端", hint: "Ctrl T", icon: <SquareTerminal/>, run: () => report(newTerminal()) },
-    { label: "设置", hint: "Flow", icon: <Settings/>, run: () => show({ type: "settings" }) },
+    { label: "智能体设置", hint: "Ctrl ,", icon: <Settings/>, keywords: "Flow 权限 打开方式 管理智能体", run: () => show({ type: "settings" }) },
   );
-  const filtered = rows.filter(item => !q || (item.label + " " + item.hint + " " + (item.keywords || "")).toLowerCase().includes(q));
+  if (!scope && q) {
+    const settings = agentPreferences(snap);
+    for (const agent of snap.installedAgents) {
+      const id = agent.providerId;
+      const spec = AGENT_CATALOG[id];
+      const keywords = [id, spec.command, ...spec.aliases ?? []].join(" ");
+      if (canLaunch(agent)) rows.push({
+        label: "新建 " + spec.label, icon: <AgentIcon id={id}/>, keywords,
+        hint: agentSurface(settings, agent) === "cli" ? "终端" : "聊天", run: () => newAgent(id),
+      });
+      if (agent.installed || q.length >= 2) rows.push({
+        label: spec.label + " 设置", icon: <AgentIcon id={id}/>, keywords,
+        hint: !agent.installed ? "可安装" : agent.enabled === false ? "已停用" : "智能体",
+        run: () => show({ type: "settings", agent: id }),
+      });
+    }
+  }
+  const words = q.split(/\s+/);
+  const filtered = rows.filter(item => {
+    const text = (item.label + " " + item.hint + " " + (item.keywords || "")).toLowerCase();
+    return words.every(word => text.includes(word));
+  });
   for (const { kind, conversationId, messageId, preview } of history.matches) {
     const session = kind === "session" ? snap.agentSessions.find(s => s.id === conversationId) : undefined;
     const room = kind === "room" ? snap.teamRooms.find(r => r.id === conversationId) : undefined;

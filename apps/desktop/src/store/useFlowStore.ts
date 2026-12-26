@@ -184,6 +184,11 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
           const msg = JSON.parse(String(ev.data)) as WsServerMessage;
           if (msg.kind === "state.snapshot" || msg.kind === "domain.event") {
             const snap = msg.snapshot;
+            const previous = get().snapshot;
+            if (snap.agentSettings && previous.agentSettings && snap.agentSettings.revision < previous.agentSettings.revision) {
+              snap.agentSettings = previous.agentSettings;
+              snap.installedAgents = previous.installedAgents;
+            }
             const prevWtId = get().selectedWorktreeId;
             const preferred = prevWtId ?? localStorage.getItem("flow.selected");
             const exists = (id: string | null) => snap.worktrees.some(w => w.id === id);
@@ -384,6 +389,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       });
       if (targetSurface === "cli") {
         set({ sessionNotice: "已切换至 CLI" });
+      } else if (res.preservedTerminal) {
+        const { providerId, policy, model, effort, botId, worktreeId } = res.session;
+        const desk = useDesk.getState();
+        const bot = get().snapshot.roleBots.find(b => b.id === botId);
+        const tab = desk.createDraft(get().snapshot, bot, providerId);
+        desk.open(worktreeId, { ...tab, policy, model, effort });
+        set({ sessionNotice: "未找到可续接的记录，已保留终端并打开新聊天。" });
       } else {
         await get().fetchSessionMessages(sessionId);
         set({

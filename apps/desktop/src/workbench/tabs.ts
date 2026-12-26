@@ -1,22 +1,23 @@
 import type {
   AgentCliHealth, AgentProviderId, AgentSessionRecord, AppStateSnapshot,
-  PermissionPolicy, RoleBotRecord, WorktreeRecord,
+  AgentPermission, AgentSettings, RoleBotRecord, WorktreeRecord,
 } from "@flow/shared";
 
-export const providerNames = { codex: "Codex", claude: "Claude", gemini: "Gemini", mock: "Flow Mock" };
+import { agentNames, agentPermissions, agentPolicy, chooseAgent } from "@flow/shared";
+export const providerNames = agentNames;
 export const effortNames: Record<string, string> = {
   minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高", ultra: "极高", persistent: "持续",
 };
 
 export type ChatConfig = {
   providerId: AgentProviderId;
-  policy: PermissionPolicy;
+  policy: AgentPermission;
   model?: string;
   effort?: string;
   botId?: string;
 };
 
-export type DraftTab = ChatConfig & { id: string; kind: "draft"; title?: string; placeholder?: boolean };
+export type DraftTab = ChatConfig & { id: string; kind: "draft"; title?: string; placeholder?: boolean; confirmFullAccess?: boolean };
 export type Tab = DraftTab
   | { id: string; kind: "browser" }
   | { id: string; kind: "room" }
@@ -36,12 +37,14 @@ export type Layout = {
   closed: Tab[];
 };
 
-export function draft(agents: AgentCliHealth[], preferred: AgentProviderId, policy: PermissionPolicy, bot?: RoleBotRecord): DraftTab {
-  const providerId = bot?.providerId ?? (agents.some(a => a.providerId === preferred && a.installed)
-    ? preferred : agents.find(a => a.installed && a.supportsStructuredChat)?.providerId ?? "codex");
+export function draft(agents: AgentCliHealth[], settings: AgentSettings, bot?: RoleBotRecord, chosen?: AgentProviderId,
+  id = "draft:" + crypto.randomUUID()): DraftTab {
+  const providerId = bot?.providerId ?? chosen ?? chooseAgent(agents, settings.preferred, "chat")?.providerId ?? "codex";
+  const profile = settings.profiles[providerId];
   return {
-    kind: "draft", id: "draft:" + crypto.randomUUID(), providerId,
-    policy: bot?.policy ?? policy, model: bot?.model, botId: bot?.id,
+    kind: "draft", id, providerId,
+    policy: bot?.policy ?? agentPolicy(settings, providerId, "chat"),
+    model: bot?.model ?? profile?.model, effort: profile?.effort, botId: bot?.id,
   };
 }
 
@@ -80,6 +83,18 @@ export function tabName(tab: Tab, snap: AppStateSnapshot) {
 export function getChat(tab: Tab, snap: AppStateSnapshot): DraftTab | AgentSessionRecord | undefined {
   if (tab.kind === "draft") return tab;
   return tab.kind === "session" ? snap.agentSessions.find(s => s.id === tab.id) : undefined;
+}
+
+export function surfaceAction(chat: DraftTab | AgentSessionRecord, agent?: AgentCliHealth) {
+  const fromCli = "surface" in chat && chat.surface === "cli";
+  const target = fromCli ? "chat" : "cli";
+  const compatible = agentPermissions(chat.providerId, target).includes(chat.policy);
+  const noResume = !fromCli && "providerSessionId" in chat && !!chat.providerSessionId && !agent?.supportsSessionResume;
+  const separate = !compatible || noResume;
+  return {
+    target, separate, compatible,
+    label: fromCli ? separate ? "新建聊天" : "返回聊天" : separate ? "新建 CLI 标签页" : "切换至 CLI",
+  } as const;
 }
 
 export function activeTab(group: Group) {

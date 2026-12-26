@@ -6,13 +6,25 @@ import { createPortal } from "react-dom";
 import { Bot, Check, X } from "lucide-react";
 import type { AgentProviderId, RoleBotRecord } from "@flow/shared";
 import { OpenAIIcon, ClaudeIcon } from "../assets/providerIcons";
+import { PiIcon, OmpIcon, GrokIcon, OpenCodeIcon, AiderIcon, KiloIcon, CopilotIcon, DroidIcon } from "../assets/agentGlyphs";
 import gemini from "../assets/gemini.png";
 import { useDesk } from "./desk";
 
+const agentImages = import.meta.glob<string>("../assets/agents/*.png", {
+  eager: true, import: "default", query: "?url&no-inline",
+});
+
+const glyphs: Partial<Record<AgentProviderId, React.ComponentType<{ size: number }>>> = {
+  codex: OpenAIIcon, claude: ClaudeIcon, pi: PiIcon, omp: OmpIcon, grok: GrokIcon, aider: AiderIcon,
+  opencode: OpenCodeIcon, opencode2: OpenCodeIcon, kilo: KiloIcon, copilot: CopilotIcon, droid: DroidIcon,
+};
+
 export function AgentIcon({ id, size = 14 }: { id: AgentProviderId; size?: number }) {
-  if (id === "codex") return <OpenAIIcon size={size}/>;
-  if (id === "claude") return <ClaudeIcon size={size}/>;
+  const Glyph = glyphs[id];
+  if (Glyph) return <Glyph size={size}/>;
   if (id === "gemini") return <img width={size} height={size} alt="" src={gemini}/>;
+  const logo = agentImages[`../assets/agents/${id}.png`];
+  if (logo) return <img style={{ flex: "none", objectFit: "contain", height: size }} width={size} alt="" src={logo}/>;
   return <Bot size={size}/>;
 }
 

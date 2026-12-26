@@ -1,15 +1,17 @@
 import { create } from "zustand";
+import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, type AgentMutation } from "@flow/shared";
 import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { blankPrompt, useBuffers, useDesk } from "./desk";
+import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
 import {
-  activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, tabName, worktreeName,
+  activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, surfaceAction, tabName, worktreeName,
   type ChatConfig, type Direction, type DraftTab, type Tab,
 } from "./tabs";
 
 export type Overlay =
-  | { type: "settings" | "import" | "orcaProjects" | "shortcuts" }
+  | { type: "import" | "orcaProjects" | "shortcuts" }
+  | { type: "settings"; agent?: AgentProviderId }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean }
   | { type: "commit"; wt: WorktreeRecord }
@@ -135,11 +137,49 @@ export function deleteRoom(room: TeamRoomRecord) {
   });
 }
 
-export function newChat(providerId?: AgentProviderId, bot?: RoleBotRecord, group?: number) {
+// A user can dismiss Settings and launch a tab before the WebSocket snapshot
+// arrives. Order edits and consume the acknowledged revision before picking.
+let savingAgents: Promise<void> | undefined;
+export function persistAgentSettings(change: AgentMutation, confirmFullAccess = false) {
+  const pending = (savingAgents ?? Promise.resolve()).catch(() => {}).then(async () => {
+    const snap = flow().snapshot;
+    if (!snap.agentSettings) throw new Error("请先连接最新版本的 Flow 本地运行时");
+    const { preferred, policy } = desk().prefs;
+    if (!snap.agentSettings.revision && (preferred !== "codex" || policy !== "worktree_write")) {
+      await flow().dispatchCommand({ type: "agents.update", change: { kind: "defaults", patch: {
+        permission: policy, ...(snap.installedAgents.some(a => a.providerId === preferred && canLaunch(a)) ? { preferred } : {}),
+      } } });
+    }
+    const { settings, agents } = await flow().dispatchCommand({ type: "agents.update", change, confirmFullAccess });
+    const current = flow().snapshot;
+    if ((current.agentSettings?.revision ?? -1) < settings.revision) {
+      const snapshot = { ...current, agentSettings: settings, installedAgents: agents };
+      const selected = flow().selectedWorktreeId;
+      if (selected) desk().sync(selected, snapshot);
+      useFlowStore.setState({ snapshot });
+    }
+  }).finally(() => { if (savingAgents === pending) savingAgents = undefined; });
+  savingAgents = pending;
+  return pending;
+}
+
+export function newAgent(providerId?: AgentProviderId, group?: number): void {
+  if (savingAgents) return report(savingAgents.then(() => newAgent(providerId, group)));
+  const snap = flow().snapshot;
+  const settings = agentPreferences(snap);
+  if (!providerId && settings.preferred === "blank") return report(newTerminal(undefined, group));
+  const agent = providerId ? snap.installedAgents.find(a => a.providerId === providerId)
+    : chooseAgent(snap.installedAgents, settings.preferred);
+  if (!agent || !canLaunch(agent)) return show({ type: "settings", agent: providerId });
+  if (agentSurface(settings, agent) === "cli") return report(newTerminal(agent.providerId, group));
+  newChat(agent.providerId, undefined, group);
+}
+
+export function newChat(providerId?: AgentProviderId, bot?: RoleBotRecord, group?: number): void {
+  if (savingAgents) return report(savingAgents.then(() => newChat(providerId, bot, group)));
   const { wt } = selected();
   if (!wt) return report(addProject());
-  const tab = desk().createDraft(flow().snapshot, bot);
-  if (providerId) tab.providerId = providerId;
+  const tab = desk().createDraft(flow().snapshot, bot, providerId);
   flow().setActiveNav("workspace");
   desk().open(wt.id, tab, group);
 }
@@ -222,12 +262,13 @@ export function dockFloating() {
 }
 
 export async function newTerminal(providerId?: AgentProviderId, group?: number) {
+  if (providerId && savingAgents) await savingAgents;
   const { wt } = selected();
   if (!wt) return addProject();
   flow().setActiveNav("workspace");
   if (providerId) {
     const { session } = await flow().dispatchCommand({
-      type: "session.create", worktreeId: wt.id, providerId, surface: "cli", policy: desk().prefs.policy,
+      type: "session.create", worktreeId: wt.id, providerId, surface: "cli",
       title: providerNames[providerId] + " CLI",
     });
     desk().open(wt.id, { kind: "session", id: session.id }, group);
@@ -245,8 +286,11 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
     const bot = flow().snapshot.roleBots.find(b => b.id === tab.botId);
     const { session } = await flow().dispatchCommand({
       type: "session.create", worktreeId: wtId, surface,
-      title: tab.title || bot?.name || providerNames[tab.providerId] + " Chat",
+      title: tab.title || bot?.name ||
+        (desk().prefs.agentTitles && useBuffers.getState().prompts[tab.id]?.text.trim().split(/\r?\n/)[0].slice(0, 48)) ||
+        providerNames[tab.providerId] + " Chat",
       providerId: tab.providerId, model: tab.model, policy: tab.policy, effort: tab.effort, botId: tab.botId,
+      confirmFullAccess: tab.policy === "full-access" && tab.confirmFullAccess === true,
     });
     const buffers = useBuffers.getState();
     const prompt = buffers.prompts[tab.id];
@@ -262,20 +306,52 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
 }
 
 export async function switchSurface(wtId: string, tab: Tab) {
+  if (savingAgents) await savingAgents;
+  const snap = flow().snapshot;
+  const chat = getChat(tab, snap);
+  if (!chat) return;
+  const agent = snap.installedAgents.find(a => a.providerId === chat.providerId);
+  const { target, compatible, separate, label } = surfaceAction(chat, agent);
+  if (!agent || !canLaunch(agent, target)) {
+    notice("当前打开方式不可用，请检查安装状态和智能体设置。");
+    return show({ type: "settings", agent: chat.providerId });
+  }
+  if (separate) {
+    const policy = compatible ? chat.policy : agentPolicy(agentPreferences(snap), chat.providerId, target);
+    if (!agentPermissions(chat.providerId, target).includes(policy)) {
+      notice("当前打开方式不支持所选权限，请先修改智能体设置。");
+      return show({ type: "settings", agent: chat.providerId });
+    }
+    const reason = compatible ? "该智能体不支持从聊天续接终端。" : `目标模式不支持“${permissionLabels[chat.policy]}”。`;
+    return show({
+      type: "confirm", title: label + "？", accept: label, neutral: policy !== "full-access",
+      message: `${reason}保留当前标签页，并以“${permissionLabels[policy]}”开始独立会话。原有对话不会带入。` +
+        (policy === "full-access" ? "智能体可以不经询问访问工作区外的文件或执行命令。" : ""),
+      run: async () => {
+        const { session } = await flow().dispatchCommand({
+          type: "session.create", worktreeId: wtId, providerId: chat.providerId, surface: target, policy,
+          model: chat.model, effort: chat.effort, confirmFullAccess: policy === "full-access",
+          title: providerNames[chat.providerId] + (target === "cli" ? " CLI" : " Chat"),
+        });
+        desk().open(wtId, { kind: "session", id: session.id });
+      },
+    });
+  }
   if (tab.kind === "draft") {
     await materialize(wtId, tab, "cli");
   } else if (tab.kind === "session") {
-    const session = flow().snapshot.agentSessions.find(s => s.id === tab.id);
-    if (session) await flow().switchSessionSurface(tab.id, session.surface === "cli" ? "chat" : "cli");
+    await flow().switchSessionSurface(tab.id, target);
   }
 }
 
 export function changeChat(wtId: string, tab: Tab, config: Partial<ChatConfig>) {
   if (tab.kind === "draft") {
-    desk().open(wtId, { ...tab, ...config, placeholder: false });
+    desk().open(wtId, { ...tab, ...config, placeholder: false,
+      confirmFullAccess: config.policy === undefined ? tab.confirmFullAccess : config.policy === "full-access" });
   } else if (tab.kind === "session") {
     report(flow().dispatchCommand({
       type: "session.update", sessionId: tab.id, policy: config.policy,
+      confirmFullAccess: config.policy === "full-access",
       model: config.model, effort: config.effort,
     }));
   }

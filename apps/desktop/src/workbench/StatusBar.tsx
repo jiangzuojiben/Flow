@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { Activity, Coffee, GitBranch, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Activity, Coffee, GitBranch, Hand, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, report, show, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
@@ -13,27 +13,26 @@ export function StatusBar() {
   const current = useFlowStore(s => s.selectedWorktreeId);
   const floating = useDesk(s => current ? s.layouts[current]?.floating : undefined);
   const [awake, setAwake] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const preventAgentSleep = useDesk(s => s.prefs.preventAgentSleep);
+  const display = useDesk(s => s.prefs.keepScreenOn);
+  const autoAwake = preventAgentSleep && connected && snap.agentSessions.some(a => a.status === "running");
+  useEffect(() => {
+    if (window.flowDesktop?.keepAwake) report(window.flowDesktop.keepAwake(awake || autoAwake, display));
+  }, [autoAwake, awake, display]);
   const showPanel = (panel: "events" | "diff") => {
     flow().setActiveNav("workspace");
     desk().showPanel(panel, false);
-  };
-  const wake = async () => {
-    if (busy || !window.flowDesktop?.keepAwake) return;
-    setBusy(true);
-    try { setAwake(await window.flowDesktop.keepAwake(!awake)); }
-    finally { setBusy(false); }
   };
   const terminals = snap.terminals.filter(t => t.status === "running");
   return <footer className="status-bar" data-connected={connected}>
     <Popup label="本机智能体" className="status-item" above trigger={<span>本机</span>} width={265}>
       <div className="menu-title">本机智能体</div>
-      {snap.installedAgents.map(agent =>
+      {snap.installedAgents.filter(a => a.installed).map(agent =>
         <Action key={agent.providerId} icon={<AgentIcon id={agent.providerId}/>}
-          hint={agent.installed ? "已安装" : "未安装"} onClick={() => show({ type: "settings" })}>{agent.displayName}</Action>)}
+          hint={agent.enabled === false ? "已停用" : "已安装"} onClick={() => show({ type: "settings", agent: agent.providerId })}>{agent.displayName}</Action>)}
       <hr/><Action icon={<Settings/>} onClick={() => show({ type: "settings" })}>设置</Action>
     </Popup>
-    {snap.installedAgents.filter(a => a.installed && a.providerId !== "mock").map(a => {
+    {snap.installedAgents.filter(a => a.installed && a.enabled !== false && a.providerId !== "mock").map(a => {
       const count = snap.agentSessions.filter(s => s.providerId === a.providerId && s.status === "running").length;
       return <button className="status-item" key={a.providerId} onClick={() => show({ type: "search", scope: "chats" })}
         title={`${providerNames[a.providerId]} · ${count} 个聊天回合运行中`}>
@@ -42,13 +41,15 @@ export function StatusBar() {
     })}
     <IconButton label="刷新工作区变更" onClick={() => void flow().refreshDiff()}><RefreshCw/></IconButton>
     <div className="spacer"/>
+    {!!snap.agentApprovals?.length && <button className="status-item" title="查看智能体提问和工具审批"
+      onClick={() => flow().setActiveNav("inbox")}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
     {current && <IconButton label="浮动终端 (Ctrl+Alt+A)" className="icon-btn floating-toggle"
       aria-pressed={!!floating?.visible} onClick={() => report(toggleFloating())}><SquareTerminal/></IconButton>}
     {diff && diff.changedFiles.length > 0 && <button className="status-item" onClick={() => showPanel("diff")} title="查看更改">
       <GitBranch/>{diff.changedFiles.length}
     </button>}
-    {window.flowDesktop?.keepAwake && <IconButton label={awake ? "允许电脑休眠" : "防止电脑休眠"} aria-pressed={awake}
-      disabled={busy} onClick={() => report(wake())}><Coffee/></IconButton>}
+    {window.flowDesktop?.keepAwake && <IconButton label={autoAwake ? "智能体运行时防止休眠" : awake ? "允许电脑休眠" : "防止电脑休眠"}
+      aria-pressed={awake || autoAwake} disabled={autoAwake} onClick={() => setAwake(!awake)}><Coffee/></IconButton>}
     <IconButton label="运行时事件" onClick={() => showPanel("events")}><Activity/></IconButton>
     <Popup label="本地运行时与终端" className="status-item" above align="end" width={245}
       trigger={connected ? <><Plug/>{terminals.length}</> : <><WifiOff/>正在重连…</>}>

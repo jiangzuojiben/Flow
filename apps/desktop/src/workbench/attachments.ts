@@ -30,7 +30,7 @@ export async function readAttachments(files: File[], allowImages: boolean): Prom
   }
   const attachments = await Promise.all(files.map(async file => {
     if (file.type.startsWith("image/")) {
-      if (!allowImages) throw new Error("请切换到 Codex 聊天再添加图片。");
+      if (!allowImages) throw new Error("当前智能体只接受文本或代码文件，请切换到支持图片的智能体。");
       if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) throw new Error("请选择 PNG、JPEG 或 WebP 图片。");
       return { name: file.name, text: "", image: await toImage(file) };
     }

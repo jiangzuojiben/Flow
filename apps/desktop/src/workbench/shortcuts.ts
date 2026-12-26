@@ -1,9 +1,11 @@
 import { useEffect } from "react";
 import { closeTab, createWorktree, desk, flow, newBrowser, newFile, newTerminal, removeWorktree, reopen, report, selected, show, split, switchSurface, toggleExpanded, toggleFloating, useOverlay } from "./actions";
+import { newAgent } from "./actions";
 import { revealWorktree, toggleProjects } from "./Sidebar";
 import { workspaceShortcuts } from "./tabs";
 
 export const shortcutList = [
+  ["新建智能体", "Ctrl Shift U"], ["设置", "Ctrl ,"],
   ["搜索所有内容", "Ctrl K"], ["按名称打开文件", "Ctrl P"], ["新建工作区", "Ctrl N"],
   ["切换工作区", "Ctrl 1–9"], ["上一个 / 下一个工作区", "Ctrl Shift ↑ / ↓"],
   ["聚焦项目列表", "Ctrl Shift 0"], ["在列表中切换、打开或编辑", "↑ ↓ / Enter / F2"],
@@ -37,6 +39,8 @@ export function useShortcuts() {
       const workspace = flow().activeNav === "workspace";
       const terminal = (e.target as Element)?.closest?.(".xterm");
       const claim = (run: () => void) => { e.preventDefault(); e.stopPropagation(); if (!e.repeat) run(); };
+      if (mod && shift && !alt && code === "KeyU") return claim(() => newAgent());
+      if (mod && !shift && !alt && code === "Comma") return claim(() => show({ type: "settings" }));
       if (mod && alt && code === "KeyA") return claim(() => report(toggleFloating()));
       if (wt && layout?.floating?.visible && (e.target as Element)?.closest?.(".floating-terminal")) {
         const id = layout.floating.id;
@@ -146,7 +150,6 @@ export function useShortcuts() {
           else if (wt && tab) closeTab(wt.id, tab);
         });
         case "KeyF": if (workspace) return claim(() => window.dispatchEvent(new Event("flow:find"))); break;
-        case "Comma": if (!terminal) return claim(() => show({ type: "settings" })); break;
         case "Slash": if (!terminal && tab?.kind !== "file") return claim(() => show({ type: "shortcuts" })); break;
       }
     };

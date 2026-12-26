@@ -63,7 +63,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
       },
     ];
     for (const agent of installedAgents) {
-      if (agent.providerId === "mock") continue;
+      if (!["codex", "claude", "gemini"].includes(agent.providerId) || agent.enabled === false) continue;
       list.push({
         key: `cli-${agent.providerId}`,
         providerId: agent.providerId,

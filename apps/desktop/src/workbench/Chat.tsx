@@ -1,13 +1,13 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, Columns2, Copy, LoaderCircle, MessageSquare, MessageSquarePlus,
-  RefreshCw, Search, Settings, SquareTerminal, Trash2, X,
+  ArrowDown, ArrowUp, Columns2, Copy, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
+  RefreshCw, Search, Settings, SquareTerminal, Timer, Trash2, X,
 } from "lucide-react";
 import type { AgentSessionRecord, ChatImage, RoleBotRecord, SessionMessageRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk } from "./desk";
 import { copyText, deleteChat, flow, newChat, report, show, split, switchSurface, useMessageTarget } from "./actions";
-import { type DraftTab, providerNames } from "./tabs";
+import { type DraftTab, providerNames, surfaceAction } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
 import { ToolActivity } from "./ToolActivity";
@@ -60,6 +60,7 @@ const Message = memo(function Message({ message, highlighted, wt }: {
   message: DisplayMessage; highlighted: boolean; wt?: Checkout;
 }) {
   const user = message.role === "user";
+  const pending = useFlowStore(s => message.status === "streaming" && s.snapshot.agentApprovals?.find(a => a.sessionId === message.sessionId));
   if (message.role === "system") return <p className={"room-note" + (highlighted ? " found" : "")}>{message.content}</p>;
   return <article className={`message ${user ? "from-user" : "from-agent"} ${highlighted ? "found" : ""}`}
     data-message={message.id}>
@@ -74,7 +75,8 @@ const Message = memo(function Message({ message, highlighted, wt }: {
     {message.content && <div className={"message-body " + message.status}>
       {user ? message.content : <Suspense fallback={message.content}><Reply content={message.content} wt={wt}/></Suspense>}
     </div>}
-    {message.status === "streaming" && <div className="turn-status"><LoaderCircle className="animate-spin" size={14}/>正在处理…</div>}
+    {message.status === "streaming" && <div className="turn-status">{pending ?
+      <><Hand size={14}/>{pending.questions ? "等待回答" : "等待你的审批"}</> : <><LoaderCircle className="animate-spin" size={14}/>正在处理…</>}</div>}
     {message.status === "aborted" && <div className="turn-status">已停止</div>}
     <div className="message-actions">
       {message.source === "cli_imported" && <span>来自 CLI</span>}
@@ -213,6 +215,28 @@ export function Timeline({ messages, find, setFind, wt, focused }: {
   </div>;
 }
 
+function PromptCacheTimer({ completed }: { completed: string }) {
+  const minutes = useDesk(s => s.prefs.cacheTimer ? s.prefs.cacheMinutes : 0);
+  const [now, setNow] = useState(Date.now);
+  const expires = Date.parse(completed) + minutes * 60000;
+  useEffect(() => {
+    if (!minutes || !Number.isFinite(expires)) return;
+    let handle: number | undefined;
+    const refresh = () => {
+      const time = Date.now();
+      setNow(time);
+      if (time < expires) handle = window.setTimeout(refresh, Math.min(1000, expires - time));
+    };
+    refresh();
+    return () => clearTimeout(handle);
+  }, [expires, minutes]);
+  const left = Math.ceil((expires - now) / 1000);
+  if (!minutes || !(left > 0)) return null;
+  return <span className="cache-time" role="timer" title={`Claude 提示缓存预计剩余时间，按 ${minutes} 分钟估算`}>
+    <Timer size={12}/>{Math.floor(left / 60)}:{String(left % 60).padStart(2, "0")}
+  </span>;
+}
+
 export function Chat({ wt, chat, focused }: {
   wt: WorktreeRecord; chat: DraftTab | AgentSessionRecord; focused: boolean;
 }) {
@@ -220,6 +244,7 @@ export function Chat({ wt, chat, focused }: {
   const draft = "kind" in chat;
   const tab = draft ? chat : { id: chat.id, kind: "session" as const };
   const agent = providerNames[chat.providerId];
+  const health = useFlowStore(s => s.snapshot.installedAgents.find(a => a.providerId === chat.providerId));
   const bot = useFlowStore(s => s.snapshot.roleBots.find(b => b.id === chat.botId));
   const connected = useFlowStore(s => s.connected);
   const messages = useFlowStore(s => s.messagesBySession[chat.id]);
@@ -230,11 +255,14 @@ export function Chat({ wt, chat, focused }: {
   }, [chat.id, draft, connected]);
   return <div className="chat" style={{ fontSize }}>
     <div className="pane-actions">
+      {!draft && chat.providerId === "claude" && chat.status === "idle" && chat.lastTurnCompletedAt &&
+        <PromptCacheTimer completed={chat.lastTurnCompletedAt}/>}
       <IconButton label="新建聊天" onClick={() => newChat(chat.providerId, bot)}><MessageSquarePlus/></IconButton>
       <IconButton label="向右拆分 (Ctrl+Shift+D)" onClick={() => split("right")}><Columns2/></IconButton>
       <Popup label="聊天设置" align="end" trigger={<Settings/>} width={246}>
         <div className="menu-title">{bot?.name ?? agent}</div>
-        <Action icon={<SquareTerminal/>} disabled={running} hint="Ctrl ⇧ J" onClick={() => report(switchSurface(wt.id, tab))}>切换至 CLI</Action>
+        <Action icon={<SquareTerminal/>} disabled={running || !health?.supportsInteractiveCli} hint="Ctrl ⇧ J"
+          onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, health).label}</Action>
         {!draft && <>
           <Action icon={<RefreshCw/>} disabled={running} onClick={() => report(flow().syncSessionTranscript(chat.id))}>同步本地会话记录</Action>
           <Action icon={<Search/>} disabled={!messages?.length} hint="Ctrl F" onClick={() => setFind(true)}>在聊天中查找</Action>

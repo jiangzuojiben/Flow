@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk } from "./desk";
-import { addProject, desk, flow, report, show } from "./actions";
+import { addProject, desk, flow, report, show, useOverlay } from "./actions";
 import { IconButton, ResizeHandle } from "./ui";
 import { AppMenu, Rail, Sidebar, SideHeader } from "./Sidebar";
 import { Inspector } from "./Inspector";
@@ -63,6 +63,7 @@ function Toast() {
 }
 
 export function Workspace() {
+  const settingsOpen = useOverlay(s => s.overlay?.type === "settings");
   const selected = useFlowStore(s => s.selectedWorktreeId);
   const wt = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === selected));
   const floating = useDesk(s => selected ? s.layouts[selected]?.floating : undefined);
@@ -128,7 +129,7 @@ export function Workspace() {
 
   const desktop = window.flowDesktop?.setZoom ? window.flowDesktop.platform : "web";
   return <div className={`workspace ${desktop}${right ? " with-inspector" : ""}${!prefs.leftOpen ? " hide-sidebar" : ""}`}>
-    <div className="desk">
+    <div className="desk" inert={settingsOpen}>
       {(prefs.leftOpen || prefs.rail) && <div className="left" style={{ width: prefs.leftOpen ? leftWidth : 40 }}>
         {prefs.leftOpen ? <SideHeader/> :
           <div className="title-drag mini-header"><IconButton label="展开侧边栏" onClick={() => desk().configure({ leftOpen: true })}>

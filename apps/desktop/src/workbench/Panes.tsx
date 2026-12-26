@@ -1,17 +1,17 @@
 import { lazy, Suspense, useLayoutEffect, useRef } from "react";
 import {
-  ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
-  MessageSquarePlus, PanelLeftOpen, Pencil, Plus, Rows2, SquareTerminal, Trash2, Users, X,
+  ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, Hand, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
+  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Plus, Rows2, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
-import type { WorktreeRecord } from "@flow/shared";
+import { agentSurface, canLaunch, chooseAgent, type WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk } from "./desk";
+import { agentPreferences, useBuffers, useDesk } from "./desk";
 import { useActivity } from "./activity";
 import {
-  closeTab, deleteChat, desk, flow, merge, newBrowser, newChat, newFile, newTerminal, reopen, report, show, split, switchSurface, toggleExpanded,
+  closeTab, deleteChat, desk, flow, merge, newAgent, newBrowser, newChat, newFile, newTerminal, reopen, report, show, split, switchSurface, toggleExpanded,
 } from "./actions";
-import { activeTab, getChat, moveTab, providerNames, tabName, type Group, type Tab } from "./tabs";
+import { activeTab, getChat, moveTab, providerNames, surfaceAction, tabName, type Group, type Tab } from "./tabs";
 import { AppMenu } from "./Sidebar";
 import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui";
 import { Chat } from "./Chat";
@@ -23,23 +23,34 @@ const Editor = lazy(() => import("./Editor").then(m => ({ default: m.Editor })))
 const DiffReview = lazy(() => import("./DiffReview"));
 
 function NewTab({ index }: { index: number }) {
-  const agents = useFlowStore(s => s.snapshot.installedAgents);
-  return <Popup label="新标签页" className="icon-btn add-tab" trigger={<Plus/>} width={236}>
+  const snap = useFlowStore(s => s.snapshot);
+  const settings = agentPreferences(snap);
+  const agents = snap.installedAgents.filter(a => canLaunch(a));
+  const preferred = settings.preferred === "blank" ? undefined : chooseAgent(agents, settings.preferred);
+  return <Popup label="新标签页" className="icon-btn add-tab" trigger={<Plus/>} width={262}>
+    <Action icon={preferred ? <AgentIcon id={preferred.providerId}/> : <SquareTerminal/>}
+      hint="Ctrl ⇧ U" onClick={() => newAgent(undefined, index)}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat(undefined, undefined, index)}>新建聊天</Action>
     <Action icon={<SquareTerminal/>} hint="Ctrl T" onClick={() => report(newTerminal(undefined, index))}>新建终端</Action>
     <Action icon={<Globe/>} hint="Ctrl ⇧ B" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
     <Action icon={<FileText/>} hint="Ctrl P" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
     <Action icon={<FileText/>} hint="Ctrl ⇧ M" onClick={() => newFile(true)}>新建 Markdown</Action>
-    <hr/><div className="menu-title">智能体聊天</div>
-    {agents.map(a => <Action key={a.providerId} icon={<AgentIcon id={a.providerId}/>}
-      disabled={!a.installed} hint={!a.installed ? "未安装" : undefined}
-      onClick={() => newChat(a.providerId, undefined, index)}>
-      {providerNames[a.providerId]} Chat
-    </Action>)}
-    <hr/><div className="menu-title">交互式命令行</div>
-    {agents.filter(a => a.installed && a.supportsInteractiveCli).map(a =>
-      <Action key={a.providerId} icon={<AgentIcon id={a.providerId}/>}
-        onClick={() => report(newTerminal(a.providerId, index))}>{providerNames[a.providerId]} CLI</Action>)}
+    <hr/><div className="menu-title">智能体</div>
+    {agents.map(a => {
+      const cli = agentSurface(settings, a) === "cli";
+      const name = providerNames[a.providerId];
+      return <div key={a.providerId} className="launcher-agent">
+        <Action icon={<AgentIcon id={a.providerId}/>} hint={cli ? "CLI" : "聊天"} onClick={() => newAgent(a.providerId, index)}>
+          {name}
+        </Action>
+        {a.supportsInteractiveCli && a.supportsStructuredChat &&
+          <IconButton label={name + (cli ? " Chat" : " CLI")} data-close
+            onClick={() => cli ? newChat(a.providerId, undefined, index) : report(newTerminal(a.providerId, index))}>
+            {cli ? <MessageSquare/> : <SquareTerminal/>}
+          </IconButton>}
+      </div>;
+    })}
+    <Action icon={<Settings/>} onClick={() => show({ type: "settings" })}>管理智能体</Action>
     <hr/>
     <Action icon={<History/>} onClick={() => show({ type: "search", scope: "chats" })}>会话历史</Action>
   </Popup>;
@@ -60,6 +71,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
   const tab = activeTab(group);
   const chat = getChat(tab, snap);
   const cli = chat && "surface" in chat && chat.surface === "cli";
+  const agent = chat && snap.installedAgents.find(a => a.providerId === chat.providerId);
   const top = expanded || !down || index === 0;
   useLayoutEffect(() => {
     strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -87,6 +99,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
         const title = previews[t.id]?.title || tabName(t, snap);
         const isCli = agent && "surface" in agent && agent.surface === "cli";
         const running = agent && "status" in agent && agent.status === "running";
+        const pending = running && snap.agentApprovals?.some(a => a.sessionId === t.id);
         const activate = () => desk().open(wt.id, t, index);
         return <div role="tab" aria-selected={active} aria-label={title} tabIndex={active ? 0 : -1}
           key={t.id} className="tab" draggable title={t.kind === "file" || t.kind === "diff" ? t.path : title}
@@ -111,7 +124,8 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
             activate();
             popup.current?.querySelector("button")?.click();
           }}>
-          {running ? <LoaderCircle size={13} className="animate-spin"/> :
+          {pending ? <Hand size={13} color="#edbd61" aria-label="等待审批"/> :
+            running ? <LoaderCircle size={13} className="animate-spin"/> :
             t.kind === "file" ? <FileText size={13}/> :
             t.kind === "diff" ? <FileDiff size={13}/> :
             t.kind === "browser" ? <Globe size={13}/> :
@@ -131,9 +145,9 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
     {expanded && <IconButton label="还原窗格 (Ctrl+Shift+Enter)" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>
       <Popup label="窗格操作" trigger={<Ellipsis/>} align="end" width={244}>
-        {chat && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} hint="Ctrl ⇧ J"
+        {chat && agent?.supportsStructuredChat && agent.supportsInteractiveCli && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} hint="Ctrl ⇧ J"
           disabled={"status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
-          {cli ? "返回聊天" : "切换至 CLI"}
+          {surfaceAction(chat, agent).label}
         </Action>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
         <Action icon={<Columns2/>} hint="Ctrl ⇧ D" onClick={() => split("right")}>向右拆分</Action>

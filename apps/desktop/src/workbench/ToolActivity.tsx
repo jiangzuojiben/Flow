@@ -13,9 +13,10 @@ const names: Record<string, string> = {
 type Checkout = Pick<WorktreeRecord, "id" | "path">;
 
 function Tool({ tool, wt }: { tool: SessionToolEvent; wt?: Checkout }) {
+  const label = names[tool.name] || tool.name;
   return <details className="activity-detail">
     <summary>
-      <Wrench size={13}/><span className="truncate">{names[tool.name] || tool.name} · {tool.summary}</span>
+      <Wrench size={13}/><span className="truncate">{label}{tool.summary && label !== tool.summary && " · " + tool.summary}</span>
       {tool.status === "running" ? <LoaderCircle size={13} className="animate-spin"/> :
         tool.status === "error" ? <CircleAlert className="danger" size={13}/> : <Check size={13}/>}
     </summary>

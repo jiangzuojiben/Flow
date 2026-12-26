@@ -4,7 +4,8 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { ArrowDown, ArrowUp, Columns2, Maximize2, MessageSquare, Minimize2, Minus, PanelTop, RefreshCw, Search, SquareTerminal, X } from "lucide-react";
 import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowStore";
-import { closeTab, desk, dockFloating, fail, flow, report, split, toggleFloating } from "./actions";
+import { closeTab, desk, dockFloating, fail, flow, report, split, switchSurface, toggleFloating } from "./actions";
+import { surfaceAction } from "./tabs";
 import { useDesk } from "./desk";
 import { IconButton, ResizeHandle } from "./ui";
 
@@ -18,6 +19,8 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const [value, setValue] = useState("");
   const connected = useFlowStore(s => s.connected);
   const record = useFlowStore(s => s.snapshot.terminals.find(t => t.id === id));
+  const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === sessionId));
+  const agent = useFlowStore(s => s.snapshot.installedAgents.find(a => a.providerId === session?.providerId));
   const fontSize = useDesk(s => s.prefs.terminalFont);
   const running = record?.status === "running";
   useEffect(() => {
@@ -100,8 +103,11 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const closeFind = () => { setFind(false); termRef.current?.clearSelection(); termRef.current?.focus(); };
   return <div className="terminal-pane">
     <div className="pane-actions">
-      {sessionId && <button className="back-chat" onClick={() => report(flow().switchSessionSurface(sessionId, "chat"))}>
-        <MessageSquare size={13}/>返回聊天
+      {record?.launchWarning && <span className="terminal-launch-warning" role="status"
+        title={record.launchWarning} aria-label={record.launchWarning}>未确认隔离</span>}
+      {session && agent?.supportsStructuredChat && <button className="back-chat" onClick={() =>
+        report(switchSurface(session.worktreeId, { kind: "session", id: session.id }))}>
+        <MessageSquare size={13}/>{surfaceAction(session, agent).label}
       </button>}
       <IconButton label="查找 (Ctrl+F)" onClick={() => setFind(true)}><Search/></IconButton>
       {!floating && <IconButton label="向右拆分" onClick={() => split("right")}><Columns2/></IconButton>}

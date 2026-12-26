@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
 import { persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
@@ -25,6 +26,11 @@ type Preferences = {
   sendWithMod: boolean;
   rail: boolean;
   rememberDrafts: boolean;
+  agentTitles: boolean;
+  preventAgentSleep: boolean;
+  keepScreenOn: boolean;
+  cacheTimer: boolean;
+  cacheMinutes: 5 | 60;
 };
 
 export const defaults: Preferences = {
@@ -32,6 +38,7 @@ export const defaults: Preferences = {
   collapsed: [], pinned: [], avatars: {}, preferred: "codex", policy: "worktree_write",
   zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
   wrapLines: false, floatingHeight: 350,
+  agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
 };
 
 type DesktopState = {
@@ -43,7 +50,7 @@ type DesktopState = {
   update: (wtId: string, change: (current: Layout) => Layout) => void;
   sync: (wtId: string, snapshot: AppStateSnapshot) => void;
   open: (wtId: string, tab: Tab, group?: number) => void;
-  createDraft: (snapshot: AppStateSnapshot, bot?: RoleBotRecord) => DraftTab;
+  createDraft: (snapshot: AppStateSnapshot, bot?: RoleBotRecord, chosen?: AgentProviderId) => DraftTab;
 };
 
 export const useDesk = create<DesktopState>()(persist((set, get) => ({
@@ -65,11 +72,19 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
   })),
   sync: (wtId, snapshot) => {
     const current = get().layouts[wtId];
-    const next = reconcile(current, wtId, snapshot, () => get().createDraft(snapshot));
+    const next = reconcile(current, wtId, snapshot, () => ({ ...get().createDraft(snapshot), placeholder: true }));
+    // An untouched welcome tab follows settings. Never retarget typed input,
+    // attachments, a user-selected model or a saved session to a new provider.
+    for (const group of next.groups) {
+      group.tabs = group.tabs.map(tab => {
+        if (tab.kind !== "draft" || !tab.placeholder || tab.botId || tab.title || useBuffers.getState().prompts[tab.id]) return tab;
+        return { ...draft(snapshot.installedAgents, agentPreferences(snapshot), undefined, undefined, tab.id), placeholder: true };
+      });
+    }
     if (JSON.stringify(next) !== JSON.stringify(current)) get().update(wtId, () => next);
   },
   open: (wtId, tab, group) => get().update(wtId, layout => openTab(layout, tab, group)),
-  createDraft: (snap, bot) => draft(snap.installedAgents, get().prefs.preferred, get().prefs.policy, bot),
+  createDraft: (snap, bot, chosen) => draft(snap.installedAgents, agentPreferences(snap), bot, chosen),
 }), {
   name: "flow.workbench.v1",
   partialize: ({ prefs, layouts }) => ({ prefs, layouts }),
@@ -78,6 +93,13 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
     return { ...current, layouts: old?.layouts ?? {}, prefs: { ...defaults, ...old?.prefs } };
   },
 }));
+
+export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
+  const settings = snap.agentSettings ?? DEFAULT_AGENTS;
+  if (settings.revision) return settings;
+  const { preferred, policy } = useDesk.getState().prefs;
+  return { ...settings, preferred, permission: policy };
+}
 
 // Keep file contents and attachment data out of persistent preferences.
 export type Attachment = { name: string; text: string; image?: ChatImage };

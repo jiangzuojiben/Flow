@@ -14,10 +14,12 @@ export interface FlowDesktopBridge {
   readonly platform: string;
   readonly electronVersion: string;
   getHostname: () => Promise<string>;
-  keepAwake: (enabled: boolean) => Promise<boolean>;
+  keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
   setZoom: (factor: number) => Promise<void>;
   getServerUrl: () => Promise<string>;
   pickDirectory: () => Promise<string | null>;
+  pickAgentExecutable: () => Promise<string | null>;
+  setSettingsChrome: (open: boolean) => Promise<void>;
   listOrcaProjects: () => Promise<OrcaProject[]>;
   pickPreviewElement: (id: number, x: number, y: number, detail: boolean) => Promise<PreviewElement | null>;
   openInExplorer: (targetPath: string) => Promise<void>;
