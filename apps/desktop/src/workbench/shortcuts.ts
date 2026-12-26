@@ -1,7 +1,8 @@
 import { useEffect } from "react";
 import { closeTab, createWorktree, desk, flow, newBrowser, newFile, newTerminal, removeWorktree, reopen, report, selected, show, split, switchSurface, toggleExpanded, toggleFloating, useOverlay } from "./actions";
 import { newAgent } from "./actions";
-import { revealWorktree, toggleProjects } from "./Sidebar";
+import { revealWorktree, scrollToWorktree, toggleProjects } from "./Sidebar";
+import { useActivity } from "./activity";
 import { workspaceShortcuts } from "./tabs";
 
 export const shortcutList = [
@@ -104,13 +105,13 @@ export function useShortcuts() {
             break;
           case "ArrowUp": case "ArrowDown": {
             if (target?.closest("input, textarea, [contenteditable=true]") && !target.closest(".composer, .xterm")) return;
-            const wts = workspaceShortcuts(flow().snapshot, prefs);
+            const wts = workspaceShortcuts(flow().snapshot, prefs, useActivity.getState().unread);
             if (wt && wts.length) claim(() => {
               const at = wts.findIndex(w => w.id === wt.id);
               const up = code === "ArrowUp";
               const next = wts[at < 0 ? (up ? wts.length - 1 : 0) : (at + (up ? -1 : 1) + wts.length) % wts.length];
               flow().selectWorktree(next.id);
-              if (prefs.leftOpen) revealWorktree(next, !!target?.closest(".wt-top"));
+              if (prefs.leftOpen) scrollToWorktree(next, !!target?.closest(".wt-top"));
             });
             return;
           }
@@ -132,10 +133,10 @@ export function useShortcuts() {
       }
       if (shift) return;
       if (/^Digit[1-9]$/.test(code)) {
-        const row = workspaceShortcuts(flow().snapshot, prefs)[Number(code.slice(-1)) - 1];
+        const row = workspaceShortcuts(flow().snapshot, prefs, useActivity.getState().unread)[Number(code.slice(-1)) - 1];
         if (row) claim(() => {
           flow().selectWorktree(row.id);
-          if (prefs.leftOpen) revealWorktree(row);
+          if (prefs.leftOpen) scrollToWorktree(row);
         });
       }
       switch (code) {

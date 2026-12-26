@@ -3,6 +3,7 @@ import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
 import { persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
+import { defaultWorkspaceView, readWorkspaceView, statusGroups, type WorkspaceView } from "./workspaceList";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 
 export type Panel = "files" | "search" | "diff" | "events";
@@ -15,6 +16,7 @@ type Preferences = {
   botsHeight?: number;
   collapsed: string[];
   pinned: string[];
+  workspaceView: WorkspaceView;
   avatars: Record<string, number>;
   preferred: AgentProviderId;
   policy: PermissionPolicy;
@@ -35,7 +37,7 @@ type Preferences = {
 
 export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
-  collapsed: [], pinned: [], avatars: {}, preferred: "codex", policy: "worktree_write",
+  collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, avatars: {}, preferred: "codex", policy: "worktree_write",
   zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
   wrapLines: false, floatingHeight: 350,
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
@@ -90,7 +92,9 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
   partialize: ({ prefs, layouts }) => ({ prefs, layouts }),
   merge: (saved, current) => {
     const old = saved as Partial<DesktopState> | undefined;
-    return { ...current, layouts: old?.layouts ?? {}, prefs: { ...defaults, ...old?.prefs } };
+    return { ...current, layouts: old?.layouts ?? {}, prefs: {
+      ...defaults, ...old?.prefs, workspaceView: readWorkspaceView(old?.prefs?.workspaceView),
+    } };
   },
 }));
 
@@ -146,15 +150,19 @@ export function reconcileRemoved(snapshot: AppStateSnapshot) {
   const { layouts, prefs } = useDesk.getState();
   const worktrees = new Set(snapshot.worktrees.map(w => w.id));
   const bots = new Set(snapshot.roleBots.map(b => b.id));
-  const collapsible = new Set(["projects", "bots", ...bots, ...snapshot.projects.map(p => p.id)]);
+  const projects = new Set(snapshot.projects.map(p => p.id));
+  const projectIds = prefs.workspaceView.projectIds.filter(id => projects.has(id));
+  const collapsible = new Set(["projects", "bots", ...bots, ...projects, ...statusGroups.map(g => g.id)]);
   const next = Object.fromEntries(Object.entries(layouts).filter(([id]) => worktrees.has(id)));
   const pinned = prefs.pinned.filter(id => worktrees.has(id));
   const collapsed = prefs.collapsed.filter(id => collapsible.has(id));
   const avatars = Object.fromEntries(Object.entries(prefs.avatars).filter(([id]) => bots.has(id)));
   if (Object.keys(next).length !== Object.keys(layouts).length ||
       pinned.length !== prefs.pinned.length || collapsed.length !== prefs.collapsed.length ||
-      Object.keys(avatars).length !== Object.keys(prefs.avatars).length) {
-    useDesk.setState({ layouts: next, prefs: { ...prefs, pinned, collapsed, avatars } });
+      projectIds.length !== prefs.workspaceView.projectIds.length || Object.keys(avatars).length !== Object.keys(prefs.avatars).length) {
+    useDesk.setState({ layouts: next, prefs: {
+      ...prefs, pinned, collapsed, avatars, workspaceView: { ...prefs.workspaceView, projectIds },
+    } });
   }
   for (const id of Object.keys(next)) useDesk.getState().sync(id, snapshot);
 }
