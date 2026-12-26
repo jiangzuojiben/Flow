@@ -297,7 +297,8 @@ export function WorkflowStudio({
   const graphData = useMemo(() => {
     if (activeRun) {
       const defNodeMap = new Map(
-        (workflows.find((w) => w.id === activeRun.workflowId)?.nodes ?? []).map((n) => [n.id, n])
+        (workflows.find((w) => w.id === activeRun.workflowId && w.version === activeRun.workflowVersion)?.nodes ?? [])
+          .map((n) => [n.id, n])
       );
       return autoLayoutGraph(
         activeRun.nodes.map((n) => ({
@@ -618,7 +619,7 @@ export function WorkflowStudio({
                       </span>
                     </div>
                     <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-                      <span>{run.workflowKind === "ts_code" ? ".ts DSL" : "JSON DAG"}</span>
+                      <span>{run.workflowKind === "ts_code" ? ".ts DSL" : "JSON DAG"}{run.workflowVersion && ` · v${run.workflowVersion}`}</span>
                       <span>{new Date(run.createdAt).toLocaleTimeString()}</span>
                     </div>
                   </div>
@@ -641,7 +642,9 @@ export function WorkflowStudio({
                   {activeRun ? activeRun.title : activeWorkflow.name}
                 </span>
                 <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                  {activeRun ? `运行 · ${activeRun.status}` : `v${activeWorkflow.version}`}
+                  {activeRun
+                    ? `${activeRun.workflowVersion ? "v" + activeRun.workflowVersion : "运行"} · ${activeRun.status}`
+                    : `v${activeWorkflow.version}`}
                 </span>
                 {activeWorkflow.filePath && (
                   <span className="hidden xl:inline truncate font-mono text-[10px] text-slate-500">
@@ -684,7 +687,7 @@ export function WorkflowStudio({
                   <button
                     type="button"
                     onClick={() =>
-                      void dispatchCommand({ type: "workflow.run.resume", runId: activeRun.id })
+                      report(dispatchCommand({ type: "workflow.run.resume", runId: activeRun.id }))
                     }
                     className="flex items-center gap-1 rounded-lg bg-amber-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-400"
                   >
@@ -694,11 +697,11 @@ export function WorkflowStudio({
                 )}
 
                 {activeRun &&
-                  (activeRun.status === "running" || activeRun.status === "waiting_gate") && (
+                  (activeRun.status === "running" || activeRun.status === "waiting_gate" || activeRun.status === "paused") && (
                     <button
                       type="button"
                       onClick={() =>
-                        void dispatchCommand({ type: "workflow.run.cancel", runId: activeRun.id })
+                        report(dispatchCommand({ type: "workflow.run.cancel", runId: activeRun.id }))
                       }
                       className="flex items-center gap-1 rounded-lg bg-rose-500/85 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-500"
                     >
@@ -720,6 +723,12 @@ export function WorkflowStudio({
               </div>
             </div>
 
+            {activeRun?.error && <div role="status" className="workflow-dirty error-text">{activeRun.error}</div>}
+            {activeRun?.workflowVersion && activeRun.workflowVersion !== activeWorkflow.version && (
+              <div className="workflow-dirty">
+                本次运行使用 v{activeRun.workflowVersion}。已保存的 v{activeWorkflow.version} 只用于新运行。
+              </div>
+            )}
             {!activeRun && edited && <div className="workflow-dirty">
               <span>{stale ? "版本已更新。请保留需要的内容，再载入最新版本。" : "有未保存的修改，按 Ctrl+S 保存后可运行。"}</span>
               <span className="spacer"/>
@@ -748,11 +757,11 @@ export function WorkflowStudio({
                         key={opt.id}
                         type="button"
                         onClick={() =>
-                          void dispatchCommand({
+                          report(dispatchCommand({
                             type: "gate.resolve",
                             gateId: activeRunWaitingGate.id,
                             optionId: opt.id,
-                          })
+                          }))
                         }
                         className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                           opt.recommended

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useState } from "react";
-import { ArrowLeft, Bell, Check, LoaderCircle, Users } from "lucide-react";
+import { ArrowLeft, Bell, Check, CircleSlash, LoaderCircle, Users } from "lucide-react";
 import type { DecisionGateRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { flow, openChat, openRoom, report } from "./actions";
@@ -14,6 +14,9 @@ const Team = lazy(() => import("../components/teamwork/TeamWorkHub").then(m => (
 function Decision({ gate }: { gate: DecisionGateRecord }) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
+  const run = useFlowStore(s => gate.sourceType === "workflow"
+    ? s.snapshot.workflowRuns.find(r => r.id === gate.sourceId) : undefined);
+  const version = useFlowStore(s => run && s.snapshot.workflows.find(w => w.id === run.workflowId)?.version);
   const resolve = async (optionId: string) => {
     setBusy(true);
     try {
@@ -22,10 +25,14 @@ function Decision({ gate }: { gate: DecisionGateRecord }) {
   };
   return <article className="decision">
     <span className="row">
-      <small>{gate.sourceType}　{relativeTime(gate.createdAt)}</small>
-      <span className="spacer"/>{gate.status === "needs_you" ? <Bell size={14}/> : <Check size={14}/>}
+      <small>{gate.sourceType}{run?.workflowVersion && ` · v${run.workflowVersion}`}　{relativeTime(gate.createdAt)}</small>
+      <span className="spacer"/>{gate.status === "needs_you" ? <Bell size={14}/> :
+        gate.status === "canceled" ? <CircleSlash size={14}/> : <Check size={14}/>}
     </span>
     <h2>{gate.title}</h2><p>{gate.question}</p>
+    {gate.status === "needs_you" && run?.workflowVersion && version && run.workflowVersion !== version && (
+      <p>此决定用于启动时的 v{run.workflowVersion}，新运行将使用 v{version}。</p>
+    )}
     {gate.evidenceSummary && <pre>{gate.evidenceSummary}</pre>}
     {gate.status === "needs_you" ? <>
       <textarea value={note} placeholder="添加决定说明（可选）" rows={2} onChange={e => setNote(e.target.value)}/>
@@ -34,7 +41,8 @@ function Decision({ gate }: { gate: DecisionGateRecord }) {
           <strong>{option.label}{option.recommended && " · 推荐"}</strong>
           {option.description && <span>{option.description}</span>}
         </button>)}
-    </> : <p>已处理　{gate.options.find(o => o.id === gate.resolution?.optionId)?.label}　{gate.resolution?.note}</p>}
+    </> : gate.status === "canceled" ? <p>已撤回</p> :
+      <p>已处理　{gate.options.find(o => o.id === gate.resolution?.optionId)?.label}　{gate.resolution?.note}</p>}
   </article>;
 }
 
