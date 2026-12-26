@@ -39,6 +39,13 @@ const reservation = createServer();
 const port = await bindTestPort(reservation);
 await new Promise(resolve => reservation.close(resolve));
 const server = await createFlowServer({ port, dataDir: join(dir, "runtime") });
+// Fail a settings or tab-selection regression before any installed CLI
+// can be started by the desktop test.
+const createAgentSession = server.sessions.createSession.bind(server.sessions);
+server.sessions.createSession = request => {
+  assert.equal(request.providerId, "mock", "Desktop checks must use Flow Mock");
+  return createAgentSession(request);
+};
 const fixture = createServer((req, res) => {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   const title = req.url === "/two" ? "页面二" : "页面一";

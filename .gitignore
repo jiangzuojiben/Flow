@@ -9,3 +9,4 @@ dist-electron/
 *.sqlite-shm
 *.log
 output/playwright/
+output/flow-*-check-*/

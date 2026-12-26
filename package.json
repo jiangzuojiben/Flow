@@ -19,7 +19,8 @@
     "typecheck": "tsc -b packages/shared apps/server apps/desktop",
     "test": "vitest run",
     "test:startup": "npm run build && node scripts/start-check.mjs",
-    "test:desktop": "npm run build && node scripts/desktop-check.mjs"
+    "test:desktop": "npm run build && node scripts/desktop-check.mjs",
+    "test:agents": "npm run build && node scripts/agent-check.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

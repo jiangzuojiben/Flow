@@ -1,0 +1,193 @@
+// Optional compatibility check. Runs the installed Codex CLI with temporary
+// storage, no inherited credentials and a loopback-only Responses fixture.
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
+import { createFlowServer } from "../apps/server/dist/server.js";
+import { checkCliHistory, checkNativeTerminal, importFixture, isolateCli } from "./fixtures/isolatedCli.mjs";
+
+const parent = resolve("output");
+mkdirSync(parent, { recursive: true });
+const root = mkdtempSync(join(parent, "flow-codex-check-"));
+const home = join(root, "home");
+const cwd = join(root, "workspace");
+mkdirSync(home);
+mkdirSync(cwd);
+const calls = [];
+let planProbe = false, questionSent = false, answerSeen = false;
+const endpoint = createServer(async (req, res) => {
+  if (req.method !== "POST" || !req.url?.endsWith("/responses")) {
+    res.writeHead(404).end();
+    return;
+  }
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const request = JSON.parse(Buffer.concat(chunks));
+  const id = "resp_local_" + (calls.length + 1);
+  calls.push(id);
+  const probe = calls.length === 3;
+  const ask = planProbe && !questionSent;
+  if (planProbe && !ask) {
+    answerSeen = request.input.some(entry => entry.type === "function_call_output" && entry.call_id === "ask_fixture" &&
+      JSON.stringify(entry.output).includes("Pear"));
+  }
+  const shell = request.tools.find(t => t.name === "exec_command" || t.name === "shell_command");
+  const cmd = "echo Flow-Approval-Test > denied.txt";
+  const item = ask ? {
+    type: "function_call", id: "fc_" + id, namespace: "message_user", name: "request_user_input", call_id: "ask_fixture",
+    arguments: JSON.stringify({ questions: [{ header: "Scope", id: "scope", question: "Which fixture?",
+      options: [{ label: "Apple", description: "A" }, { label: "Pear", description: "B" }] }] }),
+  } : probe ? {
+    type: "function_call", id: "fc_" + id, name: shell?.name, call_id: "check_permission",
+    arguments: JSON.stringify({
+      [shell?.name === "exec_command" ? "cmd" : "command"]: cmd, workdir: cwd,
+      sandbox_permissions: "require_escalated", justification: "Should this local test command be rejected?",
+    }),
+  } : { type: "message", id: "msg_" + id, role: "assistant", content: [] };
+  if (ask) questionSent = true;
+  const text = planProbe ? "<proposed_plan>\n# Flow local plan\n</proposed_plan>" : "Flow local reply " + calls.length;
+  res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+  const event = (type, data) => res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n");
+  event("response.created", { response: { id, status: "in_progress" } });
+  if (item.type === "message") {
+    event("response.output_item.added", { output_index: 0, item });
+    event("response.output_text.delta", { output_index: 0, item_id: item.id, content_index: 0, delta: text });
+    item.content.push({ type: "output_text", text });
+  }
+  event("response.output_item.done", { output_index: 0, item });
+  event("response.completed", { response: { id, status: "completed", output: [item],
+    usage: { input_tokens: 2, output_tokens: 4, total_tokens: 6 } } });
+  res.end();
+});
+let runtime;
+try {
+  endpoint.listen(0, "127.0.0.1");
+  await once(endpoint, "listening");
+  const base = "http://127.0.0.1:" + endpoint.address().port + "/v1";
+  const codexHome = join(home, ".codex");
+  mkdirSync(codexHome);
+  writeFileSync(join(codexHome, "config.toml"), `model_provider = "flow-local"
+model = "gpt-5.3-codex"
+check_for_update_on_startup = false
+[model_providers.flow-local]
+name = "Flow Local Fixture"
+base_url = "${base}"
+wire_api = "responses"
+request_max_retries = 0
+stream_max_retries = 0
+[analytics]
+enabled = false
+[projects.${JSON.stringify(cwd)}]
+trust_level = "trusted"
+`);
+  isolateCli(home, { CODEX_HOME: codexHome });
+  runtime = await createFlowServer({ dataDir: join(root, "flow"), port: 0 });
+  const cmd = runtime.executeCommand;
+  const mainWorktree = await importFixture(cmd, cwd);
+  const { session } = await cmd({ type: "session.create", worktreeId: mainWorktree.id,
+    providerId: "codex", surface: "chat", policy: "ask", model: "gpt-5.3-codex", effort: "medium" });
+  let thread;
+  for (let i = 1; i <= 2; i++) {
+    await cmd({ type: "session.send", sessionId: session.id, prompt: "Local protocol check " + i });
+    const get = () => runtime.store.getAgentSession(session.id);
+    const until = Date.now() + 20_000;
+    while (get().status === "running" && Date.now() < until) await pause(50);
+    assert.equal(get().status, "idle", get().lastError || "Local turn did not finish");
+    assert.ok(get().providerSessionId);
+    thread ??= get().providerSessionId;
+    assert.equal(get().providerSessionId, thread);
+    const message = runtime.sessions.listMessages(session.id).at(-1);
+    assert.equal(message.content.trim(), "Flow local reply " + i);
+    console.log("Installed Codex CLI · local response", i, "passed");
+  }
+  assert.equal(calls.length, 2);
+  await cmd({ type: "session.send", sessionId: session.id, prompt: "Check approval in the disposable test folder" });
+  const until = Date.now() + 20_000;
+  let declined;
+  while (runtime.store.getAgentSession(session.id).status === "running" && Date.now() < until) {
+    const approval = runtime.store.getSnapshot().agentApprovals?.[0];
+    if (approval) {
+      assert.ok(approval.detail.includes("denied.txt"));
+      declined = approval.options.find(o => o.kind === "reject_once")?.optionId;
+      assert.ok(declined, "Expected a reject/cancel option");
+      await cmd({ type: "agents.respond", id: approval.id, optionId: declined });
+    }
+    await pause(50);
+  }
+  assert.equal(existsSync(join(cwd, "denied.txt")), false);
+  const last = runtime.sessions.listMessages(session.id).at(-1);
+  assert.ok(declined, "No approval request received. " + last.content.slice(0, 400));
+  if (declined === "decline") assert.equal(last.content.trim(), "Flow local reply 4");
+  else assert.equal(declined, "cancel");
+  assert.notEqual(runtime.store.getAgentSession(session.id).status, "running");
+  assert.equal(runtime.store.getSnapshot().agentApprovals.length, 0);
+  console.log("Installed Codex CLI · command approval declined and no file written");
+  planProbe = true;
+  const { session: plan } = await cmd({ type: "session.create", worktreeId: mainWorktree.id,
+    providerId: "codex", surface: "chat", policy: "plan_readonly" });
+  await cmd({ type: "session.send", sessionId: plan.id, prompt: "Plan the local fixture" });
+  const deadline = Date.now() + 20_000;
+  let answered = false;
+  while (runtime.store.getAgentSession(plan.id).status === "running" && Date.now() < deadline) {
+    const approval = runtime.store.getSnapshot().agentApprovals?.[0];
+    if (approval) {
+      assert.equal(approval.questions?.[0]?.question, "Which fixture?");
+      await cmd({ type: "agents.answer", id: approval.id, answers: [["Pear"]] });
+      answered = true;
+    }
+    await pause(50);
+  }
+  const planning = runtime.store.getAgentSession(plan.id);
+  assert.equal(planning.status, "idle", planning.lastError || "Plan did not finish");
+  assert.ok(answered, "Expected a native plan question");
+  assert.ok(answerSeen, "Codex did not receive the chosen answer");
+  assert.equal(runtime.sessions.listMessages(plan.id).at(-1).content.trim(), "# Flow local plan");
+  assert.equal(runtime.store.getSnapshot().agentApprovals.length, 0);
+  console.log("Installed Codex CLI · native plan, question, returned answer and plan content passed");
+  planProbe = false;
+  await cmd({ type: "session.update", sessionId: plan.id, policy: "ask" });
+  const next = calls.length + 1;
+  await cmd({ type: "session.send", sessionId: plan.id, prompt: "Return to default mode" });
+  const resumeTimeout = Date.now() + 20_000;
+  while (runtime.store.getAgentSession(plan.id).status === "running" && Date.now() < resumeTimeout) await pause(50);
+  const resumed = runtime.store.getAgentSession(plan.id);
+  assert.equal(resumed.status, "idle", resumed.lastError || "Resume after planning failed");
+  assert.ok(planning.providerSessionId);
+  assert.equal(resumed.providerSessionId, planning.providerSessionId);
+  assert.equal(runtime.sessions.listMessages(plan.id).at(-1).content.trim(), "Flow local reply " + next);
+  console.log("Installed Codex CLI · resumed the same plan in default mode");
+  // Also check Flow's legacy exec transport. Global flags must not be moved
+  // across the resume subcommand, and model + effort must work on both turns.
+  const { session: direct } = await cmd({
+    type: "session.create", worktreeId: mainWorktree.id, providerId: "codex",
+    policy: "worktree_write", model: "gpt-5.3-codex", effort: "high",
+  });
+  let directId;
+  for (const prompt of ["Local exec check", "Local exec resume check"]) {
+    const expected = calls.length + 1;
+    await cmd({ type: "session.send", sessionId: direct.id, prompt });
+    const get = () => runtime.store.getAgentSession(direct.id);
+    const timeout = Date.now() + 20_000;
+    while (get().status === "running" && Date.now() < timeout) await pause(50);
+    assert.equal(get().status, "idle", get().lastError || "Local exec did not finish");
+    assert.equal(calls.length, expected);
+    assert.ok(get().providerSessionId);
+    directId ??= get().providerSessionId;
+    assert.notEqual(directId, thread);
+    assert.equal(get().providerSessionId, directId);
+    assert.equal(runtime.sessions.listMessages(direct.id).at(-1).content.trim(), "Flow local reply " + expected);
+  }
+  console.log("Installed Codex CLI · exec and resume with explicit model and effort passed");
+  checkCliHistory(runtime, home, cwd);
+  await checkNativeTerminal(runtime, session.id, /Flow-Approval-Test|Flowlocalreply|Localprotocolcheck/);
+  assert.equal(existsSync(join(cwd, "denied.txt")), false);
+} finally {
+  await runtime?.close();
+  endpoint.closeAllConnections();
+  endpoint.close();
+  await rm(root, { force: true, recursive: true, maxRetries: 12, retryDelay: 150 });
+}
