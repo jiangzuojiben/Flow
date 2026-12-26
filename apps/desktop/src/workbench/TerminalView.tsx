@@ -59,7 +59,8 @@ export function TerminalView({ id, sessionId, focused, floating }: {
       // Check real paths and symlinks through the file service before creating
       // a tab. A slow read must not take focus back after a later click or unmount.
       void flow().dispatchCommand({ type: "files.read", worktreeId, path: target.path }).then(() => {
-        if (current()) openFile(worktreeId, target.path, target.line, target.column);
+        if (current()) openFile(worktreeId, target.path, target.line,
+          target.column === undefined ? undefined : { column: target.column, length: 0 });
       }, () => {
         if (current()) notice("无法打开文件，请确认它是当前工作区内可读取的文本文件。");
       });

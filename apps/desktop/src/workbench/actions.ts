@@ -6,7 +6,7 @@ import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
 import {
   activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, surfaceAction, tabName, worktreeName,
-  type ChatConfig, type Direction, type DraftTab, type Tab,
+  type ChatConfig, type Direction, type DraftTab, type FileSelection, type Tab,
 } from "./tabs";
 
 export type Overlay =
@@ -88,9 +88,9 @@ export function removeWorktree(wt: WorktreeRecord) {
   });
 }
 
-export function openFile(wtId: string, path: string, line?: number, column?: number) {
+export function openFile(wtId: string, path: string, line?: number, selection?: FileSelection) {
   flow().selectWorktree(wtId);
-  desk().open(wtId, { kind: "file", id: "file:" + path, path, line, column });
+  desk().open(wtId, { kind: "file", id: "file:" + path, path, line, selection });
 }
 
 export function openDiff(wtId: string, path: string) {

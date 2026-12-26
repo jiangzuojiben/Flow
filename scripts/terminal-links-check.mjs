@@ -17,6 +17,7 @@ const spaced = join(project, "src", "target " + "component ".repeat(9) + "view.t
 mkdirSync(join(project, "src"), { recursive: true });
 mkdirSync(outside);
 writeFileSync(join(project, "src", "relative.ts"), "first\nabcdef\n");
+writeFileSync(join(project, "guide.md"), "# Guide\npreview target\n");
 writeFileSync(spaced, "one\ntwo\nzyxwvuts\n");
 writeFileSync(join(outside, "outside.ts"), "outside\n");
 symlinkSync(outside, join(project, "escape"), process.platform === "win32" ? "junction" : "dir");
@@ -34,6 +35,7 @@ let app;
 try {
   const output = [
     "错误 ./src/relative.ts:2:4", "at render (" + spaced + ":3:6)", "src/relative.ts:2:99",
+    "guide.md:1", "guide.md:2:5",
     "../Other Project/outside.ts:1", "escape/outside.ts:1",
     "http://localhost:" + port + "/api/health", "Local: " + preview,
   ].join("\n") + "\n";
@@ -89,7 +91,7 @@ try {
     await page.waitForFunction(([text, column]) => {
       const line = document.querySelector(".cm-activeLine");
       const cursor = getSelection();
-      if (line?.textContent !== text || !line.contains(cursor.anchorNode)) return false;
+      if (line?.textContent !== text || !cursor?.isCollapsed || !line.contains(cursor.anchorNode)) return false;
       const range = document.createRange();
       range.selectNodeContents(line);
       range.setEnd(cursor.anchorNode, cursor.anchorOffset);
@@ -139,13 +141,37 @@ try {
   await page.getByRole("tab", { name: "Flow preview fixture" }).waitFor();
   assert.equal(await page.getByLabel("网址", { exact: true }).inputValue(), preview);
   assert.ok(!await page.evaluate(() => localStorage.getItem("flow.workbench.v1").includes("transient-link")));
-  await page.keyboard.press("Control+Alt+a");
-  await click(":2:99");
+  const jumpFromFloating = async label => {
+    await page.keyboard.press("Control+Alt+a");
+    await click(label);
+    await page.locator(".floating-terminal").waitFor({ state: "hidden" });
+  };
+  await jumpFromFloating(":2:99");
   await expectCaret("abcdef", 7);
-  await page.keyboard.press("Control+Alt+a");
-  await click("relative.ts");
+  await jumpFromFloating("relative.ts");
   await expectCaret("abcdef", 4);
   assert.equal(await page.locator(".floating-terminal").count(), 0);
+  await page.keyboard.press("ArrowRight");
+  await expectCaret("abcdef", 5);
+
+  // A line-only link starts at column one. A subsequent jump to the same
+  // Markdown tab must reveal source even when that tab is in preview mode.
+  await jumpFromFloating("guide.md:1");
+  await expectCaret("# Guide", 1);
+  await page.keyboard.press("Control+Shift+v");
+  const markdown = page.locator(".markdown-preview");
+  await markdown.waitFor();
+  await jumpFromFloating("guide.md:2:5");
+  await markdown.waitFor({ state: "hidden" });
+  await expectCaret("preview target", 5);
+  await page.keyboard.press("ArrowLeft");
+  await expectCaret("preview target", 4);
+
+  // Reopening either tab must restore the user's cursor, not replay the link.
+  await page.getByRole("tab", { name: "relative.ts", exact: true }).click();
+  await expectCaret("abcdef", 5);
+  await page.getByRole("tab", { name: "guide.md", exact: true }).click();
+  await expectCaret("preview target", 4);
   assert.deepEqual(errors, []);
   console.log("Flow terminal Ctrl+click, editor location, file boundaries and local preview checks passed");
 } finally {
