@@ -103,8 +103,12 @@ function CatalogEntry({ parent, order, children }: {
     const focused = document.activeElement;
     const active = focused instanceof HTMLElement && entry.contains(focused) ? focused : null;
     const target = list as HTMLElement & { moveBefore?: (child: Node, before: Node | null) => void };
-    if (target.moveBefore && entry.isConnected) target.moveBefore(entry, before);
-    else {
+    if (target.moveBefore && entry.isConnected) {
+      // Flush layout before moving the live form. Otherwise Chromium can leave
+      // newly mounted mode buttons and the enable switch with zero-sized boxes.
+      void entry.offsetHeight;
+      target.moveBefore(entry, before);
+    } else {
       list.insertBefore(entry, before);
       active?.focus({ preventScroll: true });
     }
