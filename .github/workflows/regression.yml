@@ -1,0 +1,196 @@
+name: Windows regression
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Open PR number in this repository (empty for main). Run from main.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  target:
+    name: Resolve the tested revision
+    runs-on: windows-2025
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      sha: ${{ steps.resolve.outputs.sha }}
+      pr: ${{ steps.resolve.outputs.pr }}
+      author: ${{ steps.resolve.outputs.author }}
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        id: resolve
+        env:
+          REQUESTED_PR: ${{ inputs.pr }}
+        with:
+          script: |
+            if (context.ref !== 'refs/heads/main') return core.setFailed('Select main in Run workflow.');
+            const input = process.env.REQUESTED_PR.trim();
+            let sha = context.sha;
+            let pr;
+            if (input) {
+              if (!/^[1-9]\d*$/.test(input)) return core.setFailed('Expected a PR number.');
+              const { data } = await github.rest.pulls.get({ ...context.repo, pull_number: Number(input) });
+              if (data.state !== 'open' || data.base.ref !== 'main' ||
+                  data.head.repo?.id !== context.payload.repository.id) {
+                return core.setFailed('Expected an open, same-repository PR into main.');
+              }
+              pr = data;
+              sha = data.head.sha;
+            } else {
+              try {
+                const { data } = await github.rest.repos.listPullRequestsAssociatedWithCommit({
+                  ...context.repo, commit_sha: sha
+                });
+                const merged = data.filter(p => p.merged_at && p.base.ref === 'main');
+                if (merged.length === 1) pr = merged[0];
+              } catch {
+                core.warning('Could not resolve the original PR. The owner will need to triage failures.');
+              }
+            }
+            core.setOutput('sha', sha);
+            core.setOutput('pr', pr?.number || '');
+            core.setOutput('author', pr?.user?.login || '');
+            await core.summary.addHeading(input ? 'PR #' + input : 'main').addCodeBlock(sha).write();
+
+  test:
+    name: Windows desktop regression
+    needs: target
+    runs-on: windows-2025
+    timeout-minutes: 35
+    outputs:
+      install: ${{ steps.install.outcome }}
+      build: ${{ steps.build.outcome }}
+      startup: ${{ steps.startup.outcome }}
+      desktop: ${{ steps.desktop.outcome }}
+      agents: ${{ steps.agents.outcome }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+      - id: install
+        run: npm ci --no-audit --no-fund
+      - id: build
+        run: npm run build
+      - id: startup
+        timeout-minutes: 5
+        run: node scripts/start-check.mjs
+      - id: desktop
+        timeout-minutes: 8
+        run: node scripts/desktop-check.mjs
+      - id: agents
+        if: "!cancelled() && steps.startup.outcome == 'success'"
+        timeout-minutes: 8
+        run: node scripts/agent-check.mjs
+
+      # Only these two fixture screenshots are eligible. Never upload a profile or data directory.
+      - name: Preserve failure screenshots
+        if: failure() && (steps.desktop.outcome == 'failure' || steps.agents.outcome == 'failure')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flow-ui-${{ github.run_id }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            output/playwright/failure.png
+            output/playwright/agents-failure.png
+
+  report:
+    name: Track regression failures
+    needs: [target, test]
+    if: "!cancelled() && needs.target.result == 'success' && (needs.test.result == 'success' || needs.test.result == 'failure')"
+    runs-on: windows-2025
+    timeout-minutes: 8
+    concurrency:
+      group: flow-report-${{ needs.target.outputs.sha }}
+      queue: max
+    permissions:
+      issues: write
+    steps:
+      # This fresh job never checks out or runs the tested branch.
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SHA: ${{ needs.target.outputs.sha }}
+          PR: ${{ needs.target.outputs.pr }}
+          AUTHOR: ${{ needs.target.outputs.author }}
+          IS_PR: ${{ inputs.pr != '' }}
+          RESULT: ${{ needs.test.result }}
+          OUTCOMES: ${{ toJSON(needs.test.outputs) }}
+        with:
+          script: |
+            const { SHA, PR, AUTHOR, IS_PR, RESULT, OUTCOMES } = process.env;
+            const repo = context.repo;
+            const base = process.env.GITHUB_SERVER_URL + '/' + process.env.GITHUB_REPOSITORY;
+            const run = base + '/actions/runs/' + context.runId + '/attempts/' + process.env.GITHUB_RUN_ATTEMPT;
+            const revision = '[' + SHA.slice(0, 12) + '](' + base + '/commit/' + SHA + ')';
+            const ref = IS_PR === 'true' ? '手动 PR' : 'main';
+            const origin = ref + (PR ? ' · #' + PR : '') + ' · ' + revision;
+            const labels = {install:'依赖安装', build:'构建', startup:'Electron 启动', desktop:'桌面交互', agents:'智能体交互'};
+            const results = JSON.parse(OUTCOMES);
+            const state = key => ['success','failure','skipped'].includes(results[key]) ? results[key] : 'unknown';
+            const failed = Object.keys(labels).some(k => state(k) === 'failure');
+            if (RESULT === 'failure' && !failed) {
+              labels.runner = '回归运行环境';
+              results.runner = 'failure';
+            }
+            core.summary.addHeading('Windows 回归').addRaw(origin, true)
+              .addTable(Object.entries(labels).map(([key, title]) => [title, state(key)]));
+            const api = github.rest.issues;
+            try {
+              const issues = await github.paginate(api.listForRepo, {
+                ...repo, state:'all', creator:'github-actions[bot]', per_page:100
+              });
+              for (const [key, label] of Object.entries(labels)) {
+                const marker = '<!-- flow-regression:' + SHA + ':' + key + ' -->';
+                const issue = issues.find(i => !i.pull_request && i.user?.login === 'github-actions[bot]' &&
+                  i.body?.startsWith(marker));
+                const broken = state(key) === 'failure';
+                if (!broken && !(state(key) === 'success' && issue?.state === 'open')) continue;
+                const message = origin + ' · ' + label + (broken ? '失败' : '复测通过，请负责人确认') +
+                  ' · [运行记录](' + run + ')';
+                let current = issue;
+                if (issue) {
+                  if (broken && issue.state === 'closed') {
+                    await api.update({...repo, issue_number:issue.number, state:'open'});
+                  }
+                  await api.createComment({...repo, issue_number:issue.number, body:message});
+                } else {
+                  const body = marker + '\n' + message +
+                    '\n\n请原作者排查并关联修复 PR，由负责人根据复测结果决定是否关闭。';
+                  current = (await api.create({...repo, title:'[回归失败] ' + label + ' · ' +
+                    (PR ? 'PR #' + PR : SHA.slice(0, 12)), body})).data;
+                }
+                core.summary.addLink('#' + current.number, current.html_url).addEOL();
+                if (!broken || current.assignees?.length) continue;
+                let assigned = false;
+                if (AUTHOR) {
+                  try {
+                    const {data} = await api.addAssignees({...repo, issue_number:current.number, assignees:[AUTHOR]});
+                    assigned = data.assignees.some(a => a.login === AUTHOR);
+                  } catch { core.warning('Automatic assignment failed.'); }
+                }
+                if (!assigned) {
+                  core.warning('Owner triage required for #' + current.number);
+                  core.summary.addRaw('请负责人分派 #' + current.number, true);
+                }
+              }
+            } catch (error) {
+              core.summary.addRaw('Issue 操作失败，请先检查是否已有记录。HTTP ' + (error.status || 'unknown'), true)
+                .addLink('查看或补建 Issue', base + '/issues').addEOL();
+              core.setFailed('Could not reconcile regression issues. See the summary.');
+            } finally {
+              await core.summary.write();
+            }
