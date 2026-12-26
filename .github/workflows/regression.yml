@@ -90,6 +90,9 @@ jobs:
         run: node scripts/start-check.mjs
       - name: Provide offline default CLI for layout tests
         run: |
+          # Use one canonical path for Git, Electron, and offline fixtures (no RUNNER~1 aliases).
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           # The baseline assumes an installed default. Discover only, never launch a real CLI.
           $bin = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'flow-offline-bin')
           Set-Content -LiteralPath (Join-Path $bin 'codex.cmd') -Encoding ascii -Value '@exit /b 1'
