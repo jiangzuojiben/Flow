@@ -10,7 +10,9 @@ import { addProject, desk, flow, newBrowser, newTerminal, report, show, useOverl
 import { useDesk, defaults } from "../desk";
 import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
-import { shortcutList } from "../shortcuts";
+import { matchShortcut } from "../keybindings";
+import { inputMethodActive } from "../inputMethod";
+import { ShortcutSettings } from "./ShortcutSettings";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
 import "./settings.css";
 
@@ -91,8 +93,8 @@ function SettingsRail({ onGo }: { onGo: (page: Page) => void }) {
   </nav>;
 }
 
-export function SettingsPage({ target }: { target?: AgentProviderId }) {
-  const [page, setPage] = useState<Page>("agents");
+export function SettingsPage({ target, initialPage }: { target?: AgentProviderId; initialPage?: "shortcuts" }) {
+  const [page, setPage] = useState<Page>(initialPage ?? "agents");
   const [focus, setFocus] = useState<AgentFocus | undefined>(() => target ? { id: target } : undefined);
   const [projectId, setProjectId] = useState<string>();
   const [query, setQuery] = useState("");
@@ -112,6 +114,7 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
   useLayoutEffect(() => {
     const before = document.activeElement;
     root.current?.focus({ preventScroll: true });
+    if (initialPage) root.current?.querySelector(".settings-nav [aria-current=page]")?.scrollIntoView({ block: "nearest" });
     void window.flowDesktop?.setSettingsChrome?.(true);
     return () => {
       void window.flowDesktop?.setSettingsChrome?.(false);
@@ -123,14 +126,16 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
   }, []);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented || document.querySelector("dialog[open], .popup")) return;
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyF") {
-        e.preventDefault(); search.current?.select();
+      if (e.repeat || inputMethodActive(e) || e.defaultPrevented || document.querySelector("dialog[open], .popup")) return;
+      const action = matchShortcut(e, "global", desk().prefs.shortcuts);
+      if (action === "find") {
+        e.preventDefault();
+        (root.current?.querySelector<HTMLInputElement>(".shortcut-search input") ?? search.current)?.select();
       }
       if (e.key === "Escape" && document.activeElement === search.current && query) {
         e.preventDefault(); setQuery(""); return;
       }
-      if (e.key === "Escape" || (e.ctrlKey || e.metaKey) && ["Comma", "KeyW"].includes(e.code)) {
+      if (e.key === "Escape" || action === "settings" || action === "closeTab") {
         e.preventDefault(); close();
       }
     };
@@ -182,7 +187,7 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
         <div className="pref-search">
           <Search size={15}/><input ref={search} aria-label="搜索设置" value={query} placeholder="搜索设置"
             onChange={e => setQuery(e.target.value)} onKeyDown={e => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              if (e.key === "Enter" && !inputMethodActive(e.nativeEvent)) {
                 if (foundAgents.length) agentTarget(foundAgents[0].providerId);
                 else if (topics.length) highlight({ section: topics[0][0] });
                 else if (fields.length) fieldTarget(fields[0][2]);
@@ -222,7 +227,8 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
         <section className="settings-scroll" ref={scroller}>
           <div className="pref-content">
             <header className="pref-intro"><h1>{title}</h1>{page === "agents" && <p>管理智能体、默认项与命令</p>}</header>
-            {page === "agents" ? <AgentsPage focus={focus}/> : page === "checklist" ?
+            {page === "agents" ? <AgentsPage focus={focus}/> : page === "shortcuts" ?
+              <ShortcutSettings openChat={() => go("chat")}/> : page === "checklist" ?
               <div className="pref-card">{checklist.map(row => <LinkRow key={row.text}
                 icon={row.done ? <Check/> : <ClipboardCheck/>} name={row.text} onClick={row.go}/>)}</div>
               : <Preferences page={page} projectId={projectId} go={go}/>}
@@ -328,7 +334,6 @@ function Preferences({ page, go, projectId }: {
         }}/>)}
       <LinkRow name="添加项目" onClick={() => leave(() => report(addProject()))}/>
     </>}
-    {page === "shortcuts" && shortcutList.map(([action, keys]) => <div className="pref-row" key={action}>{action}<kbd>{keys}</kbd></div>)}
     {page === "git" && <LinkRow name="打开源代码管理" icon={<GitBranch/>} onClick={() => openPanel("diff")}/>}
     {page === "browser" && <LinkRow name="新建浏览器标签" icon={<Globe/>} onClick={() => leave(() => newBrowser())}/>}
     {(page === "workflows" || page === "teamwork") && <LinkRow icon={page === "workflows" ? <CalendarClock/> : <Network/>}

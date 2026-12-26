@@ -4,7 +4,10 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { ArrowDown, ArrowUp, Columns2, Maximize2, MessageSquare, Minimize2, Minus, PanelTop, RefreshCw, Search, SquareTerminal, X } from "lucide-react";
 import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowStore";
-import { closeTab, desk, dockFloating, fail, flow, report, split, switchSurface, toggleFloating } from "./actions";
+import { closeTab, desk, dockFloating, fail, flow, overlayOpen, report, split, switchSurface, toggleFloating } from "./actions";
+import { matchShortcut } from "./keybindings";
+import { inputMethodActive } from "./inputMethod";
+import { shortcutBlocked } from "./shortcuts";
 import { surfaceAction } from "./tabs";
 import { useDesk } from "./desk";
 import { IconButton, ResizeHandle } from "./ui";
@@ -43,20 +46,22 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     search.current = addon;
     terminal.open(host.current);
     terminal.attachCustomKeyEventHandler((event) => {
-      if (event.type !== "keydown" || !event.ctrlKey || !event.shiftKey) return true;
-      if (event.code === "KeyA") {
+      if (event.type !== "keydown") return true;
+      const action = matchShortcut(event, "terminal", desk().prefs.shortcuts);
+      if (!action || shortcutBlocked(event)) return true;
+      if (action === "selectAll") {
         event.preventDefault();
-        terminal.selectAll();
+        if (!event.repeat) terminal.selectAll();
         return false;
       }
-      if (event.code === "KeyC" && terminal.hasSelection()) {
+      if (action === "copy" && terminal.hasSelection()) {
         event.preventDefault();
-        report(navigator.clipboard.writeText(terminal.getSelection()));
+        if (!event.repeat) report(navigator.clipboard.writeText(terminal.getSelection()));
         return false;
       }
-      if (event.code === "KeyV") {
+      if (action === "paste") {
         event.preventDefault();
-        navigator.clipboard.readText().then(text => terminal.paste(text)).catch(fail);
+        if (!event.repeat) navigator.clipboard.readText().then(text => terminal.paste(text)).catch(fail);
         return false;
       }
       return true;
@@ -80,7 +85,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     const firstFrame = requestAnimationFrame(() => {
       resize();
       sendWsFrame({ kind: "pty.attach", terminalId: id, cols: terminal.cols, rows: terminal.rows });
-      if (host.current?.closest(".focused")) terminal.focus();
+      if (host.current?.closest(".focused") && !overlayOpen()) terminal.focus();
     });
     return () => {
       cancelAnimationFrame(firstFrame);
@@ -94,7 +99,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   }, [id, connected, fontSize, Boolean(record)]);
   useEffect(() => {
     if (!focused) return;
-    termRef.current?.focus();
+    if (!overlayOpen()) termRef.current?.focus();
     const listener = () => setFind(true);
     const event = floating ? "flow:find-floating" : "flow:find";
     window.addEventListener(event, listener);
@@ -109,13 +114,14 @@ export function TerminalView({ id, sessionId, focused, floating }: {
         report(switchSurface(session.worktreeId, { kind: "session", id: session.id }))}>
         <MessageSquare size={13}/>{surfaceAction(session, agent).label}
       </button>}
-      <IconButton label="查找 (Ctrl+F)" onClick={() => setFind(true)}><Search/></IconButton>
+      <IconButton label="查找" shortcut="find" onClick={() => setFind(true)}><Search/></IconButton>
       {!floating && <IconButton label="向右拆分" onClick={() => split("right")}><Columns2/></IconButton>}
     </div>
     {find && <div className="inline-find">
       <input placeholder="查找终端输出" autoFocus value={value} onChange={e => {
         setValue(e.target.value); search.current?.findNext(e.target.value, { incremental: true });
       }} onKeyDown={e => {
+        if (inputMethodActive(e.nativeEvent)) return;
         if (e.key === "Escape") closeFind();
         if (e.key === "Enter") e.shiftKey ? search.current?.findPrevious(value) : search.current?.findNext(value);
       }}/>

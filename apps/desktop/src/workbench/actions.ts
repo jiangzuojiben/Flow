@@ -11,7 +11,7 @@ import {
 
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" }
-  | { type: "settings"; agent?: AgentProviderId }
+  | { type: "settings"; agent?: AgentProviderId; page?: "shortcuts" }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean }
   | { type: "commit"; wt: WorktreeRecord }
@@ -29,6 +29,7 @@ export const useMessageTarget = create<{ target?: {
 } }>(() => ({}));
 export const useDiffTarget = create<{ target?: { wtId: string; path: string } }>(() => ({}));
 export const show = (overlay: Overlay | null) => useOverlay.setState({ overlay });
+export const overlayOpen = () => !!useOverlay.getState().overlay || !!document.querySelector(".popup, dialog[open]");
 export const flow = useFlowStore.getState;
 export const desk = useDesk.getState;
 

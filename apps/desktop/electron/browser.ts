@@ -1,4 +1,5 @@
 import { session, type WebContents } from "electron";
+import { matchShortcut, readShortcuts, type ShortcutOverrides } from "../src/workbench/keybindings.js";
 import { previewPickScript } from "./previewPick.js";
 
 // Preview pages must not share the renderer's cookies, permissions, preload,
@@ -15,6 +16,10 @@ export function configureBrowserTabs(host: WebContents, serverUrl: string, devUr
   };
   const configured = new Set<string>();
   const guests = new Map<number, WebContents>();
+  let shortcuts: ShortcutOverrides = {};
+  host.ipc.on("flow:preview-shortcuts", (event, value: unknown) => {
+    if (event.sender === host && event.senderFrame === host.mainFrame) shortcuts = readShortcuts(value);
+  });
   host.ipc.handle("flow:pick-preview-element", async (event, id, x, y, detail) => {
     const guest = guests.get(id);
     if (event.senderFrame !== host.mainFrame || !guest || guest.isDestroyed()) return null;
@@ -64,15 +69,13 @@ export function configureBrowserTabs(host: WebContents, serverUrl: string, devUr
     guest.on("will-navigate", (event, url) => { if (!allowed(url)) event.preventDefault(); });
     guest.on("will-redirect", (event, url) => { if (!allowed(url)) event.preventDefault(); });
     guest.on("before-input-event", (event, input) => {
-      if (input.type !== "keyDown" || input.isAutoRepeat || input.isComposing || host.isDestroyed()) return;
-      const mod = process.platform === "darwin" ? input.meta : input.control;
-      if (!(mod && /^(Key[BFKLPTRW]|Tab|Digit[1-9]|BracketLeft|BracketRight)$/.test(input.code)) &&
-          !(input.shift && (mod && input.code === "Enter" || (mod || input.alt) && input.code === "KeyD")) &&
-          !(input.alt && (/^Arrow(Left|Right)$/.test(input.code) || mod && input.code === "KeyA"))) return;
+      if (input.type !== "keyDown" || input.isComposing || input.modifiers.includes("altgr") || host.isDestroyed()) return;
+      // Never relay arbitrary web page typing, text values or terminal/editor-only keys.
+      const chord = { code: input.code, ctrlKey: input.control, metaKey: input.meta, altKey: input.alt, shiftKey: input.shift };
+      const action = matchShortcut({ ...chord, key: input.key }, "browser", shortcuts);
+      if (!action || action === "removeWorkspace") return;
       event.preventDefault();
-      host.send("flow:preview-shortcut", {
-        id: guest.id, code: input.code, ctrlKey: mod, altKey: input.alt, shiftKey: input.shift,
-      });
+      if (!input.isAutoRepeat) host.send("flow:preview-shortcut", { id, ...chord });
     });
   });
 }

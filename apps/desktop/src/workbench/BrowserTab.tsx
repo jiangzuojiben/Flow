@@ -3,7 +3,10 @@ import { create } from "zustand";
 import { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ExternalLink, Globe, RotateCw, Search, SquareDashedMousePointer, X } from "lucide-react";
 import type { WebviewTag } from "electron";
 import { IconButton } from "./ui";
-import { desk, flow } from "./actions";
+import { desk, flow, overlayOpen } from "./actions";
+import { shortcutTitle, type ShortcutId } from "./keybindings";
+import { inputMethodActive } from "./inputMethod";
+import { useDesk } from "./desk";
 import { ElementPicker } from "./ElementPicker";
 
 type Preview = { title?: string; url?: string };
@@ -30,6 +33,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
   wtId: string; id: string; active: boolean; focused: boolean;
 }) {
   const current = usePreviews(s => s[id]);
+  const overrides = useDesk(s => s.prefs.shortcuts);
   const [initial, setInitial] = useState(() => current?.url ?? "");
   const [value, setValue] = useState(initial);
   const [busy, setBusy] = useState(false);
@@ -59,11 +63,10 @@ export function BrowserTab({ wtId, id, active, focused }: {
       } else setInitial(url);
     } catch (e) { setError(e instanceof TypeError ? "请输入正确的网址" : String((e as Error).message)); }
   };
-  const reload = (hard = false) => {
+  const reload = () => {
     setError("");
     if (!guest()) { go(); return; }
-    if (hard) guest()?.reloadIgnoringCache();
-    else guest()?.reload();
+    guest()?.reload();
   };
   const stopFind = () => {
     setFind(false);
@@ -80,17 +83,19 @@ export function BrowserTab({ wtId, id, active, focused }: {
 
   useEffect(() => { if (!active || !focused) setPicking(false); }, [active, focused]);
   useEffect(() => {
-    if (!active || !focused) return;
-    if (!initial) field.current?.focus();
+    // A guest can send its first key before the split pane's focus update renders.
+    // Listen in each visible pane and route only to the tab named by the dispatcher.
+    if (!active) return;
+    if (focused && !initial && !overlayOpen()) field.current?.focus();
     const onShortcut = (event: Event) => {
-      const { id: target, code, shift } = (event as CustomEvent).detail;
+      const { id: target, action } = (event as CustomEvent<{ id: string; action: ShortcutId }>).detail;
       if (id !== target) return;
       setPicking(false);
-      if (code === "KeyL") { field.current?.focus(); field.current?.select(); }
-      if (code === "KeyF") { setFind(true); findField.current?.select(); }
-      if (code === "KeyR") reload(shift);
-      if (code === "ArrowLeft" && guest()?.canGoBack()) guest()?.goBack();
-      if (code === "ArrowRight" && guest()?.canGoForward()) guest()?.goForward();
+      if (action === "address") { field.current?.focus(); field.current?.select(); }
+      if (action === "find") { setFind(true); findField.current?.select(); }
+      if (action === "reload") reload();
+      if (action === "browserBack" && guest()?.canGoBack()) guest()?.goBack();
+      if (action === "browserForward" && guest()?.canGoForward()) guest()?.goForward();
     };
     window.addEventListener("flow:browser", onShortcut);
     return () => window.removeEventListener("flow:browser", onShortcut);
@@ -130,7 +135,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
       setMatches(`${Math.max(0, result.activeMatchOrdinal)}/${Math.max(0, result.matches)}`);
     });
     const unsubscribe = window.flowDesktop!.onPreviewShortcut(key => {
-      if (!ready.current || view.getWebContentsId() !== key.id || !view.closest(".browser-pane:not([hidden])")) return;
+      if (overlayOpen() || !ready.current || view.getWebContentsId() !== key.id || !view.getClientRects().length) return;
       if (!view.closest(".pane.focused")) desk().open(wtId, { kind: "browser", id });
       window.dispatchEvent(new KeyboardEvent("keydown", { ...key, cancelable: true }));
     });
@@ -143,19 +148,20 @@ export function BrowserTab({ wtId, id, active, focused }: {
 
   return <div className="browser-pane" hidden={!active}>
     <form className="browser-toolbar" onSubmit={e => { e.preventDefault(); go(); field.current?.blur(); }}>
-      <IconButton label="网页后退" disabled={!canBack} onClick={() => guest()?.goBack()}><ArrowLeft/></IconButton>
-      <IconButton label="网页前进" disabled={!canForward} onClick={() => guest()?.goForward()}><ArrowRight/></IconButton>
-      <IconButton label={busy ? "停止加载" : "重新加载网页"} disabled={!initial} onClick={() => busy ? guest()?.stop() : reload()}>
+      <IconButton label="网页后退" title={shortcutTitle("网页后退", "browserBack", overrides)} disabled={!canBack} onClick={() => guest()?.goBack()}><ArrowLeft/></IconButton>
+      <IconButton label="网页前进" title={shortcutTitle("网页前进", "browserForward", overrides)} disabled={!canForward} onClick={() => guest()?.goForward()}><ArrowRight/></IconButton>
+      <IconButton label={busy ? "停止加载" : "重新加载网页"} title={busy ? "停止加载" : shortcutTitle("重新加载网页", "reload", overrides)}
+        disabled={!initial} onClick={() => busy ? guest()?.stop() : reload()}>
         {busy ? <X/> : <RotateCw/>}
       </IconButton>
-      <input ref={field} placeholder="输入网址或 localhost 地址" aria-label="网址" value={value} spellCheck={false}
+      <input ref={field} placeholder="输入网址或 localhost 地址" aria-label="网址" title={shortcutTitle("网址", "address", overrides)} value={value} spellCheck={false}
         disabled={!supported} onFocus={e => e.currentTarget.select()} onChange={e => setValue(e.target.value)}
-        onKeyDown={e => { if (e.key === "Escape") { setValue(current?.url || ""); e.currentTarget.blur(); } }}/>
+        onKeyDown={e => { if (e.key === "Escape" && !inputMethodActive(e.nativeEvent)) { setValue(current?.url || ""); e.currentTarget.blur(); } }}/>
       {window.flowDesktop?.pickPreviewElement && <IconButton label="选择页面元素" disabled={busy || !!error || !current?.url}
         aria-pressed={picking} onClick={() => { if (find) stopFind(); setPicking(!picking); }}>
         <SquareDashedMousePointer/>
       </IconButton>}
-      <IconButton label="查找网页内容" disabled={!initial} onClick={() => {
+      <IconButton label="查找网页内容" title={shortcutTitle("查找网页内容", "find", overrides)} disabled={!initial} onClick={() => {
         setPicking(false);
         if (find) stopFind(); else setFind(true);
       }}><Search/></IconButton>
@@ -165,6 +171,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
       <input ref={findField} autoFocus aria-label="网页内查找" placeholder="查找" value={query}
         onChange={e => { setQuery(e.target.value); search(e.target.value); }}
         onKeyDown={e => {
+          if (inputMethodActive(e.nativeEvent)) return;
           if (e.key === "Enter") search(query, true, !e.shiftKey);
           if (e.key === "Escape") stopFind();
         }}/>

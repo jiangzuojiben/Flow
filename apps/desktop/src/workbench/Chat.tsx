@@ -6,6 +6,7 @@ import {
 import type { AgentSessionRecord, ChatImage, RoleBotRecord, SessionMessageRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk } from "./desk";
+import { inputMethodActive } from "./inputMethod";
 import { copyText, deleteChat, flow, newChat, report, show, split, switchSurface, useMessageTarget } from "./actions";
 import { type DraftTab, providerNames, surfaceAction } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
@@ -185,7 +186,7 @@ export function Timeline({ messages, find, setFind, wt, focused }: {
     {find && <div className="inline-find">
       <Search size={13}/><input ref={field} autoFocus value={query} placeholder="在聊天中查找" onChange={e => { setQuery(e.target.value); setIndex(0); }}
         onKeyDown={e => {
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (inputMethodActive(e.nativeEvent)) return;
           if (e.key === "Escape") closeFind();
           if (e.key === "Enter") next(e.shiftKey ? -1 : 1);
         }}/>
@@ -258,14 +259,14 @@ export function Chat({ wt, chat, focused }: {
       {!draft && chat.providerId === "claude" && chat.status === "idle" && chat.lastTurnCompletedAt &&
         <PromptCacheTimer completed={chat.lastTurnCompletedAt}/>}
       <IconButton label="新建聊天" onClick={() => newChat(chat.providerId, bot)}><MessageSquarePlus/></IconButton>
-      <IconButton label="向右拆分 (Ctrl+Shift+D)" onClick={() => split("right")}><Columns2/></IconButton>
+      <IconButton label="向右拆分" shortcut="splitRight" onClick={() => split("right")}><Columns2/></IconButton>
       <Popup label="聊天设置" align="end" trigger={<Settings/>} width={246}>
         <div className="menu-title">{bot?.name ?? agent}</div>
-        <Action icon={<SquareTerminal/>} disabled={running || !health?.supportsInteractiveCli} hint="Ctrl ⇧ J"
+        <Action icon={<SquareTerminal/>} disabled={running || !health?.supportsInteractiveCli} shortcut="switchSurface"
           onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, health).label}</Action>
         {!draft && <>
           <Action icon={<RefreshCw/>} disabled={running} onClick={() => report(flow().syncSessionTranscript(chat.id))}>同步本地会话记录</Action>
-          <Action icon={<Search/>} disabled={!messages?.length} hint="Ctrl F" onClick={() => setFind(true)}>在聊天中查找</Action>
+          <Action icon={<Search/>} disabled={!messages?.length} shortcut="find" onClick={() => setFind(true)}>在聊天中查找</Action>
           {chat.providerSessionId && <Action icon={<Copy/>} onClick={() => copyText(chat.providerSessionId!)}>复制会话 ID</Action>}
         </>}
         {bot && <Action icon={<Avatar bot={bot} size={15}/>} onClick={() => show({ type: "bot", bot })}>Bot 设置</Action>}

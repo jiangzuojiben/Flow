@@ -6,6 +6,7 @@ import {
 import { agentPermissions, canLaunch, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk, blankPrompt } from "./desk";
+import { inputMethodActive } from "./inputMethod";
 import { checkLimits, imageSource, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
@@ -136,7 +137,7 @@ export function Composer({ wt, chat, focused }: Props) {
     }
   };
   const keyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (composing || inputMethodActive(e.nativeEvent)) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -224,10 +225,10 @@ export function Composer({ wt, chat, focused }: Props) {
       <Popup label="当前智能体" align="end" above className="context-provider"
         trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
         <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>
-        <Action icon={<SquareTerminal/>} hint="Ctrl ⇧ J" disabled={running || sending || unavailable || !agent?.supportsInteractiveCli}
+        <Action icon={<SquareTerminal/>} shortcut="switchSurface" disabled={running || sending || unavailable || !agent?.supportsInteractiveCli}
           onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, agent).label}</Action>
         <Action icon={<LockKeyhole/>} onClick={() => show({ type: "settings", agent: chat.providerId })}>智能体设置</Action>
-        <Action icon={<CircleHelp/>} onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
+        <Action icon={<CircleHelp/>} shortcut="help" onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
       </Popup>
     </div>
   </div>;

@@ -15,6 +15,7 @@ const bridge: FlowDesktopBridge = {
   listOrcaProjects: () => ipcRenderer.invoke("flow:list-orca-projects"),
   pickPreviewElement: (id, x, y, detail) => ipcRenderer.invoke("flow:pick-preview-element", id, x, y, detail),
   openInExplorer: (targetPath: string) => ipcRenderer.invoke("flow:open-in-explorer", targetPath),
+  setPreviewShortcuts: shortcuts => ipcRenderer.send("flow:preview-shortcuts", shortcuts),
   onPreviewShortcut: callback => {
     const handle = (_event: unknown, key: PreviewShortcut) => callback(key);
     ipcRenderer.on("flow:preview-shortcut", handle);
