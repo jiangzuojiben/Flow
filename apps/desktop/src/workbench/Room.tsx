@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { WorktreeRecord } from "@flow/shared";
 import { ArrowUp, AtSign, Ellipsis, LoaderCircle, Plus, Search, Square, Trash2, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { createRoom, deleteRoom, flow, report, show } from "./actions";
+import { createRoom, deleteRoom, flow, overlayOpen, report, show } from "./actions";
 import { Timeline, type DisplayMessage } from "./Chat";
 import { blankPrompt, useBuffers, useDesk } from "./desk";
 import { Action, Avatar, IconButton, Popup } from "./ui";
@@ -36,8 +36,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
     if (connected) void flow().fetchRoomMessages(id);
   }, [connected, id]);
   useEffect(() => {
-    if (!focused) return;
-    input.current?.focus();
+    if (focused && !overlayOpen()) input.current?.focus();
   }, [focused]);
   useEffect(() => { setIndex(0); }, [token]);
 

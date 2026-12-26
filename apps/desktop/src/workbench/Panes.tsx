@@ -1,7 +1,7 @@
 import { lazy, Suspense, useLayoutEffect, useRef } from "react";
 import {
   ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, Hand, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
-  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Plus, Rows2, SquareTerminal, Trash2, Users, X,
+  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Pin, Plus, Rows2, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import { agentSurface, canLaunch, chooseAgent, type WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
@@ -17,6 +17,10 @@ import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui
 import { Chat } from "./Chat";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { Room } from "./Room";
+import { RecentTabSwitcher } from "./RecentTabSwitcher";
+import { tabColor } from "./tabAppearance";
+import { TabOptions } from "./TabOptions";
+import "./tabNavigation.css";
 
 const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m.TerminalView })));
 const Editor = lazy(() => import("./Editor").then(m => ({ default: m.Editor })));
@@ -75,7 +79,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
   const top = expanded || !down || index === 0;
   useLayoutEffect(() => {
     strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [group.active, expanded]);
+  }, [group.active, tab.pinned, expanded]);
   const drop = (e: React.DragEvent, before?: string) => {
     const id = e.dataTransfer.getData("application/x-flow-tab");
     if (!id) return;
@@ -97,11 +101,15 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
         const agent = getChat(t, snap);
         const bot = agent && snap.roleBots.find(b => b.id === agent.botId);
         const title = previews[t.id]?.title || tabName(t, snap);
+        const color = tabColor(t);
         const isCli = agent && "surface" in agent && agent.surface === "cli";
         const running = agent && "status" in agent && agent.status === "running";
         const pending = running && snap.agentApprovals?.some(a => a.sessionId === t.id);
         const activate = () => desk().open(wt.id, t, index);
         return <div role="tab" aria-selected={active} aria-label={title} tabIndex={active ? 0 : -1}
+          aria-description={[t.pinned && "已置顶", color?.name].filter(Boolean).join("，") || undefined}
+          data-pinned={t.pinned || undefined} data-color={color?.id}
+          style={color && { boxShadow: "inset 0 -2px " + color.value }}
           key={t.id} className="tab" draggable title={t.kind === "file" || t.kind === "diff" ? t.path : title}
           onDragStart={e => { e.dataTransfer.setData("application/x-flow-tab", t.id); e.dataTransfer.effectAllowed = "move"; }}
           onDrop={e => drop(e, t.id)}
@@ -124,6 +132,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
             activate();
             popup.current?.querySelector("button")?.click();
           }}>
+          {t.pinned && <Pin size={12} aria-label="已置顶"/>}
           {pending ? <Hand size={13} color="#edbd61" aria-label="等待审批"/> :
             running ? <LoaderCircle size={13} className="animate-spin"/> :
             t.kind === "file" ? <FileText size={13}/> :
@@ -150,6 +159,8 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
           {surfaceAction(chat, agent).label}
         </Action>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
+        <TabOptions wtId={wt.id} tab={tab}/>
+        <hr/>
         <Action icon={<Columns2/>} hint="Ctrl ⇧ D" onClick={() => split("right")}>向右拆分</Action>
         <Action icon={<Rows2/>} hint="Alt ⇧ D" onClick={() => split("down")}>向下拆分</Action>
         {splitView && <>
@@ -199,6 +210,7 @@ export function Panes({ wt }: { wt: WorktreeRecord }) {
   const length = () => (down ? frame.current?.clientHeight : frame.current?.clientWidth) || 1;
   const setRatio = (ratio: number) => desk().update(wt.id, l => ({ ...l, ratio: Math.max(0.24, Math.min(0.76, ratio)) }));
   return <div ref={frame} className={"panes" + (down ? " vertical" : "")}>
+    <RecentTabSwitcher wtId={wt.id} group={layout.groups[layout.focused]}/>
     {layout.groups.map((g, index) => {
       const tab = activeTab(g);
       const focused = layout.focused === index;

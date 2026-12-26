@@ -4,7 +4,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { ArrowDown, ArrowUp, Columns2, Maximize2, MessageSquare, Minimize2, Minus, PanelTop, RefreshCw, Search, SquareTerminal, X } from "lucide-react";
 import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowStore";
-import { closeTab, desk, dockFloating, fail, flow, report, split, switchSurface, toggleFloating } from "./actions";
+import { closeTab, desk, dockFloating, fail, flow, overlayOpen, report, split, switchSurface, toggleFloating } from "./actions";
 import { surfaceAction } from "./tabs";
 import { useDesk } from "./desk";
 import { IconButton, ResizeHandle } from "./ui";
@@ -80,7 +80,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     const firstFrame = requestAnimationFrame(() => {
       resize();
       sendWsFrame({ kind: "pty.attach", terminalId: id, cols: terminal.cols, rows: terminal.rows });
-      if (host.current?.closest(".focused")) terminal.focus();
+      if (host.current?.closest(".focused") && !overlayOpen()) terminal.focus();
     });
     return () => {
       cancelAnimationFrame(firstFrame);
@@ -94,7 +94,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   }, [id, connected, fontSize, Boolean(record)]);
   useEffect(() => {
     if (!focused) return;
-    termRef.current?.focus();
+    if (!overlayOpen()) termRef.current?.focus();
     const listener = () => setFind(true);
     const event = floating ? "flow:find-floating" : "flow:find";
     window.addEventListener(event, listener);

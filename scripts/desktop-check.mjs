@@ -10,6 +10,7 @@ import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { MockAgentAdapter } from "../apps/server/dist/adapters/cliAdapters.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkPreviewTabSwitch, checkTabNavigation } from "./desktop-tabs-check.mjs";
 
 // A real Electron renderer, private user profile, temporary repository and random
 // runtime port. All turns run against Flow's deterministic local test adapter.
@@ -221,6 +222,7 @@ try {
   assert.equal(await address.inputValue(), previewUrl + "/two");
   console.log("Checking page element selection without triggering the underlying page");
   const viewId = await page.locator("webview").evaluate(view => view.getWebContentsId());
+  await checkPreviewTabSwitch(app, page, viewId);
   const pickElement = async selector => {
     await button("选择页面元素").click();
     const cover = page.locator(".element-picker");
@@ -787,6 +789,7 @@ try {
   await dialog.waitFor({state: "hidden"});
   await count(page.locator(".project-title"), 2);
   assert.deepEqual(snapshot().projects.map(p => p.name).sort(), ["Flow", "项目笔记"]);
+  await checkTabNavigation(page, shot, resize);
   console.log("Checking file changes from tool results");
   await page.locator(".wt-top").filter({ hasText: "main" }).click();
   const at = snapshot().worktrees.find(w => w.branch === "main");

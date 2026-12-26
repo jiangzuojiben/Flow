@@ -3,7 +3,7 @@ import { create } from "zustand";
 import { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ExternalLink, Globe, RotateCw, Search, SquareDashedMousePointer, X } from "lucide-react";
 import type { WebviewTag } from "electron";
 import { IconButton } from "./ui";
-import { desk, flow } from "./actions";
+import { desk, flow, overlayOpen } from "./actions";
 import { ElementPicker } from "./ElementPicker";
 
 type Preview = { title?: string; url?: string };
@@ -81,7 +81,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
   useEffect(() => { if (!active || !focused) setPicking(false); }, [active, focused]);
   useEffect(() => {
     if (!active || !focused) return;
-    if (!initial) field.current?.focus();
+    if (!initial && !overlayOpen()) field.current?.focus();
     const onShortcut = (event: Event) => {
       const { id: target, code, shift } = (event as CustomEvent).detail;
       if (id !== target) return;
@@ -131,8 +131,10 @@ export function BrowserTab({ wtId, id, active, focused }: {
     });
     const unsubscribe = window.flowDesktop!.onPreviewShortcut(key => {
       if (!ready.current || view.getWebContentsId() !== key.id || !view.closest(".browser-pane:not([hidden])")) return;
-      if (!view.closest(".pane.focused")) desk().open(wtId, { kind: "browser", id });
-      window.dispatchEvent(new KeyboardEvent("keydown", { ...key, cancelable: true }));
+      if (key.type !== "keyup" && key.code !== "Escape" && !view.closest(".pane.focused")) {
+        desk().open(wtId, { kind: "browser", id });
+      }
+      window.dispatchEvent(new KeyboardEvent(key.type ?? "keydown", { ...key, cancelable: true }));
     });
     return () => {
       ready.current = false;

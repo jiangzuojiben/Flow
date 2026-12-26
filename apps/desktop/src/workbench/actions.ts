@@ -29,6 +29,9 @@ export const useMessageTarget = create<{ target?: {
 } }>(() => ({}));
 export const useDiffTarget = create<{ target?: { wtId: string; path: string } }>(() => ({}));
 export const show = (overlay: Overlay | null) => useOverlay.setState({ overlay });
+// Activating a tab by right-click also opens its menu. An autofocus from the
+// newly mounted surface would dismiss it before a tab action could be chosen.
+export const overlayOpen = () => !!(useOverlay.getState().overlay || document.querySelector(".popup, dialog[open]"));
 export const flow = useFlowStore.getState;
 export const desk = useDesk.getState;
 
@@ -357,13 +360,17 @@ export function changeChat(wtId: string, tab: Tab, config: Partial<ChatConfig>) 
   }
 }
 
+function untouchedPlaceholder(tab: Tab) {
+  return tab.kind === "draft" && tab.placeholder && !tab.title && !tab.pinned && !tab.color &&
+    !useBuffers.getState().prompts[tab.id];
+}
+
 export function closeTab(wtId: string, tab: Tab) {
   const buffers = useBuffers.getState();
   const fileKey = wtId + ":" + tab.id;
   const hide = () => {
     desk().update(wtId, l => {
-      const temporary = tab.kind === "draft" && tab.placeholder && !buffers.prompts[tab.id] && !tab.title;
-      const next = removeTab(l, tab.id, !temporary);
+      const next = removeTab(l, tab.id, !untouchedPlaceholder(tab));
       return next.groups.length ? next : openTab(next, { ...desk().createDraft(flow().snapshot), placeholder: true });
     });
   };
@@ -408,7 +415,6 @@ export function reopen() {
   if (!wt || !tab) return;
   desk().update(wt.id, current => {
     const active = activeTab(current.groups[current.focused]);
-    const temporary = active.kind === "draft" && active.placeholder && !active.title && !useBuffers.getState().prompts[active.id];
-    return openTab(temporary ? removeTab(current, active.id, false) : current, tab);
+    return openTab(untouchedPlaceholder(active) ? removeTab(current, active.id, false) : current, tab);
   });
 }

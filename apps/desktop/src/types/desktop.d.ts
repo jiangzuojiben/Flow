@@ -1,5 +1,6 @@
 export type PreviewShortcut = {
-  id: number; code: string; ctrlKey: boolean; altKey: boolean; shiftKey: boolean;
+  id: number; type: "keydown" | "keyup"; code: string; ctrlKey: boolean; metaKey: boolean;
+  altKey: boolean; shiftKey: boolean; repeat: boolean;
 };
 
 export type OrcaProject = { name: string; path: string; available: boolean };

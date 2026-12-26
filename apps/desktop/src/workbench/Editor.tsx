@@ -7,7 +7,7 @@ import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
 import type { WorkspaceFile, WorktreeRecord } from "@flow/shared";
-import { copyText, flow, notice, report, show } from "./actions";
+import { copyText, flow, notice, overlayOpen, report, show } from "./actions";
 import { useBuffers, useDesk } from "./desk";
 import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
@@ -164,7 +164,7 @@ export function Editor({ wt, tab, focused }: {
   useEffect(() => {
     const editor = view.current;
     if (!focused || !loaded || !editor) return;
-    if (!preview) editor.focus();
+    if (!preview && !overlayOpen()) editor.focus();
     const find = () => { setPreview(false); openSearchPanel(editor); };
     const handle = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
