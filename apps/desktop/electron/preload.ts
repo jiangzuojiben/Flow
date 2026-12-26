@@ -1,21 +1,23 @@
 import { contextBridge, ipcRenderer } from "electron";
-
-export interface FlowDesktopBridge {
-  readonly isElectron: true;
-  readonly platform: string;
-  readonly electronVersion: string;
-  getServerUrl: () => Promise<string>;
-  pickDirectory: () => Promise<string | null>;
-  openInExplorer: (targetPath: string) => Promise<void>;
-}
+import type { FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
 
 const bridge: FlowDesktopBridge = {
   isElectron: true,
   platform: process.platform,
   electronVersion: process.versions.electron,
+  getHostname: () => ipcRenderer.invoke("flow:hostname"),
+  keepAwake: (enabled) => ipcRenderer.invoke("flow:keep-awake", enabled),
+  setZoom: (factor) => ipcRenderer.invoke("flow:zoom", factor),
   getServerUrl: () => ipcRenderer.invoke("flow:get-server-url"),
   pickDirectory: () => ipcRenderer.invoke("flow:pick-directory"),
+  listOrcaProjects: () => ipcRenderer.invoke("flow:list-orca-projects"),
+  pickPreviewElement: (id, x, y, detail) => ipcRenderer.invoke("flow:pick-preview-element", id, x, y, detail),
   openInExplorer: (targetPath: string) => ipcRenderer.invoke("flow:open-in-explorer", targetPath),
+  onPreviewShortcut: callback => {
+    const handle = (_event: unknown, key: PreviewShortcut) => callback(key);
+    ipcRenderer.on("flow:preview-shortcut", handle);
+    return () => { ipcRenderer.off("flow:preview-shortcut", handle); };
+  },
 };
 
 contextBridge.exposeInMainWorld("flowDesktop", bridge);
