@@ -3,6 +3,7 @@ import { ArrowDown, ArrowUp, Image, ListOrdered, Pause, Pencil, Play, X } from "
 import type { AgentSessionRecord, FlowCommand } from "@flow/shared";
 import { flow, report } from "./actions";
 import { IconButton, Modal } from "./ui";
+import { useNoticeEditor } from "./notifications";
 
 type Operation = Extract<FlowCommand, { type: "session.queue" }>["operation"];
 type Editor = { id: string; text: string; original: string; images: number };
@@ -12,6 +13,8 @@ export function PromptQueue({ session }: { session: AgentSessionRecord }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const queue = session.queue;
+  useNoticeEditor(editor && editor.text !== editor.original && queue?.items.some(q => q.id === editor.id)
+    ? "编辑待发消息" : undefined, busy, () => setEditor(undefined));
   if (!queue?.items.length) return null;
   const { paused, items } = queue;
   const perform = async (operation: Operation) => {

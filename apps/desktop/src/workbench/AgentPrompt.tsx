@@ -2,14 +2,12 @@ import { useState } from "react";
 import { CircleHelp, LockKeyhole } from "lucide-react";
 import type { AgentApproval } from "@flow/shared";
 import { flow } from "./actions";
-
-type Reply = { selected: string[]; other: string };
+import { useQuestionDraft } from "./pendingDrafts";
 
 export function AgentPrompt({ request }: { request: AgentApproval }) {
   const { id, questions } = request;
-  const [draft, setDraft] = useState<Reply[]>(() => questions?.map(() => ({ selected: [], other: "" })) ?? []);
+  const { draft, update } = useQuestionDraft(request);
   const [busy, setBusy] = useState(false);
-  const update = (index: number, next: Reply) => setDraft(prev => prev.map((r, i) => i === index ? next : r));
   const answers = draft.map(({ selected, other }) => [...new Set([...selected, other.trim()].filter(Boolean))]);
   const reply = async (optionId: string | null, submit = false) => {
     if (busy) return;

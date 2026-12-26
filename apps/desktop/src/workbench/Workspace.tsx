@@ -13,6 +13,7 @@ import { Panes } from "./Panes";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
 import { useDesktopNotifications } from "./notifications";
+import { NoticeConfirmation } from "./NoticeConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import { useReviews } from "./review";
 
@@ -159,6 +160,7 @@ export function Workspace() {
     <StatusBar/>
     <Toast/>
     <Dialogs/>
+    <NoticeConfirmation/>
   </div>;
 }
 

@@ -5,6 +5,7 @@ import { useFlowStore } from "../store/useFlowStore";
 import { flow, openChat, openRoom, report } from "./actions";
 import { markRead, useActivity } from "./activity";
 import { openNotice, useNoticeTarget } from "./notifications";
+import { useDecisionDraft } from "./pendingDrafts";
 import { AppMenu, navigation } from "./Sidebar";
 import { AgentIcon, Avatar, IconButton, relativeTime } from "./ui";
 
@@ -24,7 +25,7 @@ function Decision({ gate }: { gate: DecisionGateRecord }) {
     });
     return () => cancelAnimationFrame(frame);
   }, [target]);
-  const [note, setNote] = useState("");
+  const [note, setNote] = useDecisionDraft(gate);
   const [busy, setBusy] = useState(false);
   const run = useFlowStore(s => gate.sourceType === "workflow"
     ? s.snapshot.workflowRuns.find(r => r.id === gate.sourceId) : undefined);

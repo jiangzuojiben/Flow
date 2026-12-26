@@ -10,6 +10,7 @@ import { _electron as electron } from "playwright-core";
 import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkNotificationEdits } from "./fixtures/notification-edits.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "flow-notifications-"));
 process.env.CODEX_HOME = join(root, "codex");
@@ -82,7 +83,17 @@ try {
 
   await page.addInitScript(() => {
     window.WebSocket = class extends WebSocket {
-      constructor(...args) { super(...args); window.socket = this; }
+      constructor(...args) {
+        super(...args);
+        window.socket = this;
+        // Let the edit tests hold the real reconnect snapshot until the user
+        // has changed forms. No timers or production-only test switches.
+        this.addEventListener("message", event => {
+          if (!window.heldFrames) return;
+          event.stopImmediatePropagation();
+          window.heldFrames.push(event.data);
+        });
+      }
     };
   });
   await page.reload();
@@ -164,6 +175,9 @@ try {
   await click(4);
   await page.getByRole("tab", { name: "跨区群聊", selected: true }).waitFor();
   assert.equal(await selected(), first.id);
+  await checkNotificationEdits({ page, server, first, session, click, titles, expectTitles, selected,
+    setRequests: requests => { agentApprovals = requests; update(); },
+  });
   assert.deepEqual(errors, []);
   console.log("Notification settings, focus, reconnect, routing and withdrawal passed");
 } finally {
