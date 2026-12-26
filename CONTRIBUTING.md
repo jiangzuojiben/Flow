@@ -35,7 +35,9 @@ node scripts/desktop-check.mjs
 node scripts/agent-check.mjs
 ```
 
-界面布局基准使用 1460 × 920 的初始内容区域。托管运行器在临时目录中放置仅供检测的离线 `codex.cmd`，使设置页按默认智能体已安装的布局进行检查。该文件一旦被调用就返回失败，不连接任何服务。
+界面布局基准使用 1460 × 920 的初始内容区域。Windows 运行器使用标准临时目录，避免 Git 和 Electron 以不同形式表示同一路径。临时的 `codex.cmd` 和 `agy.cmd` 只供程序发现，一旦被调用就会返回失败。实际会话使用离线测试程序。
+
+这套基准覆盖默认智能体已安装的布局、覆盖已有命令、离线会话以及程序在可安装和已安装列表间的移动。它不证明全新环境中首次配置 Antigravity 能成功。该场景在 [Windows 对照测试](https://github.com/jiangzuojiben/Flow/actions/runs/51969988782/job/160682446400) 中曾失败，见 #9。
 
 在 GitHub 的 **Actions → Windows regression → Run workflow** 中选择 `main`。PR 编号留空时验证此次选中的主分支提交，填写纯数字时验证本仓库仍打开且目标为 `main` 的 PR 源提交。以摘要中的 SHA 为准。手动测试不替代合并版本的必需检查。
 
