@@ -392,18 +392,21 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (res.terminalWarning) {
         const { reason, token } = res.terminalWarning;
         if (!await confirmClose?.(reason)) return;
-        res = await get().dispatchCommand({ ...command, confirmTerminalClose: token });
-        if (res.terminalWarning) throw new Error("终端任务已变更，请重新返回聊天。");
+        if (reason === "other") {
+          res = await get().dispatchCommand({ ...command, confirmTerminalClose: token });
+          if (res.terminalWarning) throw new Error("终端任务已变更，请重新返回聊天。");
+        }
       }
       if (targetSurface === "cli") {
         set({ sessionNotice: "已切换至 CLI" });
-      } else if (res.preservedTerminal) {
+      } else if (res.preservedTerminal || res.terminalWarning?.reason === "unknown") {
         const { providerId, policy, model, effort, botId, worktreeId } = res.session;
         const desk = useDesk.getState();
         const bot = get().snapshot.roleBots.find(b => b.id === botId);
         const tab = desk.createDraft(get().snapshot, bot, providerId);
         desk.open(worktreeId, { ...tab, policy, model, effort });
-        set({ sessionNotice: "未找到可续接的记录，已保留终端并打开新聊天。" });
+        set({ sessionNotice: res.preservedTerminal ? "未找到可续接的记录，已保留终端并打开新聊天。" :
+          "已保留终端并打开新聊天。原会话仍在 CLI 中。" });
       } else {
         await get().fetchSessionMessages(sessionId);
         const notice = res.importedCount > 0 ? `已从 CLI 同步 ${res.importedCount} 条消息` : "已返回聊天";

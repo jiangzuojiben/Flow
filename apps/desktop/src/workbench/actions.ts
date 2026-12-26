@@ -308,8 +308,12 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
 function confirmCliReturn(reason: CliReturnWarning["reason"]) {
   return new Promise<boolean>(resolve => {
     if (useOverlay.getState().overlay) return resolve(false);
-    const dialog: Overlay = {
-      type: "confirm", title: reason === "other" ? "终端中有其他任务正在运行" : "无法确认终端任务状态",
+    const dialog: Overlay = reason === "unknown" ? {
+      type: "confirm", title: "无法确认终端任务状态", neutral: true,
+      message: "关闭终端可能会终止任务和子进程，导致未保存的进度丢失。新聊天不会带入原对话。取消后会保留终端并停留在 CLI。",
+      accept: "保留终端并新建聊天", run: () => resolve(true),
+    } : {
+      type: "confirm", title: "终端中有其他任务正在运行",
       message: "返回聊天将关闭当前终端，可能会同时终止其中的任务和子进程，未保存的进度可能丢失。取消后会保留终端并停留在 CLI。",
       accept: "关闭终端并返回聊天", run: () => resolve(true),
     };

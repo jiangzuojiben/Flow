@@ -17,7 +17,7 @@ export async function checkCliReturn({ server, sessionId, page, button, until, c
   // Clear any device-query reply replayed by xterm before the first line.
   line("\x15exit");
   await until(() => terminalTree(terminal().pid)?.length === 1, "Mock CLI did not leave an idle shell");
-  line("node -e \"console.log('task'+'-ready');process.stdin.on('data',()=>console.log('task'+'-alive'))\"");
+  line("node -e \"console.log('\\x1b[?1004htask'+'-ready');process.stdin.on('data',d=>{if(d.includes('ping'))console.log('task'+'-alive')})\"");
   await until(() => history().includes("task-ready"), "Replacement job did not start");
   const warning = page.getByRole("dialog", { name: "终端中有其他任务正在运行" });
   await button("返回聊天").click();
@@ -27,9 +27,21 @@ export async function checkCliReturn({ server, sessionId, page, button, until, c
   assert.equal(session().surface, "cli");
   line("ping");
   await until(() => history().includes("task-alive"), "Cancellation interrupted the replacement job");
-  await page.keyboard.press("Control+Shift+j");
-  await button("关闭终端并返回聊天", warning).click();
-  await composer.waitFor();
+  const reports = [];
+  const write = server.ptys.write;
+  server.ptys.write = function (target, data) {
+    if (target === id && (data === "\x1b[I" || data === "\x1b[O")) reports.push(data);
+    return write.call(this, target, data);
+  };
+  try {
+    await page.locator(".terminal-pane .xterm-helper-textarea").focus();
+    await page.keyboard.press("Control+Shift+j");
+    await button("关闭终端并返回聊天", warning).click();
+    await composer.waitFor();
+    assert.ok(reports.length, "Focused xterm did not report focus changes");
+  } finally {
+    server.ptys.write = write;
+  }
   assert.equal(session().surface, "chat");
   assert.equal(terminal(), undefined);
   console.log("CLI return kept the replacement job on cancel and closed it only after confirmation");

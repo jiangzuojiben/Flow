@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRecord, FlowCommandResultMap } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { show, switchSurface, useOverlay } from "./actions";
+import { useDesk } from "./desk";
 
 const session = {
   id: "conversation", worktreeId: "work", providerId: "mock", surface: "cli",
@@ -31,11 +32,14 @@ describe("return to chat from the terminal", () => {
   });
   afterEach(() => {
     show(null);
+    vi.restoreAllMocks();
     useFlowStore.setState(original, true);
   });
 
   it.each(["other", "unknown"] as const)("keeps the terminal when dismissing %s and allows a retry", async reason => {
-    dispatch.mockResolvedValue({ session, importedCount: 0, terminalWarning: { reason, token: "once" } });
+    const open = vi.spyOn(useDesk.getState(), "open").mockImplementation(() => {});
+    const terminalWarning: Result["terminalWarning"] = reason === "other" ? { reason, token: "once" } : { reason };
+    dispatch.mockResolvedValue({ session, importedCount: 0, terminalWarning });
     const pending = back();
     await back();
     const overlay = useOverlay.getState().overlay;
@@ -48,24 +52,49 @@ describe("return to chat from the terminal", () => {
     show(null);
     await pending;
     expect(messages).not.toHaveBeenCalled();
+    expect(open).not.toHaveBeenCalled();
     expect(useFlowStore.getState().switchingSurface).toBe(false);
 
     const retry = back();
     await Promise.resolve();
     const next = useOverlay.getState().overlay;
     if (next?.type !== "confirm") throw new Error("Cannot retry");
+    expect(next.accept).toBe(reason === "other" ? "关闭终端并返回聊天" : "保留终端并新建聊天");
     dispatch.mockResolvedValueOnce({ session: { ...session, surface: "chat" }, importedCount: 1 });
     next.run();
     next.run();
     show(null);
     await retry;
+    expect(useFlowStore.getState().switchingSurface).toBe(false);
+    if (reason === "unknown") {
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      expect(messages).not.toHaveBeenCalled();
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(open).toHaveBeenCalledWith(session.worktreeId, expect.objectContaining({
+        kind: "draft", id: expect.not.stringMatching(/^conversation$/), providerId: session.providerId, policy: session.policy,
+      }));
+      expect(open.mock.calls[0][1]).not.toHaveProperty("providerSessionId");
+      expect(useFlowStore.getState().snapshot.agentSessions).toEqual([session]);
+      return;
+    }
+    expect(open).not.toHaveBeenCalled();
     expect(dispatch).toHaveBeenCalledTimes(3);
     expect(dispatch).toHaveBeenLastCalledWith({
       type: "session.switchSurface", sessionId: session.id, targetSurface: "chat", sourceTerminalId: "terminal",
       confirmTerminalClose: "once",
     });
     expect(messages).toHaveBeenCalledTimes(1);
-    expect(useFlowStore.getState().switchingSurface).toBe(false);
+  });
+
+  it("still opens one independent draft without prompting when there is no conversation to resume", async () => {
+    const open = vi.spyOn(useDesk.getState(), "open").mockImplementation(() => {});
+    dispatch.mockResolvedValue({ session: { ...session, providerSessionId: undefined }, importedCount: 0, preservedTerminal: true });
+    await Promise.all([back(), back()]);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0][1]).toMatchObject({ kind: "draft", policy: session.policy });
+    expect(messages).not.toHaveBeenCalled();
+    expect(useOverlay.getState().overlay).toBeNull();
   });
 
   it("releases the switch lock on errors without starting a second request", async () => {

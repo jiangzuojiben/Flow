@@ -12,6 +12,7 @@ interface ManagedPtyInstance {
   record: TerminalSessionRecord;
   ptyProcess: pty.IPty;
   scrollback: string;
+  inputRevision: number;
   cli?: CliWorkTracker;
   confirmation?: { token: string; source: string; expires: number };
 }
@@ -119,7 +120,8 @@ export class PtySessionManager {
       record,
       ptyProcess,
       scrollback: "",
-      cli: params.agentProviderId && new CliWorkTracker(ptyProcess.pid, params.agentProviderId, native?.file),
+      inputRevision: 0,
+      cli: params.agentProviderId && new CliWorkTracker(ptyProcess.pid, params.agentProviderId, native?.file, id),
     };
     this.sessions.set(id, instance);
 
@@ -161,8 +163,14 @@ export class PtySessionManager {
   write(terminalId: string, data: string): void {
     const session = this.sessions.get(terminalId);
     if (session && session.record.status === "running") {
-      session.confirmation = undefined;
-      session.cli?.input(data);
+      // xterm reports focus changes when a dialog opens or closes. Forward
+      // them, but invalidate approval for any other input, including a frame
+      // that contains both a focus report and keystrokes.
+      if (data !== "\x1b[I" && data !== "\x1b[O") {
+        session.inputRevision++;
+        session.confirmation = undefined;
+        session.cli?.input(data);
+      }
       session.ptyProcess.write(data);
     }
   }
@@ -199,12 +207,19 @@ export class PtySessionManager {
     const inspect = () => record.status === "exited" ? { verdict: "exited" as const } :
       cli?.inspect() ?? { verdict: "unknown" as const };
     const work = inspect();
-    const sourceOf = (probe: typeof work) => JSON.stringify([session.providerSessionId, probe]);
+    const sourceOf = (probe: typeof work) =>
+      JSON.stringify([session.providerSessionId, session.policy, terminal.inputRevision, probe]);
     const source = sourceOf(work);
+    let expires: number | undefined;
     if (token !== undefined) {
-      if (!confirmation || confirmation.token !== token || confirmation.source !== source ||
-          confirmation.expires < Date.now()) throw new Error("终端任务已变更或确认已过期，请重新返回聊天。");
-    } else if (work.verdict === "other" || work.verdict === "unknown") {
+      if (work.verdict !== "other" || !confirmation || confirmation.token !== token || confirmation.source !== source ||
+          confirmation.expires <= Date.now()) throw new Error("终端任务已变更或确认已过期，已保留终端。请重新返回聊天。");
+      expires = confirmation.expires;
+    } else if (work.verdict === "unknown") {
+      // The same shell can host a completely different task. Without a full
+      // process identity there is no safe close token, even for the PTY handle.
+      return { warning: { reason: "unknown" } };
+    } else if (work.verdict === "other") {
       const token = randomUUID();
       terminal.confirmation = { token, source, expires: Date.now() + 60_000 };
       return { warning: { reason: work.verdict, token } };
@@ -212,8 +227,9 @@ export class PtySessionManager {
     // Import may fail or take time. Recheck after a successful import, right
     // before closing, without yielding to another command between them.
     const finish = () => {
-      if (this.sessions.get(record.id) !== terminal || sourceOf(inspect()) !== source) {
-        throw new Error("终端任务已变更，请重新返回聊天。");
+      if (this.sessions.get(record.id) !== terminal || sourceOf(inspect()) !== source ||
+          expires !== undefined && expires <= Date.now()) {
+        throw new Error("终端任务已变更或确认已过期，已保留终端。请重新返回聊天。");
       }
       if (work.verdict === "exited") {
         // Preserve scrollback and any idle shell as an ordinary terminal tab.
@@ -222,20 +238,18 @@ export class PtySessionManager {
         this.events.onLifecycleChange();
         return { detachedTerminal: true };
       }
-      // With no process identity at all, even explicit approval cannot
-      // authorize taskkill on a potentially recycled PID. Use the PTY handle.
-      this.closeSession(record.id, !!cli?.started && !!work.fingerprint);
+      this.closeSession(record.id);
       return {};
     };
     return { finish };
   }
 
-  closeSession(terminalId: string, useProcessTree = true): void {
+  closeSession(terminalId: string): void {
     const session = this.sessions.get(terminalId);
     if (!session) return;
     if (session.record.status === "running") {
       try {
-        if (useProcessTree && process.platform === "win32" && session.record.pid) {
+        if (process.platform === "win32" && session.record.pid) {
           // Kill entire Windows process tree cleanly without triggering node-pty's conpty_console_list_agent AttachConsole race
           execFileSync("taskkill.exe", ["/PID", String(session.record.pid), "/T", "/F"], {
             stdio: "ignore",

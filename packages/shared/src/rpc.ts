@@ -32,10 +32,9 @@ import type {
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 
-export interface CliReturnWarning {
-  reason: "other" | "unknown";
-  token: string;
-}
+export type CliReturnWarning =
+  | { reason: "other"; token: string }
+  | { reason: "unknown"; token?: never };
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =

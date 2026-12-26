@@ -242,6 +242,8 @@ export class AgentSessionService {
     if (session.surface === "cli") {
       // Automatically adopt CLI transcript and switch to chat before executing structured turn
       const switched = await this.switchSurface(sessionId, "chat");
+      if (switched.terminalWarning?.reason === "unknown")
+        throw new Error("无法确认终端任务状态，已保留终端。请在“返回聊天”中另开新聊天。");
       if (switched.terminalWarning) throw new Error("请先在终端中选择“返回聊天”，确认是否停止终端任务。");
       if (switched.preservedTerminal) throw new Error("未找到可续接的会话，终端已保留。请新建聊天后发送。");
     }
