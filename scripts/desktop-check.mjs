@@ -11,6 +11,9 @@ import { createFlowServer } from "../apps/server/dist/server.js";
 import { MockAgentAdapter } from "../apps/server/dist/adapters/cliAdapters.js";
 import { bindTestPort } from "./test-port.mjs";
 
+// Isolated workflow acceptance test. Never merge this branch.
+throw new Error("Intentional Flow CI drill: verify failure reporting and deduplication.");
+
 // A real Electron renderer, private user profile, temporary repository and random
 // runtime port. All turns run against Flow's deterministic local test adapter.
 const output = resolve("output/playwright");
