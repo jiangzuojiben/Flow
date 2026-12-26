@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  Activity, Camera, Check, ChevronDown, ChevronRight, File, FilePlus, Files, Folder, FolderOpen, GitBranch,
+  Activity, Camera, Check, File, FilePlus, Files, FolderPlus, GitBranch,
   FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, X,
 } from "lucide-react";
 import type { WorkspaceMatch, WorktreeRecord } from "@flow/shared";
@@ -10,69 +10,8 @@ import { useDesk } from "./desk";
 import { IconButton } from "./ui";
 import { ChatTarget } from "./ChatTarget";
 import { sectionFor } from "./patchRows";
-import { useFiles } from "./useFiles";
+import { Explorer } from "./Explorer";
 import { draftReview, locationLabel, removeNote, useReviews } from "./review";
-
-type Tree = { name: string; path: string; children: Map<string, Tree> };
-function makeTree(paths: string[]) {
-  const root = new Map<string, Tree>();
-  for (const path of paths) {
-    let level = root;
-    const parts = path.split("/");
-    let full = "";
-    for (const name of parts) {
-      full = full ? full + "/" + name : name;
-      let child = level.get(name);
-      if (!child) {
-        child = { name, path: full, children: new Map() };
-        level.set(name, child);
-      }
-      level = child.children;
-    }
-  }
-  return root;
-}
-
-function Branch({ tree, wtId, level = 0, filter }: { tree: Map<string, Tree>; wtId: string; level?: number; filter: boolean }) {
-  const [expanded, setExpanded] = useState<string[]>([]);
-  const [limit, setLimit] = useState(220);
-  const sorted = useMemo(() => [...tree.values()].sort((a, b) =>
-    Number(!!b.children.size) - Number(!!a.children.size) || a.name.localeCompare(b.name)), [tree]);
-  return <>{sorted.slice(0, limit).map(({ name, path, children }) => {
-    const dir = children.size > 0;
-    const open = filter || expanded.includes(path);
-    return <div key={path}>
-      <button className="file-row" style={{ paddingLeft: 10 + level * 13 }} title={path}
-        aria-expanded={dir ? open : undefined}
-        onClick={() => {
-          if (!dir) openFile(wtId, path);
-          else setExpanded(open ? expanded.filter(x => x !== path) : [...expanded, path]);
-        }}>
-        {dir ? open ? <><ChevronDown/><FolderOpen/></> : <><ChevronRight/><Folder/></> : <><span style={{ width: 13 }}/><File/></>}
-        <span className="truncate">{name}</span>
-      </button>
-      {dir && open && <Branch tree={children} wtId={wtId} level={level + 1} filter={filter}/>}
-    </div>;
-  })}
-    {sorted.length > limit && <button className="file-row" onClick={() => setLimit(n => n + 220)}>显示更多…</button>}
-  </>;
-}
-
-function Explorer({ wt, refresh }: { wt: WorktreeRecord; refresh: number }) {
-  const { paths, loading, error, truncated } = useFiles(wt.id, refresh);
-  const [query, setQuery] = useState("");
-  const tree = useMemo(() => makeTree(!query ? paths :
-    paths.filter(p => p.toLowerCase().includes(query.toLowerCase())).slice(0, 500)), [paths, query]);
-  return <>
-    <div className="filter-input"><Search size={14}/><input value={query} aria-label="筛选文件" placeholder="筛选文件"
-      onChange={e => setQuery(e.target.value)}/></div>
-    <div className="inspector-scroll">
-      {tree.size ? <Branch tree={tree} wtId={wt.id} filter={Boolean(query)}/> :
-        <p className="empty-note">{loading ? "正在读取…" : error || "没有匹配的文件"}</p>}
-      {truncated && <p className="empty-note">仅列出前 20,000 个文件</p>}
-    </div>
-  </>;
-}
 
 function ContentSearch({ wt, refresh }: { wt: WorktreeRecord; refresh: number }) {
   const [query, setQuery] = useState("");
@@ -220,6 +159,7 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
     <div className="inspector-title">
       <strong>{label}</strong>
       {panel === "files" && <IconButton label="新建文件" onClick={() => newFile()}><FilePlus/></IconButton>}
+      {panel === "files" && <IconButton label="新建目录" onClick={() => show({ type: "newDirectory", wt })}><FolderPlus/></IconButton>}
       {panel !== "events" && <IconButton label={"刷新" + label} onClick={() => {
         if (panel === "diff") void flow().refreshDiff(wt.id);
         else setRefresh(n => n + 1);

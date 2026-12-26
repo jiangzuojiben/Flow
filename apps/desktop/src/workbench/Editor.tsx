@@ -13,6 +13,7 @@ import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
 import Reply from "./Reply";
 import { contextText } from "./review";
+import { activeEditors, recentEditors as recent, savingFiles } from "./fileRename";
 
 const wrapping = new Compartment();
 
@@ -45,7 +46,6 @@ const theme = EditorView.theme({
 // Keep undo/selection local to the open tab. Serialized state avoids retaining
 // destroyed views, event listeners and React closures. Never write it to disk.
 const historyFields = { history: historyField };
-const recent = new Map<string, { state: ReturnType<EditorState["toJSON"]>; x: number; y: number }>();
 function isOpen(key: string) {
   const wt = key.slice(0, key.indexOf(":"));
   return useDesk.getState().layouts[wt]?.groups.some(g => g.tabs.some(t => wt + ":" + t.id === key));
@@ -82,11 +82,10 @@ export function Editor({ wt, tab, focused }: {
   const [reload, setReload] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
-  const saving = useRef(false);
   const save = async () => {
     const file = useBuffers.getState().files[key];
-    if (!file || saving.current) return;
-    saving.current = true;
+    if (!file || savingFiles.has(key)) return;
+    savingFiles.add(key);
     try {
       const result = await flow().dispatchCommand({ type: "files.save", worktreeId: wt.id, file });
       base.current = result.file;
@@ -95,7 +94,7 @@ export function Editor({ wt, tab, focused }: {
         ? { ...current, version: result.file.version } : undefined);
       notice("已保存 " + tab.path);
     } finally {
-      saving.current = false;
+      savingFiles.delete(key);
     }
   };
   useEffect(() => {
@@ -130,6 +129,10 @@ export function Editor({ wt, tab, focused }: {
       const state = restore ? EditorState.fromJSON(cached.state, { extensions }, historyFields) :
         EditorState.create({ doc, extensions });
       const editor = new EditorView({ parent: host.current, state });
+      activeEditors.set(key, () => ({
+        state: editor.state.toJSON(historyFields),
+        x: editor.scrollDOM.scrollLeft, y: editor.scrollDOM.scrollTop,
+      }));
       if (restore) editor.scrollDOM.scrollTo(cached.x, cached.y);
       view.current = editor;
       setLoaded(true);
@@ -137,11 +140,10 @@ export function Editor({ wt, tab, focused }: {
     return () => {
       stale = true;
       const editor = view.current;
-      if (editor && isOpen(key)) {
-        recent.set(key, {
-          state: editor.state.toJSON(historyFields),
-          x: editor.scrollDOM.scrollLeft, y: editor.scrollDOM.scrollTop,
-        });
+      const snapshot = activeEditors.get(key);
+      activeEditors.delete(key);
+      if (editor && snapshot && isOpen(key)) {
+        recent.set(key, snapshot());
         if (recent.size > 12) recent.delete(recent.keys().next().value!);
       }
       editor?.destroy();

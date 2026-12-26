@@ -14,6 +14,7 @@ import { FlowSqliteStore } from "./db/sqliteStore.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
+import { createDirectory, renameEntry } from "./git/workspaceTree.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
@@ -336,14 +337,23 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       case "files.list":
       case "files.create":
+      case "files.mkdir":
+      case "files.rename":
       case "files.search":
       case "files.read":
       case "files.save": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
-        if (cmd.type === "files.list") return await listFiles(wt) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.list") return await listFiles(wt, cmd.includeDirectories === true) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.search") return await searchFiles(wt, cmd.query) as FlowCommandResultMap[C["type"]];
-        const file = cmd.type === "files.create" ? await createFile(wt.path, cmd.path) :
+        if (cmd.type === "files.mkdir" || cmd.type === "files.rename") {
+          const result = cmd.type === "files.mkdir" ? await createDirectory(wt.path, cmd.path) :
+            await renameEntry(wt.path, cmd.path, cmd.name, cmd.directory);
+          store.appendEvent(cmd.type === "files.mkdir" ? "directory.created" : "file.renamed", wt.id, result);
+          refreshWorktree(wt.id);
+          return result as FlowCommandResultMap[C["type"]];
+        }
+        const file = cmd.type === "files.create" ? await createFile(wt.path, cmd.path, cmd.createParents === true) :
           cmd.type === "files.read" ? await readOrSaveFile(wt.path, cmd.path) :
           await readOrSaveFile(wt.path, cmd.file.path, cmd.file);
         if (cmd.type !== "files.read") {
