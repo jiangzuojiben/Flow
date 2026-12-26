@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
+import { DEFAULT_AGENTS, type AgentSettings, type TerminalShellId } from "@flow/shared";
 import { persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
@@ -21,6 +21,7 @@ type Preferences = {
   zoom: number;
   chatFont: number;
   terminalFont: number;
+  terminalShell?: TerminalShellId;
   wrapLines: boolean;
   floatingHeight: number;
   sendWithMod: boolean;

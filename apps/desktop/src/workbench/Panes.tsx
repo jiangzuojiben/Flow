@@ -17,6 +17,7 @@ import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui
 import { Chat } from "./Chat";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { Room } from "./Room";
+import { TerminalShellMenu } from "./TerminalShells";
 
 const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m.TerminalView })));
 const Editor = lazy(() => import("./Editor").then(m => ({ default: m.Editor })));
@@ -35,6 +36,7 @@ function NewTab({ index }: { index: number }) {
     <Action icon={<Globe/>} hint="Ctrl ⇧ B" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
     <Action icon={<FileText/>} hint="Ctrl P" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
     <Action icon={<FileText/>} hint="Ctrl ⇧ M" onClick={() => newFile(true)}>新建 Markdown</Action>
+    <TerminalShellMenu index={index}/>
     <hr/><div className="menu-title">智能体</div>
     {agents.map(a => {
       const cli = agentSurface(settings, a) === "cli";

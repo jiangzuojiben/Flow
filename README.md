@@ -24,6 +24,12 @@ npm run dev
 5. 在 Bot 的菜单里可修改模型、权限、角色提示及记忆规则。内置角色初始使用本地模拟器，可分别改为真实 CLI。群聊支持指定成员、只发消息、停止讨论，并可将讨论结果汇总为总结、计划或待决事项。
 6. 打开文件，选中代码后按 `Ctrl+Shift+A` 添加评审意见。在「源代码管理」中点「带入新聊天」可检查包含路径、行号和代码片段的草稿，再决定是否发送。
 
+### 选择 Windows 终端 Shell
+
+在「设置 → 终端」选择本机可用的 PowerShell、CMD 或 Git Bash。自动选择时优先使用 PowerShell（先找 `pwsh.exe`），其次是 CMD、Git Bash。`Ctrl+T`、拆分终端和新建浮动终端使用默认值。在标签旁的「＋」菜单中直接选 Shell 只影响这一次启动。已有进程、智能体 CLI 和工作流保持原样。
+
+Flow 只保存 Shell 类型，每次启动前会重新查找程序。如果程序不可用，点「修复 Shell」查看设置，可切换默认项、恢复自动选择，或在安装后点「重新检测」。
+
 ### 配置本机智能体
 
 Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持聊天的 26 个智能体包括 Claude、Codex、Gemini、Pi 及 22 个支持 ACP 的程序，例如 Antigravity、GitHub Copilot、DeepSeek Harness 和 Kimi。能否聊天、选择模型、审批工具或恢复会话，取决于本机安装的版本和账户。其余智能体可通过原生终端启动。
@@ -124,6 +130,8 @@ npm run test:agents
 ```
 
 桌面检查会创建临时 Git 仓库、本地网页、独立端口和 Electron 配置目录，在真实窗口中通过 Playwright 驱动操作。聊天测试使用本地 Mock，CLI 适配器测试使用离线进程。截图保存在 `output/playwright/`。
+
+在装有 PowerShell、CMD 和 Git for Windows 的电脑上，构建后运行 `node scripts/terminal-shell-check.mjs` 可验证三种 Shell 的启动、默认值持久化、单次选择和失效恢复。
 
 安装了相应 CLI 后，可在构建完成后运行 `node scripts/codex-local-check.mjs`、`node scripts/claude-local-check.mjs` 和 `node scripts/gemini-local-check.mjs`。这三项检查使用独立的临时目录和本机模拟模型服务，验证真实进程的多轮对话、拒绝工具审批、原生终端恢复历史与切回聊天。临时配置只信任测试目录，无需提供账户凭据。可对已安装的 ACP 程序运行 `node scripts/acp-local-check.mjs antigravity copilot dsh kimi`，按实际安装情况列出要检查的程序。它只在临时目录中验证握手和功能声明，不创建对话。
 

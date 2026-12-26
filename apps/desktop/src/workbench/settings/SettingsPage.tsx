@@ -11,6 +11,7 @@ import { useDesk, defaults } from "../desk";
 import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
 import { shortcutList } from "../shortcuts";
+import { TerminalShellSettings } from "../TerminalShells";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
 import "./settings.css";
 
@@ -27,7 +28,7 @@ const pages = [
   { id: "browser", title: "浏览器", icon: Globe, group: "智能体", keywords: "网页 预览" },
   { id: "runtime", title: "本机运行时", icon: Server, group: "连接", keywords: "主机 连接 本机 事件" },
   { id: "workspace", title: "工作区与输入", icon: PanelLeft, group: "工作区", keywords: "面板 布局 编辑器" },
-  { id: "terminal", title: "终端", icon: SquareTerminal, group: "工作区", keywords: "终端字号 命令行 CLI" },
+  { id: "terminal", title: "终端", icon: SquareTerminal, group: "工作区", keywords: "终端字号 命令行 CLI 默认 Shell PowerShell pwsh CMD Git Bash 程序路径" },
   { id: "git", title: "Git 与代码审查", icon: GitBranch, group: "工作区", keywords: "源代码管理 变更" },
   { id: "shortcuts", title: "键盘快捷键", icon: Keyboard, group: "应用", keywords: "快捷键 快捷方式 按键" },
   { id: "privacy", title: "隐私与安全", icon: LockKeyhole, group: "应用", keywords: "权限 草稿 本地" },
@@ -91,8 +92,8 @@ function SettingsRail({ onGo }: { onGo: (page: Page) => void }) {
   </nav>;
 }
 
-export function SettingsPage({ target }: { target?: AgentProviderId }) {
-  const [page, setPage] = useState<Page>("agents");
+export function SettingsPage({ target, initialPage }: { target?: AgentProviderId; initialPage?: Page }) {
+  const [page, setPage] = useState<Page>(initialPage ?? "agents");
   const [focus, setFocus] = useState<AgentFocus | undefined>(() => target ? { id: target } : undefined);
   const [projectId, setProjectId] = useState<string>();
   const [query, setQuery] = useState("");
@@ -293,6 +294,7 @@ function Preferences({ page, go, projectId }: {
     {(page === "appearance" || page === "workspace") && <ToggleRow title="编辑器自动换行"
       value={prefs.wrapLines} onChange={wrapLines => configure({ wrapLines })}/>}
     {(page === "chat" || page === "appearance") && range("chatFont", "聊天字号", 12, 20)}
+    {page === "terminal" && <TerminalShellSettings/>}
     {(page === "terminal" || page === "appearance") && range("terminalFont", "终端字号", 10, 22)}
     {page === "terminal" && <LinkRow name="新建终端" onClick={() => leave(() => report(newTerminal()))}/>}
     {page === "chat" && <>

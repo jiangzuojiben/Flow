@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { TerminalShellError } from "@flow/shared";
 import { reconcileRemoved, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
@@ -100,7 +101,7 @@ export interface FlowUiState {
   diffLoading: boolean;
   switchingSurface: boolean;
   sessionNotice: string | null;
-  lastError: string | null;
+  lastError: string | TerminalShellError | null;
 
   initialize: () => Promise<void>;
   setActiveNav: (nav: NavSection) => void;
@@ -322,17 +323,19 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
     }).catch(error => {
-      if (cmd.type !== "files.search") set({ lastError: "无法连接本地运行时，请稍后重试。" });
+      if (cmd.type !== "files.search" && cmd.type !== "terminal.shells") set({ lastError: "无法连接本地运行时，请稍后重试。" });
       throw error;
     });
     const payload = (await res.json()) as {
       ok: boolean;
       result?: FlowCommandResultMap[C["type"]];
       error?: string;
+      code?: string;
     };
     if (!res.ok || !payload.ok || payload.result === undefined) {
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
-      if (!cmd.type.startsWith("files.")) set({ lastError: errMsg });
+      if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);
+      if (!cmd.type.startsWith("files.") && cmd.type !== "terminal.shells") set({ lastError: errMsg });
       throw new Error(errMsg);
     }
     return payload.result;

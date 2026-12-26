@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import * as pty from "node-pty";
 import type { TerminalSessionRecord } from "@flow/shared";
+import type { TerminalShellLaunch } from "./terminalShells.js";
 
 const MAX_SCROLLBACK_CHARS = 200_000;
 
@@ -61,6 +62,7 @@ export class PtySessionManager {
     cwd: string;
     title?: string;
     command?: string;
+    terminalShell?: TerminalShellLaunch;
     executable?: InteractiveCliLaunchSpec["executable"];
     cols?: number;
     rows?: number;
@@ -71,9 +73,10 @@ export class PtySessionManager {
     const cols = Math.max(20, params.cols ?? 110);
     const rows = Math.max(8, params.rows ?? 30);
     const native = params.executable;
+    const ordinary = !native && params.linkedAgentSessionId === undefined ? params.terminalShell : undefined;
     // Batch shims need Windows command-line escaping. Never paste an
     // executable or a user preference into the interactive shell's history.
-    const shell = !native ? resolveDefaultShell() :
+    const shell = !native ? ordinary ?? resolveDefaultShell() :
       process.platform === "win32" && /\.(bat|cmd)$/i.test(native.file)
         ? { file: process.execPath, args: [
           fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./cmdShim.ts" : "./cmdShim.js", import.meta.url)),
@@ -88,6 +91,8 @@ export class PtySessionManager {
       cwd: params.cwd,
       env: {
         ...((native?.env ?? process.env) as Record<string, string>),
+        // Git for Windows login shells otherwise change directories to HOME.
+        ...(ordinary?.id === "git-bash" && { CHERE_INVOKING: "1" }),
         TERM: "xterm-256color",
         COLORTERM: "truecolor",
         FLOW_WORKTREE_ID: params.worktreeId,

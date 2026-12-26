@@ -244,7 +244,8 @@ export function Dialogs() {
     case "newFile": return <FileForm {...overlay}/>;
     case "commit": return <GitCommit wt={overlay.wt}/>;
     case "review": return <ReviewForm scope={overlay.scope} edit={overlay.edit}/>;
-    case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent} target={overlay.agent}/></Suspense>;
+    case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent ?? overlay.page}
+      target={overlay.agent} initialPage={overlay.page}/></Suspense>;
     case "newWorktree": return <WorktreeForm project={overlay.project} initialBase={overlay.baseRef}/>;
     case "editWorktree": {
       const project = flow().snapshot.projects.find(p => p.id === overlay.wt.projectId);
