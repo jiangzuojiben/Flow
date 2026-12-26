@@ -12,6 +12,7 @@
   "dependencies": {
     "@flow/shared": "*",
     "cross-spawn": "^8.0.0",
+    "koffi": "3.5.1",
     "node-pty": "^1.1.0",
     "ws": "^8.18.1"
   }

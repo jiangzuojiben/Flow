@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { GitBranch, Inbox, Loader2, Play, Plus, Settings, ShieldCheck, Trash2, Users } from "lucide-react";
 import type { RoleBotRecord, TeamReviewPipelineRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
-import { botChat, createRoom, deleteRoom, desk, openRoom, report, show } from "../../workbench/actions";
+import { botChat, createRoom, deleteRoom, desk, newTerminal, openRoom, removeWorktree, report, show } from "../../workbench/actions";
 import { Avatar, IconButton, relativeTime } from "../../workbench/ui";
 import { providerNames } from "../../workbench/tabs";
 
@@ -12,6 +12,11 @@ interface TeamWorkHubProps {
   teamPipelines: TeamReviewPipelineRecord[];
   teamRooms: TeamRoomRecord[];
 }
+
+const pipelineLabels: Record<TeamReviewPipelineRecord["status"], string> = {
+  running: "评审中", approved: "已通过", escalated_gate: "等待决定",
+  handed_off: "人工接管", canceled: "已放弃", failed: "未完成",
+};
 
 export function TeamWorkHub({
   worktree,
@@ -23,13 +28,16 @@ export function TeamWorkHub({
     dispatchCommand,
     selectWorktree,
     setActiveNav,
+    snapshot: { projects, worktrees, decisionGates },
   } = useFlowStore();
 
   const [subTab, setSubTab] = useState<"pipeline" | "rooms" | "bots">("pipeline");
 
   // --- Topology A: Supervisor + Writer + Read-Only Reviewer Pipeline State ---
   const defaultCoord = roleBots.find((b) => b.role === "coordinator")?.id ?? roleBots[0]?.id ?? "";
-  const defaultWriter = roleBots.find((b) => b.role === "implementer")?.id ?? roleBots[0]?.id ?? "";
+  const canIsolate = projects.find(p => p.id === worktree.projectId)?.isGitRepo;
+  const writers = roleBots.filter(b => b.policy === "worktree_write");
+  const defaultWriter = writers.find(b => b.role === "implementer")?.id ?? writers[0]?.id ?? "";
   const defaultReviewer = roleBots.find((b) => b.role === "reviewer")?.id ?? roleBots[0]?.id ?? "";
 
   const [pipeTitle, setPipeTitle] = useState("");
@@ -40,6 +48,7 @@ export function TeamWorkHub({
   const [reviewerBotId, setReviewerBotId] = useState(defaultReviewer);
   const [maxReworkRounds, setMaxReworkRounds] = useState(2);
   const [startingPipeline, setStartingPipeline] = useState(false);
+  const writerAvailable = writers.some(b => b.id === writerBotId);
 
   // --- Topology B: Moderated Group Room State ---
   const projectRooms = useMemo(
@@ -47,13 +56,17 @@ export function TeamWorkHub({
     [teamRooms, worktree.projectId]
   );
   const projectPipelines = useMemo(
-    () => teamPipelines.filter((p) => p.projectId === worktree.projectId),
-    [teamPipelines, worktree.projectId]
+    () => teamPipelines.filter(p => p.projectId === worktree.projectId).map(pipe => ({
+      pipe,
+      checkout: worktrees.find(wt => wt.id === pipe.worktreeId),
+      gate: decisionGates.find(g => g.id === pipe.gateId),
+    })),
+    [teamPipelines, worktree.projectId, worktrees, decisionGates]
   );
 
   const handleStartPipeline = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!pipeTitle.trim() || !pipeObjective.trim() || startingPipeline) return;
+    if (!canIsolate || !writerAvailable || !pipeTitle.trim() || !pipeObjective.trim() || startingPipeline) return;
     setStartingPipeline(true);
     try {
       await dispatchCommand({
@@ -64,7 +77,7 @@ export function TeamWorkHub({
         objective: pipeObjective.trim(),
         verifyCommand: pipeVerify.trim() || "npm test",
         coordinatorBotId: coordBotId || defaultCoord,
-        writerBotId: writerBotId || defaultWriter,
+        writerBotId,
         reviewerBotId: reviewerBotId || defaultReviewer,
         maxReworkRounds,
       });
@@ -99,9 +112,15 @@ export function TeamWorkHub({
           >
             <div>
               <h3 className="font-bold text-slate-100">新建实现与评审任务</h3>
-              <p className="mt-1 text-[11px] text-slate-400">
-                Flow 会创建独立工作树，由实现者修改代码，评审员只读检查差异。超过返工次数后，任务将出现在「活动」中。
-              </p>
+              {canIsolate ? (
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Flow 会创建独立工作树，由实现者修改代码，评审员只读检查差异。超过返工次数后，任务将出现在「活动」中。
+                </p>
+              ) : (
+                <p role="status" className="mt-1 text-amber-300">
+                  无法创建独立工作树。请切换到已有提交的 Git 仓库后再开始评审。当前文件夹不会被修改。
+                </p>
+              )}
             </div>
 
             <div>
@@ -194,16 +213,19 @@ export function TeamWorkHub({
               <div>
                 <label className="block text-[10px] text-emerald-400">实现者</label>
                 <select
-                  value={writerBotId}
+                  aria-label="实现者"
+                  value={writerAvailable ? writerBotId : ""}
                   onChange={(e) => setWriterBotId(e.target.value)}
                   className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs"
                 >
+                  {!writerAvailable && <option value="" disabled>请选择可写的 Bot</option>}
                   {roleBots.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name} ({b.providerId})
+                    <option key={b.id} value={b.id} disabled={b.policy !== "worktree_write"}>
+                      {b.name} ({b.providerId}){b.policy !== "worktree_write" && " · 只读"}
                     </option>
                   ))}
                 </select>
+                {!writerAvailable && <p role="status" className="mt-1 text-amber-300">实现者需要工作区可写权限。请在 Bots 中配置或选择可写的 Bot。</p>}
               </div>
               <div>
                 <label className="block text-[10px] text-amber-400">评审员（只读）</label>
@@ -223,7 +245,7 @@ export function TeamWorkHub({
 
             <button
               type="submit"
-              disabled={startingPipeline || !pipeTitle.trim() || !pipeObjective.trim()}
+              disabled={!canIsolate || !writerAvailable || startingPipeline || !pipeTitle.trim() || !pipeObjective.trim()}
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400 disabled:opacity-50"
             >
               {startingPipeline ? (
@@ -246,7 +268,7 @@ export function TeamWorkHub({
                 </p>
               </div>
             ) : (
-              projectPipelines.map((pipe) => (
+              projectPipelines.map(({ pipe, checkout, gate }) => (
                 <div
                   key={pipe.id}
                   className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-3"
@@ -257,16 +279,18 @@ export function TeamWorkHub({
                         <h3 className="text-sm font-bold text-slate-100">{pipe.title}</h3>
                         <span
                           className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold uppercase ${
-                            pipe.status === "approved"
+                            pipe.status === "approved" && !gate
                               ? "bg-emerald-500/20 text-emerald-300"
-                              : pipe.status === "escalated_gate"
+                              : pipe.status === "escalated_gate" || pipe.status === "approved"
                                 ? "bg-amber-500/20 text-amber-300"
-                                : pipe.status === "running"
+                                : pipe.status === "running" || pipe.status === "handed_off"
                                   ? "bg-cyan-500/20 text-cyan-300"
                                   : "bg-rose-500/20 text-rose-300"
                           }`}
                         >
-                          {pipe.status} (Round {pipe.currentRound}/{pipe.maxReworkRounds})
+                          {pipe.status === "approved" && gate?.resolution?.optionId === "accept_with_risk"
+                            ? "已接受风险" : pipelineLabels[pipe.status]}
+                          {" · "}第 {pipe.currentRound}/{pipe.maxReworkRounds} 轮
                         </span>
                       </div>
                       <p className="mt-1 text-xs text-slate-400">{pipe.objective}</p>
@@ -285,7 +309,20 @@ export function TeamWorkHub({
                         <span>查看代码差异</span>
                       </button>
 
-                      {pipe.gateId && (
+                      {pipe.status === "handed_off" && checkout && (
+                        <button type="button" className="secondary text-xs" onClick={() => {
+                          selectWorktree(checkout.id);
+                          report(newTerminal());
+                        }}>
+                          在此工作树打开终端
+                        </button>
+                      )}
+                      {pipe.status === "canceled" && checkout && !checkout.isMainCheckout && (
+                        <button type="button" className="secondary text-xs" onClick={() => removeWorktree(checkout)}>
+                          移除工作树
+                        </button>
+                      )}
+                      {pipe.status === "escalated_gate" && gate?.status === "needs_you" && (
                         <button
                           type="button"
                           onClick={() => setActiveNav("inbox")}
@@ -350,8 +387,9 @@ export function TeamWorkHub({
                     ))}
                   </div>
 
+                  {pipe.error && <p role="status" className="text-xs text-rose-300">{pipe.error}</p>}
                   {pipe.finalReport && (
-                    <pre className="rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-3 font-mono text-[11px] text-emerald-200 whitespace-pre-wrap">
+                    <pre className="rounded-xl border border-slate-700 p-3 text-xs text-slate-300 whitespace-pre-wrap">
                       {pipe.finalReport}
                     </pre>
                   )}

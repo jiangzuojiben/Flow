@@ -177,23 +177,28 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
 
   const gitOperations = new Set<string>();
+  // A review has no pipeline row yet while Git is preparing its checkout.
+  const preparingReviews = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string) {
-    const snap = store.getSnapshot();
-    const running = (task: { worktreeId: string; status: string }) =>
-      task.worktreeId === id && task.status === "running";
-    if (gitOperations.has(id) || snap.agentSessions.some(running) ||
-        snap.workflowRuns.some(running) || snap.teamPipelines.some(running) || snap.teamRooms.some(running)) {
+    if (gitOperations.has(id) || [...preparingReviews.values()].includes(id) || store.hasRunningTasks(id)) {
       throw new Error("这个工作区有正在进行的任务，请先等待完成或停止任务。");
     }
+  }
+
+  function ensureGitIdle(id?: string) {
+    if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
   }
 
   async function executeCommand<C extends FlowCommand>(
     cmd: C
   ): Promise<FlowCommandResultMap[C["type"]]> {
+    if (closing) throw new Error("服务正在关闭，请稍后重试。");
     if (gitOperations.size) {
       const id = "worktreeId" in cmd ? cmd.worktreeId :
+        cmd.type === "workflow.run.resume" ? store.getWorkflowRun(cmd.runId)?.worktreeId :
+        cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
         "sessionId" in cmd ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
-      if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
+      ensureGitIdle(id);
     }
     switch (cmd.type) {
       case "agents.update":
@@ -283,14 +288,18 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         }
         if (wt.isMainCheckout) throw new Error("无法删除主工作区");
         ensureIdle(wt.id);
-        if (!cmd.force) await worktrees.assertRemovable(wt);
-        await pendingDiffs.get(wt.id);
-        ensureIdle(wt.id);
-        // Windows keeps the shell's working directory locked until the PTY exits.
-        ptys.closeForWorktree(wt.id);
-        await worktrees.removeIsolatedWorktree(project, wt, cmd.force ?? false);
-        store.deleteWorktree(wt.id);
-        return { removedId: wt.id } as FlowCommandResultMap[C["type"]];
+        gitOperations.add(wt.id);
+        try {
+          if (!cmd.force) await worktrees.assertRemovable(wt);
+          await pendingDiffs.get(wt.id);
+          // Windows keeps the shell's working directory locked until the PTY exits.
+          ptys.closeForWorktree(wt.id);
+          await worktrees.removeIsolatedWorktree(project, wt, cmd.force ?? false);
+          store.deleteWorktree(wt.id);
+          return { removedId: wt.id } as FlowCommandResultMap[C["type"]];
+        } finally {
+          gitOperations.delete(wt.id);
+        }
       }
 
       case "worktree.branches": {
@@ -495,7 +504,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "workflow.run.cancel": {
-        return { run: workflows.cancelRun(cmd.runId) } as FlowCommandResultMap[C["type"]];
+        return { run: await workflows.cancelRun(cmd.runId) } as FlowCommandResultMap[C["type"]];
       }
 
       case "bot.save": {
@@ -508,9 +517,13 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "team.pipeline.start": {
-        return {
-          pipeline: await teamwork.startReviewPipeline(cmd),
-        } as FlowCommandResultMap[C["type"]];
+        const start = teamwork.startReviewPipeline(cmd);
+        preparingReviews.set(start, cmd.worktreeId);
+        try {
+          return { pipeline: await start } as FlowCommandResultMap[C["type"]];
+        } finally {
+          preparingReviews.delete(start);
+        }
       }
 
       case "team.room.create": {
@@ -530,9 +543,17 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "gate.resolve": {
-        const gate = store.resolveDecisionGate(cmd.gateId, cmd.optionId, cmd.note);
-        workflows.onGateResolved(gate);
-        teamwork.onGateResolved(gate);
+        const gate = store.runInTx(() => {
+          const decision = store.resolveDecisionGate(cmd.gateId, cmd.optionId, cmd.note);
+          if (decision.sourceType === "workflow" && gitOperations.size) {
+            ensureGitIdle(store.getWorkflowRun(decision.sourceId)?.worktreeId);
+          }
+          workflows.onGateResolved(decision);
+          teamwork.onGateResolved(decision);
+          return decision;
+        });
+        // Never start a command before its approval and step journal are durable.
+        if (gate.sourceType === "workflow") workflows.driveRun(gate.sourceId);
         return { gate } as FlowCommandResultMap[C["type"]];
       }
     }
@@ -695,7 +716,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
 
   const addr = httpServer.address();
-  store.recoverInterruptedChats();
+  store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
   const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
 
   return {
@@ -711,8 +732,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     executeCommand,
     close: async () => {
       closing = true;
-      workflows.disposeAll();
-      await Promise.all([sessions.disposeAll(), teamwork.stopAllRooms(), agents.flush()]);
+      await Promise.all([workflows.disposeAll(), sessions.disposeAll(), teamwork.disposeAll(), agents.flush()]);
+      await Promise.allSettled(preparingReviews.keys());
       await Promise.allSettled(pendingDiffs.values());
       ptys.disposeAll();
       for (const ws of clients) {

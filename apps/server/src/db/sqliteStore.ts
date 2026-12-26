@@ -23,9 +23,15 @@ import { queuePreviews } from "./promptQueue.js";
 
 export type StoreListener = (event: DomainEventRecord, snapshot: AppStateSnapshot) => void;
 
+// Keep the executable definition private. Only its version belongs in live snapshots.
+const runColumns = `id, workflow_id, workflow_name, workflow_kind, project_id, worktree_id,
+  title, status, input_json, nodes_json, result_json, stop_reason, error, created_at, updated_at,
+  json_extract(definition_json, '$.version') AS workflow_version`;
+
 export class FlowSqliteStore {
   readonly db: DatabaseSync;
   private listeners = new Set<StoreListener>();
+  private pendingEvents?: DomainEventRecord[];
   private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals"> =
     () => ({ installedAgents: [] });
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
@@ -201,6 +207,7 @@ export class FlowSqliteStore {
       CREATE TABLE IF NOT EXISTS workflow_runs (
         id TEXT PRIMARY KEY,
         workflow_id TEXT NOT NULL,
+        definition_json TEXT,
         workflow_name TEXT NOT NULL,
         workflow_kind TEXT NOT NULL,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -297,6 +304,10 @@ export class FlowSqliteStore {
         ON team_room_messages (room_id, created_at);
     `);
 
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
+      this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
+    }
+
     // Safe additive migrations for existing Step 1/2 SQLite databases
     for (const alterSql of [
       "ALTER TABLE agent_sessions ADD COLUMN cli_started_at TEXT",
@@ -333,15 +344,37 @@ export class FlowSqliteStore {
     return () => this.listeners.delete(listener);
   }
 
-  private runInTx<T>(fn: () => T): T {
+  // Synchronous projection updates may compose. Publish only the committed state,
+  // never a resolved decision paired with a still-waiting run (or vice versa).
+  runInTx<T>(fn: () => T): T {
+    if (this.pendingEvents) return fn();
     this.db.exec("BEGIN IMMEDIATE");
+    const events: DomainEventRecord[] = [];
+    this.pendingEvents = events;
+    let result: T;
     try {
-      const res = fn();
+      result = fn();
+      if (result instanceof Promise) throw new Error("SQLite transactions must be synchronous");
       this.db.exec("COMMIT");
-      return res;
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;
+    } finally {
+      this.pendingEvents = undefined;
+    }
+    if (events.length) this.publish(...events);
+    return result;
+  }
+
+  private publish(...events: DomainEventRecord[]): void {
+    if (this.pendingEvents) {
+      this.pendingEvents.push(...events);
+      return;
+    }
+    if (!this.listeners.size) return;
+    const snapshot = this.getSnapshot();
+    for (const event of events) {
+      for (const listener of this.listeners) listener(event, snapshot);
     }
   }
 
@@ -373,10 +406,7 @@ export class FlowSqliteStore {
       } satisfies DomainEventRecord;
     });
 
-    const snapshot = this.getSnapshot();
-    for (const listener of this.listeners) {
-      listener(event, snapshot);
-    }
+    this.publish(event);
     return event;
   }
 
@@ -503,6 +533,7 @@ export class FlowSqliteStore {
   deleteWorktree(worktreeId: string): void {
     this.appendEvent("worktree.removed", worktreeId, { worktreeId }, () => {
       this.db.prepare("DELETE FROM worktrees WHERE id = ?").run(worktreeId);
+      this.cancelOrphanedGates();
     });
   }
 
@@ -595,7 +626,6 @@ export class FlowSqliteStore {
       this.appendEvent(eventType, sessionId, { ...patch }, mutate);
     } else {
       this.runInTx(mutate);
-      const snapshot = this.getSnapshot();
       const syntheticEvent: DomainEventRecord = {
         seq: 0,
         id: randomUUID(),
@@ -604,9 +634,7 @@ export class FlowSqliteStore {
         payload: { ...patch },
         createdAt: next.updatedAt,
       };
-      for (const listener of this.listeners) {
-        listener(syntheticEvent, snapshot);
-      }
+      this.publish(syntheticEvent);
     }
     return next;
   }
@@ -939,27 +967,32 @@ export class FlowSqliteStore {
 
   deleteWorkflowDef(workflowId: string): void {
     this.appendEvent("workflow.deleted", workflowId, { workflowId }, () => {
+      if (this.db.prepare(`SELECT 1 FROM workflow_runs WHERE workflow_id = ?
+        AND status IN ('running', 'waiting_gate', 'paused') LIMIT 1`).get(workflowId)) {
+        throw new Error("工作流仍有未结束的运行，请先完成或取消后再删除。");
+      }
       this.db.prepare("DELETE FROM workflow_definitions WHERE id = ?").run(workflowId);
     });
   }
 
-  insertWorkflowRun(run: WorkflowRunRecord): void {
+  insertWorkflowRun(run: WorkflowRunRecord, definition: WorkflowDefinitionRecord): void {
     this.appendEvent(
       "workflow.run.started",
       run.id,
-      { workflowId: run.workflowId, workflowName: run.workflowName, kind: run.workflowKind },
+      { workflowId: run.workflowId, workflowName: run.workflowName, kind: run.workflowKind, version: definition.version },
       () => {
         this.db
           .prepare(
             `INSERT INTO workflow_runs (
-               id, workflow_id, workflow_name, workflow_kind, project_id, worktree_id,
+               id, workflow_id, definition_json, workflow_name, workflow_kind, project_id, worktree_id,
                title, status, input_json, nodes_json, result_json, stop_reason, error,
                created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             run.id,
             run.workflowId,
+            JSON.stringify(definition),
             run.workflowName,
             run.workflowKind,
             run.projectId,
@@ -981,7 +1014,7 @@ export class FlowSqliteStore {
   updateWorkflowRun(
     runId: string,
     patch: Partial<
-      Omit<WorkflowRunRecord, "id" | "workflowId" | "workflowName" | "workflowKind" | "projectId" | "worktreeId" | "createdAt">
+      Omit<WorkflowRunRecord, "id" | "workflowId" | "workflowVersion" | "workflowName" | "workflowKind" | "projectId" | "worktreeId" | "createdAt">
     >,
     eventType?: string
   ): WorkflowRunRecord {
@@ -989,12 +1022,16 @@ export class FlowSqliteStore {
     if (!existing) {
       throw new Error(`Workflow run not found: ${runId}`);
     }
+    if (existing.status === "canceled") return existing;
     const next: WorkflowRunRecord = {
       ...existing,
       ...patch,
       updatedAt: new Date().toISOString(),
     };
     const mutate = () => {
+      if (patch.status && ["canceled", "completed", "stopped", "failed"].includes(patch.status)) {
+        this.cancelPendingGates("workflow", runId);
+      }
       this.db
         .prepare(
           `UPDATE workflow_runs SET
@@ -1019,7 +1056,6 @@ export class FlowSqliteStore {
       this.appendEvent(eventType, runId, { status: next.status, title: next.title }, mutate);
     } else {
       this.runInTx(mutate);
-      const snapshot = this.getSnapshot();
       const synthetic: DomainEventRecord = {
         seq: 0,
         id: randomUUID(),
@@ -1028,18 +1064,34 @@ export class FlowSqliteStore {
         payload: { status: next.status },
         createdAt: next.updatedAt,
       };
-      for (const listener of this.listeners) {
-        listener(synthetic, snapshot);
-      }
+      this.publish(synthetic);
     }
     return next;
   }
 
   getWorkflowRun(runId: string): WorkflowRunRecord | undefined {
     const row = this.db
-      .prepare("SELECT * FROM workflow_runs WHERE id = ?")
+      .prepare(`SELECT ${runColumns} FROM workflow_runs WHERE id = ?`)
       .get(runId) as Record<string, unknown> | undefined;
     return row ? this.mapWorkflowRun(row) : undefined;
+  }
+
+  getRunDefinition(runId: string): WorkflowDefinitionRecord | undefined {
+    const row = this.db.prepare("SELECT definition_json FROM workflow_runs WHERE id = ?").get(runId);
+    return row?.definition_json ? JSON.parse(String(row.definition_json)) : undefined;
+  }
+
+  cancelWorkflowRun(run: WorkflowRunRecord, event = "workflow.run.canceled"): WorkflowRunRecord {
+    const nodes = run.nodes.map(node =>
+      ["running", "waiting_gate", "ready", "pending"].includes(node.status)
+        ? { ...node, status: "skipped" as const, outputPreview: "已取消" }
+        : node
+    );
+    return this.updateWorkflowRun(
+      run.id,
+      { status: "canceled", stopReason: "Canceled by user", nodes, error: undefined, result: undefined },
+      event
+    );
   }
 
   upsertJournalEntry(runId: string, stepKey: string, status: string, output?: unknown): void {
@@ -1083,7 +1135,7 @@ export class FlowSqliteStore {
     const rows = this.db
       .prepare("SELECT * FROM workflow_step_journal WHERE run_id = ?")
       .all(runId) as Array<Record<string, unknown>>;
-    const out: Record<string, { status: string; output: unknown }> = {};
+    const out: Record<string, { status: string; output: unknown }> = Object.create(null);
     for (const r of rows) {
       out[String(r.step_key)] = {
         status: String(r.status),
@@ -1146,15 +1198,169 @@ export class FlowSqliteStore {
     return rows.map((r) => this.mapRoleBot(r));
   }
 
-  // No process owns a streamed reply after the runtime has restarted. Keep
-  // partial content, but let users send again instead of showing an endless spinner.
-  recoverInterruptedChats(): void {
-    this.runInTx(() => this.db.exec(`
-      UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
-      UPDATE queued_prompts SET paused = 1;
-      UPDATE agent_sessions SET status = 'idle' WHERE status = 'running';
-      UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
-    `));
+  // A workspace can still be busy after its run has fallen out of the UI history.
+  hasRunningTasks(worktreeId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM agent_sessions WHERE worktree_id = ? AND status = 'running'
+      UNION ALL SELECT 1 FROM team_rooms WHERE worktree_id = ? AND status = 'running'
+      UNION ALL SELECT 1 FROM team_pipelines WHERE worktree_id = ? AND status = 'running'
+      UNION ALL SELECT 1 FROM workflow_runs r WHERE r.status = 'running' AND (
+        r.worktree_id = ? OR EXISTS (SELECT 1 FROM json_each(r.nodes_json)
+          WHERE json_extract(value, '$.worktreeId') = ? AND json_extract(value, '$.status') = 'running')
+      ) LIMIT 1
+    `).get(worktreeId, worktreeId, worktreeId, worktreeId, worktreeId));
+  }
+
+  // Interrupted work must never auto-replay a write. A valid pending decision
+  // can still be answered, and a paused run requires an explicit resume.
+  recoverInterruptedWork(applyTeamDecision: (gate: DecisionGateRecord) => void): void {
+    this.runInTx(() => {
+      this.db.exec(`
+        UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
+        UPDATE queued_prompts SET paused = 1;
+        UPDATE agent_sessions SET status = 'idle' WHERE status = 'running';
+        UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
+      `);
+      for (const row of this.db.prepare("SELECT id FROM team_pipelines WHERE status = 'running'").all()) {
+        this.updateTeamPipeline(String(row.id), {
+          status: "failed", error: "服务中断，评审已停止。请检查工作树中的改动后重新发起评审。",
+        }, "team.pipeline.interrupted");
+      }
+      // Older versions recorded the decision but did not advance the pipeline.
+      const unapplied = this.db.prepare(`
+        SELECT g.*, (SELECT count(DISTINCT json_extract(e.payload_json, '$.optionId'))
+          FROM domain_events e WHERE e.entity_id = g.id AND e.type = 'gate.resolved') AS choices
+        FROM decision_gates g
+        JOIN team_pipelines p ON p.id = g.source_id AND p.gate_id = g.id AND p.project_id = g.project_id
+        WHERE g.source_type = 'teamwork' AND g.status = 'resolved' AND p.status = 'escalated_gate'
+      `).all();
+      for (const row of unapplied) {
+        const gate = this.mapGate(row);
+        if (Number(row.choices) <= 1 && gate.resolution && gate.options.some(o => o.id === gate.resolution?.optionId)) {
+          applyTeamDecision(gate);
+        } else {
+          this.updateTeamPipeline(gate.sourceId, {
+            status: "failed", error: "旧版评审决定无效或有冲突，请检查工作树后重新评审。",
+          }, "team.pipeline.interrupted");
+        }
+      }
+      // Old TypeScript callbacks could overwrite a cancellation with "paused"
+      // or "completed". The cancellation event, unlike a free-form stop
+      // reason, is conclusive and must prevent a later resume.
+      const overwritten = this.db.prepare(`SELECT ${runColumns} FROM workflow_runs
+        WHERE status <> 'canceled' AND workflow_kind = 'ts_code'
+          AND (definition_json IS NULL OR stop_reason = 'Canceled by user')
+          AND id IN (SELECT entity_id FROM domain_events WHERE type = 'workflow.run.canceled')`).all();
+      for (const row of overwritten) {
+        this.cancelWorkflowRun(this.mapWorkflowRun(row), "workflow.run.cancellation_restored");
+      }
+      this.reconcileLegacyApprovals();
+      const runs = this.db.prepare(`SELECT ${runColumns} FROM workflow_runs
+        WHERE status IN ('running', 'waiting_gate', 'paused')`).all();
+      for (const row of runs) this.recoverWorkflowRun(this.mapWorkflowRun(row));
+      this.cancelOrphanedGates();
+    });
+  }
+
+  // Older clients could submit a second decision after completion. Repair
+  // the projection only when the original event agrees with what executed.
+  // Preserve both submissions in the event log.
+  private reconcileLegacyApprovals(): void {
+    const duplicates = this.db.prepare(`
+      SELECT g.*, first.payload_json AS first_choice FROM decision_gates g
+      JOIN workflow_runs r ON r.id = g.source_id AND r.project_id = g.project_id
+      JOIN (
+        SELECT entity_id, min(seq) AS first_seq FROM domain_events
+        WHERE type = 'gate.resolved' GROUP BY entity_id HAVING count(*) > 1
+      ) d ON d.entity_id = g.id
+      JOIN domain_events first ON first.seq = d.first_seq
+      WHERE g.status = 'resolved' AND g.source_type = 'workflow' AND r.definition_json IS NULL
+    `).all();
+    for (const row of duplicates) {
+      const gate = this.mapGate(row);
+      const node = this.getWorkflowRun(gate.sourceId)?.nodes.find(n => n.gateId === gate.id);
+      if (node?.status !== "completed") continue;
+      const entry = this.getJournalEntry(gate.sourceId, node.nodeId);
+      const executed = entry?.output as DecisionGateRecord["resolution"];
+      const first = JSON.parse(String(row.first_choice)) as DecisionGateRecord["resolution"];
+      if (entry?.status !== "completed" || !executed?.resolvedAt || !first ||
+          executed.optionId !== first.optionId || executed.note !== first.note ||
+          !gate.options.some(o => o.id === executed.optionId) ||
+          JSON.stringify(executed) === row.resolution_json) continue;
+      this.appendEvent("gate.resolution_restored", gate.id, { optionId: executed.optionId }, () => {
+        this.db.prepare("UPDATE decision_gates SET resolution_json = ? WHERE id = ?")
+          .run(JSON.stringify(executed), gate.id);
+      });
+    }
+  }
+
+  private recoverWorkflowRun(run: WorkflowRunRecord): void {
+    if (run.workflowVersion == null) {
+      // Old databases have no per-run snapshot. Only backfill a definition that
+      // can be established to predate this run, never a newer edited definition.
+      const def = this.getWorkflowDef(run.workflowId);
+      if (!def || def.projectId !== run.projectId || def.kind !== run.workflowKind ||
+          def.updatedAt > run.createdAt || (def.version !== 1 && def.updatedAt === run.createdAt)) {
+        this.updateWorkflowRun(run.id, {
+          status: "failed", error: "无法确认旧版运行使用的工作流版本。请核对定义并重新运行。",
+        }, "workflow.run.unverified");
+        return;
+      }
+      // Older servers accepted arbitrary option IDs. Never resume past such
+      // an approval, even if the workflow definition itself is unchanged.
+      for (const node of run.nodes) {
+        if (node.kind !== "decision_gate" || node.status !== "completed") continue;
+        const row = node.gateId && this.db.prepare(`SELECT * FROM decision_gates
+          WHERE id = ? AND source_type = 'workflow' AND source_id = ? AND status = 'resolved'`)
+          .get(node.gateId, run.id);
+        const gate = row ? this.mapGate(row) : undefined;
+        const answer = this.getJournalEntry(run.id, node.nodeId)?.output as DecisionGateRecord["resolution"];
+        if (!gate || !answer || answer.optionId !== gate.resolution?.optionId ||
+            !gate.options.some(option => option.id === answer.optionId)) {
+          this.updateWorkflowRun(run.id, {
+            status: "failed", error: "旧版审批记录无效或有冲突。请核对改动后重新运行。",
+          }, "workflow.run.unverified");
+          return;
+        }
+      }
+      this.db.prepare("UPDATE workflow_runs SET definition_json = ? WHERE id = ?")
+        .run(JSON.stringify(def), run.id);
+    }
+    const interrupted = "上次执行中断。请先检查工作区，继续后将重试未完成的步骤。";
+    let pause = run.status === "running";
+    const nodes = run.nodes.map(node => {
+      if (node.status !== "running" && node.status !== "waiting_gate") return node;
+      if (node.status === "waiting_gate" && node.gateId && this.db.prepare(`
+        SELECT 1 FROM decision_gates WHERE id = ? AND source_id = ? AND source_type = 'workflow'
+          AND project_id = ? AND status = 'needs_you'
+      `).get(node.gateId, run.id, run.projectId)) return node;
+      pause = true;
+      const entry = this.getJournalEntry(run.id, node.nodeId);
+      if (entry?.status === "completed") {
+        return { ...node, status: "completed" as const, output: entry.output, completedAt: entry.updatedAt };
+      }
+      return { ...node, status: "failed" as const, error: interrupted, gateId: undefined };
+    });
+    if (pause) this.updateWorkflowRun(run.id, { status: "paused", error: interrupted, nodes }, "workflow.run.interrupted");
+  }
+
+  private cancelOrphanedGates(): void {
+    this.db.exec(`
+      UPDATE decision_gates AS g SET status = 'canceled'
+      WHERE status = 'needs_you' AND (
+        (g.source_type = 'workflow' AND NOT EXISTS (
+          SELECT 1 FROM workflow_runs r, json_each(r.nodes_json) n
+          WHERE r.id = g.source_id AND r.project_id = g.project_id
+            AND r.status IN ('running', 'waiting_gate', 'paused')
+            AND json_extract(n.value, '$.gateId') = g.id AND json_extract(n.value, '$.status') = 'waiting_gate'
+        )) OR (g.source_type = 'teamwork' AND NOT EXISTS (
+          SELECT 1 FROM team_rooms t WHERE t.id = g.source_id AND t.project_id = g.project_id
+            AND t.status = 'escalated_gate' AND t.deliverable_gate_id = g.id
+          UNION ALL SELECT 1 FROM team_pipelines p WHERE p.id = g.source_id AND p.project_id = g.project_id
+            AND p.status = 'escalated_gate' AND p.gate_id = g.id
+        ))
+      )
+    `);
   }
 
   hasBotConversations(botId: string): boolean {
@@ -1250,7 +1456,6 @@ export class FlowSqliteStore {
       this.appendEvent(eventType, pipelineId, { status: next.status, round: next.currentRound }, mutate);
     } else {
       this.runInTx(mutate);
-      const snapshot = this.getSnapshot();
       const synthetic: DomainEventRecord = {
         seq: 0,
         id: randomUUID(),
@@ -1259,9 +1464,7 @@ export class FlowSqliteStore {
         payload: { status: next.status, round: next.currentRound },
         createdAt: next.updatedAt,
       };
-      for (const listener of this.listeners) {
-        listener(synthetic, snapshot);
-      }
+      this.publish(synthetic);
     }
     return next;
   }
@@ -1345,7 +1548,6 @@ export class FlowSqliteStore {
       this.appendEvent(eventType, roomId, { status: next.status, round: next.currentRound }, mutate);
     } else {
       this.runInTx(mutate);
-      const snapshot = this.getSnapshot();
       const synthetic: DomainEventRecord = {
         seq: 0,
         id: randomUUID(),
@@ -1354,9 +1556,7 @@ export class FlowSqliteStore {
         payload: { status: next.status, round: next.currentRound },
         createdAt: next.updatedAt,
       };
-      for (const listener of this.listeners) {
-        listener(synthetic, snapshot);
-      }
+      this.publish(synthetic);
     }
     return next;
   }
@@ -1370,6 +1570,7 @@ export class FlowSqliteStore {
 
   deleteTeamRoom(roomId: string): void {
     this.appendEvent("team.room.deleted", roomId, { roomId }, () => {
+      this.cancelPendingGates("teamwork", roomId);
       this.db.prepare("DELETE FROM team_rooms WHERE id = ?").run(roomId);
     });
   }
@@ -1444,27 +1645,28 @@ export class FlowSqliteStore {
     return rows.map((r) => this.mapWorktree(r));
   }
 
+  private cancelPendingGates(sourceType: DecisionGateRecord["sourceType"], sourceId: string): void {
+    this.db.prepare(`UPDATE decision_gates SET status = 'canceled'
+      WHERE source_type = ? AND source_id = ? AND status = 'needs_you'`).run(sourceType, sourceId);
+  }
+
   resolveDecisionGate(gateId: string, optionId: string, note?: string): DecisionGateRecord {
-    const existing = this.db
-      .prepare("SELECT * FROM decision_gates WHERE id = ?")
-      .get(gateId) as Record<string, unknown> | undefined;
-    if (!existing) {
-      throw new Error(`Decision gate not found: ${gateId}`);
-    }
-    const resolution = {
-      optionId,
-      note,
-      resolvedAt: new Date().toISOString(),
-    };
-    this.appendEvent("gate.resolved", gateId, { optionId, note }, () => {
-      this.db
-        .prepare("UPDATE decision_gates SET status = 'resolved', resolution_json = ? WHERE id = ?")
-        .run(JSON.stringify(resolution), gateId);
+    return this.runInTx(() => {
+      const row = this.db.prepare("SELECT * FROM decision_gates WHERE id = ?").get(gateId);
+      if (!row) throw new Error("找不到这条待决事项。");
+      const gate = this.mapGate(row);
+      if (gate.status !== "needs_you") throw new Error("该事项已处理或已撤回，请刷新后查看。");
+      if (typeof optionId !== "string" || !gate.options.some(option => option.id === optionId))
+        throw new Error("无效的决定选项，请从当前列表中选择。");
+      if (note !== undefined && typeof note !== "string") throw new Error("决定说明必须是文本。");
+      const resolution = { optionId, note, resolvedAt: new Date().toISOString() };
+      this.appendEvent("gate.resolved", gateId, { optionId, note }, () => {
+        const { changes } = this.db.prepare(`UPDATE decision_gates SET status = 'resolved', resolution_json = ?
+          WHERE id = ? AND status = 'needs_you'`).run(JSON.stringify(resolution), gateId);
+        if (changes !== 1) throw new Error("该事项已处理或已撤回。");
+      });
+      return { ...gate, status: "resolved", resolution };
     });
-    const updated = this.db
-      .prepare("SELECT * FROM decision_gates WHERE id = ?")
-      .get(gateId) as Record<string, unknown>;
-    return this.mapGate(updated);
   }
 
   getSnapshot(): AppStateSnapshot {
@@ -1485,14 +1687,22 @@ export class FlowSqliteStore {
     const workflowRows = this.db
       .prepare("SELECT * FROM workflow_definitions ORDER BY updated_at DESC")
       .all() as Array<Record<string, unknown>>;
+    // Limit history only. Unfinished runs and pending decisions must remain
+    // reachable even when newer tasks have filled the recent list.
     const workflowRunRows = this.db
-      .prepare("SELECT * FROM workflow_runs ORDER BY created_at DESC LIMIT 50")
+      .prepare(`SELECT ${runColumns} FROM workflow_runs
+        WHERE status IN ('running', 'waiting_gate', 'paused')
+          OR id IN (SELECT id FROM workflow_runs ORDER BY created_at DESC LIMIT 50)
+        ORDER BY created_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const botRows = this.db
       .prepare("SELECT * FROM role_bots ORDER BY is_builtin DESC, created_at ASC")
       .all() as Array<Record<string, unknown>>;
     const pipelineRows = this.db
-      .prepare("SELECT * FROM team_pipelines ORDER BY created_at DESC LIMIT 30")
+      .prepare(`SELECT * FROM team_pipelines
+        WHERE status IN ('running', 'escalated_gate')
+          OR id IN (SELECT id FROM team_pipelines ORDER BY created_at DESC LIMIT 30)
+        ORDER BY created_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const roomRows = this.db
       .prepare("SELECT * FROM team_rooms ORDER BY updated_at DESC")
@@ -1672,6 +1882,7 @@ export class FlowSqliteStore {
     return {
       id: String(r.id),
       workflowId: String(r.workflow_id),
+      workflowVersion: r.workflow_version != null ? Number(r.workflow_version) : undefined,
       workflowName: String(r.workflow_name),
       workflowKind: String(r.workflow_kind) as WorkflowRunRecord["workflowKind"],
       projectId: String(r.project_id),
