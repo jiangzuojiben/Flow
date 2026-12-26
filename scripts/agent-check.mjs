@@ -9,6 +9,8 @@ import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
 
+const requireFirstSetup = process.argv.includes("--require-first-setup");
+assert.ok(!requireFirstSetup || !process.argv.includes("--quick"), "--quick skips the required first setup check");
 const output = resolve("output/playwright");
 mkdirSync(output, { recursive: true });
 const root = mkdtempSync(join(tmpdir(), "flow-agent-ui-"));
@@ -257,7 +259,18 @@ async function configureAgent(window) {
   const search = window.getByRole("textbox", { name: "搜索设置" });
   await search.fill("agy");
   await search.press("Enter");
-  const row = window.locator('[data-agent="antigravity"]');
+  const selector = '[data-agent="antigravity"]';
+  const row = window.locator(selector);
+  const antigravity = () => snap().installedAgents.find(a => a.providerId === "antigravity");
+  const firstSetup = !antigravity().installed;
+  if (requireFirstSetup) {
+    assert.ok(firstSetup, "First setup requires a clean runner without a preinstalled Antigravity CLI");
+  }
+  if (firstSetup) {
+    assert.equal(prefs().profiles.antigravity?.command, undefined);
+    await window.getByRole("region", { name: "可安装", exact: true }).locator(selector).waitFor();
+    assert.equal(await row.locator(".agent-modes").count(), 0);
+  }
   const field = name => row.getByLabel(name, { exact: true });
   const change = async (name, key, text) => {
     await field(name).fill(text);
@@ -266,9 +279,14 @@ async function configureAgent(window) {
     await until(() => field(name).isEnabled(), "field stayed busy");
   };
   await change("命令", "command", fixture);
-  await button("清除搜索").click();
-  await until(() => row.locator(".agent-modes").isVisible(), "manual program not detected");
+  await until(() => antigravity().installed && antigravity().binaryPath === fixture,
+    "server did not detect the configured Antigravity command");
+  await window.getByRole("region", { name: "已安装", exact: true }).locator(selector).waitFor();
+  // Check the live row before clearing search or reopening settings can trigger a relayout.
   const toggle = row.getByRole("switch", { name: "启用 Antigravity" });
+  await until(async () => await button("聊天", row).isVisible() && await button("CLI", row).isVisible()
+    && await toggle.isVisible(), "Antigravity detected but mode buttons or enable switch have no visible layout");
+  await button("清除搜索").click();
   await toggle.click();
   await until(() => !prefs().profiles.antigravity.enabled && row.getByRole("button", { name: "CLI" }).isDisabled(), "disabled CLI still clickable");
   await toggle.click();
@@ -277,6 +295,7 @@ async function configureAgent(window) {
   await until(() => prefs().profiles.antigravity.surface === "cli", "individual surface not applied");
   await button("聊天", row).click();
   await until(() => prefs().profiles.antigravity.surface === "chat", "individual chat not applied");
+  if (firstSetup) console.log("Antigravity first setup passed: detected, moved, toggled and switched modes");
   await button("Antigravity 权限", row).click();
   await menu(/^请求批准/).click();
   await until(() => prefs().profiles.antigravity.permission === "ask", "individual permission not applied");
@@ -296,7 +315,7 @@ async function configureAgent(window) {
   await row.locator(".agent-env-row").waitFor();
   assert.ok(!JSON.stringify(snap()).includes("e2e-private"));
   assert.ok(!(await row.innerText()).includes("e2e-private"));
-  assert.equal(snap().installedAgents.find(a => a.providerId === "antigravity").binaryPath, fixture);
+  assert.equal(antigravity().binaryPath, fixture);
   await button("检查版本", row).click();
   await button("v1.0.4", row).waitFor();
   await row.evaluate(el => el.scrollIntoView({ block: "center" }));
