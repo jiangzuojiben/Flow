@@ -40,10 +40,12 @@ export function subscribePtyStream(terminalId: string, listener: PtyListener): (
   };
 }
 
-export function sendWsFrame(frame: WsClientMessage): void {
+export function sendWsFrame(frame: WsClientMessage): boolean {
   if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
     activeSocket.send(JSON.stringify(frame));
+    return true;
   }
+  return false;
 }
 
 function applyStreamEvent(
