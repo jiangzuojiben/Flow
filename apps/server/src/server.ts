@@ -12,6 +12,8 @@ import type {
 } from "@flow/shared";
 import { FlowSqliteStore } from "./db/sqliteStore.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
+import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
+import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
 import { detectInstalledAgentClis } from "./adapters/cliHealth.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
@@ -40,8 +42,16 @@ export interface FlowServerHandle {
   close: () => Promise<void>;
 }
 
+function localOrigin(origin?: string): boolean {
+  if (!origin || origin === "file://") return true;
+  const loopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)$/.exec(origin);
+  return Boolean(loopback && loopback[1] === (process.env.FLOW_RENDERER_PORT || "5173"));
+}
+
 function setCors(res: ServerResponse): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
+  const origin = res.req.headers.origin;
+  if (origin && localOrigin(origin)) res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 }
@@ -54,7 +64,10 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
 
 async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 12 * 1024 * 1024) throw new Error("请求内容超过 12 MB");
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   const raw = Buffer.concat(chunks).toString("utf8");
@@ -85,6 +98,29 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         client.send(encoded);
       }
     }
+  };
+
+  // Serialize background refreshes per checkout. A late result from a
+  // preceding save must not replace the latest diff, or hold the directory
+  // open after shutdown on Windows.
+  const pendingDiffs = new Map<string, Promise<void>>();
+  const refreshAgain = new Set<string>();
+  let closing = false;
+  const refreshWorktree = (id: string) => {
+    if (closing || !clients.size) return;
+    if (pendingDiffs.has(id)) { refreshAgain.add(id); return; }
+    const refresh = async () => {
+      do {
+        refreshAgain.delete(id);
+        const wt = store.getWorktree(id);
+        if (!wt || !store.getProject(wt.projectId)?.isGitRepo) break;
+        const diff = await worktrees.getDiffSnapshot(wt);
+        if (!closing && !refreshAgain.has(id) && store.getWorktree(id)?.branch === wt.branch)
+          broadcastWs({ kind: "worktree.diff", diff });
+      } while (!closing && refreshAgain.has(id));
+    };
+    pendingDiffs.set(id, refresh().catch(error => console.warn("无法刷新工作区变更", error))
+      .finally(() => { pendingDiffs.delete(id); refreshAgain.delete(id); }));
   };
 
   const ptys = new PtySessionManager({
@@ -126,23 +162,32 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     onMessagesUpdated: (sessionId, messages) => {
       broadcastWs({ kind: "session.messages", sessionId, messages });
     },
-    onWorktreeMayHaveChanged: (worktreeId) => {
-      const wt = store.getWorktree(worktreeId);
-      if (wt) {
-        void worktrees.getDiffSnapshot(wt).then((diff) => {
-          broadcastWs({ kind: "worktree.diff", diff });
-        });
-      }
-    },
+    onWorktreeMayHaveChanged: refreshWorktree,
   });
 
   store.subscribe((event, snapshot) => {
     broadcastWs({ kind: "domain.event", event, snapshot });
   });
 
+  const gitOperations = new Set<string>();
+  function ensureIdle(id: string) {
+    const snap = store.getSnapshot();
+    const running = (task: { worktreeId: string; status: string }) =>
+      task.worktreeId === id && task.status === "running";
+    if (gitOperations.has(id) || snap.agentSessions.some(running) ||
+        snap.workflowRuns.some(running) || snap.teamPipelines.some(running) || snap.teamRooms.some(running)) {
+      throw new Error("这个工作区有正在进行的任务，请先等待完成或停止任务。");
+    }
+  }
+
   async function executeCommand<C extends FlowCommand>(
     cmd: C
   ): Promise<FlowCommandResultMap[C["type"]]> {
+    if (gitOperations.size) {
+      const id = "worktreeId" in cmd ? cmd.worktreeId :
+        "sessionId" in cmd ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
+      if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
+    }
     switch (cmd.type) {
       case "project.import": {
         const info = await worktrees.inspectWorkspace(cmd.repoPath);
@@ -166,7 +211,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         const mainWorktree: WorktreeRecord = {
           id: existingMain?.id ?? randomUUID(),
           projectId,
-          name: `${project.name} (main)`,
+          name: existingMain?.name ?? `${project.name} (main)`,
+          comment: existingMain?.comment,
           branch: info.defaultBranch,
           path: info.normalizedPath,
           baseRef: info.defaultBranch,
@@ -183,6 +229,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       case "project.remove": {
         const wts = store.listWorktreesForProject(cmd.projectId);
+        for (const wt of wts) ensureIdle(wt.id);
         for (const wt of wts) {
           ptys.closeForWorktree(wt.id);
         }
@@ -215,12 +262,90 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         if (!project) {
           throw new Error(`Parent project not found: ${wt.projectId}`);
         }
+        if (wt.isMainCheckout) throw new Error("无法删除主工作区");
+        ensureIdle(wt.id);
+        if (!cmd.force) await worktrees.assertRemovable(wt);
+        await pendingDiffs.get(wt.id);
+        ensureIdle(wt.id);
+        // Windows keeps the shell's working directory locked until the PTY exits.
         ptys.closeForWorktree(wt.id);
         await worktrees.removeIsolatedWorktree(project, wt, cmd.force ?? false);
         store.deleteWorktree(wt.id);
         return { removedId: wt.id } as FlowCommandResultMap[C["type"]];
       }
 
+      case "worktree.branches": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt) throw new Error("找不到这个工作区");
+        const [branches, info] = await Promise.all([
+          worktrees.listBranches(wt.path, true), worktrees.inspectWorkspace(wt.path),
+        ]);
+        if (!info.isGitRepo) throw new Error("此文件夹没有可切换的 Git 分支");
+        const current = info.defaultBranch;
+        if (wt.isMainCheckout && current !== wt.branch) store.setCheckoutBranch(wt.id, current, info.headCommit);
+        return { branches, current } as FlowCommandResultMap[C["type"]];
+      }
+      case "worktree.switchBranch": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt) throw new Error("找不到这个工作区");
+        ensureIdle(wt.id);
+        if (ptys.listSessions().some(t => t.worktreeId === wt.id && t.status === "running" && t.linkedAgentSessionId)) {
+          throw new Error("请先将此工作区的智能体从 CLI 切回聊天。");
+        }
+        gitOperations.add(wt.id);
+        try {
+          const commit = await worktrees.switchBranch(wt, cmd.branch);
+          const worktree = store.setCheckoutBranch(wt.id, cmd.branch, commit);
+          return { worktree } as FlowCommandResultMap[C["type"]];
+        } finally {
+          gitOperations.delete(wt.id);
+        }
+      }
+      case "worktree.update": {
+        const worktree = store.updateWorktree(cmd.worktreeId, cmd.name, cmd.comment);
+        return { worktree } as FlowCommandResultMap[C["type"]];
+      }
+
+      case "files.list":
+      case "files.create":
+      case "files.search":
+      case "files.read":
+      case "files.save": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt) throw new Error("找不到这个工作区");
+        if (cmd.type === "files.list") return await listFiles(wt) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query) as FlowCommandResultMap[C["type"]];
+        const file = cmd.type === "files.create" ? await createFile(wt.path, cmd.path) :
+          cmd.type === "files.read" ? await readOrSaveFile(wt.path, cmd.path) :
+          await readOrSaveFile(wt.path, cmd.file.path, cmd.file);
+        if (cmd.type !== "files.read") {
+          store.appendEvent(cmd.type === "files.create" ? "file.created" : "file.saved", wt.id, { path: file.path });
+          refreshWorktree(wt.id);
+        }
+        return { file } as FlowCommandResultMap[C["type"]];
+      }
+
+      case "worktree.index":
+      case "worktree.stage":
+      case "worktree.commit": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt || !store.getProject(wt.projectId)?.isGitRepo) throw new Error("请选择 Git 工作区。");
+        if (cmd.type === "worktree.index") return await readIndex(wt) as FlowCommandResultMap[C["type"]];
+        ensureIdle(wt.id);
+        gitOperations.add(wt.id);
+        try {
+          if (cmd.type === "worktree.stage") {
+            const result = await changeStage(wt, cmd);
+            return result as FlowCommandResultMap[C["type"]];
+          }
+          const result = await commitIndex(wt, cmd);
+          store.appendEvent("worktree.committed", wt.id, result);
+          return result as FlowCommandResultMap[C["type"]];
+        } finally {
+          gitOperations.delete(wt.id);
+          refreshWorktree(wt.id);
+        }
+      }
       case "worktree.checkpoint": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) {
@@ -257,8 +382,21 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return sessions.createSession(cmd) as FlowCommandResultMap[C["type"]];
       }
 
+      case "session.update": {
+        return { session: sessions.updateSession(cmd) } as FlowCommandResultMap[C["type"]];
+      }
+
       case "session.send": {
-        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt)) as FlowCommandResultMap[C["type"]];
+        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images)) as FlowCommandResultMap[C["type"]];
+      }
+      case "session.queue": {
+        return (await sessions.manageQueue(cmd.sessionId, cmd.operation)) as FlowCommandResultMap[C["type"]];
+      }
+      case "messages.search": {
+        return { matches: store.searchMessages(cmd.query) } as FlowCommandResultMap[C["type"]];
+      }
+      case "session.images": {
+        return { images: store.getMessageImages(cmd.messageId) } as FlowCommandResultMap[C["type"]];
       }
 
       case "session.abort": {
@@ -364,6 +502,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return (await teamwork.sendRoomMessage(cmd)) as FlowCommandResultMap[C["type"]];
       }
 
+      case "team.room.stop":
+        return { stopped: teamwork.stopRoom(cmd.roomId) } as FlowCommandResultMap[C["type"]];
+
       case "team.room.delete": {
         teamwork.deleteRoom(cmd.roomId);
         return { deletedId: cmd.roomId } as FlowCommandResultMap[C["type"]];
@@ -372,6 +513,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "gate.resolve": {
         const gate = store.resolveDecisionGate(cmd.gateId, cmd.optionId, cmd.note);
         workflows.onGateResolved(gate);
+        teamwork.onGateResolved(gate);
         return { gate } as FlowCommandResultMap[C["type"]];
       }
     }
@@ -379,6 +521,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
   const httpServer = createServer(async (req, res) => {
     try {
+      if (!localOrigin(req.headers.origin)) {
+        sendJson(res, 403, { ok: false, error: "Flow 仅允许本地应用访问" });
+        return;
+      }
       if (req.method === "OPTIONS") {
         setCors(res);
         res.writeHead(204);
@@ -465,7 +611,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     }
   });
 
-  const wss = new WebSocketServer({ server: httpServer, path: "/ws" });
+  const wss = new WebSocketServer({
+    server: httpServer, path: "/ws",
+    verifyClient: ({ origin }: { origin: string }) => localOrigin(origin),
+  });
 
   wss.on("connection", (ws) => {
     clients.add(ws);
@@ -489,9 +638,13 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
               ptys.resize(msg.terminalId, msg.cols, msg.rows);
             }
             const scrollback = ptys.getScrollback(msg.terminalId);
-            if (scrollback) {
-              sendWs(ws, { kind: "pty.scrollback", terminalId: msg.terminalId, data: scrollback });
-            }
+            sendWs(ws, { kind: "pty.scrollback", terminalId: msg.terminalId, data: scrollback });
+            break;
+          }
+          case "pty.detach": {
+            const set = terminalSubscribers.get(msg.terminalId);
+            set?.delete(ws);
+            if (!set?.size) terminalSubscribers.delete(msg.terminalId);
             break;
           }
           case "pty.input":
@@ -523,6 +676,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
 
   const addr = httpServer.address();
+  store.recoverInterruptedChats();
   const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
 
   return {
@@ -537,8 +691,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     teamwork,
     executeCommand,
     close: async () => {
+      closing = true;
       workflows.disposeAll();
-      sessions.disposeAll();
+      await Promise.all([sessions.disposeAll(), teamwork.stopAllRooms()]);
+      await Promise.allSettled(pendingDiffs.values());
       ptys.disposeAll();
       for (const ws of clients) {
         ws.close();

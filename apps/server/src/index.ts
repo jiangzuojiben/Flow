@@ -18,10 +18,18 @@ if (isMain) {
   createFlowServer({ dataDir, port })
     .then((srv) => {
       console.log(`[flow-server] listening on http://${srv.host}:${srv.port} (data: ${dataDir})`);
+      let closing = false;
       const shutdown = async () => {
+        if (closing) return;
+        closing = true;
         await srv.close();
         process.exit(0);
       };
+      if (process.env.FLOW_MANAGED_SERVER === "1") {
+        process.on("message", msg => { if (msg === "flow:shutdown") void shutdown(); });
+        process.once("disconnect", shutdown);
+        if (!process.connected) void shutdown();
+      }
       process.on("SIGINT", shutdown);
       process.on("SIGTERM", shutdown);
     })

@@ -1,6 +1,6 @@
-import { existsSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { AgentProviderId, SessionToolEvent } from "@flow/shared";
 
 export interface ParsedTranscriptTurn {
@@ -46,21 +46,38 @@ function listFilesRecursive(dir: string, predicate: (file: string) => boolean, m
   return results;
 }
 
-function newestFileSince(files: string[], sinceMs: number): string | null {
-  let bestPath: string | null = null;
-  let bestMtime = sinceMs;
-  for (const f of files) {
+function uniqueNewFile(files: string[], sinceMs: number) {
+  const fresh = files.filter(file => {
+    try { return statSync(file).birthtimeMs >= sinceMs; } catch { return false; }
+  });
+  return fresh.length === 1 ? fresh[0] : undefined;
+}
+
+// Native CLI logs are shared by all windows on this machine. A new terminal
+// with no thread ID must never import another project's newest conversation.
+function uniqueWorkspaceLog(files: string[], sinceMs: number, cwd: string, codex: boolean) {
+  const candidates = files.filter((file) => {
     try {
-      const st = statSync(f);
-      if (st.mtimeMs >= bestMtime) {
-        bestMtime = st.mtimeMs;
-        bestPath = f;
+      if (statSync(file).birthtimeMs < sinceMs) return false;
+      if (!codex) {
+        const root = readFileSync(join(dirname(dirname(file)), ".project_root"), "utf8").trim();
+        return Boolean(root) && resolve(root) === resolve(cwd);
+      }
+      const fd = openSync(file, "r");
+      try {
+        const buffer = Buffer.alloc(64 * 1024);
+        const length = readSync(fd, buffer, 0, buffer.length, 0);
+        const header = buffer.toString("utf8", 0, length).split("\n", 1)[0];
+        const raw = header.match(/"cwd"\s*:\s*("(?:[^"\\]|\\.)*")/)?.[1];
+        return Boolean(raw && header.includes('"session_meta"') && resolve(JSON.parse(raw)) === resolve(cwd));
+      } finally {
+        closeSync(fd);
       }
     } catch {
-      // Ignore transient unlink
+      return false;
     }
-  }
-  return bestPath;
+  });
+  return candidates.length === 1 ? candidates[0] : undefined;
 }
 
 function parseClaudeJsonl(filePath: string): ParsedTranscriptTurn[] {
@@ -139,6 +156,8 @@ function parseCodexJsonl(filePath: string): { sessionId?: string; turns: ParsedT
         for (const rawBlock of blocks) {
           const b = rawBlock as Record<string, unknown>;
           if (typeof b.text === "string") {
+            // These are context records emitted by the CLI, not prompts typed in the terminal.
+            if (role === "user" && /^(?:# AGENTS\.md instructions for [^\n]+\s+<INSTRUCTIONS>|<environment_context>|<permissions instructions>|<turn_aborted>)/i.test(b.text.trim())) continue;
             text += (text ? "\n" : "") + b.text;
           }
         }
@@ -219,7 +238,8 @@ export class TranscriptResolver {
     knownTranscriptPath?: string;
     cliStartedAt?: string;
   }): ResolvedTranscript | null {
-    const sinceMs = params.cliStartedAt ? Math.max(0, Date.parse(params.cliStartedAt) - 5_000) : 0;
+    if (!params.providerSessionId && !params.knownTranscriptPath && !params.cliStartedAt) return null;
+    const sinceMs = params.cliStartedAt ? Math.max(0, Date.parse(params.cliStartedAt) - 1_000) : 0;
 
     if (params.providerId === "mock") {
       const dir = join(this.dataDir, "mock-transcripts");
@@ -228,9 +248,9 @@ export class TranscriptResolver {
         const candidate = join(dir, `${params.providerSessionId}.jsonl`);
         if (existsSync(candidate)) filePath = candidate;
       }
-      if (!filePath) {
+      if (!filePath && !params.providerSessionId) {
         const files = listFilesRecursive(dir, (f) => f.endsWith(".jsonl"), 1);
-        filePath = newestFileSince(files, sinceMs) ?? undefined;
+        filePath = uniqueNewFile(files, sinceMs);
       }
       if (!filePath || !existsSync(filePath)) return null;
       const sid = params.providerSessionId || basename(filePath, ".jsonl");
@@ -267,7 +287,7 @@ export class TranscriptResolver {
           }
         } else if (bucket) {
           const files = listFilesRecursive(searchRoot, (f) => f.endsWith(".jsonl"), 1);
-          filePath = newestFileSince(files, sinceMs) ?? undefined;
+          filePath = uniqueNewFile(files, sinceMs);
         }
       }
 
@@ -281,20 +301,23 @@ export class TranscriptResolver {
     }
 
     if (params.providerId === "codex") {
-      const sessionsRoot = join(homedir(), ".codex", "sessions");
+      const sessionsRoot = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "sessions");
       let filePath = params.knownTranscriptPath;
       if (!filePath && existsSync(sessionsRoot)) {
         const files = listFilesRecursive(sessionsRoot, (f) => f.endsWith(".jsonl"), 4);
         if (params.providerSessionId) {
-          filePath = files.find((f) =>
-            basename(f).toLowerCase().includes(params.providerSessionId!.toLowerCase())
-          );
+          const id = params.providerSessionId.toLowerCase();
+          filePath = files.find(f => {
+            const name = basename(f, ".jsonl").toLowerCase();
+            return name === id || name.endsWith("-" + id);
+          });
         } else {
-          filePath = newestFileSince(files, sinceMs) ?? undefined;
+          filePath = uniqueWorkspaceLog(files, sinceMs, params.cwd, true);
         }
       }
       if (!filePath || !existsSync(filePath)) return null;
       const parsed = parseCodexJsonl(filePath);
+      if (params.providerSessionId && parsed.sessionId && params.providerSessionId !== parsed.sessionId) return null;
       const fallbackUuid = basename(filePath, ".jsonl").match(
         /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
       )?.[1];
@@ -319,17 +342,18 @@ export class TranscriptResolver {
           filePath = files.find((f) => {
             try {
               const raw = readFileSync(f, "utf8");
-              return raw.includes(params.providerSessionId!);
+              return JSON.parse(raw)?.sessionId === params.providerSessionId;
             } catch {
               return false;
             }
           });
         } else {
-          filePath = newestFileSince(files, sinceMs) ?? undefined;
+          filePath = uniqueWorkspaceLog(files, sinceMs, params.cwd, false);
         }
       }
       if (!filePath || !existsSync(filePath)) return null;
       const parsed = parseGeminiSessionJson(filePath);
+      if (params.providerSessionId && parsed.sessionId !== params.providerSessionId) return null;
       const sid = params.providerSessionId || parsed.sessionId || basename(filePath, ".json");
       return {
         providerSessionId: sid,

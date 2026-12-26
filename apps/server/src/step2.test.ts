@@ -156,6 +156,7 @@ describe("Flow Step 2 Seamless Chat <-> CLI Multi-Agent Engine", () => {
     const terminalId = toCli.terminal!.id;
     const cliReplied = new Promise<string>((resolveCli, rejectCli) => {
       let acc = "";
+      let sent = false;
       const timer = setTimeout(
         () => rejectCli(new Error(`Timed out waiting for interactive CLI reply. Got: ${acc}`)),
         12_000
@@ -167,7 +168,9 @@ describe("Flow Step 2 Seamless Chat <-> CLI Multi-Agent Engine", () => {
           msg.terminalId === terminalId
         ) {
           acc += msg.data;
-          if (acc.includes("mock-cli>") && !acc.includes("FROM_CLI_SEAMLESS")) {
+          // ConPTY may send cursor updates before echoing the input. Request exactly one turn.
+          if (!sent && acc.includes("mock-cli>")) {
+            sent = true;
             const eol = process.platform === "win32" ? "\r" : "\n";
             ws.send(
               JSON.stringify({

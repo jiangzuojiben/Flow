@@ -1,7 +1,6 @@
 import { exec } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { mirrorWorkflow } from "./workflowFile.js";
 import { promisify } from "node:util";
 import type {
   AgentProviderId,
@@ -205,6 +204,7 @@ export class WorkflowEngine {
 
   saveWorkflow(params: {
     id?: string;
+    expectedVersion?: number;
     projectId: string;
     name: string;
     description?: string;
@@ -219,47 +219,20 @@ export class WorkflowEngine {
     }
 
     const existing = params.id ? this.store.getWorkflowDef(params.id) : undefined;
+    if (params.id && (!existing || existing.projectId !== project.id || existing.kind !== params.kind))
+      throw new Error("未找到对应项目的工作流。");
+    if (params.expectedVersion !== undefined && params.expectedVersion !== existing?.version)
+      throw new Error("工作流已在其他窗口更新。请先检查最新版本，当前草稿会保留。");
     let validationError: string | undefined;
     const nodes = params.kind === "json_dag" ? params.nodes ?? [] : [];
     const tsSource = params.kind === "ts_code" ? params.tsSource ?? DEFAULT_TS_WORKFLOW_TEMPLATE : undefined;
 
     if (params.kind === "json_dag") {
       validationError = validateDagNodes(nodes);
-    } else if (tsSource) {
-      const check = validateTsWorkflowSource(tsSource);
+    } else {
+      const check = validateTsWorkflowSource(tsSource ?? "");
       if (!check.ok) {
         validationError = check.error;
-      }
-    }
-
-    // Mirror definition file to `<repo>/.flow/workflows/` so workflows are Git-friendly
-    let filePath = existing?.filePath;
-    if (existsSync(project.repoPath)) {
-      const wfDir = join(project.repoPath, ".flow", "workflows");
-      try {
-        mkdirSync(wfDir, { recursive: true });
-        const ext = params.kind === "json_dag" ? ".dag.json" : ".ts";
-        filePath = join(wfDir, `${slugify(params.name)}${ext}`);
-        if (params.kind === "json_dag") {
-          writeFileSync(
-            filePath,
-            JSON.stringify(
-              {
-                name: params.name,
-                description: params.description ?? "",
-                version: existing ? existing.version + 1 : 1,
-                nodes,
-              },
-              null,
-              2
-            ),
-            "utf8"
-          );
-        } else if (tsSource) {
-          writeFileSync(filePath, tsSource, "utf8");
-        }
-      } catch {
-        // Non-fatal if repo path is read-only
       }
     }
 
@@ -271,7 +244,6 @@ export class WorkflowEngine {
       description: params.description?.trim() ?? existing?.description ?? "",
       kind: params.kind,
       version: existing ? existing.version + 1 : 1,
-      filePath,
       nodes,
       tsSource,
       sourcePlanId: params.sourcePlanId ?? existing?.sourcePlanId,
@@ -280,6 +252,7 @@ export class WorkflowEngine {
       updatedAt: now,
     };
 
+    record.filePath = mirrorWorkflow(project.repoPath, record, existing);
     this.store.upsertWorkflowDef(record);
     return record;
   }
@@ -379,6 +352,7 @@ export class WorkflowEngine {
 
   async startRun(params: {
     workflowId: string;
+    expectedVersion?: number;
     worktreeId: string;
     input?: Record<string, unknown>;
   }): Promise<WorkflowRunRecord> {
@@ -386,12 +360,14 @@ export class WorkflowEngine {
     if (!def) {
       throw new Error(`Workflow definition not found: ${params.workflowId}`);
     }
+    if (params.expectedVersion !== undefined && def.version !== params.expectedVersion)
+      throw new Error("工作流已更新，请核对最新版本后再运行。");
     if (def.validationError) {
       throw new Error(`Cannot start invalid workflow: ${def.validationError}`);
     }
     const wt = this.store.getWorktree(params.worktreeId);
-    if (!wt) {
-      throw new Error(`Worktree not found: ${params.worktreeId}`);
+    if (!wt || wt.projectId !== def.projectId) {
+      throw new Error("该工作区不属于当前工作流的项目。");
     }
 
     const now = new Date().toISOString();

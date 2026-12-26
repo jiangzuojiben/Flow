@@ -131,6 +131,8 @@ function parseReviewerJson(rawText: string): {
 }
 
 export class TeamWorkEngine {
+  private discussions = new Map<string, { controller: AbortController; done: Promise<unknown> }>();
+
   constructor(
     private readonly store: FlowSqliteStore,
     private readonly worktrees: GitWorktreeManager,
@@ -183,6 +185,7 @@ export class TeamWorkEngine {
     if (bot?.isBuiltin) {
       throw new Error("Built-in Role Bots cannot be deleted (you can customize their provider, prompt, or memory rules).");
     }
+    if (this.store.hasBotConversations(botId)) throw new Error("此 Bot 仍有关联会话或群聊，请先处理这些聊天。");
     this.store.deleteRoleBot(botId);
   }
 
@@ -516,6 +519,9 @@ export class TeamWorkEngine {
     maxRounds?: number;
     deliverableKind: TeamDeliverableKind;
   }): TeamRoomRecord {
+    const wt = this.store.getWorktree(params.worktreeId);
+    if (!wt || wt.projectId !== params.projectId) throw new Error("群聊需要有效的项目工作区。");
+    if (!params.name.trim() || !params.topic.trim()) throw new Error("请填写群聊名称与讨论主题。");
     const moderator = this.store.getRoleBot(params.moderatorBotId);
     if (!moderator) throw new Error(`Moderator bot not found: ${params.moderatorBotId}`);
 
@@ -549,9 +555,10 @@ export class TeamWorkEngine {
       roomId: room.id,
       round: 0,
       senderType: "system",
-      senderName: "Room Governance",
+      senderName: "Flow",
       mentionedBotIds: [],
-      content: `群组已建立｜主持者：${moderator.name}｜回合上限：${room.maxRounds} 轮｜唯一交付物：${room.deliverableKind}`,
+      content: `${moderator.name} 主持讨论，共 ${room.maxRounds} 轮，结束后${room.deliverableKind === "plan" ? "生成计划" :
+        room.deliverableKind === "report" ? "汇总讨论结果" : "提交给你决策"}。`,
       createdAt: now,
     });
     return room;
@@ -562,7 +569,31 @@ export class TeamWorkEngine {
   }
 
   deleteRoom(roomId: string): void {
+    if (this.discussions.has(roomId)) throw new Error("请先停止讨论。");
     this.store.deleteTeamRoom(roomId);
+  }
+
+  stopRoom(roomId: string): boolean {
+    const discussion = this.discussions.get(roomId);
+    discussion?.controller.abort();
+    return Boolean(discussion);
+  }
+
+  async stopAllRooms() {
+    const rooms = [...this.discussions.values()];
+    for (const room of rooms) room.controller.abort();
+    await Promise.allSettled(rooms.map(room => room.done));
+  }
+
+  onGateResolved(gate: DecisionGateRecord) {
+    if (gate.sourceType !== "teamwork") return;
+    const room = this.store.getTeamRoom(gate.sourceId);
+    if (!room || room.deliverableGateId !== gate.id) return;
+    const retry = gate.resolution?.optionId === "request_another_round";
+    this.store.updateTeamRoom(room.id, retry ? {
+      status: "idle", currentRound: room.maxRounds - 1, deliverableGateId: undefined,
+      deliverableSummary: undefined,
+    } : { status: "converged" }, "team.room.decision");
   }
 
   async sendRoomMessage(params: {
@@ -570,6 +601,34 @@ export class TeamWorkEngine {
     message: string;
     triggerRounds?: boolean;
   }): Promise<{ room: TeamRoomRecord; messages: TeamRoomMessageRecord[] }> {
+    if (!params.message.trim()) throw new Error("消息不能为空。");
+    if (this.discussions.has(params.roomId)) throw new Error("此群聊正在讨论中。");
+    const controller = new AbortController();
+    const done = this.discuss(params, controller.signal);
+    this.discussions.set(params.roomId, { controller, done });
+    try {
+      return await done;
+    } catch (error) {
+      const room = this.store.getTeamRoom(params.roomId);
+      if (room?.status === "running") {
+        const stopped = controller.signal.aborted;
+        const current = this.store.updateTeamRoom(room.id, {
+          status: "idle", currentRound: Math.max(0, room.currentRound - 1),
+        }, stopped ? "team.room.stopped" : "team.room.failed");
+        this.store.insertTeamRoomMessage({
+          id: randomUUID(), roomId: room.id, round: room.currentRound, senderType: "system",
+          senderName: "Flow", content: stopped ? "已停止讨论" : "讨论中断，请检查智能体后重试。",
+          mentionedBotIds: [], createdAt: new Date().toISOString(),
+        });
+        const messages = this.store.listTeamRoomMessages(room.id);
+        this.events.onRoomMessagesUpdated(room.id, messages);
+        if (stopped) return { room: current, messages };
+      }
+      throw error;
+    } finally { this.discussions.delete(params.roomId); }
+  }
+
+  private async discuss(params: { roomId: string; message: string; triggerRounds?: boolean }, signal: AbortSignal) {
     const room = this.store.getTeamRoom(params.roomId);
     if (!room) throw new Error(`Team room not found: ${params.roomId}`);
     const wt = this.store.getWorktree(room.worktreeId);
@@ -578,7 +637,15 @@ export class TeamWorkEngine {
     const members = room.memberBotIds
       .map((id) => this.store.getRoleBot(id))
       .filter((b): b is RoleBotRecord => Boolean(b));
-    const moderator = this.store.getRoleBot(room.moderatorBotId)!;
+    const moderator = this.store.getRoleBot(room.moderatorBotId);
+    if (!moderator) throw new Error("群聊主持人不存在。");
+    if (room.status === "escalated_gate" && params.triggerRounds !== false) throw new Error("请先处理群聊的待决事项。");
+    if (room.status === "converged" && params.triggerRounds !== false) {
+      Object.assign(room, this.store.updateTeamRoom(room.id, {
+        status: "idle", currentRound: 0, deliverablePlanId: undefined, deliverableGateId: undefined,
+        deliverableSummary: undefined,
+      }, "team.room.reopened"));
+    }
 
     // Resolve @mentions strictly within registered room members (Orca group session boundary!)
     const mentioned = members.filter((b) => {
@@ -632,7 +699,7 @@ export class TeamWorkEngine {
           .join("\n");
 
         const adapter = this.adapters.get(bot.providerId);
-        const ctrl = new AbortController();
+        signal.throwIfAborted();
         const res = await adapter.runTurn(
           {
             sessionId: `team-room-${room.id}-${bot.id}-r${roundCounter}`,
@@ -640,7 +707,7 @@ export class TeamWorkEngine {
             model: bot.model,
             cwd: wt.path,
             policy: "plan_readonly",
-            systemPrompt: bot.systemPrompt,
+            systemPrompt: [bot.systemPrompt, ...bot.memoryRules].join("\n"),
             prompt: [
               "[FLOW_TEAM_GROUP]",
               `[BOT_ROLE:${bot.role}]`,
@@ -652,9 +719,10 @@ export class TeamWorkEngine {
             ].join("\n\n"),
           },
           () => {},
-          ctrl.signal
+          signal
         );
 
+        signal.throwIfAborted();
         this.store.insertTeamRoomMessage({
           id: randomUUID(),
           roomId: room.id,
@@ -680,7 +748,7 @@ export class TeamWorkEngine {
         .join("\n");
 
       const modAdapter = this.adapters.get(moderator.providerId);
-      const ctrl = new AbortController();
+      signal.throwIfAborted();
       const synthRes = await modAdapter.runTurn(
         {
           sessionId: `team-room-synth-${room.id}`,
@@ -688,7 +756,7 @@ export class TeamWorkEngine {
           model: moderator.model,
           cwd: wt.path,
           policy: "plan_readonly",
-          systemPrompt: moderator.systemPrompt,
+          systemPrompt: [moderator.systemPrompt, ...moderator.memoryRules].join("\n"),
           prompt: [
             "[FLOW_TEAM_GROUP]",
             "[MODERATOR_SYNTHESIS]",
@@ -701,9 +769,10 @@ export class TeamWorkEngine {
           ].join("\n\n"),
         },
         () => {},
-        ctrl.signal
+        signal
       );
 
+      signal.throwIfAborted();
       let parsedTitle = `${room.name} · 共识方案`;
       let parsedSummary = synthRes.outputText.slice(0, 400);
       let parsedSteps: PlanRecord["steps"] = [];
@@ -789,11 +858,11 @@ export class TeamWorkEngine {
           projectId: room.projectId,
           sourceType: "teamwork",
           sourceId: room.id,
-          title: `群组圆桌待裁决：${parsedTitle}`,
+          title: `群聊决策 · ${parsedTitle}`,
           question: parsedSummary,
           options: [
-            { id: "approve_consensus", label: "采纳群组共识方案", recommended: true },
-            { id: "request_another_round", label: "退回群组补充讨论" },
+            { id: "approve_consensus", label: "采纳方案", recommended: true },
+            { id: "request_another_round", label: "退回补充讨论" },
           ],
           evidenceSummary: parsedRisks.join("\n") || undefined,
           status: "needs_you",
@@ -810,10 +879,10 @@ export class TeamWorkEngine {
         round: roundCounter,
         senderType: "bot",
         senderBotId: moderator.id,
-        senderName: `${moderator.name} (主持收敛)`,
+        senderName: `${moderator.name} · 主持人`,
         senderRole: moderator.role,
         mentionedBotIds: [],
-        content: `【已达 ${room.maxRounds} 轮上限，产出唯一交付物】\n${parsedTitle}\n${parsedSummary}`,
+        content: `**${parsedTitle}**\n\n${parsedSummary}`,
         createdAt: new Date().toISOString(),
       });
 

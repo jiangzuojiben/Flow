@@ -1,31 +1,15 @@
-import { execFile } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { runGit } from "./runGit.js";
+import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import { promisify } from "node:util";
+import { readOrSaveFile } from "./workspaceFiles.js";
 import type {
   ChangedFileEntry,
   ProjectRecord,
   WorktreeDiffSnapshot,
   WorktreeRecord,
 } from "@flow/shared";
-
-const execFileAsync = promisify(execFile);
-
-async function runGit(
-  cwd: string,
-  args: string[],
-  extraEnv?: NodeJS.ProcessEnv
-): Promise<{ stdout: string; stderr: string }> {
-  const { stdout, stderr } = await execFileAsync("git", args, {
-    cwd,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
-    maxBuffer: 16 * 1024 * 1024,
-    windowsHide: true,
-  });
-  return { stdout, stderr };
-}
 
 function slugify(input: string): string {
   return (
@@ -86,13 +70,13 @@ export class GitWorktreeManager {
     }
   }
 
-  async listBranches(repoPath: string): Promise<string[]> {
+  async listBranches(repoPath: string, localOnly = false): Promise<string[]> {
     try {
       const { stdout } = await runGit(repoPath, [
         "for-each-ref",
-        "--format=%(refname:short)",
+        localOnly ? "--format=%(refname:strip=2)" : "--format=%(refname:short)",
         "refs/heads",
-        "refs/remotes/origin",
+        ...localOnly ? [] : ["refs/remotes/origin"],
       ]);
       return stdout
         .split(/\r?\n/)
@@ -101,6 +85,17 @@ export class GitWorktreeManager {
     } catch {
       return [];
     }
+  }
+
+  async switchBranch(wt: WorktreeRecord, branch: string) {
+    if (!wt.isMainCheckout) throw new Error("独立工作树使用各自的分支。请从项目主目录切换分支。");
+    if (!branch || branch.startsWith("-") || !(await this.listBranches(wt.path, true)).includes(branch)) {
+      throw new Error("找不到这个本地 Git 分支。");
+    }
+    const { stdout } = await runGit(wt.path, ["status", "--porcelain=v1"]);
+    if (stdout.trim()) throw new Error("当前工作区还有未提交的更改。请先处理这些更改，或新建工作区。");
+    await runGit(wt.path, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch]);
+    return (await runGit(wt.path, ["rev-parse", "HEAD"])).stdout.trim();
   }
 
   async createIsolatedWorktree(params: {
@@ -122,6 +117,7 @@ export class GitWorktreeManager {
     mkdirSync(projectDir, { recursive: true });
     const targetPath = resolve(join(projectDir, `${slug}-${shortId}`));
     const baseRef = params.baseRef?.trim() || project.defaultBranch || "HEAD";
+    if (baseRef.startsWith("-")) throw new Error("无效的起始分支");
 
     // Ensure repo has at least one commit before creating worktree
     try {
@@ -206,44 +202,45 @@ export class GitWorktreeManager {
         branch: worktree.branch,
         baseCommit: worktree.baseCommit,
         headCommit: "MISSING",
-        isClean: true,
+        isClean: false,
         changedFiles: [],
         unifiedDiff: "",
         capturedAt: now,
       };
     }
 
+    if (worktree.baseCommit === "NONE") {
+      return { worktreeId: worktree.id, branch: worktree.branch, baseCommit: "NONE", headCommit: "NONE",
+        isClean: true, changedFiles: [], unifiedDiff: "", capturedAt: now };
+    }
     try {
-      let headCommit = worktree.baseCommit;
+      let headCommit: string;
       try {
-        const h = await runGit(worktree.path, ["rev-parse", "HEAD"]);
+        const h = await runGit(worktree.path, ["rev-parse", "--verify", "HEAD"]);
         headCommit = h.stdout.trim();
-      } catch {
-        // Plain folder or unborn HEAD
-        return {
-          worktreeId: worktree.id,
-          branch: worktree.branch,
-          baseCommit: worktree.baseCommit,
-          headCommit: "UNBORN",
-          isClean: true,
-          changedFiles: [],
-          unifiedDiff: "",
-          capturedAt: now,
-        };
+      } catch (error) {
+        if (worktree.baseCommit !== "UNBORN") throw error;
+        headCommit = "UNBORN";
       }
+      const unborn = headCommit === "UNBORN";
 
       const compareBase =
         worktree.baseCommit && worktree.baseCommit !== "UNBORN" && !worktree.isMainCheckout
           ? worktree.baseCommit
           : "HEAD";
 
-      const statusOut = await runGit(worktree.path, ["status", "--porcelain=v1", "-uall"]);
-      const numstatOut = await runGit(worktree.path, ["diff", "--numstat", compareBase]);
-      const diffOut = await runGit(worktree.path, ["diff", compareBase]);
+      // Git's default output quotes non-ASCII paths and rename pairs. NUL
+      // separators keep the path used by the editor identical to the file on disk.
+      const diffArgs = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv"];
+      const [statusOut, numstatOut, diffOut] = await Promise.all([
+        runGit(worktree.path, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "-uall"]),
+        unborn ? { stdout: "" } : runGit(worktree.path, [...diffArgs, "--numstat", "-z", compareBase, "--"]),
+        unborn ? { stdout: "" } : runGit(worktree.path, [...diffArgs, "--src-prefix=a/", "--dst-prefix=b/", compareBase, "--"]),
+      ]);
 
       const statsByPath = new Map<string, { add: number; del: number }>();
-      for (const line of numstatOut.stdout.split(/\r?\n/)) {
-        if (!line.trim()) continue;
+      for (const line of numstatOut.stdout.split("\0")) {
+        if (!line) continue;
         const [addStr, delStr, ...fileParts] = line.split("\t");
         const filePath = fileParts.join("\t");
         statsByPath.set(filePath, {
@@ -265,30 +262,33 @@ export class GitWorktreeManager {
       }
 
       const untrackedDiffSections: string[] = [];
-      for (const rawLine of statusOut.stdout.split(/\r?\n/)) {
+      let previewBudget = 1024 * 1024;
+      let truncated = false;
+      for (const rawLine of statusOut.stdout.split("\0")) {
         if (rawLine.length < 4) continue;
         const xy = rawLine.slice(0, 2);
-        const filePath = rawLine.slice(3).trim().replace(/^"(.*)"$/, "$1");
-        if (xy === "??") {
+        const filePath = rawLine.slice(3);
+        // Before the first commit every file is new relative to the empty tree.
+        // Preview the working copy even when a different version is staged.
+        if (xy === "??" || (unborn && xy[0] === "A" && xy[1] !== "D")) {
           let lineCount = 0;
-          const absFile = join(worktree.path, filePath);
           try {
-            const st = statSync(absFile);
-            if (st.isFile() && st.size < 128 * 1024) {
-              const content = readFileSync(absFile, "utf8");
-              const lines = content.split(/\r?\n/);
+            if (previewBudget > 0 && untrackedDiffSections.length < 200) {
+              const { text } = await readOrSaveFile(worktree.path, filePath, undefined, 128 * 1024);
+              const lines = text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];
               lineCount = lines.length;
+              previewBudget -= text.length;
               const plusLines = lines.map((l) => `+${l}`).join("\n");
               untrackedDiffSections.push(
                 `diff --git a/${filePath} b/${filePath}\nnew file mode 100644\n--- /dev/null\n+++ b/${filePath}\n@@ -0,0 +1,${lines.length} @@\n${plusLines}`
               );
-            }
+            } else truncated = true;
           } catch {
             // Binary or inaccessible untracked file
           }
           changedFilesMap.set(filePath, {
             path: filePath,
-            status: "?",
+            status: xy === "??" ? "?" : "A",
             additions: lineCount,
             deletions: 0,
           });
@@ -306,7 +306,7 @@ export class GitWorktreeManager {
       }
 
       const changedFiles = Array.from(changedFilesMap.values());
-      const combinedDiff = [diffOut.stdout.trimEnd(), ...untrackedDiffSections]
+      const combinedDiff = [diffOut.stdout.replace(/\n$/, ""), ...untrackedDiffSections]
         .filter((part) => part.length > 0)
         .join("\n\n");
 
@@ -315,23 +315,31 @@ export class GitWorktreeManager {
         branch: worktree.branch,
         baseCommit: worktree.baseCommit,
         headCommit,
-        isClean: changedFiles.length === 0 && headCommit === worktree.baseCommit,
+        isClean: changedFiles.length === 0,
         changedFiles,
         unifiedDiff: combinedDiff,
+        truncated,
         capturedAt: now,
       };
-    } catch {
+    } catch (err) {
       return {
         worktreeId: worktree.id,
         branch: worktree.branch,
         baseCommit: worktree.baseCommit,
         headCommit: worktree.baseCommit,
-        isClean: true,
+        isClean: false,
+        error: err instanceof Error && "code" in err && err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+          ? "差异过大，请在终端查看。" : "Git 状态读取失败，请在终端运行 git status 检查仓库。",
         changedFiles: [],
         unifiedDiff: "",
         capturedAt: now,
       };
     }
+  }
+
+  async assertRemovable(worktree: WorktreeRecord): Promise<void> {
+    const { stdout } = await runGit(worktree.path, ["status", "--porcelain=v1"]);
+    if (stdout.trim()) throw new Error("此工作区还有未提交的更改，请先处理更改再移除。");
   }
 
   async removeIsolatedWorktree(

@@ -29,6 +29,26 @@ function resolveDefaultShell(): { file: string; args: string[] } {
   return { file: process.env.SHELL || "/bin/bash", args: [] };
 }
 
+function spawnShell(shell: ReturnType<typeof resolveDefaultShell>, options: pty.IBasePtyForkOptions) {
+  if (process.platform === "win32") {
+    try {
+      // The bundled ConPTY releases the console when the shell exits.
+      return pty.spawn(shell.file, shell.args, { ...options, useConpty: true, useConptyDll: true });
+    } catch (error) {
+      if (!/conpty\.dll|conpty\.node|ConptyCreatePseudoConsole/i.test(String(error))) throw error;
+    }
+  }
+  return pty.spawn(shell.file, shell.args, options);
+}
+
+function releaseOutputWorker(proc: pty.IPty) {
+  // node-pty 1.1 on Windows leaves the conout worker alive if the shell
+  // exits on its own or taskkill stops it without a final data event.
+  if (process.platform !== "win32") return;
+  const windows = proc as pty.IPty & { _agent?: { _conoutSocketWorker?: { dispose?(): void } } };
+  windows._agent?._conoutSocketWorker?.dispose?.();
+}
+
 export class PtySessionManager {
   private sessions = new Map<string, ManagedPtyInstance>();
 
@@ -48,12 +68,11 @@ export class PtySessionManager {
     const rows = Math.max(8, params.rows ?? 30);
     const shell = resolveDefaultShell();
 
-    const ptyProcess = pty.spawn(shell.file, shell.args, {
+    const ptyProcess = spawnShell(shell, {
       name: "xterm-256color",
       cols,
       rows,
       cwd: params.cwd,
-      useConpty: process.platform === "win32",
       env: {
         ...(process.env as Record<string, string>),
         TERM: "xterm-256color",
@@ -94,6 +113,8 @@ export class PtySessionManager {
     });
 
     ptyProcess.onExit(({ exitCode }) => {
+      releaseOutputWorker(ptyProcess);
+      if (!this.sessions.has(id)) return;
       instance.record.status = "exited";
       instance.record.exitCode = exitCode;
       this.events.onExit(id, exitCode);
@@ -103,7 +124,7 @@ export class PtySessionManager {
     if (params.command?.trim()) {
       const lineBreak = process.platform === "win32" ? "\r" : "\n";
       setTimeout(() => {
-        if (instance.record.status === "running") {
+        if (this.sessions.has(id) && instance.record.status === "running") {
           ptyProcess.write(`${params.command!.trim()}${lineBreak}`);
         }
       }, 150);
@@ -152,7 +173,10 @@ export class PtySessionManager {
           session.ptyProcess.kill();
         }
       } catch {
-        // Process already exited
+        // The process may already be gone. Also handle a missing taskkill.
+        if (process.platform === "win32") {
+          try { session.ptyProcess.kill(); } catch { /* already closed */ }
+        }
       }
     }
     this.sessions.delete(terminalId);

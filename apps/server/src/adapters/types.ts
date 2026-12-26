@@ -1,6 +1,7 @@
 import type {
   AgentProviderId,
   AgentStreamEvent,
+  ChatImage,
   PermissionPolicy,
 } from "@flow/shared";
 
@@ -8,8 +9,10 @@ export interface AgentTurnRequest {
   sessionId: string;
   providerId: AgentProviderId;
   model?: string;
+  effort?: string;
   cwd: string;
   prompt: string;
+  images?: ChatImage[];
   systemPrompt?: string;
   policy: PermissionPolicy;
   providerSessionId?: string;
@@ -39,6 +42,7 @@ export interface AgentAdapter {
   buildInteractiveCliCommand(params: {
     providerSessionId?: string;
     model?: string;
+    effort?: string;
     policy: PermissionPolicy;
     cwd: string;
   }): InteractiveCliLaunchSpec;

@@ -5,6 +5,13 @@ export type AgentProviderId = "claude" | "codex" | "gemini" | "mock";
 export type SessionSurfaceMode = "chat" | "cli";
 export type PermissionPolicy = "plan_readonly" | "worktree_write";
 
+export interface AgentModel {
+  id: string;
+  label: string;
+  efforts: string[];
+  defaultEffort?: string;
+}
+
 export interface AgentCliHealth {
   providerId: AgentProviderId;
   displayName: string;
@@ -14,6 +21,9 @@ export interface AgentCliHealth {
   supportsStructuredChat: boolean;
   supportsInteractiveCli: boolean;
   supportsSessionResume: boolean;
+  models?: AgentModel[];
+  defaultModel?: string;
+  defaultEffort?: string;
 }
 
 export interface ProjectRecord {
@@ -49,6 +59,13 @@ export interface ChangedFileEntry {
   deletions: number;
 }
 
+export interface GitIndexSnapshot {
+  revision: string;
+  branch: string;
+  files: { path: string; staged: boolean; unstaged: boolean; status: string }[];
+  stagedDiff: string;
+}
+
 export interface WorktreeDiffSnapshot {
   worktreeId: string;
   branch: string;
@@ -57,6 +74,8 @@ export interface WorktreeDiffSnapshot {
   isClean: boolean;
   changedFiles: ChangedFileEntry[];
   unifiedDiff: string;
+  truncated?: boolean;
+  error?: string;
   capturedAt: string;
 }
 
@@ -82,6 +101,13 @@ export interface SessionToolEvent {
   summary: string;
   status: "running" | "done" | "error";
   outputPreview?: string;
+  files?: { path: string; action: "read" | "add" | "update" | "delete" }[];
+}
+
+export interface ChatImage {
+  name: string;
+  mime: "image/png" | "image/jpeg" | "image/webp";
+  base64: string;
 }
 
 export interface SessionMessageRecord {
@@ -90,6 +116,7 @@ export interface SessionMessageRecord {
   role: "user" | "assistant" | "system";
   source: "chat" | "cli_imported";
   externalId?: string;
+  imageCount?: number;
   content: string;
   thinking?: string;
   toolEvents: SessionToolEvent[];
@@ -105,6 +132,12 @@ export type AgentStreamEvent =
   | { type: "turn_done"; outputText: string; exitCode: number; durationMs: number }
   | { type: "turn_error"; message: string };
 
+export interface QueuedPrompt {
+  id: string;
+  preview: string;
+  imageCount: number;
+}
+
 export interface AgentSessionRecord {
   id: string;
   projectId: string;
@@ -112,6 +145,10 @@ export interface AgentSessionRecord {
   title: string;
   providerId: AgentProviderId;
   model?: string;
+  effort?: string;
+  botId?: string;
+  lastMessage?: string;
+  queue?: { paused: boolean; items: QueuedPrompt[] };
   surface: SessionSurfaceMode; // Orca-style seamless Chat | CLI toggle
   policy: PermissionPolicy;
   providerSessionId?: string; // Underlying CLI session UUID for --resume
@@ -122,6 +159,18 @@ export interface AgentSessionRecord {
   lastError?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface WorkspaceFile {
+  path: string;
+  text: string;
+  version: string;
+}
+
+export interface WorkspaceMatch {
+  path: string;
+  line: number;
+  preview: string;
 }
 
 export type PlanDecisionAction = "pending" | "take" | "skip" | "needs_work";

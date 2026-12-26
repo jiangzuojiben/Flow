@@ -6,6 +6,7 @@ import type {
   AgentCliHealth,
   AgentSessionRecord,
   AppStateSnapshot,
+  ChatImage,
   DecisionGateRecord,
   DomainEventRecord,
   PlanRecord,
@@ -19,6 +20,7 @@ import type {
   WorkflowRunRecord,
   WorktreeRecord,
 } from "@flow/shared";
+import { queuePreviews } from "./promptQueue.js";
 
 export type StoreListener = (event: DomainEventRecord, snapshot: AppStateSnapshot) => void;
 
@@ -82,6 +84,8 @@ export class FlowSqliteStore {
         title TEXT NOT NULL,
         provider_id TEXT NOT NULL,
         model TEXT,
+        effort TEXT,
+        bot_id TEXT,
         surface TEXT NOT NULL DEFAULT 'chat',
         policy TEXT NOT NULL DEFAULT 'worktree_write',
         provider_session_id TEXT,
@@ -109,6 +113,26 @@ export class FlowSqliteStore {
 
       CREATE INDEX IF NOT EXISTS idx_session_messages_session_created
         ON session_messages (session_id, created_at);
+
+      CREATE TABLE IF NOT EXISTS session_images (
+        message_id TEXT NOT NULL REFERENCES session_messages(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (message_id, position)
+      );
+
+      CREATE TABLE IF NOT EXISTS queued_prompts (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        position INTEGER NOT NULL,
+        paused INTEGER NOT NULL,
+        image_count INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        images_json TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_queued_prompts ON queued_prompts (session_id, position);
 
       CREATE TABLE IF NOT EXISTS plans (
         id TEXT PRIMARY KEY,
@@ -269,6 +293,8 @@ export class FlowSqliteStore {
     for (const alterSql of [
       "ALTER TABLE agent_sessions ADD COLUMN cli_started_at TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN last_error TEXT",
+      "ALTER TABLE agent_sessions ADD COLUMN effort TEXT",
+      "ALTER TABLE agent_sessions ADD COLUMN bot_id TEXT",
       "ALTER TABLE plans ADD COLUMN strategy_label TEXT",
       "ALTER TABLE plans ADD COLUMN race_worktree_id TEXT",
       "ALTER TABLE plans ADD COLUMN race_status TEXT",
@@ -443,6 +469,28 @@ export class FlowSqliteStore {
     );
   }
 
+  updateWorktree(worktreeId: string, name?: string, comment?: string): WorktreeRecord {
+    const current = this.getWorktree(worktreeId);
+    if (!current) throw new Error("找不到这个工作区");
+    const next = {
+      name: name?.trim() || current.name,
+      comment: comment === undefined ? current.comment : comment.trim(),
+    };
+    this.appendEvent("worktree.updated", worktreeId, next, () => {
+      this.db.prepare("UPDATE worktrees SET name = ?, comment = ?, updated_at = ? WHERE id = ?")
+        .run(next.name, next.comment || null, new Date().toISOString(), worktreeId);
+    });
+    return this.getWorktree(worktreeId)!;
+  }
+
+  setCheckoutBranch(worktreeId: string, branch: string, commit: string): WorktreeRecord {
+    this.appendEvent("worktree.branch.changed", worktreeId, { branch, commit }, () => {
+      this.db.prepare("UPDATE worktrees SET branch = ?, base_ref = ?, base_commit = ?, updated_at = ? WHERE id = ?")
+        .run(branch, branch, commit, new Date().toISOString(), worktreeId);
+    });
+    return this.getWorktree(worktreeId)!;
+  }
+
   deleteWorktree(worktreeId: string): void {
     this.appendEvent("worktree.removed", worktreeId, { worktreeId }, () => {
       this.db.prepare("DELETE FROM worktrees WHERE id = ?").run(worktreeId);
@@ -463,10 +511,10 @@ export class FlowSqliteStore {
         this.db
           .prepare(
             `INSERT INTO agent_sessions (
-               id, project_id, worktree_id, title, provider_id, model, surface, policy,
+               id, project_id, worktree_id, title, provider_id, model, effort, bot_id, surface, policy,
                provider_session_id, transcript_path, active_terminal_id, cli_started_at,
                status, last_error, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             session.id,
@@ -475,6 +523,8 @@ export class FlowSqliteStore {
             session.title,
             session.providerId,
             session.model ?? null,
+            session.effort ?? null,
+            session.botId ?? null,
             session.surface,
             session.policy,
             session.providerSessionId ?? null,
@@ -508,7 +558,7 @@ export class FlowSqliteStore {
       this.db
         .prepare(
           `UPDATE agent_sessions SET
-             title = ?, provider_id = ?, model = ?, surface = ?, policy = ?,
+             title = ?, provider_id = ?, model = ?, effort = ?, surface = ?, policy = ?,
              provider_session_id = ?, transcript_path = ?, active_terminal_id = ?,
              cli_started_at = ?, status = ?, last_error = ?, updated_at = ?
            WHERE id = ?`
@@ -517,6 +567,7 @@ export class FlowSqliteStore {
           next.title,
           next.providerId,
           next.model ?? null,
+          next.effort ?? null,
           next.surface,
           next.policy,
           next.providerSessionId ?? null,
@@ -563,8 +614,13 @@ export class FlowSqliteStore {
     });
   }
 
-  insertSessionMessage(message: import("@flow/shared").SessionMessageRecord): void {
+  insertSessionMessage(message: import("@flow/shared").SessionMessageRecord, images?: ChatImage[], queuedId?: string): void {
     this.runInTx(() => {
+      if (queuedId) {
+        const removed = this.db.prepare("DELETE FROM queued_prompts WHERE session_id = ? AND id = ? AND paused = 0")
+          .run(message.sessionId, queuedId);
+        if (removed.changes !== 1) throw new Error("待发消息已变更，请重新确认。");
+      }
       this.db
         .prepare(
           `INSERT INTO session_messages (
@@ -584,7 +640,19 @@ export class FlowSqliteStore {
           message.status,
           message.createdAt
         );
+      if (images?.length) {
+        const insert = this.db.prepare("INSERT INTO session_images (message_id, position, name, mime, data) VALUES (?, ?, ?, ?, ?)");
+        images.forEach((image, position) => insert.run(message.id, position, image.name, image.mime, Buffer.from(image.base64, "base64")));
+      }
     });
+  }
+
+  getMessageImages(messageId: string): ChatImage[] {
+    const rows = this.db.prepare("SELECT name, mime, data FROM session_images WHERE message_id = ? ORDER BY position").all(messageId);
+    return rows.map(row => ({
+      name: String(row.name), mime: String(row.mime) as ChatImage["mime"],
+      base64: Buffer.from(row.data as Uint8Array).toString("base64"),
+    }));
   }
 
   updateSessionMessage(
@@ -620,9 +688,33 @@ export class FlowSqliteStore {
     });
   }
 
+  searchMessages(query: string): import("@flow/shared").MessageMatch[] {
+    const needle = query.trim();
+    if (!needle || needle.length > 256) return [];
+    // Literal substring search works with Chinese and treats '%' / '_' as ordinary text.
+    // Return only the area around the match, never whole transcripts or image blobs.
+    const rows = this.db.prepare(`
+      WITH messages(kind, conversation_id, id, content, created_at) AS (
+        SELECT 'session', session_id, id, content, created_at FROM session_messages
+        UNION ALL
+        SELECT 'room', room_id, id, content, created_at FROM team_room_messages
+      ), hits AS (
+        SELECT *, instr(lower(content), lower(?)) AS pos FROM messages
+      )
+      SELECT kind, conversation_id, id, substr(content, max(pos - 24, 1), 120) AS preview
+        FROM hits WHERE pos > 0 ORDER BY created_at DESC, id LIMIT 40
+    `).all(needle);
+    return rows.map(row => ({
+      kind: row.kind === "room" ? "room" : "session",
+      conversationId: String(row.conversation_id), messageId: String(row.id),
+      preview: String(row.preview).replace(/\s+/g, " ").trim(),
+    }));
+  }
+
   listSessionMessages(sessionId: string): import("@flow/shared").SessionMessageRecord[] {
     const rows = this.db
-      .prepare("SELECT * FROM session_messages WHERE session_id = ? ORDER BY created_at ASC, rowid ASC")
+      .prepare(`SELECT m.*, (SELECT count(*) FROM session_images i WHERE i.message_id = m.id) AS image_count
+        FROM session_messages m WHERE session_id = ? ORDER BY created_at ASC, m.rowid ASC`)
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSessionMessage(r));
   }
@@ -1044,6 +1136,25 @@ export class FlowSqliteStore {
     return rows.map((r) => this.mapRoleBot(r));
   }
 
+  // No process owns a streamed reply after the runtime has restarted. Keep
+  // partial content, but let users send again instead of showing an endless spinner.
+  recoverInterruptedChats(): void {
+    this.runInTx(() => this.db.exec(`
+      UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
+      UPDATE queued_prompts SET paused = 1;
+      UPDATE agent_sessions SET status = 'idle' WHERE status = 'running';
+      UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
+    `));
+  }
+
+  hasBotConversations(botId: string): boolean {
+    return Boolean(this.db.prepare(`
+      SELECT 1 FROM agent_sessions WHERE bot_id = ?
+      UNION ALL
+      SELECT 1 FROM team_rooms, json_each(team_rooms.member_bot_ids_json) WHERE json_each.value = ? LIMIT 1
+    `).get(botId, botId));
+  }
+
   deleteRoleBot(botId: string): void {
     this.appendEvent("bot.deleted", botId, { botId }, () => {
       this.db.prepare("DELETE FROM role_bots WHERE id = ?").run(botId);
@@ -1354,7 +1465,9 @@ export class FlowSqliteStore {
       .prepare("SELECT * FROM worktrees ORDER BY is_main_checkout DESC, created_at ASC")
       .all() as Array<Record<string, unknown>>;
     const sessionRows = this.db
-      .prepare("SELECT * FROM agent_sessions ORDER BY updated_at DESC")
+      .prepare(`SELECT s.*, (SELECT substr(m.content, 1, 140) FROM session_messages m
+        WHERE m.session_id = s.id AND m.content <> '' ORDER BY m.created_at DESC LIMIT 1)
+        AS last_message FROM agent_sessions s ORDER BY s.updated_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const planRows = this.db
       .prepare("SELECT * FROM plans ORDER BY created_at DESC")
@@ -1372,7 +1485,7 @@ export class FlowSqliteStore {
       .prepare("SELECT * FROM team_pipelines ORDER BY created_at DESC LIMIT 30")
       .all() as Array<Record<string, unknown>>;
     const roomRows = this.db
-      .prepare("SELECT * FROM team_rooms ORDER BY updated_at DESC LIMIT 30")
+      .prepare("SELECT * FROM team_rooms ORDER BY updated_at DESC")
       .all() as Array<Record<string, unknown>>;
     const gateRows = this.db
       .prepare("SELECT * FROM decision_gates ORDER BY created_at DESC")
@@ -1381,11 +1494,12 @@ export class FlowSqliteStore {
       .prepare("SELECT * FROM domain_events ORDER BY seq DESC LIMIT 40")
       .all() as Array<Record<string, unknown>>;
 
+    const queues = queuePreviews(this.db);
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
       terminals: this.liveTerminalsProvider(),
-      agentSessions: sessionRows.map((r) => this.mapSession(r)),
+      agentSessions: sessionRows.map((r) => ({ ...this.mapSession(r), queue: queues.get(String(r.id)) })),
       plans: planRows.map((r) => this.mapPlan(r)),
       workflows: workflowRows.map((r) => this.mapWorkflowDef(r)),
       workflowRuns: workflowRunRows.map((r) => this.mapWorkflowRun(r)),
@@ -1447,6 +1561,9 @@ export class FlowSqliteStore {
       title: String(r.title),
       providerId: String(r.provider_id) as AgentSessionRecord["providerId"],
       model: r.model ? String(r.model) : undefined,
+      effort: r.effort ? String(r.effort) : undefined,
+      botId: r.bot_id ? String(r.bot_id) : undefined,
+      lastMessage: r.last_message ? String(r.last_message) : undefined,
       surface: String(r.surface) as AgentSessionRecord["surface"],
       policy: String(r.policy) as AgentSessionRecord["policy"],
       providerSessionId: r.provider_session_id ? String(r.provider_session_id) : undefined,
@@ -1469,6 +1586,7 @@ export class FlowSqliteStore {
       role: String(r.role) as import("@flow/shared").SessionMessageRecord["role"],
       source: String(r.source) as import("@flow/shared").SessionMessageRecord["source"],
       externalId: r.external_id ? String(r.external_id) : undefined,
+      imageCount: Number(r.image_count) || undefined,
       content: String(r.content),
       thinking: r.thinking ? String(r.thinking) : undefined,
       toolEvents: JSON.parse(String(r.tool_events_json || "[]")),

@@ -1,9 +1,31 @@
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { spawn } from "cross-spawn";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AgentProviderId, AgentStreamEvent, SessionToolEvent } from "@flow/shared";
 import type { AgentAdapter, AgentTurnRequest, AgentTurnResult, InteractiveCliLaunchSpec } from "./types.js";
+import { withImagePaths } from "../sessions/chatImages.js";
+import { createFile, readOrSaveFile } from "../git/workspaceFiles.js";
+
+function toolFiles(name: string, parameters: unknown): SessionToolEvent["files"] {
+  if (!parameters || typeof parameters !== "object") return;
+  const input = parameters as Record<string, unknown>;
+  const path = input.file_path ?? input.path ?? input.filePath;
+  if (typeof path !== "string" || !path) return;
+  if (/^(read|read_file|notebookread)$/i.test(name)) return [{ path, action: "read" }];
+  if (/^(edit|write|multiedit|replace|write_file|notebookedit)$/i.test(name)) return [{ path, action: "update" }];
+}
+
+function fileChanges(item: Record<string, unknown>): NonNullable<SessionToolEvent["files"]> {
+  const files: NonNullable<SessionToolEvent["files"]> = [];
+  for (const change of Array.isArray(item.changes) ? item.changes : [item]) {
+    if (typeof change?.path !== "string" || !change.path || files.length >= 200) continue;
+    const kind = change.kind?.type ?? change.kind;
+    files.push({ path: change.path, action: kind === "add" || kind === "delete" ? kind : "update" });
+  }
+  return files;
+}
 
 function killProcessTree(pid: number | undefined): void {
   if (!pid) return;
@@ -44,7 +66,8 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
 
     const child = spawn(opts.command, opts.args, {
       cwd: opts.cwd,
-      shell: process.platform === "win32",
+      shell: false,
+      detached: process.platform !== "win32",
       windowsHide: true,
       env: { ...process.env },
       stdio: ["pipe", "pipe", "pipe"],
@@ -65,6 +88,7 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
+      if (settled) return;
       stdoutBuf += chunk;
       let idx = stdoutBuf.indexOf("\n");
       while (idx !== -1) {
@@ -100,6 +124,7 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
 
     child.on("close", (code) => {
       opts.signal.removeEventListener("abort", onAbort);
+      if (settled) return;
       if (stdoutBuf.trim()) {
         try {
           opts.onJsonLine(JSON.parse(stdoutBuf.trim()) as Record<string, unknown>);
@@ -109,11 +134,13 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
       }
       if (!settled) {
         settled = true;
-        resolvePromise({ exitCode: code ?? 0, stderr: stderrAcc.trim() });
+        resolvePromise({ exitCode: code ?? 1, stderr: stderrAcc.trim() });
       }
     });
 
     if (child.stdin) {
+      // A CLI may reject its flags and exit before consuming the prompt.
+      child.stdin.on("error", () => {});
       child.stdin.write(opts.stdinText);
       child.stdin.end();
     }
@@ -121,7 +148,9 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
 }
 
 function quoteArg(val: string): string {
-  return /\s/.test(val) ? `"${val.replace(/"/g, '\\"')}"` : val;
+  if (/^[\w@./:-]+$/.test(val)) return val;
+  if (/[\r\n\0]/.test(val)) throw new Error("无效的命令行参数");
+  return "'" + val.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
 }
 
 /**
@@ -159,6 +188,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
     let outputText = "";
     let thinkingText = "";
     let sawPartialText = false;
+    let failure = "";
 
     const { exitCode, stderr } = await runJsonlProcess({
       command: "claude",
@@ -194,10 +224,12 @@ export class ClaudeCliAdapter implements AgentAdapter {
           for (const rawBlock of blocks) {
             const block = rawBlock as Record<string, unknown>;
             if (block.type === "tool_use") {
+              const files = toolFiles(String(block.name), block.input);
               const tool: SessionToolEvent = {
                 id: String(block.id || randomUUID()),
                 name: String(block.name || "tool"),
-                summary: JSON.stringify(block.input ?? {}).slice(0, 140),
+                summary: files?.[0]?.path ?? JSON.stringify(block.input ?? {}).slice(0, 140),
+                files,
                 status: "running",
               };
               onEvent({ type: "tool_activity", tool });
@@ -206,7 +238,22 @@ export class ClaudeCliAdapter implements AgentAdapter {
               onEvent({ type: "text_delta", text: block.text });
             }
           }
+        } else if (type === "user") {
+          const blocks = (obj.message as { content?: unknown } | undefined)?.content;
+          if (!Array.isArray(blocks)) return;
+          for (const block of blocks) {
+            if (block?.type !== "tool_result" || !block.tool_use_id) continue;
+            const preview = typeof block.content === "string" ? block.content.slice(0, 240) : undefined;
+            onEvent({ type: "tool_activity", tool: {
+              id: String(block.tool_use_id), name: "tool", summary: block.is_error ? "执行失败" : "已完成",
+              status: block.is_error ? "error" : "done", outputPreview: preview,
+            } });
+          }
         } else if (type === "result") {
+          if (obj.is_error) {
+            failure = String(obj.result || "Claude 未能完成本轮请求");
+            return;
+          }
           if (typeof obj.result === "string" && !outputText) {
             outputText = obj.result;
             onEvent({ type: "text_delta", text: obj.result });
@@ -220,8 +267,8 @@ export class ClaudeCliAdapter implements AgentAdapter {
     });
 
     const durationMs = Date.now() - start;
-    if (exitCode !== 0 && !outputText) {
-      throw new Error(stderr || `claude exited with code ${exitCode}`);
+    if (exitCode !== 0 || failure) {
+      throw new Error(failure || stderr || `claude exited with code ${exitCode}`);
     }
     onEvent({ type: "turn_done", outputText, exitCode, durationMs });
     return {
@@ -268,15 +315,26 @@ export class CodexCliAdapter implements AgentAdapter {
     onEvent: (event: AgentStreamEvent) => void,
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
+    return withImagePaths(req.images, paths => this.exec(req, onEvent, signal, paths));
+  }
+
+  private async exec(
+    req: AgentTurnRequest,
+    onEvent: (event: AgentStreamEvent) => void,
+    signal: AbortSignal,
+    paths: string[]
+  ): Promise<AgentTurnResult> {
     const start = Date.now();
     const sandbox = req.policy === "plan_readonly" ? "read-only" : "workspace-write";
-    const args: string[] = req.providerSessionId
-      ? ["exec", "resume", "--json", "--skip-git-repo-check", req.providerSessionId, "-"]
-      : ["exec", "--json", "--skip-git-repo-check", "-s", sandbox, "-"];
-
-    if (req.model) {
-      args.splice(req.providerSessionId ? 2 : 1, 0, "-m", req.model);
-    }
+    // --sandbox belongs to exec, including when the child command is resume.
+    const args = ["exec", "-s", sandbox];
+    if (req.providerSessionId) args.push("resume");
+    for (const image of paths) args.push("--image", image);
+    args.push("--json", "--skip-git-repo-check");
+    if (req.model) args.push("-m", req.model);
+    if (req.effort) args.push("--effort", req.effort);
+    if (req.providerSessionId) args.push(req.providerSessionId);
+    args.push("-");
 
     const fullPrompt = req.systemPrompt
       ? `[System Instructions]\n${req.systemPrompt}\n\n[User Request]\n${req.prompt}`
@@ -286,6 +344,7 @@ export class CodexCliAdapter implements AgentAdapter {
     let outputText = "";
     let thinkingText = "";
 
+    let failure = "";
     const { exitCode, stderr } = await runJsonlProcess({
       command: "codex",
       args,
@@ -297,31 +356,46 @@ export class CodexCliAdapter implements AgentAdapter {
         if (type === "thread.started" && typeof obj.thread_id === "string") {
           capturedSessionId = obj.thread_id;
           onEvent({ type: "session_init", providerSessionId: obj.thread_id });
-        } else if (type === "item.started" || type === "item.completed") {
+        } else if (type === "item.started" || type === "item.updated" || type === "item.completed") {
           const item = (obj.item ?? {}) as Record<string, unknown>;
           const itemType = String(item.type || "");
           if (itemType === "agent_message" && typeof item.text === "string" && type === "item.completed") {
             const delta = outputText ? `\n${item.text}` : item.text;
             outputText += delta;
             onEvent({ type: "text_delta", text: delta });
-          } else if (itemType === "reasoning" && typeof item.text === "string") {
+          } else if (itemType === "reasoning" && typeof item.text === "string" && type === "item.completed") {
             thinkingText += (thinkingText ? "\n" : "") + item.text;
             onEvent({ type: "thinking_delta", text: item.text + "\n" });
           } else if (itemType === "command_execution" || itemType === "file_change") {
+            const files = itemType === "file_change" ? fileChanges(item) : undefined;
             const tool: SessionToolEvent = {
               id: String(item.id || randomUUID()),
               name: itemType === "command_execution" ? "shell" : "file_change",
-              summary: String(item.command || item.path || itemType).slice(0, 140),
-              status: type === "item.completed" ? "done" : "running",
+              summary: String(item.command || files?.map(f => f.path).join("、") || item.path || itemType).slice(0, 200),
+              files: files?.length ? files : undefined,
+              status: type !== "item.completed" ? "running" :
+                item.status === "failed" || (typeof item.exit_code === "number" && item.exit_code !== 0) ? "error" : "done",
               outputPreview:
                 typeof item.aggregated_output === "string"
-                  ? item.aggregated_output.slice(0, 240)
+                  ? item.aggregated_output.slice(-2400)
                   : undefined,
             };
             onEvent({ type: "tool_activity", tool });
+          } else if (["mcp_tool_call", "web_search", "todo_list"].includes(itemType)) {
+            const tasks = itemType === "todo_list" && Array.isArray(item.items) ? item.items : [];
+            const summary = itemType === "mcp_tool_call" ? [item.server, item.tool].filter(Boolean).join(" · ") :
+              itemType === "web_search" ? String(item.query || "搜索") :
+                `${tasks.filter(t => t?.completed).length} / ${tasks.length}`;
+            onEvent({ type: "tool_activity", tool: {
+              id: String(item.id || randomUUID()), name: itemType, summary: summary.slice(0, 200),
+              status: type !== "item.completed" ? "running" : item.status === "failed" || item.error ? "error" : "done",
+              outputPreview: tasks.length ? tasks.map(t => (t?.completed ? "✓ " : "○ ") + String(t?.text ?? "")).join("\n").slice(0, 2400) : undefined,
+            } });
           }
-        } else if (type === "error" && typeof obj.message === "string") {
-          onEvent({ type: "turn_error", message: obj.message });
+        } else if (type === "turn.failed" || type === "error") {
+          const error = obj.error as { message?: string } | undefined;
+          failure = String(error?.message || obj.message || "Codex 执行失败");
+          if (type === "turn.failed") onEvent({ type: "turn_error", message: failure });
         }
       },
       onRawLine: (line) => {
@@ -331,8 +405,8 @@ export class CodexCliAdapter implements AgentAdapter {
     });
 
     const durationMs = Date.now() - start;
-    if (exitCode !== 0 && !outputText) {
-      throw new Error(stderr || `codex exited with code ${exitCode}`);
+    if (exitCode !== 0 || (!outputText && failure)) {
+      throw new Error(failure || stderr || `codex exited with code ${exitCode}`);
     }
     onEvent({ type: "turn_done", outputText, exitCode, durationMs });
     return {
@@ -347,14 +421,16 @@ export class CodexCliAdapter implements AgentAdapter {
   buildInteractiveCliCommand(params: {
     providerSessionId?: string;
     model?: string;
+    effort?: string;
     policy: "plan_readonly" | "worktree_write";
   }): InteractiveCliLaunchSpec {
     const parts = ["codex"];
+    if (params.model) parts.push("-m", quoteArg(params.model));
+    if (params.effort) parts.push("-c", quoteArg(`model_reasoning_effort=${params.effort}`));
+    // Preserve the native interactive CLI's configured defaults on resume.
+    if (params.policy === "plan_readonly") parts.push("-s", "read-only");
     if (params.providerSessionId) {
       parts.push("resume", quoteArg(params.providerSessionId));
-    } else {
-      if (params.model) parts.push("-m", quoteArg(params.model));
-      if (params.policy === "plan_readonly") parts.push("-s", "read-only");
     }
     return {
       command: parts.join(" "),
@@ -416,12 +492,14 @@ export class GeminiCliAdapter implements AgentAdapter {
           outputText += obj.content;
           onEvent({ type: "text_delta", text: obj.content });
         } else if (type === "tool_use") {
+          const files = toolFiles(String(obj.tool_name), obj.parameters);
           onEvent({
             type: "tool_activity",
             tool: {
               id: String(obj.tool_id || randomUUID()),
               name: String(obj.tool_name || "tool"),
-              summary: JSON.stringify(obj.parameters ?? {}).slice(0, 140),
+              summary: files?.[0]?.path ?? JSON.stringify(obj.parameters ?? {}).slice(0, 140),
+              files,
               status: "running",
             },
           });
@@ -448,7 +526,7 @@ export class GeminiCliAdapter implements AgentAdapter {
     });
 
     const durationMs = Date.now() - start;
-    if (exitCode !== 0 && !outputText) {
+    if (exitCode !== 0) {
       throw new Error(stderr || `gemini exited with code ${exitCode}`);
     }
     onEvent({ type: "turn_done", outputText, exitCode, durationMs });
@@ -588,7 +666,7 @@ rl.on("line", (line) => {
       }
     }
 
-    const thinking = `Analyzing worktree ${req.cwd} (policy=${req.policy}, prior_entries=${priorTurns})...`;
+    const thinking = `Flow Mock 正在读取工作区目录，已加载 ${priorTurns} 条历史消息。`;
     onEvent({ type: "thinking_delta", text: thinking });
     await wait(60);
 
@@ -604,7 +682,7 @@ rl.on("line", (line) => {
       tool: {
         id: inspectToolId,
         name: "list_workspace",
-        summary: `Scanned ${workspaceFiles.length} entries in ${req.cwd}`,
+        summary: `读取了 ${workspaceFiles.length} 个文件或目录`,
         status: "done",
         outputPreview: workspaceFiles.join(", "),
       },
@@ -765,20 +843,16 @@ rl.on("line", (line) => {
     }
 
     if (req.prompt.includes("[FLOW_TEAM_GROUP]")) {
-      const roleMatch = req.prompt.match(/\[BOT_ROLE:([^\]]+)\]/);
-      const nameMatch = req.prompt.match(/\[BOT_NAME:([^\]]+)\]/);
       const roundMatch = req.prompt.match(/\[ROUND:(\d+)\]/);
-      const botRole = roleMatch?.[1] ?? "specialist";
-      const botName = nameMatch?.[1] ?? "Bot";
       const roundNum = Number(roundMatch?.[1] ?? 1);
 
       const isModeratorSynthesis = req.prompt.includes("[MODERATOR_SYNTHESIS]");
       const fullReply = isModeratorSynthesis
         ? JSON.stringify(
             {
-              title: "群组圆桌收敛方案 (Team Consensus Plan)",
+              title: "讨论总结 · 本地模拟",
               summary:
-                "综合架构师、实现工程师与只读评审员意见：优先在隔离 Worktree 内实施最小改动，强制补齐边界单测，并由跨模型只读评审把关。",
+                "建议先在独立工作区验证最小改动，补上边界测试，再请另一位成员检查差异和测试结果。",
               steps: [
                 {
                   title: "隔离分支最小实现",
@@ -798,7 +872,7 @@ rl.on("line", (line) => {
             null,
             2
           )
-        : `[${botName} · ${botRole} · Round ${roundNum}] 从 ${botRole} 视角建议：明确改动边界与验收命令 \`npm test\`，避免多人修改同一文件，并保留回退方案。`;
+        : `第 ${roundNum} 轮 · 本地模拟\n\n建议先确认涉及哪些文件，用 \`npm test\` 检查改动。多人协作时可按文件分工，避免同时覆盖同一处修改。`;
 
       onEvent({ type: "text_delta", text: fullReply });
       const durationMs = Date.now() - start;
@@ -849,37 +923,38 @@ rl.on("line", (line) => {
 
     // Optional deterministic file edit trigger for testing worktree_write vs plan_readonly
     let editNote = "";
-    const editMatch = req.prompt.match(/\[MOCK_EDIT:([^\]]+)\]/);
+    const editMatch = req.prompt.split("\n", 1)[0].match(/\[MOCK_EDIT:([^\]]+)\]/);
     if (editMatch) {
       const relPath = editMatch[1].trim();
       if (req.policy === "plan_readonly") {
-        editNote = `\n- Policy guard: blocked write to \`${relPath}\` because session is in \`plan_readonly\` mode.`;
+        editNote = `\n- 只读模式下未写入 \`${relPath}\`。`;
       } else {
-        const target = resolve(req.cwd, relPath);
-        writeFileSync(
-          target,
-          `// Modified by Flow Mock Agent (${providerSessionId})\nexport const mockUpdatedAt = "${new Date().toISOString()}";\n`,
-          "utf8"
-        );
+        const file = await createFile(req.cwd, relPath);
+        await readOrSaveFile(req.cwd, file.path, {
+          ...file, text: `// Modified by Flow Mock Agent (${providerSessionId})\nexport const mockUpdatedAt = "${new Date().toISOString()}";\n`,
+        });
         onEvent({
           type: "tool_activity",
           tool: {
             id: randomUUID(),
             name: "write_file",
-            summary: `Updated ${relPath}`,
+            summary: relPath, files: [{ path: file.path, action: "add" }],
             status: "done",
           },
         });
-        editNote = `\n- Applied deterministic edit to \`${relPath}\` inside isolated worktree.`;
+        editNote = `\n- 已写入测试文件 \`${relPath}\`。`;
       }
     }
 
     const replyParts = [
-      `**[Flow Mock Agent · ${req.policy}]**`,
-      `Received: "${req.prompt}"`,
-      `- Workspace files visible: ${workspaceFiles.join(", ") || "(empty)"}`,
-      `- Session continuity: \`${providerSessionId}\` (${priorTurns} prior JSONL entries${lastCliSummary ? `, latest: "${lastCliSummary}"` : ""})`,
+      `Flow Mock 已收到消息。本轮使用${req.policy === "plan_readonly" ? "只读规划" : "工作区可写"}模式。`,
+      "",
+      ...req.prompt.split(/\r?\n/).map(line => "> " + line),
+      "",
+      `- 工作区内容　${workspaceFiles.join("、") || "空文件夹"}`,
+      `- 已加载 ${priorTurns} 条历史消息`,
     ];
+    if (lastCliSummary.startsWith("[Mock CLI Reply]")) replyParts.push("- 上一次终端回复　" + lastCliSummary);
     if (editNote) replyParts.push(editNote);
     const fullReply = replyParts.join("\n");
 

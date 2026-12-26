@@ -4,6 +4,7 @@ import type {
   AgentStreamEvent,
   AppStateSnapshot,
   BotRoleType,
+  ChatImage,
   DecisionGateRecord,
   DomainEventRecord,
   PermissionPolicy,
@@ -23,6 +24,9 @@ import type {
   WorkflowKind,
   WorkflowNodeDef,
   WorkflowRunRecord,
+  WorkspaceFile,
+  WorkspaceMatch,
+  GitIndexSnapshot,
   WorktreeDiffSnapshot,
   WorktreeRecord,
 } from "./domain.js";
@@ -52,6 +56,62 @@ export type FlowCommand =
       force?: boolean;
     }
   | {
+      type: "worktree.branches";
+      worktreeId: string;
+    }
+  | {
+      type: "worktree.switchBranch";
+      worktreeId: string;
+      branch: string;
+    }
+  | {
+      type: "worktree.update";
+      worktreeId: string;
+      name?: string;
+      comment?: string;
+    }
+  | {
+      type: "files.list";
+      worktreeId: string;
+    }
+  | {
+      type: "files.search";
+      worktreeId: string;
+      query: string;
+    }
+  | {
+      type: "files.create";
+      worktreeId: string;
+      path: string;
+    }
+  | {
+      type: "files.read";
+      worktreeId: string;
+      path: string;
+    }
+  | {
+      type: "files.save";
+      worktreeId: string;
+      file: WorkspaceFile;
+    }
+  | {
+      type: "worktree.index";
+      worktreeId: string;
+    }
+  | {
+      type: "worktree.stage";
+      worktreeId: string;
+      revision: string;
+      path: string;
+      staged: boolean;
+    }
+  | {
+      type: "worktree.commit";
+      worktreeId: string;
+      revision: string;
+      message: string;
+    }
+  | {
       type: "worktree.checkpoint";
       worktreeId: string;
       label?: string;
@@ -75,13 +135,41 @@ export type FlowCommand =
       providerId: AgentProviderId;
       title?: string;
       model?: string;
+      effort?: string;
+      botId?: string;
       policy?: PermissionPolicy;
       surface?: SessionSurfaceMode;
+    }
+  | {
+      type: "session.update";
+      sessionId: string;
+      title?: string;
+      model?: string;
+      effort?: string;
+      policy?: PermissionPolicy;
     }
   | {
       type: "session.send";
       sessionId: string;
       prompt: string;
+      images?: ChatImage[];
+    }
+  | {
+      type: "session.queue";
+      sessionId: string;
+      operation:
+        | { action: "add"; prompt: string; images?: ChatImage[] }
+        | { action: "pause" | "resume" }
+        | { action: "up" | "down" | "remove" | "edit"; id: string }
+        | { action: "save"; id: string; prompt: string; original: string };
+    }
+  | {
+      type: "messages.search";
+      query: string;
+    }
+  | {
+      type: "session.images";
+      messageId: string;
     }
   | {
       type: "session.abort";
@@ -146,6 +234,7 @@ export type FlowCommand =
   | {
       type: "workflow.save";
       id?: string;
+      expectedVersion?: number;
       projectId: string;
       name: string;
       description?: string;
@@ -169,6 +258,7 @@ export type FlowCommand =
   | {
       type: "workflow.run.start";
       workflowId: string;
+      expectedVersion?: number;
       worktreeId: string;
       input?: Record<string, unknown>;
     }
@@ -226,6 +316,10 @@ export type FlowCommand =
       triggerRounds?: boolean;
     }
   | {
+      type: "team.room.stop";
+      roomId: string;
+    }
+  | {
       type: "team.room.delete";
       roomId: string;
     }
@@ -236,16 +330,38 @@ export type FlowCommand =
       note?: string;
     };
 
+export interface MessageMatch {
+  kind: "room" | "session";
+  conversationId: string;
+  messageId: string;
+  preview: string;
+}
+
 export type FlowCommandResultMap = {
   "project.import": { project: ProjectRecord; mainWorktree: WorktreeRecord };
   "project.remove": { removedId: string };
   "worktree.create": { worktree: WorktreeRecord };
+  "worktree.update": { worktree: WorktreeRecord };
+  "worktree.branches": { branches: string[]; current: string };
+  "worktree.switchBranch": { worktree: WorktreeRecord };
+  "files.list": { paths: string[]; truncated: boolean };
+  "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
+  "files.read": { file: WorkspaceFile };
+  "files.create": { file: WorkspaceFile };
+  "files.save": { file: WorkspaceFile };
   "worktree.remove": { removedId: string };
+  "worktree.index": GitIndexSnapshot;
+  "worktree.stage": { path: string; staged: boolean };
+  "worktree.commit": { commitSha: string; branch: string };
   "worktree.checkpoint": { checkpointRef: string; commitSha: string };
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
   "session.create": { session: AgentSessionRecord; terminal?: TerminalSessionRecord };
+  "session.update": { session: AgentSessionRecord };
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
+  "session.queue": { prompt?: string };
+  "session.images": { images: ChatImage[] };
+  "messages.search": { matches: MessageMatch[] };
   "session.abort": { aborted: boolean };
   "session.switchSurface": {
     session: AgentSessionRecord;
@@ -278,6 +394,7 @@ export type FlowCommandResultMap = {
   "team.pipeline.start": { pipeline: TeamReviewPipelineRecord };
   "team.room.create": { room: TeamRoomRecord };
   "team.room.send": { room: TeamRoomRecord; messages: TeamRoomMessageRecord[] };
+  "team.room.stop": { stopped: boolean };
   "team.room.delete": { deletedId: string };
   "gate.resolve": { gate: DecisionGateRecord };
 };
@@ -291,6 +408,7 @@ export type PlanExportResponse = {
 export type WsClientMessage =
   | { kind: "ping" }
   | { kind: "pty.attach"; terminalId: string; cols?: number; rows?: number }
+  | { kind: "pty.detach"; terminalId: string }
   | { kind: "pty.input"; terminalId: string; data: string }
   | { kind: "pty.resize"; terminalId: string; cols: number; rows: number };
 
