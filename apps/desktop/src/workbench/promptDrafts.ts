@@ -1,18 +1,19 @@
 import { create } from "zustand";
 import { checkLimits } from "./attachments";
 import type { Attachment, PromptDraft } from "./desk";
-import { readCopies, syncCopies } from "./draftCopies";
+import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
+import { DraftWriteError, ownersOf, prepareDraftCommit, readDraftSnapshot, type DraftSnapshot } from "./draftCommit";
+import type { Workbench } from "./workbenchStorage";
 
 type Prompts = Record<string, PromptDraft>;
 type Options = { rememberDrafts: boolean; rememberDraftAttachments: boolean };
-type Slot = { key: string; name: string; mime?: string; length: number };
-const textKey = "flow.prompt-text.v1";
-const indexKey = "flow.prompt-attachments.v1";
+type Slot = { key: string; name: string; mime?: string; length: number; digest?: string };
 const slots = new WeakMap<Attachment, Slot>();
 
 export const useDraftStatus = create(() => ({
   skipped: new Set<string>(), failed: new Set<Attachment>(),
   textError: false, indexError: false, cleanupError: false, preferencesError: false, readError: false, pending: false,
+  recovered: false, legacy: false,
 }));
 
 export function draftsAtRisk() {
@@ -20,25 +21,29 @@ export function draftsAtRisk() {
   return !!(s.pending || s.skipped.size || s.failed.size || s.textError || s.indexError || s.cleanupError || s.preferencesError || s.readError);
 }
 
-function read(key: string): [string, unknown][] {
-  const data = JSON.parse(localStorage.getItem(key) ?? "{}");
+function read(raw: string | null): [string, unknown][] {
+  const data = JSON.parse(raw ?? "{}");
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("草稿数据无效");
   return Object.entries(data);
 }
 
 // Restore the index synchronously. Even an attachment-only welcome tab must
 // count as edited while IndexedDB opens, and unavailable files keep their slot.
-export function loadDrafts(prefs: Partial<Options>): Prompts {
+export function loadDrafts(prefs: Partial<Options>, snapshot?: DraftSnapshot): Prompts {
   const prompts: Prompts = Object.create(null);
   if (typeof window === "undefined") return prompts;
+  snapshot ??= readDraftSnapshot().snapshot;
   // Legacy text-only preferences have no attachment switch and no index.
-  if (prefs.rememberDraftAttachments === undefined && read(indexKey).length) throw new Error("草稿附件偏好缺失");
-  if (prefs.rememberDrafts === false) return prompts;
-  for (const [id, text] of read(textKey)) {
+  if (prefs.rememberDraftAttachments !== true && read(snapshot.index).length) throw new Error("草稿附件偏好不匹配");
+  if (prefs.rememberDrafts === false) {
+    if (read(snapshot.text).length) throw new Error("草稿文字偏好不匹配");
+    return prompts;
+  }
+  for (const [id, text] of read(snapshot.text)) {
     if (typeof text === "string" && text) prompts[id] = { text, attachments: [] };
   }
   if (prefs.rememberDraftAttachments !== true) return prompts;
-  for (const [id, entries] of read(indexKey)) {
+  for (const [id, entries] of read(snapshot.index)) {
     if (!Array.isArray(entries) || !entries.length || entries.length > 20) {
       throw new Error("草稿附件索引无效");
     }
@@ -48,7 +53,8 @@ export function loadDrafts(prefs: Partial<Options>): Prompts {
       const file: Attachment = { name, text: "", unavailable: "loading" };
       if (typeof slot?.key === "string" && slot.key && Number.isSafeInteger(slot.length) &&
           (slot.mime === undefined || typeof slot.mime === "string")) {
-        slots.set(file, { key: slot.key, name, mime: slot.mime, length: slot.length });
+        slots.set(file, { key: slot.key, name, mime: slot.mime, length: slot.length, digest: slot.digest });
+        if (snapshot.owners && !slot.digest) file.unavailable = "missing";
       } else file.unavailable = "missing";
       return file;
     });
@@ -56,14 +62,21 @@ export function loadDrafts(prefs: Partial<Options>): Prompts {
   return prompts;
 }
 
-async function restoreFile({ name, mime, length }: Slot, value: unknown): Promise<Attachment> {
+async function fingerprint(contents: string) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(contents));
+  return btoa(String.fromCharCode(...new Uint8Array(bytes)));
+}
+
+async function restoreFile({ name, mime, length, digest }: Slot, value: unknown): Promise<Attachment> {
   const copy = value as Partial<Attachment> | undefined;
   if (copy?.name === name && typeof copy.text === "string" && !copy.text.includes("\0")) {
     const image = copy.image;
-    if (image === undefined && mime === undefined && copy.text.length === length) return { name, text: copy.text };
+    if (image === undefined && mime === undefined && copy.text.length === length &&
+        (!digest || await fingerprint(copy.text) === digest)) return { name, text: copy.text };
     if (image && image.name === name && name.length <= 255 && typeof image.base64 === "string" && image.mime === mime &&
         image.base64.length === length && length <= 8 * 1024 * 1024 && ["image/jpeg", "image/png", "image/webp"].includes(image.mime)) {
       // Decoding a DOM image can wait for a paint in a background window.
+      if (digest && await fingerprint(image.base64) !== digest) return { name, text: "", unavailable: "missing" };
       const raw = atob(image.base64);
       if (btoa(raw) !== image.base64) return { name, text: "", unavailable: "missing" };
       const bytes = new Uint8Array(raw.length);
@@ -102,25 +115,31 @@ function mergeRestored(current: Prompts, restored: Map<Attachment, Attachment>) 
       if (!next) return;
       attachments[i] = next;
       try { checkLimits(attachments); }
-      catch { attachments[i] = { name: file.name, text: "", unavailable: "missing" }; }
+      catch {
+        attachments[i] = { name: file.name, text: "", unavailable: "missing" };
+        slots.set(attachments[i], slots.get(file)!);
+      }
     });
     prompts[id] = { ...prompt, attachments };
   }
   return prompts;
 }
 
-function write(key: string, data: string | null) {
-  try {
-    if (data === null) localStorage.removeItem(key);
-    else localStorage.setItem(key, data);
-    return true;
-  } catch { return false; }
+function additive(previous: DraftSnapshot, text: string | null, index: Record<string, Slot[]>) {
+  if (!previous.text && !previous.index) return true;
+  if (text !== previous.text) return false;
+  return read(previous.index).every(([id, slots]) =>
+    Array.isArray(slots) && slots.every((slot, i) => slot.key === index[id]?.[i]?.key));
 }
 
-let lastIndex: string | null | undefined;
+let lastAttempt: string | undefined;
+let sequence = 0;
 let writes = Promise.resolve();
-export function saveDrafts(prompts: Prompts, ids: Set<string>, prefs: Options, retry = false) {
-  if (useDraftStatus.getState().readError || useDraftStatus.getState().preferencesError) return writes;
+let needsSweep: boolean | undefined;
+
+export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts }: Workbench, retry = false) {
+  const status = useDraftStatus.getState();
+  if (status.readError) return writes;
   const recent = prefs.rememberDrafts ? Object.entries(prompts).filter(([id]) => ids.has(id)).reverse() : [];
   const skipped = new Set<string>();
   const texts: [string, string][] = [];
@@ -131,14 +150,16 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, prefs: Options, r
     remaining -= text.length;
     texts.push([id, text]);
   }
-  const textError = !write(textKey, texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null);
-  useDraftStatus.setState({ skipped, textError });
-
-  // The small ordered index can survive a quota refusal for the actual file.
-  // Never put attachment names or contents in text-only storage.
+  // Never commit just the attachments of a draft whose text did not fit.
+  if (skipped.size) {
+    lastAttempt = undefined;
+    useDraftStatus.setState({ skipped });
+    return writes;
+  }
+  const text = texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null;
   const files = new Map<string, Attachment>();
   const index: Record<string, Slot[]> = Object.create(null);
-  if (prefs.rememberDraftAttachments === true) {
+  if (prefs.rememberDraftAttachments) {
     for (const [id, prompt] of recent.sort(([a], [b]) => a.localeCompare(b))) {
       if (!prompt.attachments.length) continue;
       index[id] = prompt.attachments.map(file => {
@@ -152,30 +173,66 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, prefs: Options, r
       });
     }
   }
-  const serialized = files.size ? JSON.stringify(index) : null;
-  if (serialized === lastIndex && !retry) return writes;
-  // Until the new index commits, the last successful index still owns its
-  // files. A failed removeItem is just as significant as a failed setItem.
-  if (!write(indexKey, serialized)) {
-    lastIndex = undefined;
-    useDraftStatus.setState({ indexError: true });
-    return writes;
-  }
-  lastIndex = serialized;
-  useDraftStatus.setState({ indexError: false, pending: true });
-  // Serialize cleanup behind in-flight puts, and ignore stale completions.
-  const task = writes.then(async () => {
-    if (writes !== task) return;
+
+  const workbench = JSON.stringify({ state: { prefs, layouts }, version: 0 });
+  const order = Object.entries(index).map(([id, list]) => [id, list.map(slot => slot.key)]);
+  const signature = JSON.stringify([workbench, text, order]);
+  if (!retry && signature === lastAttempt) return writes;
+  lastAttempt = signature;
+  const turn = ++sequence;
+  const current = () => turn === sequence;
+  useDraftStatus.setState({ pending: true, skipped });
+  const execute = async () => {
+    if (!current()) return;
+    let published = false;
+    let failed = new Set<Attachment>();
     try {
-      const failed = await syncCopies(files, () => {
-        try { return writes === task && localStorage.getItem(indexKey) === serialized; }
-        catch { return false; }
+      const owners = ownersOf(layouts, new Set([...texts.map(([id]) => id), ...Object.keys(index)]));
+      for (const file of files.values()) {
+        const slot = slots.get(file)!;
+        if (!file.unavailable && !slot.digest) {
+          slot.digest = await fingerprint(file.image?.base64 ?? file.text);
+          if (!current()) return;
+        }
+      }
+      const serialized = files.size ? JSON.stringify(index) : null;
+      const commit = prepareDraftCommit({ workbench, text, index: serialized, owners });
+      const oldKeys = new Set(read(commit.previous.index).flatMap(([, list]) =>
+        Array.isArray(list) ? list.map(slot => slot.key) : []));
+      const fresh = new Map([...files].filter(([key, file]) =>
+        !file.unavailable && (!oldKeys.has(key) || status.failed.has(file))));
+      if (fresh.size) {
+        failed = await stageCopies(fresh).catch(() => new Set(fresh.values()));
+        if (!current()) return;
+      }
+      // An append can record missing slots without replacing any prior data.
+      // A failed replacement must keep the entire old version instead.
+      if (!failed.size || additive(commit.previous, text, index)) {
+        commit.publish();
+        published = true;
+        // Closing or a newer edit can interrupt a sweep after publication.
+        // Resume it on the next successful commit, including a cold restore.
+        needsSweep = (needsSweep ?? commit.previous.workbench !== null) ||
+          commit.previous.index !== serialized || retry || commit.interrupted;
+        if (!failed.size && needsSweep) {
+          await pruneCopies(new Set(files.keys()), () => current() && commit.ownsFiles());
+          if (current()) needsSweep = false;
+        }
+      }
+      if (current()) useDraftStatus.setState({
+        failed, pending: false, indexError: false, textError: false, cleanupError: false, preferencesError: false,
       });
-      if (writes === task) useDraftStatus.setState({ failed, cleanupError: false, pending: false });
-    } catch {
-      if (writes === task) useDraftStatus.setState({ failed: new Set(files.values()), cleanupError: true, pending: false });
+    } catch (error) {
+      const part = error instanceof DraftWriteError ? error.part : "workbench";
+      if (current()) useDraftStatus.setState({
+        pending: false, cleanupError: published, failed,
+        textError: !published && part === "text", indexError: !published && part === "index",
+        preferencesError: !published && part === "workbench",
+      });
     }
-  });
-  writes = task;
+  };
+  // Complete synchronous text-only saves during beforeunload. Serialize any
+  // in-flight file work so a superseded operation can never publish or prune.
+  writes = status.pending ? writes.then(execute) : execute();
   return writes;
 }

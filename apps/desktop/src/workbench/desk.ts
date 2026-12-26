@@ -4,7 +4,7 @@ import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, Ro
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
-import { draftOwnersMatch, readWorkbench, recoverEdits, retainedTabs, saveWorkbench } from "./workbenchStorage";
+import { draftOwnersMatch, readWorkbench, recoverEdits, retainedTabs, splitLegacyAttachments } from "./workbenchStorage";
 
 export type Panel = "files" | "search" | "diff" | "events";
 export type Preferences = {
@@ -139,7 +139,6 @@ export function reconcileRemoved(snapshot: AppStateSnapshot) {
       useDesk.setState({ prefs: defaults, layouts: {} });
       return;
     }
-    if (prefs !== initial?.prefs || layouts !== initial?.layouts) saveWorkbench({ prefs, layouts });
     restoreAttachments(prompts);
     flushDrafts();
   }
@@ -164,29 +163,35 @@ function restoreAttachments(prompts: Buffers["prompts"]) {
   }
 }
 
-export function retryDraftRead(snapshot: AppStateSnapshot) {
+export async function retryDraftRead(snapshot: AppStateSnapshot, confirmedLegacy?: string) {
   if (!useDraftStatus.getState().readError) return;
-  const saved = readWorkbench(defaults);
+  const saved = readWorkbench(defaults, !!confirmedLegacy);
   if (!saved) return;
+  if (confirmedLegacy) {
+    if (saved.legacy !== confirmedLegacy || !draftOwnersMatch(saved.layouts, saved.prompts, snapshot)) {
+      throw new Error("旧版草稿或工作区已变化，请重新核对。");
+    }
+    saved.prompts = (await restoreCopies(saved.prompts))(saved.prompts);
+    if (readWorkbench(defaults, true)?.legacy !== confirmedLegacy) throw new Error("草稿已变化，请重新核对。");
+    splitLegacyAttachments(saved, snapshot);
+  }
   const restored = recoverEdits(saved, useDesk.getState().layouts, useBuffers.getState().prompts, snapshot);
   if (!restored || !draftOwnersMatch(restored.layouts, restored.prompts, snapshot)) return;
   // Keep subscriptions suspended until the entire restored state is installed.
   useBuffers.setState({ prompts: restored.prompts });
   useDesk.setState({ prefs: restored.prefs, layouts: restored.layouts });
   reconcileRemoved(snapshot);
-  useDraftStatus.setState({ readError: false });
-  restoreAttachments(restored.prompts);
-  if (saveWorkbench(useDesk.getState())) flushDrafts();
+  useDraftStatus.setState({ readError: false, legacy: false });
+  if (!confirmedLegacy) restoreAttachments(restored.prompts);
+  flushDrafts(true);
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 export function flushDrafts(retry = false) {
   clearTimeout(saveTimer);
   const { layouts, prefs } = useDesk.getState();
-  const { readError, preferencesError } = useDraftStatus.getState();
-  if (readError || checkingOwners) return true;
-  if (preferencesError && (!retry || !saveWorkbench({ prefs, layouts }))) return true;
-  void saveDrafts(useBuffers.getState().prompts, retainedTabs(layouts), prefs, retry);
+  if (useDraftStatus.getState().readError || checkingOwners) return true;
+  void saveDrafts(useBuffers.getState().prompts, retainedTabs(layouts), { prefs, layouts }, retry);
   return draftsAtRisk();
 }
 
@@ -203,8 +208,7 @@ if (typeof window !== "undefined") {
     else saveTimer = setTimeout(() => flushDrafts(), 250);
   });
   useDesk.subscribe((s, prev) => {
-    const retry = useDraftStatus.getState().preferencesError;
-    if (checkingOwners || !saveWorkbench(s)) return;
+    if (checkingOwners || useDraftStatus.getState().readError) return;
     if (s.layouts !== prev.layouts) {
       const prompts = useBuffers.getState().prompts;
       const keys = Object.keys(prompts);
@@ -212,12 +216,10 @@ if (typeof window !== "undefined") {
         const ids = retainedTabs(s.layouts);
         if (keys.some(id => !ids.has(id))) {
           useBuffers.setState({ prompts: Object.fromEntries(Object.entries(prompts).filter(([id]) => ids.has(id))) });
-          flushDrafts();
         }
       }
     }
-    if (retry || s.prefs.rememberDrafts !== prev.prefs.rememberDrafts ||
-        s.prefs.rememberDraftAttachments !== prev.prefs.rememberDraftAttachments) flushDrafts();
+    flushDrafts();
   });
   window.addEventListener("pagehide", () => flushDrafts());
 }

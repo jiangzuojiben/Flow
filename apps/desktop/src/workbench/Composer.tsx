@@ -7,6 +7,7 @@ import { agentPermissions, canLaunch, permissionLabels, supportsImages, type Age
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk, blankPrompt, type Attachment } from "./desk";
 import { DraftWarning } from "./DraftWarning";
+import { useDraftStatus } from "./promptDrafts";
 import { DraftAttachment } from "./DraftAttachment";
 import { checkLimits, readAttachments } from "./attachments";
 import {
@@ -54,7 +55,8 @@ export function Composer({ wt, chat, focused }: Props) {
   const approval = snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
   const incomplete = prompt.attachments.some(a => a.unavailable);
-  const disabled = !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete;
+  const isolated = useDraftStatus(s => s.readError);
+  const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
   const update = (next: Partial<typeof prompt>) => {
@@ -157,7 +159,7 @@ export function Composer({ wt, chat, focused }: Props) {
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      if (!draft && chat.queue?.paused && !hasContent && (e.ctrlKey || e.metaKey)) {
+      if (!isolated && !draft && chat.queue?.paused && !hasContent && (e.ctrlKey || e.metaKey)) {
         report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
         return;
       }

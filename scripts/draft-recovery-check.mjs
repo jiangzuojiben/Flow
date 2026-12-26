@@ -8,15 +8,21 @@ import electronPath from "electron";
 import { _electron as electron } from "playwright-core";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkCommittedDrafts, interceptDraftCommands } from "./draft-commit-cases.mjs";
 
 // Installed only in the temporary build. Leave unrelated storage keys alone.
 function inject(fault) {
   const workbench = "flow.workbench.v1";
   const text = "flow.prompt-text.v1";
   const index = "flow.prompt-attachments.v1";
+  const checkpoint = "flow.draft-checkpoint.v1";
   const { getItem, setItem, removeItem } = Storage.prototype;
   const read = key => getItem.call(localStorage, key);
   window.inspectDrafts = () => [workbench, text, index].map(read);
+  if (fault === "free") {
+    for (const name of Object.keys(localStorage)) if (name.startsWith("quota-fill-")) removeItem.call(localStorage, name);
+  }
+  window.quotaErrors = [];
   window.draftWrites = [];
   window.setFault = next => { fault = next; };
   Storage.prototype.getItem = function (key) {
@@ -46,13 +52,19 @@ function inject(fault) {
   };
   for (const [name, method] of Object.entries({ setItem, removeItem })) {
     Storage.prototype[name] = function (key, ...args) {
-      if ([workbench, text, index].includes(key)) window.draftWrites.push([name, key]);
-      if ((fault === "blocked" && [workbench, text, index].includes(key)) ||
+      if ([workbench, text, index, checkpoint].includes(key)) window.draftWrites.push([name, key]);
+      if ((fault === "blocked" && [workbench, text, index, checkpoint].includes(key)) ||
+          (fault === "publish" && key === checkpoint && !JSON.parse(args[0]).interrupted) ||
+          (fault === "body" && key === text) ||
           (fault === "commit" && key === index) || (fault === "preferences" && key === workbench))
         throw new DOMException("unavailable", "SecurityError");
       // Simulate a concurrent writer replacing our index before IndexedDB opens.
       if (fault === "stale" && key === index) return;
-      return method.call(this, key, ...args);
+      try { return method.call(this, key, ...args); }
+      catch (error) {
+        if (error.name === "QuotaExceededError") window.quotaErrors.push(key);
+        throw error;
+      }
     };
   }
 }
@@ -100,16 +112,16 @@ try {
       tx.onabort = () => reject(tx.error);
     };
   }));
-  const launch = async (fault = "") => {
+  const launch = async (fault = "", profile = "profile") => {
     await app?.close();
     const env = { ...process.env, FLOW_E2E: "1", FLOW_SERVER_URL: "http://127.0.0.1:" + port };
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.FLOW_RENDERER_URL;
     delete env.FLOW_SMOKE_TEST;
     writeFileSync(index, html.replace("<head>", () =>
-      `<head><script>(${inject.toString()})(${JSON.stringify(fault)})</script>`));
+      `<head><script>(${inject.toString()})(${JSON.stringify(fault)});(${interceptDraftCommands.toString()})();</script>`));
     app = await electron.launch({ executablePath: electronPath, env, args: [
-      join(root, "dist-electron", "main.cjs"), "--user-data-dir=" + join(root, "profile"),
+      join(root, "dist-electron", "main.cjs"), "--user-data-dir=" + join(root, profile),
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
     ] });
     page = await app.firstWindow();
@@ -120,6 +132,7 @@ try {
     await app.evaluate(async ({ BrowserWindow }) => {
       await BrowserWindow.getAllWindows()[0].webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
     });
+    return { app, page };
   };
   const toggle = async name => {
     await button("Flow 设置").click();
@@ -250,10 +263,24 @@ try {
   await restored();
   await toggle("在本机保留未发送的文字草稿");
   assert.deepEqual((await stored()).slice(1), [null, null]);
+  assert.equal(await page.evaluate(() => localStorage.getItem("flow.draft-checkpoint.v1")), null);
   assert.deepEqual(await copies(), []);
   assert.deepEqual(queue(), initialQueue);
   assert.deepEqual(errors, []);
   console.log("Cold read failures, retry, workspace isolation, failed index commit and opt-out passed");
+  // Keep the hidden test window, but exercise the production close handler
+  // with explicit Cancel / Discard answers instead of the E2E auto-discard.
+  const main = join(root, "dist-electron", "main.cjs");
+  const code = readFileSync(main, "utf8");
+  const withDialog = code.replace(/isWindowTest \|\| isSmokeTest \|\| (?=\w+\.dialog\.showMessageBoxSync)/, "");
+  assert.notEqual(code, withDialog);
+  writeFileSync(main, withDialog);
+  await checkCommittedDrafts({
+    launch, closed: () => { app = undefined; }, projects, png, composer, button, project, toggle,
+    stored, settle, canLeave, copies, restored, queue, initialQueue,
+  });
+  assert.equal(server.store.getAgentSession(projects[0].session).policy, "plan_readonly");
+  assert.deepEqual(errors, []);
 } finally {
   await app?.close().catch(() => {});
   await server.close();

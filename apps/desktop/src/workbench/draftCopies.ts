@@ -33,32 +33,34 @@ export async function readCopies(keys: string[]) {
   } finally { db.close(); }
 }
 
-export async function syncCopies(current: Map<string, Attachment>, ownsIndex: () => boolean) {
-  if (!current.size && (typeof indexedDB === "undefined" ||
-      indexedDB.databases && !(await indexedDB.databases()).some(db => db.name === database))) {
-    return new Set<Attachment>();
-  }
+// Staging is append-only. An interrupted save must leave the last committed
+// files readable, even if one of the new puts is refused at transaction commit.
+export async function stageCopies(current: Map<string, Attachment>) {
   const db = await open();
   try {
-    const existing = await transact(db, "readwrite", files => {
+    const failed = new Set<Attachment>();
+    for (const [key, file] of current) {
+      try { await transact(db, "readwrite", files => files.put(file, key)); }
+      catch { failed.add(file); }
+    }
+    return failed;
+  } finally { db.close(); }
+}
+
+export async function pruneCopies(keep: Set<string>, ownsIndex: () => boolean) {
+  if (typeof indexedDB === "undefined" ||
+      indexedDB.databases && !(await indexedDB.databases()).some(db => db.name === database)) return;
+  const db = await open();
+  try {
+    await transact(db, "readwrite", files => {
       const keys = files.getAllKeys();
       keys.onsuccess = () => {
         // Opening the database is asynchronous. A newer index may already
         // reference a file this older cleanup was going to delete.
         if (!ownsIndex()) { files.transaction.abort(); return; }
-        for (const key of keys.result) if (typeof key !== "string" || !current.has(key)) files.delete(key);
+        for (const key of keys.result) if (typeof key !== "string" || !keep.has(key)) files.delete(key);
       };
       return keys;
     });
-    // Keys are immutable. Commit new files independently so one full-volume
-    // failure doesn't undo a removal or lose the other, smaller files.
-    const saved = new Set(existing);
-    const failed = new Set<Attachment>();
-    for (const [key, file] of current) {
-      if (saved.has(key) || file.unavailable) continue;
-      try { await transact(db, "readwrite", files => files.put(file, key)); }
-      catch { failed.add(file); }
-    }
-    return failed;
   } finally { db.close(); }
 }

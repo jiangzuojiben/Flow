@@ -1,10 +1,10 @@
 import { agentNames, permissionLabels, type AppStateSnapshot } from "@flow/shared";
 import type { Preferences, PromptDraft } from "./desk";
+import { ownersOf, readDraftSnapshot, sameOwners } from "./draftCommit";
 import { loadDrafts, useDraftStatus } from "./promptDrafts";
 import { getChat, openTab, type DraftTab, type Layout, type Tab } from "./tabs";
 
-const key = "flow.workbench.v1";
-type Workbench = { prefs: Preferences; layouts: Record<string, Layout> };
+export type Workbench = { prefs: Preferences; layouts: Record<string, Layout> };
 type Buffers = Record<string, PromptDraft>;
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -56,7 +56,7 @@ export function draftOwnersMatch(layouts: Workbench["layouts"], prompts: Buffers
   for (const [id, layout] of Object.entries(layouts)) {
     for (const tab of tabs(layout)) {
       if (!Object.hasOwn(prompts, tab.id)) continue;
-      if (!unmatched.delete(tab.id) || !worktrees.has(id)) return false;
+      if (!unmatched.delete(tab.id) || !worktrees.has(id) || layout.floating?.id === tab.id) return false;
       if (tab.kind === "session" && sessions.get(tab.id) !== id) return false;
       if (tab.kind === "room" && rooms.get(tab.id) !== id) return false;
       if (tab.kind === "draft" && tab.botId && !snapshot.roleBots.some(bot => bot.id === tab.botId)) return false;
@@ -65,12 +65,13 @@ export function draftOwnersMatch(layouts: Workbench["layouts"], prompts: Buffers
   return !unmatched.size;
 }
 
-// The layout is the only mapping from a local draft to its workspace. Read
-// preferences, layouts and both draft records before allowing any pruning.
-export function readWorkbench(defaults: Preferences) {
+// Never infer a local draft's ownership solely from a mutable layout. A
+// pre-checkpoint installation needs explicit review for those drafts.
+export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
   if (typeof window === "undefined") return;
   try {
-    const raw = localStorage.getItem(key);
+    const { snapshot, interrupted } = readDraftSnapshot();
+    const raw = snapshot.workbench;
     const saved: unknown = raw === null ? { state: { prefs: {}, layouts: {} } } : JSON.parse(raw);
     if (!record(saved) || (saved.version !== undefined && saved.version !== 0)) throw new Error("工作台版本无效");
     const state = saved.state;
@@ -80,30 +81,47 @@ export function readWorkbench(defaults: Preferences) {
     if (!validPreferences(prefs, defaults)) throw new Error("偏好设置无效");
     const layouts = state.layouts as Workbench["layouts"];
     if (!Object.values(layouts).every(validLayout)) throw new Error("工作区布局无效");
-    const prompts = loadDrafts(state.prefs);
+    const prompts = loadDrafts(state.prefs, snapshot);
     const ids = new Set<string>();
     for (const tab of Object.values(layouts).flatMap(tabs)) {
       if (tab.kind !== "session" && tab.kind !== "draft" && tab.kind !== "room") continue;
       if (ids.has(tab.id)) throw new Error("草稿标签页重复");
       ids.add(tab.id);
     }
-    if (Object.keys(prompts).some(id => !ids.has(id))) throw new Error("草稿标签页缺失");
+    const owners = ownersOf(layouts, new Set(Object.keys(prompts)));
+    if (snapshot.owners) {
+      if (!sameOwners(owners, snapshot.owners)) throw new Error("草稿工作区不匹配");
+    } else if (Object.values(owners).some(owner => owner.kind === "draft") ||
+        Object.values(prompts).some(prompt => prompt.attachments.length)) {
+      if (reviewLegacy) return { prefs, layouts, prompts, legacy: JSON.stringify(snapshot) };
+      useDraftStatus.setState({ readError: true, legacy: true });
+      return;
+    }
+    if (interrupted) useDraftStatus.setState({ recovered: true });
     return { prefs, layouts, prompts };
   } catch {
-    useDraftStatus.setState({ readError: true });
+    useDraftStatus.setState({ readError: true, legacy: false });
   }
 }
 
-export function saveWorkbench({ prefs, layouts }: Workbench) {
-  if (useDraftStatus.getState().readError) return false;
-  try {
-    // Preserve the existing Zustand persistence format.
-    localStorage.setItem(key, JSON.stringify({ state: { prefs, layouts }, version: 0 }));
-    useDraftStatus.setState({ preferencesError: false });
-    return true;
-  } catch {
-    useDraftStatus.setState({ preferencesError: true });
-    return false;
+// Legacy text and file lists had no shared commit. Even after ownership is
+// confirmed, keep them in separate composers instead of guessing a pairing.
+export function splitLegacyAttachments(saved: Workbench & { prompts: Buffers }, snapshot: AppStateSnapshot) {
+  for (const [worktreeId, layout] of Object.entries(saved.layouts)) {
+    for (const tab of tabs(layout)) {
+      const prompt = saved.prompts[tab.id];
+      if (!prompt?.attachments.length) continue;
+      const chat = getChat(tab, snapshot);
+      if (!chat) throw new Error("无法核验旧版附件归属");
+      if (!prompt.text) continue;
+      const fileTab: DraftTab = {
+        kind: "draft", id: "draft:" + crypto.randomUUID(), title: "旧版草稿附件",
+        providerId: chat.providerId, policy: "plan_readonly",
+      };
+      saved.layouts[worktreeId] = openTab(openTab(saved.layouts[worktreeId], fileTab), tab);
+      saved.prompts[fileTab.id] = { text: "", attachments: prompt.attachments };
+      saved.prompts[tab.id] = { text: prompt.text, attachments: [] };
+    }
   }
 }
 
