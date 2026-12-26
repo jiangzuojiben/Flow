@@ -17,16 +17,18 @@
     "build": "npm run build -w @flow/shared && npm run build -w @flow/server && npm run build -w @flow/desktop",
     "start": "npm run build && node scripts/start.mjs",
     "typecheck": "tsc -b packages/shared apps/server apps/desktop",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:startup": "npm run build && node scripts/start-check.mjs",
+    "test:desktop": "npm run build && node scripts/desktop-check.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/ws": "^8.18.0",
     "electron": "^35.1.5",
     "esbuild": "^0.25.2",
+    "playwright-core": "^1.66.1",
     "tsx": "^4.19.4",
     "typescript": "^5.8.2",
-    "playwright-core": "^1.66.1",
     "vitest": "^3.1.1"
   }
 }
