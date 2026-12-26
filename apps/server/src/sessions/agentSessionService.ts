@@ -6,6 +6,7 @@ import type {
   AgentStreamEvent,
   ChatImage,
   FlowCommand,
+  FlowCommandResultMap,
   AgentPermission,
   SessionMessageRecord,
   SessionSurfaceMode,
@@ -135,6 +136,7 @@ export class AgentSessionService {
         executable: launch.executable,
         launchWarning,
         linkedAgentSessionId: sessionId,
+        agentProviderId: params.providerId,
       });
     }
 
@@ -240,6 +242,7 @@ export class AgentSessionService {
     if (session.surface === "cli") {
       // Automatically adopt CLI transcript and switch to chat before executing structured turn
       const switched = await this.switchSurface(sessionId, "chat");
+      if (switched.terminalWarning) throw new Error("请先在终端中选择“返回聊天”，确认是否停止终端任务。");
       if (switched.preservedTerminal) throw new Error("未找到可续接的会话，终端已保留。请新建聊天后发送。");
     }
 
@@ -426,14 +429,9 @@ export class AgentSessionService {
    */
   async switchSurface(
     sessionId: string,
-    targetSurface: SessionSurfaceMode
-  ): Promise<{
-    session: AgentSessionRecord;
-    terminal?: TerminalSessionRecord;
-    importedCount: number;
-    resumeCommand?: string;
-    preservedTerminal?: boolean;
-  }> {
+    targetSurface: SessionSurfaceMode,
+    options?: Pick<Extract<FlowCommand, { type: "session.switchSurface" }>, "sourceTerminalId" | "confirmTerminalClose">
+  ): Promise<FlowCommandResultMap["session.switchSurface"]> {
     const session = this.store.getAgentSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
@@ -444,6 +442,10 @@ export class AgentSessionService {
     }
 
     if (targetSurface !== "cli" && targetSurface !== "chat") throw new Error("无效的会话类型");
+    if (options?.sourceTerminalId !== undefined && options.sourceTerminalId !== session.activeTerminalId ||
+        options?.confirmTerminalClose !== undefined && (targetSurface !== "chat" || session.surface !== "cli")) {
+      throw new Error("会话状态已变更，请重新打开会话。");
+    }
     this.adapters.settings.assertAvailable(session.providerId, targetSurface, session.policy);
     if (targetSurface === "cli") {
       if (this.activeControllers.has(sessionId)) {
@@ -484,6 +486,7 @@ export class AgentSessionService {
           executable: launch.executable,
           launchWarning,
           linkedAgentSessionId: session.id,
+          agentProviderId: session.providerId,
         });
 
       const updated = this.store.updateAgentSession(
@@ -504,17 +507,19 @@ export class AgentSessionService {
       };
     }
 
-    // Target surface: "chat" -> adopt transcript turns from CLI first, then retire interactive PTY
-    const syncRes = this.syncTranscriptFromDisk(sessionId);
-    if (session.surface === "cli" && !syncRes.session.providerSessionId) {
+    if (session.surface === "chat") return { session, importedCount: 0 };
+    const resolved = this.resolveTranscript(session, wt.path);
+    const providerSessionId = resolved?.providerSessionId ?? session.providerSessionId;
+    if (!providerSessionId) {
       // Don't kill a terminal if the provider hasn't written its conversation
       // yet, or if two concurrent native sessions share the same directory.
       return { session, importedCount: 0, preservedTerminal: true };
     }
 
-    if (session.activeTerminalId) {
-      this.ptys.closeSession(session.activeTerminalId);
-    }
+    const decision = this.ptys.prepareChatReturn({ ...session, providerSessionId }, options?.confirmTerminalClose);
+    if ("warning" in decision) return { session, importedCount: 0, terminalWarning: decision.warning };
+    const syncRes = this.adoptTranscript(session, resolved);
+    const terminal = decision.finish();
 
     const updated = this.store.updateAgentSession(
       sessionId,
@@ -534,6 +539,7 @@ export class AgentSessionService {
     return {
       session: updated,
       importedCount: syncRes.importedCount,
+      ...terminal,
     };
   }
 
@@ -551,15 +557,22 @@ export class AgentSessionService {
       throw new Error(`Worktree not found: ${session.worktreeId}`);
     }
 
-    const resolved = this.transcriptResolver.resolveAndParse({
+    return this.adoptTranscript(session, this.resolveTranscript(session, wt.path));
+  }
+
+  private resolveTranscript(session: AgentSessionRecord, cwd: string) {
+    return this.transcriptResolver.resolveAndParse({
       providerId: session.providerId,
-      cwd: wt.path,
+      cwd,
       providerSessionId: session.providerSessionId,
       knownTranscriptPath: session.transcriptPath,
       cliStartedAt: session.cliStartedAt,
       env: this.adapters.settings.getEnv(session.providerId),
     });
+  }
 
+  private adoptTranscript(session: AgentSessionRecord, resolved: ReturnType<TranscriptResolver["resolveAndParse"]>) {
+    const sessionId = session.id;
     let importedCount = 0;
     let updatedSession = session;
 

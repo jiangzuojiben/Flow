@@ -3,6 +3,7 @@ import { reconcileRemoved, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
   AppStateSnapshot,
+  CliReturnWarning,
   FlowCommand,
   FlowCommandResultMap,
   SessionMessageRecord,
@@ -112,7 +113,8 @@ export interface FlowUiState {
   dispatchCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
   fetchSessionMessages: (sessionId: string) => Promise<void>;
   fetchRoomMessages: (roomId: string) => Promise<void>;
-  switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode) => Promise<void>;
+  switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode,
+    confirmClose?: (reason: CliReturnWarning["reason"]) => Promise<boolean>) => Promise<void>;
   syncSessionTranscript: (sessionId: string) => Promise<void>;
   refreshDiff: (worktreeId?: string) => Promise<void>;
   fetchBranches: (projectId: string) => Promise<string[]>;
@@ -378,15 +380,21 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     }
   },
 
-  switchSessionSurface: async (sessionId, targetSurface) => {
+  switchSessionSurface: async (sessionId, targetSurface, confirmClose) => {
     if (get().switchingSurface) return;
     set({ switchingSurface: true, sessionNotice: null });
     try {
-      const res = await get().dispatchCommand({
-        type: "session.switchSurface",
-        sessionId,
-        targetSurface,
-      });
+      const sourceTerminalId = targetSurface === "chat"
+        ? get().snapshot.agentSessions.find(s => s.id === sessionId)?.activeTerminalId
+        : undefined;
+      const command = { type: "session.switchSurface", sessionId, targetSurface, sourceTerminalId } as const;
+      let res = await get().dispatchCommand(command);
+      if (res.terminalWarning) {
+        const { reason, token } = res.terminalWarning;
+        if (!await confirmClose?.(reason)) return;
+        res = await get().dispatchCommand({ ...command, confirmTerminalClose: token });
+        if (res.terminalWarning) throw new Error("终端任务已变更，请重新返回聊天。");
+      }
       if (targetSurface === "cli") {
         set({ sessionNotice: "已切换至 CLI" });
       } else if (res.preservedTerminal) {
@@ -398,12 +406,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         set({ sessionNotice: "未找到可续接的记录，已保留终端并打开新聊天。" });
       } else {
         await get().fetchSessionMessages(sessionId);
-        set({
-          sessionNotice:
-            res.importedCount > 0
-              ? `已从 CLI 同步 ${res.importedCount} 条消息`
-              : "已返回聊天",
-        });
+        const notice = res.importedCount > 0 ? `已从 CLI 同步 ${res.importedCount} 条消息` : "已返回聊天";
+        set({ sessionNotice: res.detachedTerminal ? notice + "。原智能体已退出，终端已保留。" : notice });
       }
     } finally {
       set({ switchingSurface: false });

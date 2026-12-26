@@ -3,7 +3,8 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import * as pty from "node-pty";
-import type { TerminalSessionRecord } from "@flow/shared";
+import type { AgentProviderId, AgentSessionRecord, CliReturnWarning, TerminalSessionRecord } from "@flow/shared";
+import { CliWorkTracker } from "./cliWork.js";
 
 const MAX_SCROLLBACK_CHARS = 200_000;
 
@@ -11,6 +12,8 @@ interface ManagedPtyInstance {
   record: TerminalSessionRecord;
   ptyProcess: pty.IPty;
   scrollback: string;
+  cli?: CliWorkTracker;
+  confirmation?: { token: string; source: string; expires: number };
 }
 
 export interface PtyEvents {
@@ -65,6 +68,7 @@ export class PtySessionManager {
     cols?: number;
     rows?: number;
     linkedAgentSessionId?: string;
+    agentProviderId?: AgentProviderId;
     launchWarning?: string;
   }): TerminalSessionRecord {
     const id = randomUUID();
@@ -115,6 +119,7 @@ export class PtySessionManager {
       record,
       ptyProcess,
       scrollback: "",
+      cli: params.agentProviderId && new CliWorkTracker(ptyProcess.pid, params.agentProviderId, native?.file),
     };
     this.sessions.set(id, instance);
 
@@ -123,6 +128,7 @@ export class PtySessionManager {
       if (instance.scrollback.length > MAX_SCROLLBACK_CHARS) {
         instance.scrollback = instance.scrollback.slice(-MAX_SCROLLBACK_CHARS);
       }
+      instance.cli?.observe(instance.scrollback);
       this.events.onOutput(id, data);
     });
 
@@ -155,6 +161,8 @@ export class PtySessionManager {
   write(terminalId: string, data: string): void {
     const session = this.sessions.get(terminalId);
     if (session && session.record.status === "running") {
+      session.confirmation = undefined;
+      session.cli?.input(data);
       session.ptyProcess.write(data);
     }
   }
@@ -172,12 +180,62 @@ export class PtySessionManager {
     }
   }
 
-  closeSession(terminalId: string): void {
+  // A confirmation belongs only to this PTY, conversation and process tree.
+  prepareChatReturn(session: AgentSessionRecord, token?: string):
+    { warning: CliReturnWarning } | { finish: () => { detachedTerminal?: boolean } } {
+    const terminal = session.activeTerminalId && this.sessions.get(session.activeTerminalId);
+    if (!terminal) {
+      // The runtime restarted or the terminal was already closed. There is
+      // no managed process to stop, and a stored PID must never be targeted.
+      if (token !== undefined) throw new Error("终端已变更，请重新返回聊天。");
+      return { finish: () => ({}) };
+    }
+    const { record, cli, confirmation } = terminal;
+    if (record.worktreeId !== session.worktreeId || record.linkedAgentSessionId !== session.id ||
+        cli && cli.provider !== session.providerId) {
+      throw new Error("终端与当前会话不匹配，已保留终端。");
+    }
+    terminal.confirmation = undefined;
+    const inspect = () => record.status === "exited" ? { verdict: "exited" as const } :
+      cli?.inspect() ?? { verdict: "unknown" as const };
+    const work = inspect();
+    const sourceOf = (probe: typeof work) => JSON.stringify([session.providerSessionId, probe]);
+    const source = sourceOf(work);
+    if (token !== undefined) {
+      if (!confirmation || confirmation.token !== token || confirmation.source !== source ||
+          confirmation.expires < Date.now()) throw new Error("终端任务已变更或确认已过期，请重新返回聊天。");
+    } else if (work.verdict === "other" || work.verdict === "unknown") {
+      const token = randomUUID();
+      terminal.confirmation = { token, source, expires: Date.now() + 60_000 };
+      return { warning: { reason: work.verdict, token } };
+    }
+    // Import may fail or take time. Recheck after a successful import, right
+    // before closing, without yielding to another command between them.
+    const finish = () => {
+      if (this.sessions.get(record.id) !== terminal || sourceOf(inspect()) !== source) {
+        throw new Error("终端任务已变更，请重新返回聊天。");
+      }
+      if (work.verdict === "exited") {
+        // Preserve scrollback and any idle shell as an ordinary terminal tab.
+        record.linkedAgentSessionId = undefined;
+        terminal.cli = undefined;
+        this.events.onLifecycleChange();
+        return { detachedTerminal: true };
+      }
+      // With no process identity at all, even explicit approval cannot
+      // authorize taskkill on a potentially recycled PID. Use the PTY handle.
+      this.closeSession(record.id, !!cli?.started && !!work.fingerprint);
+      return {};
+    };
+    return { finish };
+  }
+
+  closeSession(terminalId: string, useProcessTree = true): void {
     const session = this.sessions.get(terminalId);
     if (!session) return;
     if (session.record.status === "running") {
       try {
-        if (process.platform === "win32" && session.record.pid) {
+        if (useProcessTree && process.platform === "win32" && session.record.pid) {
           // Kill entire Windows process tree cleanly without triggering node-pty's conpty_console_list_agent AttachConsole race
           execFileSync("taskkill.exe", ["/PID", String(session.record.pid), "/T", "/F"], {
             stdio: "ignore",

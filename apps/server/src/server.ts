@@ -434,7 +434,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "session.switchSurface": {
         return (await sessions.switchSurface(
           cmd.sessionId,
-          cmd.targetSurface
+          cmd.targetSurface,
+          cmd
         )) as FlowCommandResultMap[C["type"]];
       }
 

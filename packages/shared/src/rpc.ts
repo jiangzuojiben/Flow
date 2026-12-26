@@ -32,6 +32,11 @@ import type {
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 
+export interface CliReturnWarning {
+  reason: "other" | "unknown";
+  token: string;
+}
+
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
@@ -188,6 +193,8 @@ export type FlowCommand =
       type: "session.switchSurface";
       sessionId: string;
       targetSurface: SessionSurfaceMode;
+      sourceTerminalId?: string;
+      confirmTerminalClose?: string;
     }
   | {
       type: "session.syncTranscript";
@@ -384,6 +391,8 @@ export type FlowCommandResultMap = {
     importedCount: number;
     resumeCommand?: string;
     preservedTerminal?: boolean;
+    terminalWarning?: CliReturnWarning;
+    detachedTerminal?: boolean;
   };
   "session.syncTranscript": {
     session: AgentSessionRecord;

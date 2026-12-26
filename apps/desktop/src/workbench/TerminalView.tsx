@@ -18,6 +18,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const [find, setFind] = useState(false);
   const [value, setValue] = useState("");
   const connected = useFlowStore(s => s.connected);
+  const switching = useFlowStore(s => s.switchingSurface);
   const record = useFlowStore(s => s.snapshot.terminals.find(t => t.id === id));
   const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === sessionId));
   const agent = useFlowStore(s => s.snapshot.installedAgents.find(a => a.providerId === session?.providerId));
@@ -105,7 +106,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     <div className="pane-actions">
       {record?.launchWarning && <span className="terminal-launch-warning" role="status"
         title={record.launchWarning} aria-label={record.launchWarning}>未确认隔离</span>}
-      {session && agent?.supportsStructuredChat && <button className="back-chat" onClick={() =>
+      {session && agent?.supportsStructuredChat && <button className="back-chat" disabled={switching || !connected} onClick={() =>
         report(switchSurface(session.worktreeId, { kind: "session", id: session.id }))}>
         <MessageSquare size={13}/>{surfaceAction(session, agent).label}
       </button>}
@@ -126,7 +127,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     <div ref={host} className="terminal-body"/>
     {!connected || !running ? <div className="terminal-ended">
       {!connected ? "正在重新连接…" : "终端已退出" + (record?.exitCode !== undefined ? " · " + record.exitCode : "")}
-      {sessionId && connected && <button className="secondary" onClick={() => report(flow().switchSessionSurface(sessionId, "cli"))}>
+      {sessionId && connected && <button className="secondary" disabled={switching} onClick={() => report(flow().switchSessionSurface(sessionId, "cli"))}>
         <RefreshCw size={14}/>重新连接 CLI
       </button>}
     </div> : null}
