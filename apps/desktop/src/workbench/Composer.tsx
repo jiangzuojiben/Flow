@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
-  ListPlus, LockKeyhole, Mic, Paperclip, Plus, Server, Slash, Square, SquareTerminal, X,
+  ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Square, SquareTerminal,
 } from "lucide-react";
 import { agentPermissions, canLaunch, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk, blankPrompt } from "./desk";
-import { checkLimits, imageSource, readAttachments } from "./attachments";
+import { useBuffers, useDesk, blankPrompt, type Attachment } from "./desk";
+import { DraftWarning } from "./DraftWarning";
+import { DraftAttachment } from "./DraftAttachment";
+import { checkLimits, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
   notice, report, show, switchSurface,
@@ -51,7 +53,8 @@ export function Composer({ wt, chat, focused }: Props) {
   const unsupportedPolicy = !permissions.includes(chat.policy);
   const approval = snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
-  const disabled = !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported;
+  const incomplete = prompt.attachments.some(a => a.unavailable);
+  const disabled = !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
   const update = (next: Partial<typeof prompt>) => {
@@ -83,11 +86,13 @@ export function Composer({ wt, chat, focused }: Props) {
     suggestions.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
   }, [index]);
 
-  const attach = async (list: FileList) => {
+  const attach = async (list: FileList, replace?: Attachment) => {
     setReading(n => n + 1);
     try {
       const next = await readAttachments([...list], allowImages);
-      const attachments = [...(useBuffers.getState().prompts[chat.id]?.attachments ?? []), ...next];
+      const current = useBuffers.getState().prompts[chat.id]?.attachments ?? [];
+      if (replace && !current.includes(replace)) return;
+      const attachments = replace ? current.map(file => file === replace ? next[0] : file) : [...current, ...next];
       checkLimits(attachments);
       update({ attachments });
       input.current?.focus();
@@ -164,6 +169,10 @@ export function Composer({ wt, chat, focused }: Props) {
   return <div className="composer-wrap">
     {approval && <AgentPrompt key={approval.id} request={approval}/>}
     {!draft && <PromptQueue session={chat}/>}
+    <DraftWarning id={chat.id}/>
+    {incomplete && <div className="composer-alert" role="status">
+      {prompt.attachments.some(a => a.unavailable === "missing") ? "草稿附件缺失，请补回或移除后再发送。" : "正在恢复草稿附件…"}
+    </div>}
     {unsupported && <div className="composer-alert">请切换到支持图片的智能体，或移除图片。</div>}
     {unsupportedPolicy && <div className="composer-alert">
       {providerNames[chat.providerId]} 不支持“{permissionLabels[chat.policy]}”。请更换智能体或在下方选择权限。
@@ -183,10 +192,8 @@ export function Composer({ wt, chat, focused }: Props) {
         {!choices.length && <div className="empty-note">{files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件"}</div>}
       </div>}
       {prompt.attachments.length > 0 && <div className="attachment-list">{prompt.attachments.map((file, i) =>
-        <button key={i} title={"移除附件 " + file.name} onClick={() => update({ attachments: prompt.attachments.filter((_, n) => n !== i) })}>
-          {file.image ? <img src={imageSource(file.image)} alt={file.name}/> : <Paperclip size={12}/>}
-          <span className="truncate">{file.name}</span><X size={12}/>
-        </button>)}</div>}
+        <DraftAttachment key={i} file={file} replace={files => report(attach(files, file))}
+          remove={() => update({ attachments: prompt.attachments.filter((_, n) => n !== i) })}/>)}</div>}
       <textarea aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
         onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); report(attach(e.clipboardData.files)); } }}
         onKeyDown={keyDown}/>

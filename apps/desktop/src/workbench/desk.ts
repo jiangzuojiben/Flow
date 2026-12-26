@@ -1,9 +1,10 @@
 import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
-import { persist } from "zustand/middleware";
+import { createJSONStorage, persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { keepWorkflowDrafts } from "./workflowDrafts";
+import { draftsAtRisk, loadDrafts, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 
 export type Panel = "files" | "search" | "diff" | "events";
 type Preferences = {
@@ -26,6 +27,7 @@ type Preferences = {
   sendWithMod: boolean;
   rail: boolean;
   rememberDrafts: boolean;
+  rememberDraftAttachments: boolean;
   agentTitles: boolean;
   preventAgentSleep: boolean;
   keepScreenOn: boolean;
@@ -37,7 +39,7 @@ export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], avatars: {}, preferred: "codex", policy: "worktree_write",
   zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
-  wrapLines: false, floatingHeight: 350,
+  rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350,
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
 };
 
@@ -87,6 +89,17 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
   createDraft: (snap, bot, chosen) => draft(snap.installedAgents, agentPreferences(snap), bot, chosen),
 }), {
   name: "flow.workbench.v1",
+  storage: createJSONStorage(() => ({
+    getItem: key => localStorage.getItem(key),
+    removeItem: key => localStorage.removeItem(key),
+    setItem: (key, value) => {
+      // A full profile must not interrupt a preference change or tab move.
+      try {
+        localStorage.setItem(key, value);
+        useDraftStatus.setState({ preferencesError: false });
+      } catch { useDraftStatus.setState({ preferencesError: true }); }
+    },
+  })),
   partialize: ({ prefs, layouts }) => ({ prefs, layouts }),
   merge: (saved, current) => {
     const old = saved as Partial<DesktopState> | undefined;
@@ -102,7 +115,7 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 }
 
 // Keep file contents and attachment data out of persistent preferences.
-export type Attachment = { name: string; text: string; image?: ChatImage };
+export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
 export type PromptDraft = { text: string; attachments: Attachment[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 interface Buffers {
@@ -112,20 +125,8 @@ interface Buffers {
   setFile: (key: string, value: WorkspaceFile | undefined) => void;
 }
 
-const storageKey = "flow.prompt-text.v1";
-function loadDrafts(): Buffers["prompts"] {
-  if (!useDesk.getState().prefs.rememberDrafts) return {};
-  try {
-    const entries = Object.entries(JSON.parse(localStorage.getItem(storageKey) || "{}"));
-    return Object.fromEntries(entries.flatMap(([id, text]) =>
-      typeof text === "string" && text ? [[id, { text, attachments: [] }]] : []));
-  } catch {
-    return {};
-  }
-}
-
 export const useBuffers = create<Buffers>((set) => ({
-  prompts: loadDrafts(),
+  prompts: loadDrafts(useDesk.getState().prefs),
   files: {},
   setPrompt: (key, value) => set(s => {
     const prompts = { ...s.prompts };
@@ -165,31 +166,29 @@ function retainedTabs(layouts: Record<string, Layout>) {
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
-function saveDrafts() {
+export function flushDrafts(retry = false) {
   clearTimeout(saveTimer);
   const { layouts, prefs } = useDesk.getState();
-  try {
-    if (!prefs.rememberDrafts) return localStorage.removeItem(storageKey);
-    const ids = retainedTabs(layouts);
-    const recent = Object.entries(useBuffers.getState().prompts).reverse();
-    let remaining = 512 * 1024;
-    const saved: [string, string][] = [];
-    for (const [id, { text }] of recent) {
-      if (!ids.has(id) || !text || text.length > remaining) continue;
-      remaining -= text.length;
-      saved.push([id, text]);
-    }
-    localStorage.setItem(storageKey, JSON.stringify(Object.fromEntries(saved.reverse())));
-  } catch {
-    // The in-memory drafts remain usable in a read-only or full profile.
-  }
+  void saveDrafts(useBuffers.getState().prompts, retainedTabs(layouts), prefs, retry);
+  if (retry && useDraftStatus.getState().preferencesError) useDesk.getState().configure({});
+  return draftsAtRisk();
 }
 
 if (typeof window !== "undefined") {
+  const initial = useBuffers.getState().prompts;
+  if (Object.values(initial).some(p => p.attachments.length)) {
+    void restoreCopies(initial).then(merge => useBuffers.setState(s => ({ prompts: merge(s.prompts) })));
+  }
+  flushDrafts();
   useBuffers.subscribe((s, prev) => {
     if (s.prompts === prev.prompts) return;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(saveDrafts, 250);
+    const changed = Object.keys({ ...prev.prompts, ...s.prompts }).some(id =>
+      s.prompts[id]?.attachments !== prev.prompts[id]?.attachments &&
+      (s.prompts[id]?.attachments.length || prev.prompts[id]?.attachments.length));
+    // Let synchronous draft-to-session transfers finish before pruning.
+    if (changed) queueMicrotask(() => flushDrafts());
+    else saveTimer = setTimeout(() => flushDrafts(), 250);
   });
   useDesk.subscribe((s, prev) => {
     if (s.layouts !== prev.layouts) {
@@ -199,11 +198,12 @@ if (typeof window !== "undefined") {
         const ids = retainedTabs(s.layouts);
         if (keys.some(id => !ids.has(id))) {
           useBuffers.setState({ prompts: Object.fromEntries(Object.entries(prompts).filter(([id]) => ids.has(id))) });
-          saveDrafts();
+          flushDrafts();
         }
       }
     }
-    if (s.prefs.rememberDrafts !== prev.prefs.rememberDrafts) saveDrafts();
+    if (s.prefs.rememberDrafts !== prev.prefs.rememberDrafts ||
+        s.prefs.rememberDraftAttachments !== prev.prefs.rememberDraftAttachments) flushDrafts();
   });
-  window.addEventListener("pagehide", saveDrafts);
+  window.addEventListener("pagehide", () => flushDrafts());
 }

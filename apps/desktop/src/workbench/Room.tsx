@@ -8,6 +8,7 @@ import { blankPrompt, useBuffers, useDesk } from "./desk";
 import { Action, Avatar, IconButton, Popup } from "./ui";
 import { providerNames } from "./tabs";
 import { useComposerField } from "./useComposerField";
+import { DraftWarning } from "./DraftWarning";
 
 export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focused: boolean }) {
   const room = useFlowStore(s => s.snapshot.teamRooms.find(r => r.id === id));
@@ -85,6 +86,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
         {pending && <button className="primary" onClick={() => flow().setActiveNav("inbox")}>处理待决事项</button>}
         <div className="spacer"/>{room.currentRound} / {room.maxRounds} 轮
       </div>
+      <DraftWarning id={id}/>
       <div className="composer">
         {!!choices.length && <div role="listbox" aria-label="提及群聊成员" className="completion-list">
           {choices.map((bot, i) => <button key={bot.id} role="option" className="menu-row"
