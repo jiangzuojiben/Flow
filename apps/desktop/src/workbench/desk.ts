@@ -29,6 +29,9 @@ type Preferences = {
   agentTitles: boolean;
   preventAgentSleep: boolean;
   keepScreenOn: boolean;
+  notifyCompletion: boolean;
+  notifyInput: boolean;
+  muteFocused: boolean;
   cacheTimer: boolean;
   cacheMinutes: 5 | 60;
 };
@@ -39,6 +42,7 @@ export const defaults: Preferences = {
   zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
   wrapLines: false, floatingHeight: 350,
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
+  notifyCompletion: false, notifyInput: false, muteFocused: true,
 };
 
 type DesktopState = {

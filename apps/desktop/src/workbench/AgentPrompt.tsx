@@ -20,7 +20,7 @@ export function AgentPrompt({ request }: { request: AgentApproval }) {
     } catch { /* The transport displays the error and the form stays editable. */ }
     finally { setBusy(false); }
   };
-  if (!questions) return <section className="agent-approval" aria-live="polite">
+  if (!questions) return <section className="agent-approval" tabIndex={-1} aria-live="polite">
     <h3><LockKeyhole size={15}/>{request.title}</h3>
     {request.detail && <pre>{request.detail}</pre>}
     <div>
@@ -31,7 +31,7 @@ export function AgentPrompt({ request }: { request: AgentApproval }) {
     </div>
   </section>;
 
-  return <form className="agent-approval agent-questions" aria-label="智能体提问"
+  return <form className="agent-approval agent-questions" tabIndex={-1} aria-label="智能体提问"
     onSubmit={e => { e.preventDefault(); if (answers.every(a => a.length)) void reply(null, true); }}>
     <h3><CircleHelp size={15}/>等待你的回答<span>{answers.filter(a => a.length).length} / {questions.length}</span></h3>
     <section>

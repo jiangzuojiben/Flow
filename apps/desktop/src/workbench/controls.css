@@ -92,6 +92,7 @@ svg { flex: none; }
   min-width: 0;
 }
 .form-body :is(input,textarea,select):focus, .decision textarea:focus { border-color: #818181; }
+.agent-approval:focus, .decision:focus { outline: 2px solid #987546; outline-offset: 2px; }
 .form-body footer { display: flex; margin-top: 2px; gap: 8px; align-items: center; justify-content: flex-end; }
 .form-body .confirm-copy, .error-text { user-select: text; white-space: pre-line; overflow-wrap: anywhere; }
 .modal-sub { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #aaa; }

@@ -12,6 +12,7 @@ import { Features } from "./Features";
 import { Panes } from "./Panes";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
+import { useDesktopNotifications } from "./notifications";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import { useReviews } from "./review";
 
@@ -79,6 +80,7 @@ export function Workspace() {
   const rightWidth = Math.min(prefs.rightWidth, Math.max(276, width - (prefs.leftOpen && !compact ? leftWidth : 0) - 360));
   useShortcuts();
   useConversationActivity();
+  useDesktopNotifications();
 
   useEffect(() => {
     if (!watchChanges || !selected) return;

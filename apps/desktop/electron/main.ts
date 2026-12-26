@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { resolve, join } from "node:path";
 import { configureBrowserTabs } from "./browser.js";
 import { listLocalOrcaProjects } from "./orca.js";
+import { registerNotifications } from "./notifications.js";
 
 let mainWindow: BrowserWindow | null = null;
 let managedServerProcess: ChildProcess | null = null;
@@ -189,6 +190,7 @@ async function createMainWindow(): Promise<void> {
   });
 
   const win = mainWindow;
+  registerNotifications(win);
   win.webContents.on("render-process-gone", () => keepAwake(false));
   win.once("closed", () => { keepAwake(false); mainWindow = null; });
   configureBrowserTabs(win.webContents, serverUrl, process.env.FLOW_RENDERER_URL);
