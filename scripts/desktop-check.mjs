@@ -110,6 +110,9 @@ try {
   const press = key => page.keyboard.press(key);
   const composer = page.getByRole("textbox", { name: "聊天输入框" });
   await page.getByText("打开项目，开始聊天").waitFor();
+  // A small Windows virtual desktop can clamp the initial BrowserWindow bounds.
+  // Use the same reference size as the later restore before measuring the UI.
+  await resize(1460, 920);
   await shot("welcome");
   const dialog = page.getByRole("dialog");
   if (process.argv.includes("--check-orca")) {
