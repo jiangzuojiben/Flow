@@ -370,6 +370,23 @@ export type FlowCommand =
       tickets: TicketSplitDraftItem[];
     }
   | {
+      type: "ticket.create";
+      projectId: string;
+      epicId?: string;
+      epicTitle?: string;
+      epicSummary?: string;
+      title: string;
+      priority: TicketPriority;
+      useCase: string;
+      assignee?: string;
+      dependsOn?: string[];
+      acceptance: string[];
+      verifyCommand?: string;
+      uiVerify?: TicketUiVerifySlot;
+      targetPaths?: string[];
+      attachments?: TicketAttachmentInput[];
+    }
+  | {
       type: "ticket.claim";
       projectId: string;
       ticketId: string;
@@ -518,6 +535,7 @@ export type FlowCommandResultMap = {
   "ticket.attachment.read": { attachment: TicketAttachmentPayload };
   "ticket.split.propose": { proposal: TicketSplitProposal };
   "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
+  "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.update": { ticket: TeamTicketRecord };
   "ticket.delete": { deletedId: string };

@@ -1,11 +1,12 @@
 import { lazy, Suspense, useState } from "react";
-import { ArrowLeft, Bell, Check, CircleSlash, LoaderCircle, Users } from "lucide-react";
+import { ArrowLeft, Bell, Check, ChevronDown, CircleSlash, FolderOpen, GitBranch, Layers, LoaderCircle, Plus, Users } from "lucide-react";
 import type { DecisionGateRecord, WorktreeRecord } from "@flow/shared";
-import { useFlowStore } from "../store/useFlowStore";
-import { flow, openChat, openRoom, report } from "./actions";
+import { useFlowStore, useTicketScope, type NavSection } from "../store/useFlowStore";
+import { addProject, flow, openChat, openRoom, report, show } from "./actions";
 import { markRead, useActivity } from "./activity";
 import { AppMenu, navigation } from "./Sidebar";
-import { AgentIcon, Avatar, IconButton, relativeTime } from "./ui";
+import { worktreeName } from "./tabs";
+import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime } from "./ui";
 
 const Plans = lazy(() => import("../components/plans/MultiPlanArena").then(m => ({ default: m.MultiPlanArena })));
 const Workflows = lazy(() => import("../components/workflow/WorkflowStudio").then(m => ({ default: m.WorkflowStudio })));
@@ -103,6 +104,90 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
   </div>;
 }
 
+const PROJECT_TINTS = ["#4a3947", "#38354f", "#29483f", "#4e4034", "#364955", "#483955"];
+export function projectTintColor(name: string) {
+  return PROJECT_TINTS[[...name].reduce((n, c) => n + c.charCodeAt(0), 0) % PROJECT_TINTS.length];
+}
+
+function TopbarProjectSwitcher({ active, wt }: { active: NavSection; wt?: WorktreeRecord }) {
+  const snap = useFlowStore(s => s.snapshot);
+  const { scope, setScope } = useTicketScope();
+  const isTeam = active === "teamwork";
+
+  if (active === "inbox") {
+    return wt ? <span className="truncate feature-project">{wt.name}</span> : null;
+  }
+  if (!snap.projects.length) {
+    return <button type="button" className="feature-switcher-btn" onClick={() => report(addProject())}>
+      <Plus size={13}/><span>添加项目</span>
+    </button>;
+  }
+
+  const currentProject = wt ? snap.projects.find(p => p.id === wt.projectId) : snap.projects[0];
+  const showingAll = isTeam && scope === "all";
+
+  const trigger = showingAll ? <>
+    <Layers size={13}/>
+    <span className="truncate">全部项目 ({snap.projects.length})</span>
+    <ChevronDown size={13}/>
+  </> : <>
+    {currentProject && <span className="project-id" style={{ backgroundColor: projectTintColor(currentProject.name) }}>
+      {currentProject.name.slice(0, 2).toUpperCase()}
+    </span>}
+    <span className="truncate">
+      {currentProject?.name ?? wt?.name ?? "选择项目"}
+      {wt && !wt.isMainCheckout ? ` · ${worktreeName(wt)}` : ""}
+    </span>
+    <ChevronDown size={13}/>
+  </>;
+
+  return <Popup label="切换项目" align="end" width={264} className="feature-switcher-btn" trigger={trigger}>
+    {isTeam && <>
+      <div className="menu-title">单子视角</div>
+      <Action icon={<Layers size={14}/>} checked={scope === "all"} hint={`${snap.teamTickets.length} 单`}
+        onClick={() => setScope("all")}>
+        全部项目（跨项目汇总）
+      </Action>
+      <hr/>
+    </>}
+    <div className="menu-title">切换项目</div>
+    {snap.projects.map(project => {
+      const wts = snap.worktrees.filter(w => w.projectId === project.id && w.status !== "archived");
+      const mainWt = wts.find(w => w.isMainCheckout) ?? wts[0];
+      if (!mainWt) return null;
+      const inProj = (!isTeam || scope === "project") && wt?.projectId === project.id;
+      const branches = wts.filter(w => w.id !== mainWt.id);
+      return <div key={project.id}>
+        <Action
+          icon={<span className="project-id" style={{ backgroundColor: projectTintColor(project.name) }}>
+            {project.name.slice(0, 2).toUpperCase()}
+          </span>}
+          hint={branches.length > 0 ? mainWt.branch : undefined}
+          checked={inProj && (!branches.length || wt?.id === mainWt.id)}
+          onClick={() => {
+            if (isTeam) setScope("project");
+            flow().selectWorktree(mainWt.id, false, true);
+          }}>
+          {project.name}
+        </Action>
+        {branches.map(b => <Action key={b.id}
+          icon={<GitBranch size={13}/>}
+          hint={b.branch !== worktreeName(b) ? b.branch : undefined}
+          checked={inProj && wt?.id === b.id}
+          onClick={() => {
+            if (isTeam) setScope("project");
+            flow().selectWorktree(b.id, false, true);
+          }}>
+          {"↳ " + worktreeName(b)}
+        </Action>)}
+      </div>;
+    })}
+    <hr/>
+    <Action icon={<Plus size={14}/>} onClick={() => report(addProject())}>添加本地项目…</Action>
+    {window.flowDesktop && <Action icon={<FolderOpen size={14}/>} onClick={() => show({ type: "import" })}>输入文件夹路径…</Action>}
+  </Popup>;
+}
+
 export function Features({ wt }: { wt?: WorktreeRecord }) {
   const active = useFlowStore(s => s.activeNav);
   const snap = useFlowStore(s => s.snapshot);
@@ -110,7 +195,8 @@ export function Features({ wt }: { wt?: WorktreeRecord }) {
     <div className="tab-bar title-drag native-inset">
       <IconButton label="返回工作区" onClick={() => flow().setActiveNav("workspace")}><ArrowLeft/></IconButton>
       <strong>{navigation.find(item => item.key === active)?.label}</strong><div className="spacer"/>
-      {wt && <span className="truncate feature-project">{wt.name}</span>}<AppMenu/>
+      <TopbarProjectSwitcher active={active} wt={wt}/>
+      <AppMenu/>
     </div>
     <div className="surface feature-host">
       <Suspense fallback={<div className="chat-empty"><LoaderCircle className="animate-spin"/></div>}>
@@ -119,7 +205,7 @@ export function Features({ wt }: { wt?: WorktreeRecord }) {
           active === "plans" ? <Plans key={wt.id} worktree={wt} plans={snap.plans} installedAgents={snap.installedAgents}/> :
           active === "workflows" ? <Workflows key={wt.id} worktree={wt} workflows={snap.workflows}
             workflowRuns={snap.workflowRuns} decisionGates={snap.decisionGates}/> :
-          <Team key={wt.id} worktree={wt} roleBots={snap.roleBots} teamPipelines={snap.teamPipelines}
+          <Team worktree={wt} roleBots={snap.roleBots} teamPipelines={snap.teamPipelines}
             teamRooms={snap.teamRooms}/>}
       </Suspense>
     </div>

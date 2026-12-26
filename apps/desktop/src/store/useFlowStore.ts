@@ -14,6 +14,20 @@ import type {
 } from "@flow/shared";
 
 export type NavSection = "workspace" | "plans" | "workflows" | "teamwork" | "inbox";
+export type TicketScope = "project" | "all";
+
+const TICKET_SCOPE_KEY = "flow.ticketScope";
+
+export const useTicketScope = create<{
+  scope: TicketScope;
+  setScope: (scope: TicketScope) => void;
+}>((set) => ({
+  scope: typeof localStorage !== "undefined" && localStorage.getItem(TICKET_SCOPE_KEY) === "all" ? "all" : "project",
+  setScope: (scope) => {
+    try { localStorage.setItem(TICKET_SCOPE_KEY, scope); } catch { /* ignore */ }
+    set({ scope });
+  },
+}));
 
 type PtyListener = (
   event: { type: "scrollback" | "output"; data: string } | { type: "exit"; exitCode: number }
@@ -104,7 +118,7 @@ export interface FlowUiState {
 
   initialize: () => Promise<void>;
   setActiveNav: (nav: NavSection) => void;
-  selectWorktree: (worktreeId: string, navigating?: boolean) => void;
+  selectWorktree: (worktreeId: string, navigating?: boolean, keepNav?: boolean) => void;
   navigate: (direction: "back" | "forward") => void;
   clearError: () => void;
   setSessionNotice: (notice: string | null) => void;
@@ -284,17 +298,18 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
 
   setActiveNav: (nav) => set({ activeNav: nav }),
 
-  selectWorktree: (worktreeId, navigating = false) => {
-    const { snapshot, selectedWorktreeId, back } = get();
+  selectWorktree: (worktreeId, navigating = false, keepNav = false) => {
+    const { snapshot, selectedWorktreeId, back, activeNav } = get();
     const wt = snapshot.worktrees.find((w) => w.id === worktreeId);
     localStorage.setItem("flow.selected", worktreeId);
     if (wt) useDesk.getState().sync(worktreeId, snapshot);
+    const nextNav = keepNav ? activeNav : "workspace";
     if (selectedWorktreeId === worktreeId) {
-      set({ activeNav: "workspace" });
+      set({ activeNav: nextNav });
       return;
     }
     set({
-      activeNav: "workspace",
+      activeNav: nextNav,
       activeDiff: null,
       ...(!navigating && selectedWorktreeId ? { back: [...back.slice(-79), selectedWorktreeId], forward: [] } : {}),
       selectedWorktreeId: worktreeId,

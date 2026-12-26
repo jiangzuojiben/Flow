@@ -542,6 +542,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return await tickets.proposeSplit(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.split.publish":
         return await tickets.publishSplit(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.create":
+        return await tickets.createTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.claim":
         return await tickets.claimTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.update":

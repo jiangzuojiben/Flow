@@ -11,7 +11,7 @@ import { runGit } from "../git/runGit.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import type { AgentSessionService } from "../sessions/agentSessionService.js";
 import type { TicketData, TicketRepository } from "./ticketRepository.js";
-import { exampleProposal, normalizeProposal, parseProposal, priority, required, validateDependencies, validateTicket } from "./ticketData.js";
+import { exampleProposal, normalizeProposal, parseProposal, priority, required, strings, validateDependencies, validateTicket } from "./ticketData.js";
 import { metadata, prepareAttachments } from "./attachments.js";
 
 type Command<T extends FlowCommand["type"]> = Extract<FlowCommand, { type: T }>;
@@ -296,6 +296,74 @@ export class TicketService {
         epics: [...data.epics, epic], tickets: [...data.tickets, ...tickets],
       }, "ticket.published", id);
       return { epic, tickets };
+    });
+  }
+
+  createTicket(cmd: Command<"ticket.create">) {
+    return this.serial(cmd.projectId, async project => {
+      const { projectId } = cmd;
+      const creator = this.name;
+      const assignee = cmd.assignee?.trim() || creator;
+      if (this.remote) required(assignee, "负责人");
+      const acceptanceTexts = strings(cmd.acceptance);
+      if (!acceptanceTexts.length) throw new Error("请至少填写一条验收项");
+      const files = prepareAttachments(cmd.attachments ?? []);
+      const data = await this.repository.load(project);
+      const now = new Date().toISOString();
+
+      const requestedTitle = cmd.epicTitle?.trim();
+      const existing = cmd.epicId
+        ? data.epics.find(e => e.id === cmd.epicId)
+        : requestedTitle ? data.epics.find(e => e.title === requestedTitle) : undefined;
+      if (cmd.epicId && !existing) throw new Error("找不到指定的母单");
+
+      const cleanTitle = required(cmd.title, "子单标题");
+      const cleanUseCase = required(cmd.useCase, "用例");
+      const epic: TicketEpicRecord = existing
+        ? { ...existing, updatedAt: now }
+        : {
+            id: nextEpicId(data),
+            projectId,
+            title: requestedTitle || cleanTitle,
+            summary: cmd.epicSummary?.trim() || cleanUseCase,
+            createdBy: creator,
+            createdAt: now,
+            updatedAt: now,
+          };
+
+      const number = data.tickets.reduce(
+        (n, t) => t.epicId === epic.id ? Math.max(n, Number(t.id.split("-T")[1]) + 1) : n,
+        epic.nextTicketNumber ?? 1,
+      );
+      epic.nextTicketNumber = number + 1;
+      const id = `${epic.id}-T${number}`;
+
+      const ticket = validateTicket({
+        id,
+        projectId,
+        epicId: epic.id,
+        title: cleanTitle,
+        priority: cmd.priority,
+        status: "open",
+        assignee,
+        useCase: cleanUseCase,
+        dependsOn: cmd.dependsOn ? strings(cmd.dependsOn) : [],
+        verifyCommand: cmd.verifyCommand,
+        uiVerify: cmd.uiVerify,
+        targetPaths: cmd.targetPaths,
+        acceptance: acceptanceTexts.map(text => ({ id: randomUUID(), text, checked: false })),
+        ...(files.length ? { attachments: metadata(files) } : {}),
+        createdAt: now,
+        updatedAt: now,
+      });
+
+      const epics = existing ? data.epics.map(e => e === existing ? epic : e) : [...data.epics, epic];
+      const tickets = [...data.tickets, ticket];
+      validateDependencies(tickets.filter(t => t.epicId === epic.id));
+
+      await this.repository.save(project, data, { epics, tickets }, files.map(f => ({ ...f, ticketId: id })));
+      this.store.replaceTickets(projectId, epics, tickets, "ticket.created", id, undefined, files);
+      return { epic, ticket };
     });
   }
 

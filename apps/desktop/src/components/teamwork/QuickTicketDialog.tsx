@@ -1,0 +1,200 @@
+import { useState } from "react";
+import type { TeamTicketRecord, TicketPriority, TicketUiVerifySlot, WorktreeRecord } from "@flow/shared";
+import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
+import { flow, notice } from "../../workbench/actions";
+import { Modal } from "../../workbench/ui";
+import { AssigneeField } from "./TeamHubDialog";
+import { useTicketFiles } from "./TicketAttachments";
+import { TicketCriteria } from "./TicketSplitDialog";
+import { PRIORITIES } from "./ticketShared";
+
+export interface QuickTicketSeed {
+  projectId?: string;
+  epicId?: string;
+  title?: string;
+  priority?: TicketPriority;
+  assignee?: string;
+}
+
+export function QuickTicketDialog({
+  wt,
+  scope,
+  seed,
+  close,
+  onCreated,
+}: {
+  wt: WorktreeRecord;
+  scope: TicketScope;
+  seed?: QuickTicketSeed;
+  close: () => void;
+  onCreated?: (ticket: TeamTicketRecord) => void;
+}) {
+  const snap = useFlowStore(s => s.snapshot);
+  const paired = snap.teamHub.paired;
+  const defaultAssignee = seed?.assignee ?? snap.teamHub.self?.name ?? "";
+
+  const [projectId, setProjectId] = useState(seed?.projectId ?? wt.projectId);
+  const projectEpics = snap.ticketEpics
+    .filter(e => e.projectId === projectId)
+    .toSorted((a, b) => b.id.localeCompare(a.id, "en", { numeric: true }));
+
+  const [epicId, setEpicId] = useState(
+    seed?.epicId && projectEpics.some(e => e.id === seed.epicId) ? seed.epicId : (projectEpics[0]?.id ?? "")
+  );
+  const [epicTitle, setEpicTitle] = useState("");
+  const [epicSummary, setEpicSummary] = useState("");
+  const [title, setTitle] = useState(seed?.title ?? "");
+  const [priority, setPriority] = useState<TicketPriority>(seed?.priority ?? "P1");
+  const [assignee, setAssignee] = useState(defaultAssignee);
+  const [useCase, setUseCase] = useState("");
+  const [dependsOn, setDependsOn] = useState<string[]>([]);
+  const [criteria, setCriteria] = useState<{
+    acceptance: string[];
+    verifyCommand?: string;
+    uiVerify?: TicketUiVerifySlot;
+  }>({ acceptance: ["完成功能实现并通过验收"] });
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const files = useTicketFiles();
+
+  const epicSiblings = epicId
+    ? snap.teamTickets
+        .filter(t => t.projectId === projectId && t.epicId === epicId)
+        .toSorted((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }))
+    : [];
+
+  const handleProjectChange = (nextProjectId: string) => {
+    setProjectId(nextProjectId);
+    const nextEpics = snap.ticketEpics
+      .filter(e => e.projectId === nextProjectId)
+      .toSorted((a, b) => b.id.localeCompare(a.id, "en", { numeric: true }));
+    setEpicId(nextEpics[0]?.id ?? "");
+    setDependsOn([]);
+  };
+
+  const handleEpicChange = (nextEpicId: string) => {
+    setEpicId(nextEpicId);
+    setDependsOn([]);
+  };
+
+  const submit = async () => {
+    if (busy || files.reading) return;
+    setBusy(true);
+    setError("");
+    try {
+      const cleanTitle = title.trim();
+      if (!cleanTitle) throw new Error("请填写单子标题");
+      const finalUseCase = (useCase.trim() || cleanTitle).slice(0, 200);
+      const acceptance = criteria.acceptance.map(line => line.trim()).filter(Boolean);
+      const finalAcceptance = acceptance.length ? acceptance : ["完成功能实现并通过验收"];
+      if (paired && !(assignee.trim() || snap.teamHub.self?.name)) {
+        throw new Error("请指定负责人");
+      }
+      const { ticket } = await flow().dispatchCommand({
+        type: "ticket.create",
+        projectId,
+        epicId: epicId || undefined,
+        epicTitle: !epicId ? (epicTitle.trim() || undefined) : undefined,
+        epicSummary: !epicId ? (epicSummary.trim() || undefined) : undefined,
+        title: cleanTitle,
+        priority,
+        useCase: finalUseCase,
+        assignee: assignee.trim() || undefined,
+        dependsOn: epicId ? dependsOn : [],
+        acceptance: finalAcceptance,
+        verifyCommand: criteria.verifyCommand?.trim() || undefined,
+        uiVerify: criteria.uiVerify,
+        attachments: files.attachments,
+      });
+      notice(`已新建正式单 ${ticket.id}`);
+      onCreated?.(ticket);
+      close();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      flow().clearError();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <Modal title="新建正式单" width={640} close={() => { if (!busy) close(); }}>
+    <form className="form-body handoff-form" onPaste={files.paste} onDrop={files.drop}
+      onDragOver={e => e.preventDefault()}
+      onSubmit={e => { e.preventDefault(); void submit(); }}>
+      {(scope === "all" || snap.projects.length > 1) && (
+        <label>所属项目
+          <select aria-label="所属项目" value={projectId} onChange={e => handleProjectChange(e.target.value)}>
+            {snap.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+      )}
+
+      <div className="form-pair">
+        <label>归属母单
+          <select aria-label="归属母单" value={epicId} onChange={e => handleEpicChange(e.target.value)}>
+            <option value="">+ 自动新建母单</option>
+            {projectEpics.map(e => <option key={e.id} value={e.id}>{e.id} · {e.title}</option>)}
+          </select>
+        </label>
+        <label>负责人
+          <AssigneeField required={paired} value={assignee} onChange={setAssignee}/>
+        </label>
+      </div>
+
+      {!epicId && (
+        <div className="form-pair">
+          <label>新母单标题（可选）
+            <input value={epicTitle} placeholder="留空则默认同单子标题" onChange={e => setEpicTitle(e.target.value)}/>
+          </label>
+          <label>母单总目标（可选）
+            <input value={epicSummary} placeholder="留空则默认同用例描述" onChange={e => setEpicSummary(e.target.value)}/>
+          </label>
+        </div>
+      )}
+
+      <div className="form-pair handoff-title">
+        <label>单子标题
+          <input required data-autofocus value={title} placeholder="简明描述要交付的功能或修复"
+            onChange={e => setTitle(e.target.value)}/>
+        </label>
+        <label>优先级
+          <select value={priority} onChange={e => setPriority(e.target.value as TicketPriority)}>
+            {PRIORITIES.map(p => <option key={p} value={p}>{p}</option>)}
+          </select>
+        </label>
+      </div>
+
+      <label>用例描述 · {Array.from(useCase).length}/200（留空默认同标题）
+        <textarea rows={2} maxLength={200} value={useCase}
+          placeholder="一句话描述触发条件与预期结果…"
+          onChange={e => setUseCase(e.target.value)}/>
+      </label>
+
+      {epicSiblings.length > 0 && (
+        <div className="ticket-stack">
+          <span className="drawer-field-label">同母单前置依赖（可选）</span>
+          <div className="ticket-row ticket-deps">
+            {epicSiblings.map(s => {
+              const active = dependsOn.includes(s.id);
+              return <button type="button" key={s.id} aria-pressed={active} title={s.title}
+                onClick={() => setDependsOn(prev => active ? prev.filter(x => x !== s.id) : [...prev, s.id])}>
+                {s.id} · {s.title.slice(0, 14)}
+              </button>;
+            })}
+          </div>
+        </div>
+      )}
+
+      <TicketCriteria item={criteria} update={patch => setCriteria({ ...criteria, ...patch })}/>
+      {files.picker}
+      {error && <span className="error-text" role="alert">{error}</span>}
+      <footer>
+        <button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>
+        <button type="submit" className="primary" disabled={busy || files.reading || !title.trim()}>
+          {busy ? "创建中…" : "创建正式单"}
+        </button>
+      </footer>
+    </form>
+  </Modal>;
+}

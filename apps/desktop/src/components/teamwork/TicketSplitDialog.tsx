@@ -3,11 +3,12 @@ import { LoaderCircle, Plus, Trash2 } from "lucide-react";
 import type {
   AgentProviderId, TicketPriority, TicketSplitDraftItem, TicketSplitProposal, TicketUiVerifyMode,
 } from "@flow/shared";
-import { useFlowStore } from "../../store/useFlowStore";
+import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, show, type Overlay } from "../../workbench/actions";
 import { providerNames } from "../../workbench/tabs";
 import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
+import { worktreeForProject } from "./ticketShared";
 
 const modes = {
   none: "无需面板对比", split_preview: "分屏页面预览对比", diff_panel: "代码差异面板对比",
@@ -77,6 +78,10 @@ export function TicketCriteria({ item, update }: { item: Criteria; update: (patc
 }
 
 export function TicketSplitDialog({ wt, sessionId, initialPrompt, providerId, model }: Extract<Overlay, { type: "ticketSplit" }>) {
+  const projects = useFlowStore(s => s.snapshot.projects);
+  const scope = useTicketScope(s => s.scope);
+  const [projectId, setProjectId] = useState(wt.projectId);
+  const targetWt = worktreeForProject(projectId, wt) ?? wt;
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [draft, setDraft] = useState<TicketSplitProposal>({ epicTitle: "", epicSummary: "", tickets: [] });
   const [busy, setBusy] = useState<"propose" | "publish">();
@@ -97,7 +102,7 @@ export function TicketSplitDialog({ wt, sessionId, initialPrompt, providerId, mo
     try {
       if (action === "propose") {
         const { proposal } = await flow().dispatchCommand({
-          type: "ticket.split.propose", projectId: wt.projectId, worktreeId: wt.id, sessionId, prompt,
+          type: "ticket.split.propose", projectId: targetWt.projectId, worktreeId: targetWt.id, sessionId, prompt,
           providerId: provider, model: provider === providerId ? model : undefined,
         });
         setDraft(proposal);
@@ -105,7 +110,7 @@ export function TicketSplitDialog({ wt, sessionId, initialPrompt, providerId, mo
         const missing = tickets.find(t => !t.assignee?.trim());
         if (flow().snapshot.teamHub.paired && missing) throw new Error(`请为 ${missing.tempKey} 指定负责人`);
         const result = await flow().dispatchCommand({
-          type: "ticket.split.publish", projectId: wt.projectId, sourceSessionId: sessionId, ...draft,
+          type: "ticket.split.publish", projectId: targetWt.projectId, sourceSessionId: sessionId, ...draft,
           tickets: tickets.map(t => ({ ...t, acceptance: t.acceptance.map(line => line.trim()).filter(Boolean) })),
         });
         show(null);
@@ -128,6 +133,13 @@ export function TicketSplitDialog({ wt, sessionId, initialPrompt, providerId, mo
   };
   return <Modal title="AI 拆单" width={700} close={close}>
     <form className="form-body ticket-split" onSubmit={e => { e.preventDefault(); void run("publish"); }}>
+      {!sessionId && (scope === "all" || projects.length > 1) && (
+        <label>所属项目
+          <select aria-label="所属项目" disabled={!!busy} value={projectId} onChange={e => setProjectId(e.target.value)}>
+            {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+      )}
       <div className="ticket-row">
         <textarea data-autofocus aria-label="需求说明" rows={2} value={prompt} disabled={!!busy}
           placeholder={hasMessages ? "补充需求（可选）" : "简述需求，按功能用例拆单"}

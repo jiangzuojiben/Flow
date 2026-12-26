@@ -12,7 +12,7 @@ export function required(value: unknown, label: string): string {
   return value.trim();
 }
 
-function strings(values: unknown): string[] {
+export function strings(values: unknown): string[] {
   if (!Array.isArray(values)) throw new Error("请检查单子列表格式");
   return [...new Set(values.map(value => required(value, "列表内容")))];
 }

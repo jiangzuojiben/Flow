@@ -7,12 +7,12 @@ import {
 } from "lucide-react";
 import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
-import { useFlowStore, type NavSection } from "../store/useFlowStore";
+import { useFlowStore, useTicketScope, type NavSection } from "../store/useFlowStore";
 import { useDesk } from "./desk";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
 } from "./actions";
 import { projectWorktrees, worktreeName, type DraftTab } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
@@ -217,6 +217,12 @@ function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
     const ids = desk().prefs.pinned;
     desk().configure({ pinned: pinned ? ids.filter(id => id !== wt.id) : [...ids, wt.id] });
   };
+  const selectRow = () => {
+    const keep = keepFeatureNav();
+    if (flow().activeNav === "teamwork") useTicketScope.getState().setScope("project");
+    flow().selectWorktree(wt.id, false, keep);
+    return keep;
+  };
   return <div id={"wt-" + wt.id} ref={ref} className={"wt-card hover-row" + (selected ? " selected" : "")}
     onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
     <button className="wt-top" title={wt.path + "\n" + wt.branch} aria-current={selected ? "page" : undefined}
@@ -226,8 +232,7 @@ function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
         if (event.key === "F2") { event.preventDefault(); show({ type: "editWorktree", wt }); return; }
         if (event.key === "Enter") {
           event.preventDefault();
-          flow().selectWorktree(wt.id);
-          requestAnimationFrame(focusActiveSurface);
+          if (!selectRow()) requestAnimationFrame(focusActiveSurface);
           return;
         }
         if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -237,7 +242,7 @@ function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
           rows.indexOf(event.currentTarget) + (event.key === "ArrowDown" ? 1 : -1);
         rows[(next + rows.length) % rows.length]?.focus();
       }}
-      onClick={() => flow().selectWorktree(wt.id)}>
+      onClick={() => { selectRow(); }}>
       <span className="truncate">{name}</span>
       {wt.isMainCheckout && <House/>}
       {pinned && <Pin/>}
@@ -261,7 +266,7 @@ function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
       </button>)}
       {!sessions.length && !terminals.length && !drafts.length && <GitBranch size={12}/>}
       {!wt.isMainCheckout && name !== wt.branch && <span className="truncate">{wt.branch}</span>}
-      <button className="spacer" aria-label={"选择 " + name} onClick={() => flow().selectWorktree(wt.id)}/>
+      <button className="spacer" aria-label={"选择 " + name} onClick={() => { selectRow(); }}/>
       <IconButton label="在此工作区新建聊天" className="quick-chat" onClick={() => {
         flow().selectWorktree(wt.id); newChat();
       }}><Plus/></IconButton>

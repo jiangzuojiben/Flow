@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, type AgentMutation } from "@flow/shared";
 import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
-import { useFlowStore } from "../store/useFlowStore";
+import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
 import {
@@ -50,9 +50,16 @@ export function selected() {
   return { wt, layout, group, tab: group && activeTab(group) };
 }
 
+export function keepFeatureNav() {
+  const nav = flow().activeNav;
+  return nav === "teamwork" || nav === "plans" || nav === "workflows";
+}
+
 export async function importProject(path: string, name?: string) {
   const { mainWorktree } = await flow().dispatchCommand({ type: "project.import", repoPath: path.trim(), name });
-  flow().selectWorktree(mainWorktree.id);
+  const keep = keepFeatureNav();
+  if (flow().activeNav === "teamwork") useTicketScope.getState().setScope("project");
+  flow().selectWorktree(mainWorktree.id, false, keep);
   desk().configure({
     leftOpen: true, collapsed: desk().prefs.collapsed.filter(id => id !== "projects" && id !== mainWorktree.projectId),
   });

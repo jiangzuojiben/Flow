@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { GitBranch, Inbox, Loader2, Play, Plus, Settings, ShieldCheck, Trash2, Users } from "lucide-react";
 import type { RoleBotRecord, TeamReviewPipelineRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
-import { useFlowStore } from "../../store/useFlowStore";
+import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { botChat, createRoom, deleteRoom, desk, newTerminal, openRoom, removeWorktree, report, show } from "../../workbench/actions";
 import { Avatar, IconButton, relativeTime } from "../../workbench/ui";
 import { providerNames } from "../../workbench/tabs";
@@ -34,8 +34,26 @@ export function TeamWorkHub({
   const { projects, worktrees, decisionGates } = snapshot;
 
   const [subTab, setSubTab] = useState<"tickets" | "pipeline" | "rooms" | "bots">("tickets");
-  const projectTickets = snapshot.teamTickets.filter(t => t.projectId === worktree.projectId);
-  const localTickets = snapshot.localTempTickets.filter(t => t.projectId === worktree.projectId);
+  const ticketScope = useTicketScope(s => s.scope);
+  const projectIds = useMemo(() => new Set(projects.map(p => p.id)), [projects]);
+  const scopedTickets = useMemo(
+    () => ticketScope === "all"
+      ? snapshot.teamTickets.filter(t => projectIds.has(t.projectId))
+      : snapshot.teamTickets.filter(t => t.projectId === worktree.projectId),
+    [snapshot.teamTickets, ticketScope, projectIds, worktree.projectId]
+  );
+  const scopedTemps = useMemo(
+    () => ticketScope === "all"
+      ? snapshot.localTempTickets.filter(t => projectIds.has(t.projectId))
+      : snapshot.localTempTickets.filter(t => t.projectId === worktree.projectId),
+    [snapshot.localTempTickets, ticketScope, projectIds, worktree.projectId]
+  );
+  const scopedEpics = useMemo(
+    () => ticketScope === "all"
+      ? snapshot.ticketEpics.filter(e => projectIds.has(e.projectId))
+      : snapshot.ticketEpics.filter(e => e.projectId === worktree.projectId),
+    [snapshot.ticketEpics, ticketScope, projectIds, worktree.projectId]
+  );
 
   // --- Topology A: Supervisor + Writer + Read-Only Reviewer Pipeline State ---
   const defaultCoord = roleBots.find((b) => b.role === "coordinator")?.id ?? roleBots[0]?.id ?? "";
@@ -96,7 +114,7 @@ export function TeamWorkHub({
     <div className="flex flex-1 flex-col overflow-hidden bg-[var(--canvas)]">
       <div className="scope-tabs team-navigation">
         <button onClick={() => setSubTab("tickets")} aria-pressed={subTab === "tickets"}>
-          单子 ({projectTickets.length + localTickets.filter(t => t.status !== "done").length})
+          单子 ({scopedTickets.length + scopedTemps.filter(t => t.status !== "done").length})
         </button>
         <button onClick={() => setSubTab("pipeline")} aria-pressed={subTab === "pipeline"}>
           代码评审 ({projectPipelines.length})
@@ -109,8 +127,8 @@ export function TeamWorkHub({
         </button>
       </div>
 
-      {subTab === "tickets" && <TicketBoard key={worktree.projectId} wt={worktree} tickets={projectTickets} temps={localTickets}
-        epics={snapshot.ticketEpics.filter(e => e.projectId === worktree.projectId)}/>}
+      {subTab === "tickets" && <TicketBoard wt={worktree} scope={ticketScope} tickets={scopedTickets}
+        temps={scopedTemps} epics={scopedEpics}/>}
 
       {/* Supervisor + Isolated Writer + Cross-Model Read-Only Reviewer */}
       {subTab === "pipeline" && (

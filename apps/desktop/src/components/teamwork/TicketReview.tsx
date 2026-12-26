@@ -12,7 +12,7 @@ export function setTicketStatus(ticket: TeamTicketRecord, status: TicketStatus) 
   });
 }
 
-export function TicketChecks({ ticket }: { ticket: TeamTicketRecord }) {
+export function TicketChecks({ ticket, onRemove }: { ticket: TeamTicketRecord; onRemove?: (id: string) => void }) {
   const [pending, setPending] = useState<{ id: string; checked: boolean }>();
   const toggle = async (id: string, checked: boolean) => {
     const toggleAcceptance = { id, checked };
@@ -24,10 +24,15 @@ export function TicketChecks({ ticket }: { ticket: TeamTicketRecord }) {
     } finally { setPending(undefined); }
   };
   return <div className="ticket-checks">
-    {ticket.acceptance.map(i => <label key={i.id}>
-      <input type="checkbox" checked={pending?.id === i.id ? pending.checked : i.checked}
-        disabled={!!pending} onChange={() => report(toggle(i.id, !i.checked))}/>{i.text}
-    </label>)}
+    {ticket.acceptance.map(i => <div key={i.id} className="ticket-check-item">
+      <label>
+        <input type="checkbox" checked={pending?.id === i.id ? pending.checked : i.checked}
+          disabled={!!pending} onChange={() => report(toggle(i.id, !i.checked))}/>
+        <span>{i.text}</span>
+      </label>
+      {onRemove && <button type="button" className="ticket-check-remove" title="删除此验收项"
+        aria-label={`删除验收项 ${i.text}`} onClick={() => onRemove(i.id)}>×</button>}
+    </div>)}
   </div>;
 }
 

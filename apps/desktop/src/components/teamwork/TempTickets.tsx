@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { Pencil, Trash2 } from "lucide-react";
 import type { LocalTempTicketRecord, TeamTicketRecord, TicketEpicRecord, TicketPriority, WorktreeRecord } from "@flow/shared";
-import { useFlowStore } from "../../store/useFlowStore";
+import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
 import { useBuffers } from "../../workbench/desk";
 import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { TicketCriteria } from "./TicketSplitDialog";
 import { useTicketFiles } from "./TicketAttachments";
+import { ProjectBadge, worktreeForProject } from "./ticketShared";
 
 const labels = { pending_handoff: "待流转", local_fixing: "本地修复中", done: "已处理" };
 
@@ -34,21 +35,25 @@ function useSubmit(close: () => void) {
 export function TempTicketDialog({ wt, temp, close }: {
   wt: WorktreeRecord; temp?: LocalTempTicketRecord; close: () => void;
 }) {
+  const projects = useFlowStore(s => s.snapshot.projects);
+  const scope = useTicketScope(s => s.scope);
+  const [projectId, setProjectId] = useState(temp?.projectId ?? wt.projectId);
   const [title, setTitle] = useState(temp?.title ?? "");
   const [summary, setSummary] = useState(temp?.summary ?? "");
   const [priority, setPriority] = useState<TicketPriority>(temp?.priority ?? "P1");
   const [status, setStatus] = useState<LocalTempTicketRecord["status"]>(temp?.status ?? "pending_handoff");
   const [startLocalFix, setStart] = useState(false);
-  const git = useFlowStore(s => s.snapshot.projects.find(p => p.id === wt.projectId)?.isGitRepo);
+  const git = projects.find(p => p.id === projectId)?.isGitRepo;
   const { busy, submit, error, dismiss } = useSubmit(close);
   const save = async () => {
-    const fields = { projectId: wt.projectId, title, summary, priority };
+    const fields = { projectId, title, summary, priority };
     if (temp) {
       await flow().dispatchCommand({ type: "ticket.temp.update", ...fields, tempTicketId: temp.id, status });
       return;
     }
+    const baseWt = worktreeForProject(projectId, wt);
     const { tempTicket, worktree, session } = await flow().dispatchCommand({
-      type: "ticket.temp.create", ...fields, baseWorktreeId: wt.id, startLocalFix,
+      type: "ticket.temp.create", ...fields, baseWorktreeId: baseWt?.id, startLocalFix: Boolean(git && startLocalFix),
       status: status === "done" ? undefined : status, providerId: desk().createDraft(flow().snapshot).providerId,
     });
     if (worktree && session) {
@@ -58,6 +63,20 @@ export function TempTicketDialog({ wt, temp, close }: {
   };
   return <Modal title={temp ? "编辑 " + temp.id : "新建临时单"} width={490} close={dismiss}>
     <form className="form-body" onSubmit={e => { e.preventDefault(); void submit(save); }}>
+      {!temp && (scope === "all" || projects.length > 1) && (
+        <label>所属项目
+          <select aria-label="所属项目" value={projectId} onChange={e => {
+            const nextId = e.target.value;
+            setProjectId(nextId);
+            if (!projects.find(p => p.id === nextId)?.isGitRepo) {
+              setStart(false);
+              if (status === "local_fixing") setStatus("pending_handoff");
+            }
+          }}>
+            {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
+          </select>
+        </label>
+      )}
       <label>标题<input required data-autofocus value={title} onChange={e => setTitle(e.target.value)}/></label>
       <label>现象或临时修复说明<textarea required rows={4} value={summary} onChange={e => setSummary(e.target.value)}/></label>
       <div className="form-pair">
@@ -130,12 +149,13 @@ function HandoffDialog({ temp, epics, close }: {
   </Modal>;
 }
 
-export function TempCard({ temp, wt, epics, formal, formalStatus, reveal }: {
+export function TempCard({ temp, wt, epics, formal, formalStatus, showProject, reveal }: {
   temp: LocalTempTicketRecord; wt: WorktreeRecord; epics: TicketEpicRecord[];
-  formal?: TeamTicketRecord; formalStatus?: string; reveal: () => void;
+  formal?: TeamTicketRecord; formalStatus?: string; showProject?: boolean; reveal: () => void;
 }) {
   const [dialog, setDialog] = useState<"edit" | "handoff">();
   const { id, projectId, status, linkedFormalTicketId, sessionId, worktreeId } = temp;
+  const projectEpics = epics.filter(e => e.projectId === projectId);
   const cleanup = status !== "done" && formal?.status === "done";
   const close = () => setDialog(undefined);
   const update = (status: LocalTempTicketRecord["status"]) =>
@@ -148,7 +168,9 @@ export function TempCard({ temp, wt, epics, formal, formalStatus, reveal }: {
   return <article className="ticket-card temp-card" data-cleanup={cleanup}>
     <div className="ticket-row">
       <span className="ticket-priority" data-priority={temp.priority}>{temp.priority}</span>
-      <code>{id}</code><strong>{temp.title}</strong>
+      <code>{id}</code>
+      {showProject && <ProjectBadge projectId={projectId}/>}
+      <strong>{temp.title}</strong>
       <span className="ticket-status" data-status={status}>{labels[status]}</span>
       <span className="spacer"/>
       <IconButton label={"编辑 " + id} onClick={() => setDialog("edit")}><Pencil/></IconButton>
@@ -173,6 +195,6 @@ export function TempCard({ temp, wt, epics, formal, formalStatus, reveal }: {
       {cleanup && <button className="primary" onClick={() => update("done")}>完成并关闭临时单</button>}
     </div>
     {dialog === "edit" && <TempTicketDialog wt={wt} temp={temp} close={close}/>}
-    {dialog === "handoff" && <HandoffDialog temp={temp} epics={epics} close={close}/>}
+    {dialog === "handoff" && <HandoffDialog temp={temp} epics={projectEpics} close={close}/>}
   </article>;
 }
