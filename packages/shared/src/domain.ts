@@ -180,6 +180,10 @@ export interface WorkspaceMatch {
   path: string;
   line: number;
   preview: string;
+  /** One-based column, zero-based preview offset and length in UTF-16 code units. */
+  column?: number;
+  previewOffset?: number;
+  matchLength?: number;
 }
 
 export type PlanDecisionAction = "pending" | "take" | "skip" | "needs_work";

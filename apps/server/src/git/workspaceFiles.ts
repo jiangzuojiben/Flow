@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import type { WorkspaceFile, WorkspaceMatch, WorktreeRecord } from "@flow/shared";
+import type { WorkspaceFile, WorkspaceMatch, WorkspaceSearchOptions, WorktreeRecord } from "@flow/shared";
+import { createWorkspaceSearch } from "./workspaceSearch.js";
 
 const exec = promisify(execFile);
 const FILE_LIMIT = 1_048_576;
@@ -137,31 +138,27 @@ async function accessFile(full: string, path: string, maxSize: number, update?: 
   }
 }
 
-export async function searchFiles(wt: WorktreeRecord, query: string) {
-  const needle = query.trim().toLocaleLowerCase();
+export async function searchFiles(wt: WorktreeRecord, query: string, options: WorkspaceSearchOptions = {}, signal?: AbortSignal) {
+  const search = createWorkspaceSearch(query, options);
   const matches: WorkspaceMatch[] = [];
-  if (!needle) return { matches, truncated: false };
+  if (!query.trim()) return { matches, truncated: false };
+  signal?.throwIfAborted();
   const { paths, truncated } = await listFiles(wt);
   // Bound I/O on huge repos. Avoid following links, ignored files or binaries.
   const deadline = Date.now() + 6000;
-  for (let i = 0; i < paths.length; i += 16) {
-    if (Date.now() > deadline) return { matches, truncated: true };
-    const batch = await Promise.all(paths.slice(i, i + 16).map((path) =>
-      readOrSaveFile(wt.path, path).catch(() => null)));
-    for (const file of batch) {
-      if (!file) continue;
-      const lines = file.text.split(/\r?\n/);
-      for (let line = 0; line < lines.length; line++) {
-        const at = lines[line].toLocaleLowerCase().indexOf(needle);
-        if (at < 0) continue;
-        if (matches.length >= RESULT_LIMIT) return { matches, truncated: true };
-        matches.push({
-          path: file.path,
-          line: line + 1,
-          preview: lines[line].slice(Math.max(0, at - 70), at + 120).trim(),
-        });
-      }
+  try {
+    for (let i = 0; i < paths.length; i += 16) {
+      signal?.throwIfAborted();
+      if (Date.now() > deadline) return { matches, truncated: true };
+      const candidates = paths.slice(i, i + 16).filter(search.accepts);
+      if (!candidates.length) continue;
+      const batch = await Promise.all(candidates.map(path => readOrSaveFile(wt.path, path).catch(() => null)));
+      signal?.throwIfAborted();
+      matches.push(...await search.scan(batch, RESULT_LIMIT + 1 - matches.length, signal));
+      if (matches.length > RESULT_LIMIT) return { matches: matches.slice(0, RESULT_LIMIT), truncated: true };
     }
+    return { matches, truncated };
+  } finally {
+    await search.close();
   }
-  return { matches, truncated };
 }

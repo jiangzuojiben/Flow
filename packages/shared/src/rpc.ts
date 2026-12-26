@@ -32,6 +32,16 @@ import type {
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 
+export interface WorkspaceSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  useRegex?: boolean;
+  includePattern?: string;
+  excludePattern?: string;
+  /** Return each occurrence with editor coordinates. Older callers get one preview per line. */
+  includePositions?: boolean;
+}
+
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
@@ -81,11 +91,11 @@ export type FlowCommand =
       type: "files.list";
       worktreeId: string;
     }
-  | {
+  | ({
       type: "files.search";
       worktreeId: string;
       query: string;
-    }
+    } & WorkspaceSearchOptions)
   | {
       type: "files.create";
       worktreeId: string;

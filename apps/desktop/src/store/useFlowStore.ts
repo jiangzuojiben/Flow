@@ -109,7 +109,7 @@ export interface FlowUiState {
   clearError: () => void;
   setSessionNotice: (notice: string | null) => void;
 
-  dispatchCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
+  dispatchCommand: <C extends FlowCommand>(cmd: C, signal?: AbortSignal) => Promise<FlowCommandResultMap[C["type"]]>;
   fetchSessionMessages: (sessionId: string) => Promise<void>;
   fetchRoomMessages: (roomId: string) => Promise<void>;
   switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode) => Promise<void>;
@@ -314,11 +314,12 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   setSessionNotice: (notice) => set({ sessionNotice: notice }),
 
   dispatchCommand: async <C extends FlowCommand>(
-    cmd: C
+    cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> => {
     const { serverUrl } = get();
     const res = await fetch(`${serverUrl}/api/command`, {
       method: "POST",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
     }).catch(error => {
