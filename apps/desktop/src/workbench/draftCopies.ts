@@ -33,7 +33,7 @@ export async function readCopies(keys: string[]) {
   } finally { db.close(); }
 }
 
-export async function syncCopies(current: Map<string, Attachment>) {
+export async function syncCopies(current: Map<string, Attachment>, ownsIndex: () => boolean) {
   if (!current.size && (typeof indexedDB === "undefined" ||
       indexedDB.databases && !(await indexedDB.databases()).some(db => db.name === database))) {
     return new Set<Attachment>();
@@ -43,6 +43,9 @@ export async function syncCopies(current: Map<string, Attachment>) {
     const existing = await transact(db, "readwrite", files => {
       const keys = files.getAllKeys();
       keys.onsuccess = () => {
+        // Opening the database is asynchronous. A newer index may already
+        // reference a file this older cleanup was going to delete.
+        if (!ownsIndex()) { files.transaction.abort(); return; }
         for (const key of keys.result) if (typeof key !== "string" || !current.has(key)) files.delete(key);
       };
       return keys;

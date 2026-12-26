@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
+import { DraftReadWarning } from "./DraftWarning";
 import { addProject, desk, flow, report, show, useOverlay } from "./actions";
 import { IconButton, ResizeHandle } from "./ui";
 import { AppMenu, Rail, Sidebar, SideHeader } from "./Sidebar";
@@ -154,6 +155,7 @@ export function Workspace() {
     {wt && floating?.visible && <Suspense fallback={null}>
       <FloatingTerminal wtId={wt.id} name={wt.name} id={floating.id} key={floating.id}/>
     </Suspense>}
+    {!settingsOpen && <DraftReadWarning/>}
     <StatusBar/>
     <Toast/>
     <Dialogs/>

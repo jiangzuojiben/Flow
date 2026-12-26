@@ -1,13 +1,13 @@
 import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
-import { createJSONStorage, persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { keepWorkflowDrafts } from "./workflowDrafts";
-import { draftsAtRisk, loadDrafts, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
+import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
+import { draftOwnersMatch, readWorkbench, recoverEdits, retainedTabs, saveWorkbench } from "./workbenchStorage";
 
 export type Panel = "files" | "search" | "diff" | "events";
-type Preferences = {
+export type Preferences = {
   leftOpen: boolean;
   leftWidth: number;
   rightWidth: number;
@@ -55,8 +55,10 @@ type DesktopState = {
   createDraft: (snapshot: AppStateSnapshot, bot?: RoleBotRecord, chosen?: AgentProviderId) => DraftTab;
 };
 
-export const useDesk = create<DesktopState>()(persist((set, get) => ({
-  prefs: defaults, layouts: {},
+const initial = readWorkbench(defaults);
+let checkingOwners = !!initial && Object.keys(initial.prompts).length > 0;
+export const useDesk = create<DesktopState>((set, get) => ({
+  prefs: initial?.prefs ?? defaults, layouts: initial?.layouts ?? {},
   configure: (partial) => set(state => ({ prefs: { ...state.prefs, ...partial } })),
   toggleCollapsed: (id) => {
     const { collapsed } = get().prefs;
@@ -87,24 +89,6 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
   },
   open: (wtId, tab, group) => get().update(wtId, layout => openTab(layout, tab, group)),
   createDraft: (snap, bot, chosen) => draft(snap.installedAgents, agentPreferences(snap), bot, chosen),
-}), {
-  name: "flow.workbench.v1",
-  storage: createJSONStorage(() => ({
-    getItem: key => localStorage.getItem(key),
-    removeItem: key => localStorage.removeItem(key),
-    setItem: (key, value) => {
-      // A full profile must not interrupt a preference change or tab move.
-      try {
-        localStorage.setItem(key, value);
-        useDraftStatus.setState({ preferencesError: false });
-      } catch { useDraftStatus.setState({ preferencesError: true }); }
-    },
-  })),
-  partialize: ({ prefs, layouts }) => ({ prefs, layouts }),
-  merge: (saved, current) => {
-    const old = saved as Partial<DesktopState> | undefined;
-    return { ...current, layouts: old?.layouts ?? {}, prefs: { ...defaults, ...old?.prefs } };
-  },
 }));
 
 export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
@@ -126,7 +110,7 @@ interface Buffers {
 }
 
 export const useBuffers = create<Buffers>((set) => ({
-  prompts: loadDrafts(useDesk.getState().prefs),
+  prompts: initial?.prompts ?? {},
   files: {},
   setPrompt: (key, value) => set(s => {
     const prompts = { ...s.prompts };
@@ -145,6 +129,20 @@ export const useBuffers = create<Buffers>((set) => ({
 export function reconcileRemoved(snapshot: AppStateSnapshot) {
   keepWorkflowDrafts(snapshot.workflows);
   const { layouts, prefs } = useDesk.getState();
+  if (checkingOwners) {
+    checkingOwners = false;
+    const { prompts } = useBuffers.getState();
+    if (!draftOwnersMatch(layouts, prompts, snapshot)) {
+      // The first snapshot precedes selection of a workspace and user edits.
+      useDraftStatus.setState({ readError: true });
+      useBuffers.setState({ prompts: {} });
+      useDesk.setState({ prefs: defaults, layouts: {} });
+      return;
+    }
+    if (prefs !== initial?.prefs || layouts !== initial?.layouts) saveWorkbench({ prefs, layouts });
+    restoreAttachments(prompts);
+    flushDrafts();
+  }
   const worktrees = new Set(snapshot.worktrees.map(w => w.id));
   const bots = new Set(snapshot.roleBots.map(b => b.id));
   const collapsible = new Set(["projects", "bots", ...bots, ...snapshot.projects.map(p => p.id)]);
@@ -160,28 +158,42 @@ export function reconcileRemoved(snapshot: AppStateSnapshot) {
   for (const id of Object.keys(next)) useDesk.getState().sync(id, snapshot);
 }
 
-function retainedTabs(layouts: Record<string, Layout>) {
-  return new Set(Object.values(layouts).flatMap(l =>
-    [...l.closed, ...l.groups.flatMap(g => g.tabs)].map(t => t.id)));
+function restoreAttachments(prompts: Buffers["prompts"]) {
+  if (Object.values(prompts).some(p => p.attachments.length)) {
+    void restoreCopies(prompts).then(merge => useBuffers.setState(s => ({ prompts: merge(s.prompts) })));
+  }
+}
+
+export function retryDraftRead(snapshot: AppStateSnapshot) {
+  if (!useDraftStatus.getState().readError) return;
+  const saved = readWorkbench(defaults);
+  if (!saved) return;
+  const restored = recoverEdits(saved, useDesk.getState().layouts, useBuffers.getState().prompts, snapshot);
+  if (!restored || !draftOwnersMatch(restored.layouts, restored.prompts, snapshot)) return;
+  // Keep subscriptions suspended until the entire restored state is installed.
+  useBuffers.setState({ prompts: restored.prompts });
+  useDesk.setState({ prefs: restored.prefs, layouts: restored.layouts });
+  reconcileRemoved(snapshot);
+  useDraftStatus.setState({ readError: false });
+  restoreAttachments(restored.prompts);
+  if (saveWorkbench(useDesk.getState())) flushDrafts();
 }
 
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 export function flushDrafts(retry = false) {
   clearTimeout(saveTimer);
   const { layouts, prefs } = useDesk.getState();
+  const { readError, preferencesError } = useDraftStatus.getState();
+  if (readError || checkingOwners) return true;
+  if (preferencesError && (!retry || !saveWorkbench({ prefs, layouts }))) return true;
   void saveDrafts(useBuffers.getState().prompts, retainedTabs(layouts), prefs, retry);
-  if (retry && useDraftStatus.getState().preferencesError) useDesk.getState().configure({});
   return draftsAtRisk();
 }
 
 if (typeof window !== "undefined") {
-  const initial = useBuffers.getState().prompts;
-  if (Object.values(initial).some(p => p.attachments.length)) {
-    void restoreCopies(initial).then(merge => useBuffers.setState(s => ({ prompts: merge(s.prompts) })));
-  }
-  flushDrafts();
+  if (!checkingOwners) flushDrafts();
   useBuffers.subscribe((s, prev) => {
-    if (s.prompts === prev.prompts) return;
+    if (s.prompts === prev.prompts || checkingOwners || useDraftStatus.getState().readError) return;
     clearTimeout(saveTimer);
     const changed = Object.keys({ ...prev.prompts, ...s.prompts }).some(id =>
       s.prompts[id]?.attachments !== prev.prompts[id]?.attachments &&
@@ -191,6 +203,8 @@ if (typeof window !== "undefined") {
     else saveTimer = setTimeout(() => flushDrafts(), 250);
   });
   useDesk.subscribe((s, prev) => {
+    const retry = useDraftStatus.getState().preferencesError;
+    if (checkingOwners || !saveWorkbench(s)) return;
     if (s.layouts !== prev.layouts) {
       const prompts = useBuffers.getState().prompts;
       const keys = Object.keys(prompts);
@@ -202,7 +216,7 @@ if (typeof window !== "undefined") {
         }
       }
     }
-    if (s.prefs.rememberDrafts !== prev.prefs.rememberDrafts ||
+    if (retry || s.prefs.rememberDrafts !== prev.prefs.rememberDrafts ||
         s.prefs.rememberDraftAttachments !== prev.prefs.rememberDraftAttachments) flushDrafts();
   });
   window.addEventListener("pagehide", () => flushDrafts());

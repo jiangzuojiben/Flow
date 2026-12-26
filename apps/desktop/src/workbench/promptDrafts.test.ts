@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { Attachment, PromptDraft } from "./desk";
+import { defaults, type Attachment, type PromptDraft } from "./desk";
 import { readCopies, syncCopies } from "./draftCopies";
 import { draftsAtRisk, loadDrafts, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
+import { emptyLayout, openTab } from "./tabs";
+import { readWorkbench } from "./workbenchStorage";
 
 vi.mock("./draftCopies", () => ({ readCopies: vi.fn(), syncCopies: vi.fn() }));
 const all = { rememberDrafts: true, rememberDraftAttachments: true };
@@ -20,9 +22,11 @@ const picture: Attachment = {
 };
 
 beforeEach(async () => {
+  data.clear();
+  useDraftStatus.setState(useDraftStatus.getInitialState());
   vi.stubGlobal("window", {});
   vi.stubGlobal("localStorage", {
-    getItem: (key: string) => data.get(key),
+    getItem: (key: string) => data.get(key) ?? null,
     setItem: (key: string, value: string) => data.set(key, value),
     removeItem: (key: string) => data.delete(key),
   });
@@ -95,17 +99,40 @@ test("reports each skipped draft and failed text write, then clears the warning 
 });
 
 test("an unreadable index does not trigger an empty startup save that removes old copies", async () => {
+  const layout = openTab(emptyLayout(), { id: "a", kind: "session" });
+  data.set("flow.workbench.v1", JSON.stringify({ state: { prefs: all, layouts: { first: layout } } }));
   data.set(indexKey, "{");
   data.set(textKey, JSON.stringify({ a: "正文" }));
-  const initial = loadDrafts(all);
-  await saveDrafts(initial, ids, all);
+  expect(readWorkbench(defaults)).toBeUndefined();
+  await saveDrafts({}, ids, all);
+  await saveDrafts({}, ids, off, true);
   expect(useDraftStatus.getState().readError).toBe(true);
   expect(data.get(indexKey)).toBe("{");
+  expect(data.get(textKey)).toBe(JSON.stringify({ a: "正文" }));
   expect(syncCopies).not.toHaveBeenCalled();
-  expect(initial.a.text).toBe("正文");
-  await saveDrafts(initial, ids, off);
-  expect(data.has(indexKey)).toBe(false);
+  data.set(indexKey, "{}");
+  expect(readWorkbench(defaults)?.prompts.a.text).toBe("正文");
+});
+
+test("refused index replacement and removal keep every previously referenced file until retry commits", async () => {
+  await saveDrafts({ a: draft("旧正文", one, picture) }, ids, all);
+  const index = data.get(indexKey);
+  const write = localStorage.setItem;
+  const refuse = () => { throw new DOMException("denied", "SecurityError"); };
+  const set = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) =>
+    key === indexKey ? refuse() : write(key, value));
+  const remove = vi.spyOn(localStorage, "removeItem").mockImplementation(refuse);
+  await saveDrafts({ a: draft("新正文", two) }, ids, all);
+  await saveDrafts({}, ids, off);
+  expect(useDraftStatus.getState().indexError).toBe(true);
+  expect(data.get(indexKey)).toBe(index);
+  expect([...disk.values()]).toEqual([one, picture]);
+  expect(syncCopies).toHaveBeenCalledTimes(1);
+  set.mockRestore();
+  remove.mockRestore();
+  await saveDrafts({}, ids, off, true);
   expect(draftsAtRisk()).toBe(false);
+  expect(disk.size).toBe(0);
 });
 
 test("partial quota failure warns without losing current input; a retry can commit it", async () => {

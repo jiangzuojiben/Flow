@@ -9,7 +9,6 @@ type Slot = { key: string; name: string; mime?: string; length: number };
 const textKey = "flow.prompt-text.v1";
 const indexKey = "flow.prompt-attachments.v1";
 const slots = new WeakMap<Attachment, Slot>();
-const unreadable = new Set<string>();
 
 export const useDraftStatus = create(() => ({
   skipped: new Set<string>(), failed: new Set<Attachment>(),
@@ -22,31 +21,29 @@ export function draftsAtRisk() {
 }
 
 function read(key: string): [string, unknown][] {
-  try {
-    const data = JSON.parse(localStorage.getItem(key) ?? "{}");
-    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error();
-    return Object.entries(data);
-  } catch {
-    // Never treat a failed read as an empty draft set and prune its files.
-    unreadable.add(key);
-    useDraftStatus.setState({ readError: true });
-    return [];
-  }
+  const data = JSON.parse(localStorage.getItem(key) ?? "{}");
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("草稿数据无效");
+  return Object.entries(data);
 }
 
 // Restore the index synchronously. Even an attachment-only welcome tab must
 // count as edited while IndexedDB opens, and unavailable files keep their slot.
-export function loadDrafts(prefs: Options): Prompts {
+export function loadDrafts(prefs: Partial<Options>): Prompts {
   const prompts: Prompts = Object.create(null);
-  if (!prefs.rememberDrafts || typeof window === "undefined") return prompts;
+  if (typeof window === "undefined") return prompts;
+  // Legacy text-only preferences have no attachment switch and no index.
+  if (prefs.rememberDraftAttachments === undefined && read(indexKey).length) throw new Error("草稿附件偏好缺失");
+  if (prefs.rememberDrafts === false) return prompts;
   for (const [id, text] of read(textKey)) {
     if (typeof text === "string" && text) prompts[id] = { text, attachments: [] };
   }
   if (prefs.rememberDraftAttachments !== true) return prompts;
   for (const [id, entries] of read(indexKey)) {
-    if (!Array.isArray(entries) || !entries.length) continue;
+    if (!Array.isArray(entries) || !entries.length || entries.length > 20) {
+      throw new Error("草稿附件索引无效");
+    }
     const prompt = prompts[id] ??= { text: "", attachments: [] };
-    prompt.attachments = entries.slice(0, 20).map(slot => {
+    prompt.attachments = entries.map(slot => {
       const name = typeof slot?.name === "string" && slot.name || "未知附件";
       const file: Attachment = { name, text: "", unavailable: "loading" };
       if (typeof slot?.key === "string" && slot.key && Number.isSafeInteger(slot.length) &&
@@ -112,12 +109,10 @@ function mergeRestored(current: Prompts, restored: Map<Attachment, Attachment>) 
   return prompts;
 }
 
-function write(key: string, data: string | null, replace: boolean) {
-  if (unreadable.has(key) && !replace) return false;
+function write(key: string, data: string | null) {
   try {
     if (data === null) localStorage.removeItem(key);
     else localStorage.setItem(key, data);
-    if (unreadable.delete(key)) useDraftStatus.setState({ readError: !!unreadable.size });
     return true;
   } catch { return false; }
 }
@@ -125,6 +120,7 @@ function write(key: string, data: string | null, replace: boolean) {
 let lastIndex: string | null | undefined;
 let writes = Promise.resolve();
 export function saveDrafts(prompts: Prompts, ids: Set<string>, prefs: Options, retry = false) {
+  if (useDraftStatus.getState().readError || useDraftStatus.getState().preferencesError) return writes;
   const recent = prefs.rememberDrafts ? Object.entries(prompts).filter(([id]) => ids.has(id)).reverse() : [];
   const skipped = new Set<string>();
   const texts: [string, string][] = [];
@@ -135,8 +131,7 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, prefs: Options, r
     remaining -= text.length;
     texts.push([id, text]);
   }
-  const textError = !write(textKey, texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null,
-    retry || !prefs.rememberDrafts);
+  const textError = !write(textKey, texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null);
   useDraftStatus.setState({ skipped, textError });
 
   // The small ordered index can survive a quota refusal for the actual file.
@@ -158,16 +153,24 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, prefs: Options, r
     }
   }
   const serialized = files.size ? JSON.stringify(index) : null;
-  if (serialized === lastIndex && !retry && !unreadable.has(indexKey)) return writes;
-  const indexError = !write(indexKey, serialized, retry || !prefs.rememberDrafts || !prefs.rememberDraftAttachments);
-  lastIndex = indexError ? undefined : serialized;
-  if (unreadable.has(indexKey)) return writes;
-  useDraftStatus.setState({ indexError, pending: true });
+  if (serialized === lastIndex && !retry) return writes;
+  // Until the new index commits, the last successful index still owns its
+  // files. A failed removeItem is just as significant as a failed setItem.
+  if (!write(indexKey, serialized)) {
+    lastIndex = undefined;
+    useDraftStatus.setState({ indexError: true });
+    return writes;
+  }
+  lastIndex = serialized;
+  useDraftStatus.setState({ indexError: false, pending: true });
   // Serialize cleanup behind in-flight puts, and ignore stale completions.
   const task = writes.then(async () => {
     if (writes !== task) return;
     try {
-      const failed = await syncCopies(files);
+      const failed = await syncCopies(files, () => {
+        try { return writes === task && localStorage.getItem(indexKey) === serialized; }
+        catch { return false; }
+      });
       if (writes === task) useDraftStatus.setState({ failed, cleanupError: false, pending: false });
     } catch {
       if (writes === task) useDraftStatus.setState({ failed: new Set(files.values()), cleanupError: true, pending: false });

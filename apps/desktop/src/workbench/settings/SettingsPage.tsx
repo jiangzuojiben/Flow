@@ -12,7 +12,8 @@ import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
 import { shortcutList } from "../shortcuts";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
-import { DraftWarning } from "../DraftWarning";
+import { DraftReadWarning, DraftWarning } from "../DraftWarning";
+import { useDraftStatus } from "../promptDrafts";
 import "./settings.css";
 
 const pages = [
@@ -250,7 +251,7 @@ function Preferences({ page, go, projectId }: {
   const [host, setHost] = useState("本机");
   useEffect(() => { void window.flowDesktop?.getHostname().then(setHost).catch(() => {}); }, []);
   const installed = snap.installedAgents.filter(a => a.installed && a.providerId !== "mock");
-  const drafts = <>
+  const drafts = useDraftStatus(s => s.readError) ? <DraftReadWarning/> : <>
     <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
       description="关闭后清除本机的草稿和附件副本，保留当前输入和待发队列。"
       onChange={rememberDrafts => configure({ rememberDrafts, rememberDraftAttachments: false })}/>
