@@ -45,6 +45,10 @@ jobs:
       - name: Check desktop and Electron types
         run: npm run typecheck -w @flow/desktop
       - name: Run Vitest
+        # A Windows short user path (RUNNER~1) changes the DSH fixture's escaped directory.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: npm test
       - name: Build all workspaces
         run: npm run build
