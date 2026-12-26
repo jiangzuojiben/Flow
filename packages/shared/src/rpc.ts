@@ -31,6 +31,7 @@ import type {
   WorktreeRecord,
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
+import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
@@ -100,6 +101,25 @@ export type FlowCommand =
       type: "files.save";
       worktreeId: string;
       file: WorkspaceFile;
+    }
+  | {
+      type: "worktree.history";
+      worktreeId: string;
+      offset?: number;
+      headCommit?: string;
+    }
+  | {
+      type: "worktree.historyDiff";
+      worktreeId: string;
+      scope: GitComparison;
+    }
+  | {
+      type: "worktree.historyPatch";
+      worktreeId: string;
+      scope: GitComparison;
+      baseCommit: string | null;
+      headCommit: string;
+      path: string;
     }
   | {
       type: "worktree.index";
@@ -365,6 +385,9 @@ export type FlowCommandResultMap = {
   "files.create": { file: WorkspaceFile };
   "files.save": { file: WorkspaceFile };
   "worktree.remove": { removedId: string };
+  "worktree.history": GitHistoryPage;
+  "worktree.historyDiff": GitHistoryDiff;
+  "worktree.historyPatch": { patch: string; truncated: boolean };
   "worktree.index": GitIndexSnapshot;
   "worktree.stage": { path: string; staged: boolean };
   "worktree.commit": { commitSha: string; branch: string };

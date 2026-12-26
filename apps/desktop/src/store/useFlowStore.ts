@@ -322,7 +322,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
     }).catch(error => {
-      if (cmd.type !== "files.search") set({ lastError: "无法连接本地运行时，请稍后重试。" });
+      const message = "无法连接本地运行时，请稍后重试。";
+      if (cmd.type.startsWith("worktree.history")) throw new Error(message);
+      if (cmd.type !== "files.search") set({ lastError: message });
       throw error;
     });
     const payload = (await res.json()) as {
@@ -332,7 +334,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     };
     if (!res.ok || !payload.ok || payload.result === undefined) {
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
-      if (!cmd.type.startsWith("files.")) set({ lastError: errMsg });
+      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history")) set({ lastError: errMsg });
       throw new Error(errMsg);
     }
     return payload.result;
@@ -437,7 +439,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     set({ diffLoading: true });
     try {
       const res = await fetch(
-        `${get().serverUrl}/api/worktrees/${encodeURIComponent(targetId)}/diff`
+        `${get().serverUrl}/api/worktrees/${encodeURIComponent(targetId)}/diff?scope=uncommitted`
       );
       const json = (await res.json()) as { ok: boolean; diff?: WorktreeDiffSnapshot };
       if (request !== diffRequest || targetId !== get().selectedWorktreeId) return;
