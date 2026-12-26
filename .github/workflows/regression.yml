@@ -88,14 +88,16 @@ jobs:
       - id: startup
         timeout-minutes: 5
         run: node scripts/start-check.mjs
-      - name: Provide offline default CLI for layout tests
+      - name: Set up Windows paths and offline CLI fixtures
         run: |
           # Use one canonical path for Git, Electron, and offline fixtures (no RUNNER~1 aliases).
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          # The baseline assumes an installed default. Discover only, never launch a real CLI.
+          # Match the layout and command-override scenarios. These shims must never start a session.
           $bin = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'flow-offline-bin')
-          Set-Content -LiteralPath (Join-Path $bin 'codex.cmd') -Encoding ascii -Value '@exit /b 1'
+          foreach ($command in 'codex.cmd', 'agy.cmd') {
+            Set-Content -LiteralPath (Join-Path $bin $command) -Encoding ascii -Value '@exit /b 1'
+          }
           $bin.FullName >> $env:GITHUB_PATH
       - id: desktop
         timeout-minutes: 8
