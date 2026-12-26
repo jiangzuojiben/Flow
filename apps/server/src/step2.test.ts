@@ -46,7 +46,7 @@ describe("Flow Step 2 Seamless Chat <-> CLI Multi-Agent Engine", () => {
         providerSessionId: "thread-999",
         policy: "worktree_write",
       }).command
-    ).toBe("codex resume thread-999");
+    ).toBe("codex -s workspace-write resume thread-999");
 
     const gemini = new GeminiCliAdapter();
     expect(

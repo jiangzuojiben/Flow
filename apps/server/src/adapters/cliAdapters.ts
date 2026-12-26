@@ -1,10 +1,19 @@
-import { execFileSync } from "node:child_process";
+import { killProcessTree } from "./processTree.js";
 import { spawn } from "cross-spawn";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AgentProviderId, AgentStreamEvent, SessionToolEvent } from "@flow/shared";
-import type { AgentAdapter, AgentTurnRequest, AgentTurnResult, InteractiveCliLaunchSpec } from "./types.js";
+import type { AgentAdapter, AgentTurnRequest, AgentTurnResult, InteractiveCliLaunchSpec, InteractiveParams } from "./types.js";
+import { buildInteractive, quoteArg, resolveProgram } from "./agentLaunch.js";
+import type { AgentSettingsService } from "./agentSettings.js";
+import type { AgentApprovals } from "./agentApprovals.js";
+import { askQuestions } from "./agentQuestions.js";
+import { CatalogAdapter } from "./acpAdapter.js";
+import { PiAdapter } from "./piAdapter.js";
+import { runCodexChat } from "./codexChat.js";
+import { record, stringValue, type ObjectValue } from "./agentRpc.js";
+import { AGENT_IDS } from "@flow/shared";
 import { withImagePaths } from "../sessions/chatImages.js";
 import { createFile, readOrSaveFile } from "../git/workspaceFiles.js";
 
@@ -27,34 +36,16 @@ function fileChanges(item: Record<string, unknown>): NonNullable<SessionToolEven
   return files;
 }
 
-function killProcessTree(pid: number | undefined): void {
-  if (!pid) return;
-  try {
-    if (process.platform === "win32") {
-      execFileSync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
-        stdio: "ignore",
-        windowsHide: true,
-      });
-    } else {
-      process.kill(-pid, "SIGTERM");
-    }
-  } catch {
-    try {
-      process.kill(pid, "SIGKILL");
-    } catch {
-      // Already exited
-    }
-  }
-}
-
 interface SpawnJsonlOptions {
   command: string;
   args: string[];
   cwd: string;
   stdinText: string;
+  env: NodeJS.ProcessEnv;
   signal: AbortSignal;
   onJsonLine: (obj: Record<string, unknown>) => void;
   onRawLine?: (line: string) => void;
+  onControl?: (request: ObjectValue, signal: AbortSignal) => Promise<ObjectValue>;
 }
 
 function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; stderr: string }> {
@@ -69,15 +60,53 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
       shell: false,
       detached: process.platform !== "win32",
       windowsHide: true,
-      env: { ...process.env },
+      env: opts.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
     let stdoutBuf = "";
     let stderrAcc = "";
     let settled = false;
+    const controls = new Map<string, AbortController>();
+    const release = () => {
+      for (const controller of controls.values()) controller.abort();
+      controls.clear();
+    };
+    const receive = (line: string) => {
+      let frame: ObjectValue;
+      try { frame = record(JSON.parse(line)); } catch { opts.onRawLine?.(line); return; }
+      if (opts.onControl) {
+        const id = stringValue(frame.request_id);
+        if (frame.type === "control_cancel_request") {
+          controls.get(id)?.abort();
+          controls.delete(id);
+          return;
+        }
+        if (frame.type === "control_request") {
+          if (!id || controls.has(id)) return;
+          const controller = new AbortController();
+          controls.set(id, controller);
+          const reply = (response: ObjectValue) => {
+            if (controller.signal.aborted || settled || !child.stdin.writable) return;
+            controls.delete(id);
+            child.stdin.write(JSON.stringify({ type: "control_response", response: { request_id: id, ...response } }) + "\n");
+          };
+          void opts.onControl(record(frame.request), controller.signal).then(
+            response => reply({ subtype: "success", response }),
+            () => reply({ subtype: "error", error: "Unsupported request" }),
+          );
+          return;
+        }
+        if (frame.type === "result") {
+          release();
+          child.stdin.end();
+        }
+      }
+      opts.onJsonLine(frame);
+    };
 
     const onAbort = () => {
+      release();
       killProcessTree(child.pid);
       if (!settled) {
         settled = true;
@@ -94,14 +123,7 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
       while (idx !== -1) {
         const line = stdoutBuf.slice(0, idx).trim();
         stdoutBuf = stdoutBuf.slice(idx + 1);
-        if (line) {
-          try {
-            const parsed = JSON.parse(line) as Record<string, unknown>;
-            opts.onJsonLine(parsed);
-          } catch {
-            opts.onRawLine?.(line);
-          }
-        }
+        if (line) receive(line);
         idx = stdoutBuf.indexOf("\n");
       }
     });
@@ -115,6 +137,7 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
     });
 
     child.on("error", (err) => {
+      release();
       opts.signal.removeEventListener("abort", onAbort);
       if (!settled) {
         settled = true;
@@ -125,13 +148,8 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
     child.on("close", (code) => {
       opts.signal.removeEventListener("abort", onAbort);
       if (settled) return;
-      if (stdoutBuf.trim()) {
-        try {
-          opts.onJsonLine(JSON.parse(stdoutBuf.trim()) as Record<string, unknown>);
-        } catch {
-          opts.onRawLine?.(stdoutBuf.trim());
-        }
-      }
+      if (stdoutBuf.trim()) receive(stdoutBuf.trim());
+      release();
       if (!settled) {
         settled = true;
         resolvePromise({ exitCode: code ?? 1, stderr: stderrAcc.trim() });
@@ -142,15 +160,9 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
       // A CLI may reject its flags and exit before consuming the prompt.
       child.stdin.on("error", () => {});
       child.stdin.write(opts.stdinText);
-      child.stdin.end();
+      if (!opts.onControl) child.stdin.end();
     }
   });
-}
-
-function quoteArg(val: string): string {
-  if (/^[\w@./:-]+$/.test(val)) return val;
-  if (/[\r\n\0]/.test(val)) throw new Error("无效的命令行参数");
-  return "'" + val.replaceAll("'", process.platform === "win32" ? "''" : "'\\''") + "'";
 }
 
 /**
@@ -158,6 +170,7 @@ function quoteArg(val: string): string {
  */
 export class ClaudeCliAdapter implements AgentAdapter {
   readonly providerId: AgentProviderId = "claude";
+  constructor(private settings?: AgentSettingsService, private approvals?: AgentApprovals) {}
 
   async runTurn(
     req: AgentTurnRequest,
@@ -165,14 +178,19 @@ export class ClaudeCliAdapter implements AgentAdapter {
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
     const start = Date.now();
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings);
+    // Claude's AskUserQuestion requires a bidirectional input stream even
+    // when a read-only plan or a preset eliminates ordinary tool prompts.
+    const interactive = this.approvals && (req.interactiveChat || req.images?.length || ["ask", "accept-edits", "auto"].includes(req.policy));
     const args = [
+      ...program.base, ...program.custom,
       "-p",
       "--output-format",
       "stream-json",
       "--verbose",
       "--include-partial-messages",
-      "--permission-mode",
-      req.policy === "plan_readonly" ? "plan" : "acceptEdits",
+      ...(interactive ? ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"] : []),
+      ...program.permissions,
     ];
     if (req.providerSessionId) {
       args.push("--resume", req.providerSessionId);
@@ -180,6 +198,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
     if (req.model) {
       args.push("--model", req.model);
     }
+    if (req.effort) args.push("--effort", req.effort);
     if (req.systemPrompt) {
       args.push("--append-system-prompt", req.systemPrompt);
     }
@@ -191,10 +210,37 @@ export class ClaudeCliAdapter implements AgentAdapter {
     let failure = "";
 
     const { exitCode, stderr } = await runJsonlProcess({
-      command: "claude",
+      command: program.file, env: program.env,
       args,
       cwd: req.cwd,
-      stdinText: req.prompt,
+      stdinText: interactive ? JSON.stringify({
+        type: "user", session_id: req.providerSessionId ?? "", parent_tool_use_id: null,
+        message: { role: "user", content: [
+          { type: "text", text: req.prompt },
+          ...(req.images ?? []).map(i => ({ type: "image", source: { type: "base64", media_type: i.mime, data: i.base64 } })),
+        ] },
+      }) + "\n" : req.prompt,
+      onControl: interactive ? async (request, lifetime) => {
+        if (request.subtype !== "can_use_tool") throw new Error("Unsupported control request");
+        const input = record(request.input);
+        if (request.tool_name === "AskUserQuestion") {
+          const answers = await askQuestions("claude", req.sessionId, input.questions, this.approvals!, lifetime);
+          return answers ? { behavior: "allow", updatedInput: { ...input, answers } }
+            : { behavior: "deny", message: "本轮未提供回答" };
+        }
+        const detail = JSON.stringify(input, null, 2);
+        if (req.policy === "plan_readonly" || detail.length > 12000) {
+          return { behavior: "deny", message: "请在当前权限范围内操作，或缩短工具参数后重试。" };
+        }
+        const choice = await this.approvals!.request({
+          sessionId: req.sessionId, title: "允许使用 " + (stringValue(request.tool_name) || "工具") + "？",
+          detail, options: [
+            { optionId: "deny", kind: "reject_once", name: "拒绝" },
+            { optionId: "allow", kind: "allow_once", name: "允许一次" },
+          ],
+        }, lifetime);
+        return choice === "allow" ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "用户拒绝了此次操作" };
+      } : undefined,
       signal,
       onJsonLine: (obj) => {
         const sid = typeof obj.session_id === "string" ? obj.session_id : undefined;
@@ -280,27 +326,8 @@ export class ClaudeCliAdapter implements AgentAdapter {
     };
   }
 
-  buildInteractiveCliCommand(params: {
-    providerSessionId?: string;
-    model?: string;
-    policy: "plan_readonly" | "worktree_write";
-  }): InteractiveCliLaunchSpec {
-    const parts = ["claude"];
-    if (params.providerSessionId) {
-      parts.push("--resume", quoteArg(params.providerSessionId));
-    }
-    if (params.model) {
-      parts.push("--model", quoteArg(params.model));
-    }
-    if (params.policy === "plan_readonly") {
-      parts.push("--permission-mode", "plan");
-    }
-    return {
-      command: parts.join(" "),
-      description: params.providerSessionId
-        ? `Resuming Claude Code session ${params.providerSessionId.slice(0, 8)}`
-        : "Starting interactive Claude Code CLI",
-    };
+  buildInteractiveCliCommand(params: InteractiveParams) {
+    return buildInteractive(this.providerId, params, this.settings);
   }
 }
 
@@ -309,13 +336,19 @@ export class ClaudeCliAdapter implements AgentAdapter {
  */
 export class CodexCliAdapter implements AgentAdapter {
   readonly providerId: AgentProviderId = "codex";
+  constructor(private settings?: AgentSettingsService, private approvals?: AgentApprovals) {}
 
   async runTurn(
     req: AgentTurnRequest,
     onEvent: (event: AgentStreamEvent) => void,
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
-    return withImagePaths(req.images, paths => this.exec(req, onEvent, signal, paths));
+    return withImagePaths(req.images, paths => {
+      const plan = req.policy === "plan_readonly" && req.interactiveChat;
+      if (this.settings && this.approvals && (req.policy === "ask" || req.policy === "auto" || plan))
+        return runCodexChat(req, onEvent, signal, paths, this.settings, this.approvals);
+      return this.exec(req, onEvent, signal, paths);
+    });
   }
 
   private async exec(
@@ -325,9 +358,9 @@ export class CodexCliAdapter implements AgentAdapter {
     paths: string[]
   ): Promise<AgentTurnResult> {
     const start = Date.now();
-    const sandbox = req.policy === "plan_readonly" ? "read-only" : "workspace-write";
-    // --sandbox belongs to exec, including when the child command is resume.
-    const args = ["exec", "-s", sandbox];
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings);
+    // Sandbox and approval flags belong to exec, before the optional resume subcommand.
+    const args = [...program.base, "exec", ...program.custom, ...program.permissions];
     if (req.providerSessionId) args.push("resume");
     for (const image of paths) args.push("--image", image);
     args.push("--json", "--skip-git-repo-check");
@@ -346,7 +379,7 @@ export class CodexCliAdapter implements AgentAdapter {
 
     let failure = "";
     const { exitCode, stderr } = await runJsonlProcess({
-      command: "codex",
+      command: program.file, env: program.env,
       args,
       cwd: req.cwd,
       stdinText: fullPrompt,
@@ -418,26 +451,8 @@ export class CodexCliAdapter implements AgentAdapter {
     };
   }
 
-  buildInteractiveCliCommand(params: {
-    providerSessionId?: string;
-    model?: string;
-    effort?: string;
-    policy: "plan_readonly" | "worktree_write";
-  }): InteractiveCliLaunchSpec {
-    const parts = ["codex"];
-    if (params.model) parts.push("-m", quoteArg(params.model));
-    if (params.effort) parts.push("-c", quoteArg(`model_reasoning_effort=${params.effort}`));
-    // Preserve the native interactive CLI's configured defaults on resume.
-    if (params.policy === "plan_readonly") parts.push("-s", "read-only");
-    if (params.providerSessionId) {
-      parts.push("resume", quoteArg(params.providerSessionId));
-    }
-    return {
-      command: parts.join(" "),
-      description: params.providerSessionId
-        ? `Resuming Codex thread ${params.providerSessionId.slice(0, 8)}`
-        : "Starting interactive Codex CLI",
-    };
+  buildInteractiveCliCommand(params: InteractiveParams) {
+    return buildInteractive(this.providerId, params, this.settings);
   }
 }
 
@@ -446,15 +461,19 @@ export class CodexCliAdapter implements AgentAdapter {
  */
 export class GeminiCliAdapter implements AgentAdapter {
   readonly providerId: AgentProviderId = "gemini";
+  constructor(private settings?: AgentSettingsService, private approvals?: AgentApprovals) {}
 
   async runTurn(
     req: AgentTurnRequest,
     onEvent: (event: AgentStreamEvent) => void,
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
+    if (this.settings && this.approvals && (req.policy === "ask" || req.policy === "accept-edits" ||
+        req.policy === "plan_readonly" || req.images?.length || req.effort))
+      return new CatalogAdapter("gemini", this.settings, this.approvals).runTurn(req, onEvent, signal);
     const start = Date.now();
-    const approvalMode = req.policy === "plan_readonly" ? "plan" : "auto_edit";
-    const args = ["-p", "", "-o", "stream-json", "--approval-mode", approvalMode];
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings);
+    const args = [...program.base, ...program.custom, "-p", "", "-o", "stream-json", ...program.permissions];
     if (req.providerSessionId) {
       args.push("--resume", req.providerSessionId);
     }
@@ -470,7 +489,7 @@ export class GeminiCliAdapter implements AgentAdapter {
     let outputText = "";
 
     const { exitCode, stderr } = await runJsonlProcess({
-      command: "gemini",
+      command: program.file, env: program.env,
       args,
       cwd: req.cwd,
       stdinText: fullPrompt,
@@ -538,27 +557,8 @@ export class GeminiCliAdapter implements AgentAdapter {
     };
   }
 
-  buildInteractiveCliCommand(params: {
-    providerSessionId?: string;
-    model?: string;
-    policy: "plan_readonly" | "worktree_write";
-  }): InteractiveCliLaunchSpec {
-    const parts = ["gemini"];
-    if (params.providerSessionId) {
-      parts.push("--resume", quoteArg(params.providerSessionId));
-    }
-    if (params.model) {
-      parts.push("-m", quoteArg(params.model));
-    }
-    if (params.policy === "plan_readonly") {
-      parts.push("--approval-mode", "plan");
-    }
-    return {
-      command: parts.join(" "),
-      description: params.providerSessionId
-        ? `Resuming Gemini CLI session ${params.providerSessionId.slice(0, 8)}`
-        : "Starting interactive Gemini CLI",
-    };
+  buildInteractiveCliCommand(params: InteractiveParams) {
+    return buildInteractive(this.providerId, params, this.settings);
   }
 }
 
@@ -1006,14 +1006,18 @@ rl.on("line", (line) => {
 export class AgentAdapterRegistry {
   private readonly adapters: Map<AgentProviderId, AgentAdapter>;
 
-  constructor(dataDir: string) {
+  constructor(dataDir: string, readonly settings: AgentSettingsService, approvals: AgentApprovals) {
     const list: AgentAdapter[] = [
-      new ClaudeCliAdapter(),
-      new CodexCliAdapter(),
-      new GeminiCliAdapter(),
+      new ClaudeCliAdapter(settings, approvals),
+      new CodexCliAdapter(settings, approvals),
+      new GeminiCliAdapter(settings, approvals),
+      new PiAdapter(settings),
       new MockAgentAdapter(dataDir),
     ];
     this.adapters = new Map(list.map((a) => [a.providerId, a]));
+    for (const id of AGENT_IDS) {
+      if (!this.adapters.has(id)) this.adapters.set(id, new CatalogAdapter(id, settings, approvals));
+    }
   }
 
   get(providerId: AgentProviderId): AgentAdapter {

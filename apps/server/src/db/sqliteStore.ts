@@ -3,7 +3,6 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
-  AgentCliHealth,
   AgentSessionRecord,
   AppStateSnapshot,
   ChatImage,
@@ -27,7 +26,8 @@ export type StoreListener = (event: DomainEventRecord, snapshot: AppStateSnapsho
 export class FlowSqliteStore {
   readonly db: DatabaseSync;
   private listeners = new Set<StoreListener>();
-  private installedAgents: AgentCliHealth[] = [];
+  private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals"> =
+    () => ({ installedAgents: [] });
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
 
   constructor(dbPath: string) {
@@ -41,6 +41,13 @@ export class FlowSqliteStore {
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
+
+      CREATE TABLE IF NOT EXISTS agent_settings (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        revision INTEGER NOT NULL,
+        prefs TEXT NOT NULL,
+        environment TEXT NOT NULL
+      );
 
       CREATE TABLE IF NOT EXISTS domain_events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -92,6 +99,7 @@ export class FlowSqliteStore {
         transcript_path TEXT,
         active_terminal_id TEXT,
         cli_started_at TEXT,
+        last_turn_completed_at TEXT,
         status TEXT NOT NULL DEFAULT 'idle',
         last_error TEXT,
         created_at TEXT NOT NULL,
@@ -292,6 +300,7 @@ export class FlowSqliteStore {
     // Safe additive migrations for existing Step 1/2 SQLite databases
     for (const alterSql of [
       "ALTER TABLE agent_sessions ADD COLUMN cli_started_at TEXT",
+      "ALTER TABLE agent_sessions ADD COLUMN last_turn_completed_at TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN last_error TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN effort TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN bot_id TEXT",
@@ -311,8 +320,8 @@ export class FlowSqliteStore {
     }
   }
 
-  setInstalledAgents(agents: AgentCliHealth[]): void {
-    this.installedAgents = agents;
+  setAgentStateProvider(provider: FlowSqliteStore["agentState"]): void {
+    this.agentState = provider;
   }
 
   setLiveTerminalsProvider(provider: () => TerminalSessionRecord[]): void {
@@ -560,7 +569,7 @@ export class FlowSqliteStore {
           `UPDATE agent_sessions SET
              title = ?, provider_id = ?, model = ?, effort = ?, surface = ?, policy = ?,
              provider_session_id = ?, transcript_path = ?, active_terminal_id = ?,
-             cli_started_at = ?, status = ?, last_error = ?, updated_at = ?
+             cli_started_at = ?, last_turn_completed_at = ?, status = ?, last_error = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(
@@ -574,6 +583,7 @@ export class FlowSqliteStore {
           next.transcriptPath ?? null,
           next.activeTerminalId ?? null,
           next.cliStartedAt ?? null,
+          next.lastTurnCompletedAt ?? null,
           next.status,
           next.lastError ?? null,
           next.updatedAt,
@@ -1507,7 +1517,7 @@ export class FlowSqliteStore {
       teamPipelines: pipelineRows.map((r) => this.mapTeamPipeline(r)),
       teamRooms: roomRows.map((r) => this.mapTeamRoom(r)),
       decisionGates: gateRows.map((r) => this.mapGate(r)),
-      installedAgents: this.installedAgents,
+      ...this.agentState(),
       recentEvents: eventRows.map((r) => ({
         seq: Number(r.seq),
         id: String(r.id),
@@ -1570,6 +1580,7 @@ export class FlowSqliteStore {
       transcriptPath: r.transcript_path ? String(r.transcript_path) : undefined,
       activeTerminalId: r.active_terminal_id ? String(r.active_terminal_id) : undefined,
       cliStartedAt: r.cli_started_at ? String(r.cli_started_at) : undefined,
+      lastTurnCompletedAt: r.last_turn_completed_at ? String(r.last_turn_completed_at) : undefined,
       status: String(r.status) as AgentSessionRecord["status"],
       lastError: r.last_error ? String(r.last_error) : undefined,
       createdAt: String(r.created_at),

@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { agentPolicy, agentSurface, supportsEffort, supportsImages } from "@flow/shared";
 import type {
   AgentProviderId,
   AgentSessionRecord,
   AgentStreamEvent,
   ChatImage,
   FlowCommand,
-  PermissionPolicy,
+  AgentPermission,
   SessionMessageRecord,
   SessionSurfaceMode,
   SessionToolEvent,
@@ -15,8 +16,26 @@ import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { changeQueue, nextPrompt, type QueueOperation } from "../db/promptQueue.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
+import { quoteArg } from "../adapters/agentLaunch.js";
+import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import { TranscriptResolver } from "./transcriptResolver.js";
 import { validateImages } from "./chatImages.js";
+
+function validModel(value: string | undefined) {
+  const model = value?.trim();
+  if (model && (model.length > 256 || /^-|[\x00-\x1f]/.test(model))) throw new Error("无效的模型名称");
+  return model || undefined;
+}
+
+// CLI failures can echo an unrecognised option, a token or its storage path.
+// Filter the launch-time values before persisting and broadcasting diagnostics.
+function diagnostic(message: string, env: Record<string, string>) {
+  let text = message;
+  for (const [name, value] of Object.entries(env)) {
+    if (value && (value.length >= 4 || /key|token|password|secret/i.test(name))) text = text.replaceAll(value, "[已隐藏]");
+  }
+  return text.slice(0, 4000);
+}
 
 export interface SessionServiceEvents {
   onStreamEvent: (sessionId: string, messageId: string, event: AgentStreamEvent) => void;
@@ -40,16 +59,34 @@ export class AgentSessionService {
     this.transcriptResolver = new TranscriptResolver(dataDir);
   }
 
-  createSession(params: {
+  private async prepareTerminal(providerId: AgentProviderId, launch: InteractiveCliLaunchSpec, worktreeId: string) {
+    const settings = this.adapters.settings;
+    const defaults = settings.settings;
+    const program = launch.executable;
+    if (providerId !== "codex" || !program || !defaults.codexTerminalIsolation || program.args.includes("--no-daemon")) return;
+    const supported = await settings.canIsolateCodex(program.file);
+    if (settings.settings !== defaults || this.stopping || !this.store.getWorktree(worktreeId)) {
+      throw new Error("工作区或智能体设置已变更，请重新打开终端");
+    }
+    if (!supported) {
+      if (defaults.codexSharedServerWarning) return "未检测到 --no-daemon 支持。此终端可能使用 Codex 共享服务。";
+      return;
+    }
+    program.args.unshift("--no-daemon");
+    launch.command = [program.file, ...program.args].map(quoteArg).join(" ");
+  }
+
+  async createSession(params: {
     worktreeId: string;
     providerId: AgentProviderId;
     title?: string;
     model?: string;
     effort?: string;
     botId?: string;
-    policy?: PermissionPolicy;
+    policy?: AgentPermission;
+    confirmFullAccess?: boolean;
     surface?: SessionSurfaceMode;
-  }): { session: AgentSessionRecord; terminal?: TerminalSessionRecord } {
+  }): Promise<{ session: AgentSessionRecord; terminal?: TerminalSessionRecord }> {
     const wt = this.store.getWorktree(params.worktreeId);
     if (!wt) {
       throw new Error(`Worktree not found: ${params.worktreeId}`);
@@ -57,13 +94,20 @@ export class AgentSessionService {
 
     const bot = params.botId ? this.store.getRoleBot(params.botId) : undefined;
     if (params.botId && !bot) throw new Error("这个 Bot 已被移除");
-    const model = params.model === undefined ? bot?.model : params.model.trim() || undefined;
-    const effort = params.providerId === "codex" ? params.effort?.trim() || undefined : undefined;
+    const settings = this.adapters.settings;
+    const agent = settings.getAgent(params.providerId);
+    const defaults = settings.settings.profiles[params.providerId];
+    const model = validModel(params.model === undefined ? bot?.model ?? defaults?.model : params.model);
+    const effort = supportsEffort(params.providerId) ? (params.effort ?? defaults?.effort)?.trim() || undefined : undefined;
+    if (effort && !/^[\w-]{1,48}$/.test(effort)) throw new Error("无效的推理强度");
     const now = new Date().toISOString();
-    const surface: SessionSurfaceMode = params.surface ?? "chat";
-    const policy: PermissionPolicy = params.policy ?? bot?.policy ?? "worktree_write";
-    if (!["plan_readonly", "worktree_write"].includes(policy)) throw new Error("无效的权限");
+    const surface = params.surface ?? (bot ? "chat" : agentSurface(settings.settings, agent));
     if (!["cli", "chat"].includes(surface)) throw new Error("无效的会话类型");
+    const defaultPolicy = agentPolicy(settings.settings, params.providerId, surface);
+    const policy = params.policy ?? bot?.policy ?? defaultPolicy;
+    if (policy === "full-access" && defaultPolicy !== policy && params.confirmFullAccess !== true)
+      throw new Error("完全访问需要单独确认");
+    settings.assertAvailable(params.providerId, surface, policy, surface === "cli");
     const adapter = this.adapters.get(params.providerId);
     const sessionId = randomUUID();
     const initialProviderSessionId =
@@ -80,14 +124,18 @@ export class AgentSessionService {
         policy,
         cwd: wt.path,
       });
+      const launchWarning = await this.prepareTerminal(params.providerId, launch, wt.id);
+      if (this.stopping || !this.store.getWorktree(wt.id)) throw new Error("工作区已关闭");
+      cliStartedAt = new Date().toISOString();
       terminal = this.ptys.createSession({
         worktreeId: wt.id,
         cwd: wt.path,
         title: `${params.providerId.toUpperCase()} CLI`,
         command: launch.command,
+        executable: launch.executable,
+        launchWarning,
         linkedAgentSessionId: sessionId,
       });
-      cliStartedAt = now;
     }
 
     const session: AgentSessionRecord = {
@@ -121,12 +169,15 @@ export class AgentSessionService {
       if (current.surface === "cli" || this.activeControllers.has(current.id)) {
         throw new Error("请先结束当前回合并切回聊天，再修改模型或权限");
       }
-      if (params.model !== undefined) patch.model = params.model.trim() || undefined;
-      if (params.effort !== undefined && current.providerId === "codex") {
+      if (params.model !== undefined) patch.model = validModel(params.model);
+      if (params.effort !== undefined && supportsEffort(current.providerId)) {
         patch.effort = params.effort.trim() || undefined;
+        if (patch.effort && !/^[\w-]{1,48}$/.test(patch.effort)) throw new Error("无效的推理强度");
       }
       if (params.policy !== undefined) {
-        if (!["plan_readonly", "worktree_write"].includes(params.policy)) throw new Error("无效的权限");
+        if (params.policy === "full-access" && current.policy !== params.policy && params.confirmFullAccess !== true)
+          throw new Error("完全访问需要单独确认");
+        this.adapters.settings.assertAvailable(current.providerId, current.surface, params.policy, false);
         patch.policy = params.policy;
       }
     }
@@ -145,7 +196,8 @@ export class AgentSessionService {
     if (operation.action === "add") {
       const images = operation.images ?? [];
       validateImages(images);
-      if (images.length && !["codex", "mock"].includes(session.providerId)) throw new Error("当前智能体不支持图片附件。");
+      if (images.length && !supportsImages(session.providerId, this.adapters.settings.getAgent(session.providerId)))
+        throw new Error("当前智能体不支持图片附件。");
       if (!operation.prompt.trim() && !images.length) throw new Error("消息不能为空。");
     }
     if (operation.action === "resume" && running?.signal.aborted) throw new Error("正在停止，请稍后重试。");
@@ -181,12 +233,14 @@ export class AgentSessionService {
       throw new Error("A turn is already running in this session. Wait or abort it first.");
     }
     validateImages(images);
-    if (images.length && !["codex", "mock"].includes(session.providerId)) throw new Error("当前智能体不支持图片附件。");
+    const agent = this.adapters.settings.assertAvailable(session.providerId, "chat", session.policy);
+    if (images.length && !supportsImages(session.providerId, agent)) throw new Error("当前智能体不支持图片附件。");
     if (!prompt.trim() && images.length) prompt = "请查看附图。";
     if (!prompt.trim()) throw new Error("消息不能为空");
     if (session.surface === "cli") {
       // Automatically adopt CLI transcript and switch to chat before executing structured turn
-      await this.switchSurface(sessionId, "chat");
+      const switched = await this.switchSurface(sessionId, "chat");
+      if (switched.preservedTerminal) throw new Error("未找到可续接的会话，终端已保留。请新建聊天后发送。");
     }
 
     const currentSession = this.store.getAgentSession(sessionId)!;
@@ -238,6 +292,7 @@ export class AgentSessionService {
     const finishTools = (status: "done" | "error") => Array.from(toolMap.values(), tool =>
       tool.status === "running" ? { ...tool, status } : tool);
 
+    const launchEnv = this.adapters.settings.getEnv(currentSession.providerId);
     // Execute turn asynchronously so HTTP returns immediately while WS streams live deltas
     const done = adapter
       .runTurn(
@@ -247,6 +302,7 @@ export class AgentSessionService {
           model: currentSession.model,
           effort: currentSession.effort,
           systemPrompt: bot ? [bot.systemPrompt, ...bot.memoryRules].join("\n") : undefined,
+          interactiveChat: !bot,
           cwd: wt.path,
           prompt,
           images,
@@ -260,6 +316,8 @@ export class AgentSessionService {
               providerSessionId: ev.providerSessionId,
               transcriptPath: ev.transcriptPath ?? currentSession.transcriptPath,
             });
+          } else if (ev.type === "turn_error") {
+            ev.message = diagnostic(ev.message, launchEnv);
           } else if (ev.type === "text_delta") {
             accText += ev.text;
           } else if (ev.type === "thinking_delta") {
@@ -296,6 +354,7 @@ export class AgentSessionService {
             providerId: currentSession.providerId,
             cwd: wt.path,
             providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
+            env: launchEnv,
           })?.transcriptPath;
 
         this.store.updateAgentSession(
@@ -303,20 +362,21 @@ export class AgentSessionService {
           {
             providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
             transcriptPath: resolvedTranscript ?? currentSession.transcriptPath,
+            lastTurnCompletedAt: new Date().toISOString(),
             status: "idle",
             lastError: undefined,
           },
           "session.turn.completed"
         );
         this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
-        if (currentSession.policy === "worktree_write") {
+        if (currentSession.policy !== "plan_readonly") {
           this.events.onWorktreeMayHaveChanged(wt.id);
         }
       })
       .catch((err) => {
         const isAborted = controller.signal.aborted;
         changeQueue(this.store, sessionId, { action: "pause" }, false);
-        const errMsg = err instanceof Error ? err.message : String(err);
+        const errMsg = diagnostic(err instanceof Error ? err.message : String(err), launchEnv);
         this.store.updateSessionMessage(assistantMessage.id, {
           content: isAborted ? accText : [accText, "请求失败 · " + errMsg].filter(Boolean).join("\n\n"),
           thinking: accThinking || undefined,
@@ -328,6 +388,7 @@ export class AgentSessionService {
           {
             status: isAborted ? "idle" : "error",
             lastError: isAborted ? undefined : errMsg,
+            lastTurnCompletedAt: undefined,
           },
           isAborted ? "session.turn.aborted" : "session.turn.failed"
         );
@@ -371,6 +432,7 @@ export class AgentSessionService {
     terminal?: TerminalSessionRecord;
     importedCount: number;
     resumeCommand?: string;
+    preservedTerminal?: boolean;
   }> {
     const session = this.store.getAgentSession(sessionId);
     if (!session) {
@@ -381,6 +443,8 @@ export class AgentSessionService {
       throw new Error(`Worktree not found: ${session.worktreeId}`);
     }
 
+    if (targetSurface !== "cli" && targetSurface !== "chat") throw new Error("无效的会话类型");
+    this.adapters.settings.assertAvailable(session.providerId, targetSurface, session.policy);
     if (targetSurface === "cli") {
       if (this.activeControllers.has(sessionId)) {
         throw new Error(
@@ -404,6 +468,12 @@ export class AgentSessionService {
         cwd: wt.path,
       });
 
+      const launchWarning = existingTerminal ? undefined : await this.prepareTerminal(session.providerId, launch, wt.id);
+      const current = this.store.getAgentSession(sessionId);
+      if (this.stopping || this.activeControllers.has(sessionId) || !current || current.updatedAt !== session.updatedAt ||
+          current.surface !== session.surface || current.activeTerminalId !== session.activeTerminalId) {
+        throw new Error("会话状态已变更，请稍后重试");
+      }
       const terminal =
         existingTerminal ??
         this.ptys.createSession({
@@ -411,6 +481,8 @@ export class AgentSessionService {
           cwd: wt.path,
           title: `${session.providerId.toUpperCase()} CLI · ${session.providerSessionId ? session.providerSessionId.slice(0, 8) : "live"}`,
           command: launch.command,
+          executable: launch.executable,
+          launchWarning,
           linkedAgentSessionId: session.id,
         });
 
@@ -434,6 +506,11 @@ export class AgentSessionService {
 
     // Target surface: "chat" -> adopt transcript turns from CLI first, then retire interactive PTY
     const syncRes = this.syncTranscriptFromDisk(sessionId);
+    if (session.surface === "cli" && !syncRes.session.providerSessionId) {
+      // Don't kill a terminal if the provider hasn't written its conversation
+      // yet, or if two concurrent native sessions share the same directory.
+      return { session, importedCount: 0, preservedTerminal: true };
+    }
 
     if (session.activeTerminalId) {
       this.ptys.closeSession(session.activeTerminalId);
@@ -450,7 +527,7 @@ export class AgentSessionService {
       "session.surface.switched"
     );
 
-    if (session.policy === "worktree_write") {
+    if (session.policy !== "plan_readonly") {
       this.events.onWorktreeMayHaveChanged(wt.id);
     }
 
@@ -480,6 +557,7 @@ export class AgentSessionService {
       providerSessionId: session.providerSessionId,
       knownTranscriptPath: session.transcriptPath,
       cliStartedAt: session.cliStartedAt,
+      env: this.adapters.settings.getEnv(session.providerId),
     });
 
     let importedCount = 0;
@@ -491,6 +569,7 @@ export class AgentSessionService {
       // each local copy once, then use the provider's identity for later turns.
       // A second "继续" is a separate user action even though the text repeats.
       const external = new Set(existingMessages.flatMap(m => m.externalId ? [m.externalId] : []));
+      const tools = new Set(existingMessages.flatMap(m => m.toolEvents.map(tool => tool.id)));
       const local = new Map<string, number>();
       for (const m of existingMessages) {
         if (m.source !== "chat" || !m.content.trim()) continue;
@@ -503,6 +582,9 @@ export class AgentSessionService {
       for (const turn of resolved.turns) {
         if (external.has(turn.externalId)) continue;
         external.add(turn.externalId);
+        // Claude and Gemini can write one assistant record for a tool and
+        // another for its reply. Structured chat already owns these tool IDs.
+        if (!turn.content.trim() && turn.toolEvents.length && turn.toolEvents.every(t => tools.has(t.id))) continue;
         let content = turn.content.trim();
         if (turn.role === "user" && bot) {
           if (session.providerId === "codex") {

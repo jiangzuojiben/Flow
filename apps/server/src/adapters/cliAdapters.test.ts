@@ -66,7 +66,7 @@ describe("local CLI handoff", () => {
     expect(events[1]).toMatchObject({ tool: { id: "cmd", status: "running" } });
     expect(events[2]).toMatchObject({ tool: { id: "cmd", status: "error", outputPreview: "failed" } });
     expect(adapter.buildInteractiveCliCommand({ ...request, providerSessionId: "thread-1", effort: "high" }).command)
-      .toMatch(/model_reasoning_effort=high.*-s read-only resume thread-1/);
+      .toMatch(/model_reasoning_effort=high.*-s read-only -a never resume thread-1/);
   });
 
   it("projects file changes, checklist updates and MCP status without copying tool inputs", async () => {

@@ -609,6 +609,8 @@ export class WorkflowEngine {
 
           const providerId = (nodeDef.config.providerId ?? "mock") as AgentProviderId;
           const policy = (nodeDef.config.policy ?? "worktree_write") as PermissionPolicy;
+          if (policy !== "plan_readonly" && policy !== "worktree_write")
+            throw new Error("工作流节点只支持只读规划或工作区可写权限");
           const adapter = this.adapters.get(providerId);
 
           // Collect upstream outputs as context for downstream nodes
@@ -814,6 +816,8 @@ export class WorkflowEngine {
           );
           const providerId = opts.provider ?? "mock";
           const policy = opts.policy ?? "plan_readonly";
+          if (policy !== "plan_readonly" && policy !== "worktree_write")
+            throw new Error("工作流只支持只读规划或工作区可写权限");
           const adapter = this.adapters.get(providerId);
           const res = await adapter.runTurn(
             {

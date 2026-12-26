@@ -15,7 +15,8 @@ import { GitWorktreeManager } from "./git/worktreeManager.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
-import { detectInstalledAgentClis } from "./adapters/cliHealth.js";
+import { AgentSettingsService } from "./adapters/agentSettings.js";
+import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
 import { AgentSessionService } from "./sessions/agentSessionService.js";
 import { PlanService } from "./plans/planService.js";
@@ -144,10 +145,16 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
 
   store.setLiveTerminalsProvider(() => ptys.listSessions());
-  const installedAgents = await detectInstalledAgentClis();
-  store.setInstalledAgents(installedAgents);
-
-  const adapters = new AgentAdapterRegistry(dataDir);
+  const publishAgents = () => {
+    if (!closing && clients.size) broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
+  };
+  const agents = new AgentSettingsService(store.db, publishAgents);
+  const approvals = new AgentApprovals(publishAgents);
+  store.setAgentStateProvider(() => ({
+    installedAgents: agents.agents, agentSettings: agents.settings, agentApprovals: approvals.list(),
+  }));
+  await agents.refresh();
+  const adapters = new AgentAdapterRegistry(dataDir, agents, approvals);
   const plans = new PlanService(store, worktrees, adapters);
   const workflows = new WorkflowEngine(store, worktrees, adapters);
   const teamwork = new TeamWorkEngine(store, worktrees, adapters, {
@@ -189,6 +196,18 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
     }
     switch (cmd.type) {
+      case "agents.update":
+        return await agents.update(cmd.change, cmd.confirmFullAccess) as FlowCommandResultMap[C["type"]];
+      case "agents.refresh":
+        return await agents.refresh() as FlowCommandResultMap[C["type"]];
+      case "agents.checkUpdates":
+        return await agents.checkUpdates(cmd.manual === true) as FlowCommandResultMap[C["type"]];
+      case "agents.version":
+        return await agents.version(cmd.id, cmd.surface, cmd.binaryPath) as FlowCommandResultMap[C["type"]];
+      case "agents.respond":
+        return approvals.respond(cmd.id, cmd.optionId) as FlowCommandResultMap[C["type"]];
+      case "agents.answer":
+        return approvals.answer(cmd.id, cmd.answers) as FlowCommandResultMap[C["type"]];
       case "project.import": {
         const info = await worktrees.inspectWorkspace(cmd.repoPath);
         const existing = store.getProjectByPath(info.normalizedPath);
@@ -379,7 +398,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "session.create": {
-        return sessions.createSession(cmd) as FlowCommandResultMap[C["type"]];
+        return await sessions.createSession(cmd) as FlowCommandResultMap[C["type"]];
       }
 
       case "session.update": {
@@ -693,7 +712,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     close: async () => {
       closing = true;
       workflows.disposeAll();
-      await Promise.all([sessions.disposeAll(), teamwork.stopAllRooms()]);
+      await Promise.all([sessions.disposeAll(), teamwork.stopAllRooms(), agents.flush()]);
       await Promise.allSettled(pendingDiffs.values());
       ptys.disposeAll();
       for (const ws of clients) {

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import * as pty from "node-pty";
 import type { TerminalSessionRecord } from "@flow/shared";
 
@@ -59,14 +61,25 @@ export class PtySessionManager {
     cwd: string;
     title?: string;
     command?: string;
+    executable?: InteractiveCliLaunchSpec["executable"];
     cols?: number;
     rows?: number;
     linkedAgentSessionId?: string;
+    launchWarning?: string;
   }): TerminalSessionRecord {
     const id = randomUUID();
     const cols = Math.max(20, params.cols ?? 110);
     const rows = Math.max(8, params.rows ?? 30);
-    const shell = resolveDefaultShell();
+    const native = params.executable;
+    // Batch shims need Windows command-line escaping. Never paste an
+    // executable or a user preference into the interactive shell's history.
+    const shell = !native ? resolveDefaultShell() :
+      process.platform === "win32" && /\.(bat|cmd)$/i.test(native.file)
+        ? { file: process.execPath, args: [
+          fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./cmdShim.ts" : "./cmdShim.js", import.meta.url)),
+          native.file, ...native.args,
+        ] }
+        : { file: native.file, args: native.args };
 
     const ptyProcess = spawnShell(shell, {
       name: "xterm-256color",
@@ -74,7 +87,7 @@ export class PtySessionManager {
       rows,
       cwd: params.cwd,
       env: {
-        ...(process.env as Record<string, string>),
+        ...((native?.env ?? process.env) as Record<string, string>),
         TERM: "xterm-256color",
         COLORTERM: "truecolor",
         FLOW_WORKTREE_ID: params.worktreeId,
@@ -91,6 +104,7 @@ export class PtySessionManager {
       cwd: params.cwd,
       pid: ptyProcess.pid,
       linkedAgentSessionId: params.linkedAgentSessionId,
+      launchWarning: params.launchWarning,
       status: "running",
       cols,
       rows,
@@ -121,7 +135,7 @@ export class PtySessionManager {
       this.events.onLifecycleChange();
     });
 
-    if (params.command?.trim()) {
+    if (!native && params.command?.trim()) {
       const lineBreak = process.platform === "win32" ? "\r" : "\n";
       setTimeout(() => {
         if (this.sessions.has(id) && instance.record.status === "running") {
@@ -179,6 +193,7 @@ export class PtySessionManager {
         }
       }
     }
+    releaseOutputWorker(session.ptyProcess);
     this.sessions.delete(terminalId);
     this.events.onLifecycleChange();
   }

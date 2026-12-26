@@ -1,7 +1,8 @@
-import { closeSync, existsSync, openSync, readSync, readdirSync, readFileSync, statSync, type Dirent } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { AgentProviderId, SessionToolEvent } from "@flow/shared";
+import { resolveCatalogTranscript } from "./catalogTranscripts.js";
 
 export interface ParsedTranscriptTurn {
   externalId: string;
@@ -53,6 +54,24 @@ function uniqueNewFile(files: string[], sinceMs: number) {
   return fresh.length === 1 ? fresh[0] : undefined;
 }
 
+// The cached path can outlive a profile change. Re-check it against the
+// current history root, including redirects through directory junctions.
+function nativeLog(root: string, path: string | undefined, suffix: string): path is string {
+  if (!path?.endsWith(suffix) || !isAbsolute(root)) return false;
+  try {
+    if (!lstatSync(path).isFile()) return false;
+    const rel = relative(realpathSync(root), realpathSync(path));
+    return !!rel && !isAbsolute(rel) && rel !== ".." && !rel.startsWith(".." + sep);
+  } catch { return false; }
+}
+
+function sameDirectory(path: string, cwd: string) {
+  if (!isAbsolute(path)) return false;
+  if (!relative(path, cwd)) return true;
+  try { return relative(realpathSync(path), realpathSync(cwd)) === ""; }
+  catch { return false; }
+}
+
 // Native CLI logs are shared by all windows on this machine. A new terminal
 // with no thread ID must never import another project's newest conversation.
 function uniqueWorkspaceLog(files: string[], sinceMs: number, cwd: string, codex: boolean) {
@@ -61,7 +80,7 @@ function uniqueWorkspaceLog(files: string[], sinceMs: number, cwd: string, codex
       if (statSync(file).birthtimeMs < sinceMs) return false;
       if (!codex) {
         const root = readFileSync(join(dirname(dirname(file)), ".project_root"), "utf8").trim();
-        return Boolean(root) && resolve(root) === resolve(cwd);
+        return sameDirectory(root, cwd);
       }
       const fd = openSync(file, "r");
       try {
@@ -69,7 +88,7 @@ function uniqueWorkspaceLog(files: string[], sinceMs: number, cwd: string, codex
         const length = readSync(fd, buffer, 0, buffer.length, 0);
         const header = buffer.toString("utf8", 0, length).split("\n", 1)[0];
         const raw = header.match(/"cwd"\s*:\s*("(?:[^"\\]|\\.)*")/)?.[1];
-        return Boolean(raw && header.includes('"session_meta"') && resolve(JSON.parse(raw)) === resolve(cwd));
+        return Boolean(raw && header.includes('"session_meta"') && sameDirectory(JSON.parse(raw), cwd));
       } finally {
         closeSync(fd);
       }
@@ -80,15 +99,18 @@ function uniqueWorkspaceLog(files: string[], sinceMs: number, cwd: string, codex
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
-function parseClaudeJsonl(filePath: string): ParsedTranscriptTurn[] {
+function parseClaudeJsonl(filePath: string) {
   const turns: ParsedTranscriptTurn[] = [];
+  const tools = new Map<string, SessionToolEvent>();
+  let cwd: string | undefined;
   const lines = readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean);
   lines.forEach((line, idx) => {
     try {
       const obj = JSON.parse(line) as Record<string, unknown>;
       const type = String(obj.type || "");
       if (type !== "user" && type !== "assistant") return;
-      if (obj.isMeta) return;
+      if (obj.isMeta || obj.isSidechain) return;
+      if (!cwd && typeof obj.cwd === "string") cwd = obj.cwd;
 
       const msg = (obj.message ?? {}) as Record<string, unknown>;
       const contentRaw = msg.content;
@@ -106,12 +128,17 @@ function parseClaudeJsonl(filePath: string): ParsedTranscriptTurn[] {
           } else if (b.type === "thinking" && typeof b.thinking === "string") {
             thinking += (thinking ? "\n" : "") + b.thinking;
           } else if (b.type === "tool_use") {
-            toolEvents.push({
+            const tool: SessionToolEvent = {
               id: String(b.id || `tool-${idx}`),
               name: String(b.name || "tool"),
               summary: JSON.stringify(b.input ?? {}).slice(0, 140),
               status: "done",
-            });
+            };
+            tools.set(tool.id, tool);
+            toolEvents.push(tool);
+          } else if (b.type === "tool_result" && b.is_error) {
+            const tool = tools.get(String(b.tool_use_id));
+            if (tool) tool.status = "error";
           }
         }
       }
@@ -130,12 +157,13 @@ function parseClaudeJsonl(filePath: string): ParsedTranscriptTurn[] {
       // Ignore malformed JSONL line
     }
   });
-  return turns;
+  return { turns, cwd };
 }
 
-function parseCodexJsonl(filePath: string): { sessionId?: string; turns: ParsedTranscriptTurn[] } {
+function parseCodexJsonl(filePath: string) {
   const turns: ParsedTranscriptTurn[] = [];
   let sessionId: string | undefined;
+  let cwd: string | undefined;
   const lines = readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean);
 
   lines.forEach((line, idx) => {
@@ -146,6 +174,7 @@ function parseCodexJsonl(filePath: string): { sessionId?: string; turns: ParsedT
 
       if (type === "session_meta" && typeof payload.id === "string") {
         sessionId = payload.id;
+        if (!cwd && typeof payload.cwd === "string") cwd = payload.cwd;
         return;
       }
       if (type === "response_item" && payload.type === "message") {
@@ -161,6 +190,11 @@ function parseCodexJsonl(filePath: string): { sessionId?: string; turns: ParsedT
             text += (text ? "\n" : "") + b.text;
           }
         }
+        if (role === "assistant") {
+          // app-server emits just the plan body. Its rollout stores the
+          // enclosing tags too, including when this was already shown in Chat.
+          text = text.trim().replace(/^<proposed_plan>\s*([\s\S]*?)\s*<\/proposed_plan>$/, "$1");
+        }
         if (!text.trim()) return;
         turns.push({
           externalId: String(payload.id || `codex-${idx}`),
@@ -174,7 +208,7 @@ function parseCodexJsonl(filePath: string): { sessionId?: string; turns: ParsedT
       // Ignore malformed line
     }
   });
-  return { sessionId, turns };
+  return { sessionId, turns, cwd };
 }
 
 function parseMockJsonl(filePath: string): ParsedTranscriptTurn[] {
@@ -199,21 +233,43 @@ function parseMockJsonl(filePath: string): ParsedTranscriptTurn[] {
   return turns;
 }
 
+function geminiText(value: unknown): string {
+  const parts = Array.isArray(value) ? value : [value];
+  return parts.flatMap(part => {
+    if (typeof part === "string") return [part];
+    if (part && typeof part === "object" && typeof part.text === "string" && !part.thought) return [part.text];
+    return [];
+  }).join("").trim();
+}
+
 function parseGeminiSessionJson(filePath: string): { sessionId?: string; turns: ParsedTranscriptTurn[] } {
   try {
     const data = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    if (data.kind === "subagent") return { turns: [] };
     const sessionId = typeof data.sessionId === "string" ? data.sessionId : undefined;
     const messages = Array.isArray(data.messages) ? data.messages : [];
     const turns: ParsedTranscriptTurn[] = [];
     messages.forEach((raw, idx) => {
       const m = raw as Record<string, unknown>;
       const role = m.type === "user" ? "user" : m.type === "gemini" ? "assistant" : null;
-      if (!role || typeof m.content !== "string") return;
+      if (!role) return;
+      const content = (role === "user" && geminiText(m.displayContent)) || geminiText(m.content);
+      const toolEvents: SessionToolEvent[] = [];
+      if (role === "assistant" && Array.isArray(m.toolCalls)) {
+        for (const tool of m.toolCalls) {
+          if (!tool?.id || typeof tool.name !== "string") continue;
+          toolEvents.push({
+            id: String(tool.id), name: tool.name, summary: String(tool.description || tool.displayName || tool.name).slice(0, 500),
+            status: ["error", "cancelled", "canceled"].includes(tool.status) ? "error" : "done",
+          });
+        }
+      }
+      if (!content && !toolEvents.length) return;
       turns.push({
         externalId: String(m.id || `gemini-${idx}`),
         role,
-        content: m.content,
-        toolEvents: [],
+        content,
+        toolEvents,
         timestamp: String(m.timestamp || new Date().toISOString()),
       });
     });
@@ -237,8 +293,11 @@ export class TranscriptResolver {
     providerSessionId?: string;
     knownTranscriptPath?: string;
     cliStartedAt?: string;
+    env?: NodeJS.ProcessEnv;
   }): ResolvedTranscript | null {
     if (!params.providerSessionId && !params.knownTranscriptPath && !params.cliStartedAt) return null;
+    if (["mock", "claude", "codex", "gemini"].includes(params.providerId) && params.providerSessionId &&
+        !/^[a-zA-Z0-9][\w.-]{0,200}$/.test(params.providerSessionId)) return null;
     const sinceMs = params.cliStartedAt ? Math.max(0, Date.parse(params.cliStartedAt) - 1_000) : 0;
 
     if (params.providerId === "mock") {
@@ -252,8 +311,9 @@ export class TranscriptResolver {
         const files = listFilesRecursive(dir, (f) => f.endsWith(".jsonl"), 1);
         filePath = uniqueNewFile(files, sinceMs);
       }
-      if (!filePath || !existsSync(filePath)) return null;
+      if (!nativeLog(dir, filePath, ".jsonl")) return null;
       const sid = params.providerSessionId || basename(filePath, ".jsonl");
+      if (basename(filePath, ".jsonl") !== sid) return null;
       return {
         providerSessionId: sid,
         transcriptPath: filePath,
@@ -262,7 +322,7 @@ export class TranscriptResolver {
     }
 
     if (params.providerId === "claude") {
-      const projectsRoot = join(homedir(), ".claude", "projects");
+      const projectsRoot = join(params.env?.CLAUDE_CONFIG_DIR || process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "projects");
       let filePath = params.knownTranscriptPath;
       const encoded = encodeClaudeCwd(params.cwd).toLowerCase();
 
@@ -286,22 +346,25 @@ export class TranscriptResolver {
             filePath = matches[0];
           }
         } else if (bucket) {
-          const files = listFilesRecursive(searchRoot, (f) => f.endsWith(".jsonl"), 1);
+          const files = listFilesRecursive(searchRoot, (f) => f.endsWith(".jsonl"), 0);
           filePath = uniqueNewFile(files, sinceMs);
         }
       }
 
-      if (!filePath || !existsSync(filePath)) return null;
+      if (!nativeLog(projectsRoot, filePath, ".jsonl")) return null;
       const sid = params.providerSessionId || basename(filePath, ".jsonl");
+      if (basename(filePath, ".jsonl").toLowerCase() !== sid.toLowerCase()) return null;
+      const parsed = parseClaudeJsonl(filePath);
+      if (parsed.cwd && !sameDirectory(parsed.cwd, params.cwd)) return null;
       return {
         providerSessionId: sid,
         transcriptPath: filePath,
-        turns: parseClaudeJsonl(filePath),
+        turns: parsed.turns,
       };
     }
 
     if (params.providerId === "codex") {
-      const sessionsRoot = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "sessions");
+      const sessionsRoot = join(params.env?.CODEX_HOME || process.env.CODEX_HOME || join(homedir(), ".codex"), "sessions");
       let filePath = params.knownTranscriptPath;
       if (!filePath && existsSync(sessionsRoot)) {
         const files = listFilesRecursive(sessionsRoot, (f) => f.endsWith(".jsonl"), 4);
@@ -315,8 +378,9 @@ export class TranscriptResolver {
           filePath = uniqueWorkspaceLog(files, sinceMs, params.cwd, true);
         }
       }
-      if (!filePath || !existsSync(filePath)) return null;
+      if (!nativeLog(sessionsRoot, filePath, ".jsonl")) return null;
       const parsed = parseCodexJsonl(filePath);
+      if (parsed.cwd && !sameDirectory(parsed.cwd, params.cwd)) return null;
       if (params.providerSessionId && parsed.sessionId && params.providerSessionId !== parsed.sessionId) return null;
       const fallbackUuid = basename(filePath, ".jsonl").match(
         /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
@@ -330,7 +394,7 @@ export class TranscriptResolver {
     }
 
     if (params.providerId === "gemini") {
-      const geminiRoot = join(homedir(), ".gemini", "tmp");
+      const geminiRoot = join(params.env?.GEMINI_CLI_HOME || process.env.GEMINI_CLI_HOME || homedir(), ".gemini", "tmp");
       let filePath = params.knownTranscriptPath;
       if (!filePath && existsSync(geminiRoot)) {
         const files = listFilesRecursive(
@@ -351,10 +415,12 @@ export class TranscriptResolver {
           filePath = uniqueWorkspaceLog(files, sinceMs, params.cwd, false);
         }
       }
-      if (!filePath || !existsSync(filePath)) return null;
+      if (!nativeLog(geminiRoot, filePath, ".json")) return null;
+      const projectRoot = join(dirname(dirname(filePath)), ".project_root");
+      if (existsSync(projectRoot) && !sameDirectory(readFileSync(projectRoot, "utf8").trim(), params.cwd)) return null;
       const parsed = parseGeminiSessionJson(filePath);
-      if (params.providerSessionId && parsed.sessionId !== params.providerSessionId) return null;
-      const sid = params.providerSessionId || parsed.sessionId || basename(filePath, ".json");
+      if (!parsed.sessionId || (params.providerSessionId && parsed.sessionId !== params.providerSessionId)) return null;
+      const sid = parsed.sessionId;
       return {
         providerSessionId: sid,
         transcriptPath: filePath,
@@ -362,6 +428,6 @@ export class TranscriptResolver {
       };
     }
 
-    return null;
+    return resolveCatalogTranscript({ ...params, sinceMs });
   }
 }

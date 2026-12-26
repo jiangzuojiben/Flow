@@ -161,6 +161,8 @@ export class TeamWorkEngine {
     systemPrompt: string;
     memoryRules?: string[];
   }): RoleBotRecord {
+    if (params.policy !== "plan_readonly" && params.policy !== "worktree_write")
+      throw new Error("Bot 只支持只读规划或工作区可写权限");
     const existing = params.id ? this.store.getRoleBot(params.id) : undefined;
     const now = new Date().toISOString();
     const bot: RoleBotRecord = {

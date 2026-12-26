@@ -2,7 +2,7 @@ import type {
   AgentProviderId,
   AgentStreamEvent,
   ChatImage,
-  PermissionPolicy,
+  AgentPermission,
 } from "@flow/shared";
 
 export interface AgentTurnRequest {
@@ -14,7 +14,9 @@ export interface AgentTurnRequest {
   prompt: string;
   images?: ChatImage[];
   systemPrompt?: string;
-  policy: PermissionPolicy;
+  /** A user can respond to interactive questions in this turn. */
+  interactiveChat?: boolean;
+  policy: AgentPermission;
   providerSessionId?: string;
 }
 
@@ -30,7 +32,10 @@ export interface AgentTurnResult {
 export interface InteractiveCliLaunchSpec {
   command: string;
   description: string;
+  executable?: { file: string; args: string[]; env: NodeJS.ProcessEnv };
 }
+
+export type InteractiveParams = Pick<AgentTurnRequest, "providerSessionId" | "model" | "effort" | "policy"> & { cwd?: string };
 
 export interface AgentAdapter {
   readonly providerId: AgentProviderId;
@@ -39,11 +44,5 @@ export interface AgentAdapter {
     onEvent: (event: AgentStreamEvent) => void,
     signal: AbortSignal
   ): Promise<AgentTurnResult>;
-  buildInteractiveCliCommand(params: {
-    providerSessionId?: string;
-    model?: string;
-    effort?: string;
-    policy: PermissionPolicy;
-    cwd: string;
-  }): InteractiveCliLaunchSpec;
+  buildInteractiveCliCommand(params: InteractiveParams): InteractiveCliLaunchSpec;
 }

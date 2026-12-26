@@ -1,11 +1,12 @@
-import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { access, readFile, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { promisify } from "node:util";
-import type { AgentCliHealth, AgentModel, AgentProviderId } from "@flow/shared";
-
-const execFileAsync = promisify(execFile);
+import { basename, delimiter, dirname, extname, isAbsolute, join } from "node:path";
+import {
+  AGENT_CATALOG, AGENT_IDS, DEFAULT_AGENTS, resumeFlags, splitAgentArgs,
+  type AgentCliHealth, type AgentModel, type AgentSettings,
+} from "@flow/shared";
+import { identifyNpm } from "./cliUpdates.js";
 
 // Only expose UI metadata. The config and catalog can also contain private
 // settings and model instructions, which must never reach the renderer.
@@ -39,79 +40,97 @@ export async function readCodexModels(home = process.env.CODEX_HOME || join(home
   return { models, defaultModel, defaultEffort };
 }
 
-async function probeBinary(name: string): Promise<{ binaryPath?: string; version?: string }> {
-  const locator = process.platform === "win32" ? "where.exe" : "which";
-  try {
-    const { stdout } = await execFileAsync(locator, [name], {
-      timeout: 3000,
-      windowsHide: true,
-    });
-    const candidates = stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (candidates.length === 0) return {};
+const windows = process.platform === "win32";
+const key = (name: string) => windows ? name.toLowerCase() : name;
 
-    // Prefer .cmd / .exe over extensionless shim on Windows
-    const preferred =
-      candidates.find((c) => /\.(exe|cmd|bat)$/i.test(c)) ?? candidates[0];
-
-    let version: string | undefined;
-    try {
-      const verRes =
-        process.platform === "win32" && /\.(cmd|bat|ps1)$/i.test(preferred)
-          ? await execFileAsync("cmd.exe", ["/d", "/s", "/c", `"${preferred}" --version`], {
-              timeout: 4000,
-              windowsHide: true,
-            })
-          : await execFileAsync(preferred, ["--version"], {
-              timeout: 4000,
-              windowsHide: true,
-            });
-      version = verRes.stdout.trim().split(/\r?\n/)[0]?.slice(0, 64);
-    } catch {
-      version = "installed";
-    }
-    return { binaryPath: preferred, version };
-  } catch {
-    return {};
-  }
+// An absolute override may be an unquoted path containing spaces. Additional
+// arguments belong in the arguments editor, never in a shell expression.
+export function commandParts(command: string) {
+  if (isAbsolute(command)) return [command];
+  return splitAgentArgs(command);
 }
 
-export async function detectInstalledAgentClis(): Promise<AgentCliHealth[]> {
-  const specs: Array<{ id: AgentProviderId; displayName: string; bin: string }> = [
-    { id: "claude", displayName: "Claude Code", bin: "claude" },
-    { id: "codex", displayName: "OpenAI Codex", bin: "codex" },
-    { id: "gemini", displayName: "Gemini CLI", bin: "gemini" },
+function searchDirectories() {
+  const home = homedir();
+  const local = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
+  const dirs = [
+    ...(process.env.PATH || "").split(delimiter).map(s => s.trim().replace(/^"|"$/g, "")),
+    join(home, ".local", "bin"), join(home, ".kimi-code", "bin"), join(home, ".opencode", "bin"),
+    join(home, ".bun", "bin"), join(home, ".cargo", "bin"), join(home, ".antigravity", "bin"),
+    join(process.env.GROK_HOME || join(home, ".grok"), "bin"),
+    ...(windows ? [
+      join(local, "agy", "bin"), join(local, "Microsoft", "WindowsApps"),
+      join(process.env.APPDATA || join(home, "AppData", "Roaming"), "npm"),
+      join(local, "Programs", "DeepSeek Harness", "resources", "runtime", "cli", "bin"),
+      join(process.env.ProgramFiles || "C:\\Program Files", "DeepSeek Harness", "resources", "runtime", "cli", "bin"),
+    ] : [
+      "/opt/homebrew/bin", "/usr/local/bin",
+      "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin",
+      join(home, "Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin"),
+    ]),
   ];
+  // Never discover commands from the opened project's current directory.
+  return [...new Set(dirs.filter(dir => isAbsolute(dir) && (!windows || !dir.startsWith("\\\\"))))];
+}
 
-  const detected = await Promise.all(
-    specs.map(async (spec): Promise<AgentCliHealth> => {
-      const hit = await probeBinary(spec.bin);
-      return {
-        providerId: spec.id,
-        displayName: spec.displayName,
-        installed: Boolean(hit.binaryPath),
-        binaryPath: hit.binaryPath,
-        version: hit.version,
-        supportsStructuredChat: true,
-        supportsInteractiveCli: true,
-        supportsSessionResume: true,
-        ...(spec.id === "codex" && hit.binaryPath ? await readCodexModels() : {}),
-      };
-    })
-  );
+// Index directories once per refresh, rather than running dozens of shells or
+// executing an override simply because its name was typed into Settings.
+async function indexExecutables(dirs: string[]) {
+  const entries = await Promise.all(dirs.map(async dir => {
+    const paths = await readdir(dir).catch(() => [] as string[]);
+    return new Map(paths.map(p => [key(p), p]));
+  }));
+  const extensions = windows ? [".exe", ".cmd", ".bat", ".com"] : [""];
+  return async (name: string) => {
+    const file = basename(name);
+    const full = isAbsolute(name);
+    const suffixes = windows && extensions.includes(extname(file).toLowerCase()) ? [""] : extensions;
+    for (const [i, dir] of (full ? [dirname(name)] : dirs).entries()) {
+      for (const suffix of suffixes) {
+        const candidate = full ? file + suffix : entries[i].get(key(file + suffix));
+        if (!candidate) continue;
+        const path = join(dir, candidate);
+        try {
+          if (!(await stat(path)).isFile()) continue;
+          await access(path, windows ? constants.F_OK : constants.X_OK);
+          return path;
+        } catch { /* Another directory may have a usable program. */ }
+      }
+    }
+  };
+}
 
-  detected.push({
-    providerId: "mock",
-    displayName: "Flow Deterministic Mock",
-    installed: true,
-    binaryPath: "builtin://mock-agent",
-    version: "0.2.0",
-    supportsStructuredChat: true,
-    supportsInteractiveCli: true,
-    supportsSessionResume: true,
-  });
+export async function detectInstalledAgentClis(settings = DEFAULT_AGENTS, dirs = searchDirectories(), codexHome?: string): Promise<AgentCliHealth[]> {
+  const find = await indexExecutables(dirs);
+  return Promise.all(AGENT_IDS.map(async (id): Promise<AgentCliHealth> => {
+    if (id === "mock") return {
+      providerId: "mock", displayName: "Flow Deterministic Mock", installed: true, enabled: true,
+      binaryPath: "builtin://mock-agent", version: "0.2.0", supportsStructuredChat: true,
+      supportsInteractiveCli: true, supportsSessionResume: true,
+    };
 
-  return detected;
+    const spec = AGENT_CATALOG[id];
+    const profile = settings.profiles[id];
+    const command = commandParts(profile?.command || spec.command)[0];
+    let binaryPath = await find(command);
+    if (!profile?.command && !binaryPath) {
+      for (const name of spec.aliases ?? []) {
+        binaryPath = await find(name);
+        if (binaryPath) break;
+      }
+    }
+    // DSH's desktop package ships the ACP program independently of dsh-tui.
+    const chatBinaryPath = spec.chatCommand ? await find(spec.chatCommand) : spec.chat ? binaryPath : undefined;
+    const installed = Boolean(binaryPath || chatBinaryPath);
+    const supportsStructuredChat = Boolean(spec.chat && (!installed || chatBinaryPath));
+    return {
+      providerId: id, displayName: spec.label, installed, enabled: profile?.enabled !== false,
+      binaryPath, chatBinaryPath: chatBinaryPath !== binaryPath ? chatBinaryPath : undefined,
+      version: installed ? "installed" : undefined, supportsStructuredChat,
+      ...await identifyNpm(id, binaryPath ?? chatBinaryPath),
+      supportsInteractiveCli: !installed || !!binaryPath,
+      supportsSessionResume: supportsStructuredChat && !!binaryPath && !!resumeFlags[id],
+      ...(id === "codex" && installed ? await readCodexModels(codexHome || undefined) : {}),
+    };
+  }));
 }

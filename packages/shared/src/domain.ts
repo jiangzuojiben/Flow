@@ -1,7 +1,9 @@
 // Core Domain Models synthesizing Orca (Worktrees, Chat|CLI Sessions, Gates, Bots)
 // and T3 Code (Event-Projected State, Provider Adapters, Plans, JSON + .ts Workflows)
 
-export type AgentProviderId = "claude" | "codex" | "gemini" | "mock";
+import type { AgentProviderId } from "./agentCatalog.js";
+import type { AgentApproval, AgentPermission, AgentSettings } from "./agents.js";
+export type { AgentProviderId } from "./agentCatalog.js";
 export type SessionSurfaceMode = "chat" | "cli";
 export type PermissionPolicy = "plan_readonly" | "worktree_write";
 
@@ -16,8 +18,13 @@ export interface AgentCliHealth {
   providerId: AgentProviderId;
   displayName: string;
   installed: boolean;
+  enabled?: boolean;
   binaryPath?: string;
+  chatBinaryPath?: string;
   version?: string;
+  npmPackage?: string;
+  /** Observed during a real connection, without launching extra CLI sessions. */
+  supportsImageInput?: boolean;
   supportsStructuredChat: boolean;
   supportsInteractiveCli: boolean;
   supportsSessionResume: boolean;
@@ -87,6 +94,7 @@ export interface TerminalSessionRecord {
   cwd: string;
   pid?: number;
   linkedAgentSessionId?: string;
+  launchWarning?: string;
   status: "running" | "exited";
   exitCode?: number;
   cols: number;
@@ -150,11 +158,12 @@ export interface AgentSessionRecord {
   lastMessage?: string;
   queue?: { paused: boolean; items: QueuedPrompt[] };
   surface: SessionSurfaceMode; // Orca-style seamless Chat | CLI toggle
-  policy: PermissionPolicy;
+  policy: AgentPermission;
   providerSessionId?: string; // Underlying CLI session UUID for --resume
   transcriptPath?: string;
   activeTerminalId?: string;
   cliStartedAt?: string;
+  lastTurnCompletedAt?: string;
   status: "idle" | "running" | "waiting_gate" | "error";
   lastError?: string;
   createdAt: string;
@@ -469,5 +478,7 @@ export interface AppStateSnapshot {
   teamRooms: TeamRoomRecord[];
   decisionGates: DecisionGateRecord[];
   installedAgents: AgentCliHealth[];
+  agentSettings?: AgentSettings;
+  agentApprovals?: AgentApproval[];
   recentEvents: DomainEventRecord[];
 }

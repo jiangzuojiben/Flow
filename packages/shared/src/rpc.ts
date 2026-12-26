@@ -30,9 +30,16 @@ import type {
   WorktreeDiffSnapshot,
   WorktreeRecord,
 } from "./domain.js";
+import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
+  | { type: "agents.refresh" }
+  | { type: "agents.checkUpdates"; manual: boolean }
+  | { type: "agents.version"; id: AgentProviderId; surface: SessionSurfaceMode; binaryPath: string }
+  | { type: "agents.respond"; id: string; optionId: string | null }
+  | { type: "agents.answer"; id: string; answers: string[][] }
   | {
       type: "project.import";
       repoPath: string;
@@ -137,8 +144,9 @@ export type FlowCommand =
       model?: string;
       effort?: string;
       botId?: string;
-      policy?: PermissionPolicy;
+      policy?: AgentPermission;
       surface?: SessionSurfaceMode;
+      confirmFullAccess?: boolean;
     }
   | {
       type: "session.update";
@@ -146,7 +154,8 @@ export type FlowCommand =
       title?: string;
       model?: string;
       effort?: string;
-      policy?: PermissionPolicy;
+      policy?: AgentPermission;
+      confirmFullAccess?: boolean;
     }
   | {
       type: "session.send";
@@ -338,6 +347,12 @@ export interface MessageMatch {
 }
 
 export type FlowCommandResultMap = {
+  "agents.update": { settings: AgentSettings; agents: AppStateSnapshot["installedAgents"] };
+  "agents.refresh": { detected: number };
+  "agents.checkUpdates": { releases: AgentCliRelease[] };
+  "agents.version": { version: string };
+  "agents.respond": { resolved: boolean };
+  "agents.answer": { resolved: boolean };
   "project.import": { project: ProjectRecord; mainWorktree: WorktreeRecord };
   "project.remove": { removedId: string };
   "worktree.create": { worktree: WorktreeRecord };
@@ -368,6 +383,7 @@ export type FlowCommandResultMap = {
     terminal?: TerminalSessionRecord;
     importedCount: number;
     resumeCommand?: string;
+    preservedTerminal?: boolean;
   };
   "session.syncTranscript": {
     session: AgentSessionRecord;
