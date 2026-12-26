@@ -1,9 +1,11 @@
 node_modules/
 dist/
 dist-electron/
+*.tsbuildinfo
 .flow-data/
 .flow-worktrees/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
 *.log
+output/playwright/
