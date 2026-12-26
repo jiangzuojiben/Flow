@@ -10,6 +10,7 @@ import { copyText, deleteChat, flow, newChat, report, show, split, switchSurface
 import { type DraftTab, providerNames, surfaceAction } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
+import { SelectionReply } from "./SelectionReply";
 import { ToolActivity } from "./ToolActivity";
 import { checkLimits, imageSource } from "./attachments";
 
@@ -49,7 +50,7 @@ async function editAgain(message: SessionMessageRecord) {
   const attachments = [...(draft?.attachments ?? []), ...images.map(image => ({ name: image.name, image, text: "" }))];
   checkLimits(attachments);
   buffers.setPrompt(message.sessionId, {
-    text: [draft?.text, message.content].filter(Boolean).join("\n"), attachments,
+    ...draft, text: [draft?.text, message.content].filter(Boolean).join("\n"), attachments,
   });
   document.querySelector<HTMLTextAreaElement>(".pane.focused .composer textarea")?.focus();
 }
@@ -64,7 +65,7 @@ const Message = memo(function Message({ message, highlighted, wt }: {
   if (message.role === "system") return <p className={"room-note" + (highlighted ? " found" : "")}>{message.content}</p>;
   return <article className={`message ${user ? "from-user" : "from-agent"} ${highlighted ? "found" : ""}`}
     data-message={message.id}>
-    {message.author && <div className="room-author">
+    {!user && message.author && <div className="room-author">
       <Avatar bot={message.author.bot} size={22}/>{message.author.name}
     </div>}
     {message.thinking && <details className="activity-detail">
@@ -91,8 +92,9 @@ const Message = memo(function Message({ message, highlighted, wt }: {
 // preview is independent, so jumping to a search hit there doesn't move a chat.
 const readingPositions = new Map<string, number>();
 
-export function Timeline({ messages, find, setFind, wt, focused }: {
+export function Timeline({ messages, find, setFind, wt, focused, assistantName }: {
   messages: DisplayMessage[]; find: boolean; setFind: (value: boolean) => void; wt?: WorktreeRecord; focused?: boolean;
+  assistantName?: string;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -212,6 +214,7 @@ export function Timeline({ messages, find, setFind, wt, focused }: {
       </div>
     </div>
     {jump && <IconButton label="回到底部" className="jump" onClick={end}><ArrowDown/></IconButton>}
+    {conversation && <SelectionReply key={conversation} timeline={ref} messages={messages} assistantName={assistantName}/>}
   </div>;
 }
 
@@ -278,7 +281,7 @@ export function Chat({ wt, chat, focused }: {
         {bot ? <Avatar bot={bot} size={48}/> : <div className="empty-icon"><MessageSquare size={24}/></div>}
         <h2>开始与 {bot?.name ?? agent} 聊天</h2>
         <p>{bot?.systemPrompt ?? `让 ${agent} 检查代码、解释输出或进行修改`}</p>
-      </div> : <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind}/>}
+      </div> : <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind} assistantName={bot?.name ?? agent}/>}
     <Composer wt={wt} chat={chat} focused={focused}/>
   </div>;
 }
