@@ -16,6 +16,7 @@ export interface FlowDesktopBridge {
   getHostname: () => Promise<string>;
   keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
   setZoom: (factor: number) => Promise<void>;
+  getWindowZoom: () => number;
   getServerUrl: () => Promise<string>;
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;
