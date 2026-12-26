@@ -1,0 +1,110 @@
+// Offsets index the actual prompt. They are presentation data only, never
+// substituted into text, copied to the clipboard or sent to a provider.
+export type PasteRange = { from: number; to: number; open?: boolean };
+export type PasteDraft = { text: string; pastes?: PasteRange[]; pasteMissing?: true };
+export type PasteEdit = { from: number; to: number; insert: string };
+export const draftTextLimit = 512 * 1024;
+
+export function longPaste(text: string) {
+  // A full-height composer fits at most eleven lines.
+  return text.length >= 1024 || text.split("\n", 12).length >= 12;
+}
+
+// A paste inside an expanded block leaves the surrounding text editable.
+// Use positions, not a search for the inserted string (which can repeat).
+export function pastedRanges(ranges: PasteRange[], { from, to, insert }: PasteEdit) {
+  const end = from + insert.length, shift = end - to;
+  return [
+    ...ranges.filter(r => r.to <= from),
+    ...(longPaste(insert) ? [{ from, to: end }] : []),
+    ...ranges.filter(r => r.from >= to).map(r => ({ ...r, from: r.from + shift, to: r.to + shift })),
+  ];
+}
+
+export function clipboardText(data: Pick<DataTransfer, "getData" | "types">, remaining: number) {
+  let text: string;
+  try {
+    text = data.getData("text/plain").replace(/\r\n?/g, "\n");
+    if (!text && data.types.includes("text/plain")) throw new Error();
+  } catch {
+    throw new Error("无法读取剪贴板中的文字，请重新复制后再粘贴。");
+  }
+  if (text.includes("\0")) throw new Error("粘贴内容含有空字符，请改用纯文本。");
+  if (text.length > remaining) throw new Error("粘贴后正文将超过 524,288 个字符，请缩短文字后再试。");
+  return text;
+}
+
+// Keep v1's id -> string entries readable by older clients. A non-string
+// member in the same JSON write holds only ranges, never a second text copy.
+const indexKey = "$pasteRanges";
+type Index = Record<string, { length: number; ranges: [number, number][]; checksum: number; missing?: true } | null>;
+
+// Detect accidental mismatches between drafts even for equal-length text.
+function checksum(id: string, text: string, ranges: [number, number][]) {
+  let sum = 0;
+  for (const part of [id, JSON.stringify(ranges), text]) {
+    for (let i = 0; i < part.length; i++) sum = Math.imul(sum, 31) + part.charCodeAt(i) | 0;
+  }
+  return sum;
+}
+
+export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string>) {
+  const texts: [string, string][] = [];
+  const index: Index = Object.create(null);
+  let remaining = draftTextLimit;
+  let skipped = false;
+  for (const [id, { text, pastes, pasteMissing }] of entries.toReversed()) {
+    if (!ids.has(id)) continue;
+    if (text.length > remaining) {
+      if (pastes?.length || pasteMissing) index[id] = null;
+      skipped = true;
+      continue;
+    }
+    if (text) {
+      remaining -= text.length;
+      texts.push([id, text]);
+    }
+    if (pastes?.length) {
+      const ranges = pastes.map(({ from, to }): [number, number] => [from, to]);
+      index[id] = { length: text.length, ranges, checksum: checksum(id, text, ranges), missing: pasteMissing };
+    } else if (pasteMissing) index[id] = null;
+  }
+  const data: Record<string, unknown> = Object.fromEntries(texts.reverse());
+  if (Object.keys(index).length) data[indexKey] = index;
+  return { serialized: JSON.stringify(data), skipped };
+}
+
+function restoreRanges(id: string, text: string, entry: Index[string]) {
+  if (!entry || entry.length !== text.length || !Array.isArray(entry.ranges) || !entry.ranges.length ||
+      entry.ranges.length > text.length || text.length > draftTextLimit || text.includes("\0")) return;
+  const ranges: PasteRange[] = [];
+  let end = 0;
+  for (const pair of entry.ranges) {
+    if (!Array.isArray(pair) || pair.length !== 2) return;
+    const [from, to] = pair;
+    if (!Number.isInteger(from) || !Number.isInteger(to) || from < end || from >= to || to > text.length) return;
+    ranges.push({ from, to });
+    end = to;
+  }
+  return checksum(id, text, entry.ranges) === entry.checksum ? ranges : undefined;
+}
+
+export function loadPromptTexts(serialized: string) {
+  const data = JSON.parse(serialized);
+  if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("草稿数据无效");
+  const prompts: Record<string, PasteDraft> = Object.create(null);
+  for (const [id, text] of Object.entries(data)) {
+    if (typeof text === "string" && text && id !== indexKey) prompts[id] = { text };
+  }
+  const index = data[indexKey];
+  if (index !== undefined) {
+    if (!index || typeof index !== "object" || Array.isArray(index)) throw new Error("粘贴文本记录无效");
+    for (const [id, entry] of Object.entries(index as Index)) {
+      const prompt = prompts[id] ??= { text: "" };
+      const ranges = restoreRanges(id, prompt.text, entry);
+      if (ranges) prompt.pastes = ranges;
+      if (!ranges || entry?.missing) prompt.pasteMissing = true;
+    }
+  }
+  return prompts;
+}

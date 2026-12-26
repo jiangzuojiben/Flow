@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { agentPermissions, canLaunch, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk, blankPrompt } from "./desk";
+import { useBuffers, useDesk, blankPrompt, updatePrompt } from "./desk";
 import { checkLimits, imageSource, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
@@ -17,6 +17,7 @@ import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
 import { AgentPrompt } from "./AgentPrompt";
 import { PromptQueue } from "./PromptQueue";
+import { ComposerInput } from "./ComposerInput";
 import { useComposerField } from "./useComposerField";
 import { matchingFiles, useFiles } from "./useFiles";
 
@@ -51,16 +52,14 @@ export function Composer({ wt, chat, focused }: Props) {
   const unsupportedPolicy = !permissions.includes(chat.policy);
   const approval = snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
-  const disabled = !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported;
+  const disabled = !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || prompt.pasteMissing;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
-  const update = (next: Partial<typeof prompt>) => {
-    const buffers = useBuffers.getState();
-    buffers.setPrompt(chat.id, { ...(buffers.prompts[chat.id] ?? blankPrompt), ...next });
-  };
+  const update = (next: Partial<typeof prompt>) => updatePrompt(chat.id, next);
   const change = (config: Parameters<typeof changeChat>[2]) => changeChat(wt.id, tab, config);
 
-  const { fieldProps, input, insert, composing, setCursor, hide, prefix } = useComposerField(text, text => update({ text }));
+  const { fieldProps, input, insert, composing, setCursor, hide, prefix } = useComposerField(text,
+    (text, pastes) => update({ text, pastes }), prompt.pastes);
   const match = prefix.match(/(?:^|\s)(@[^@\n\s]*|\/[a-z]*)$/i);
   const token = match?.[1] ?? "";
   const mention = token.startsWith("@");
@@ -118,7 +117,7 @@ export function Composer({ wt, chat, focused }: Props) {
     let id = chat.id;
     try {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
-      const content = [text.trim(), ...prompt.attachments.filter(a => !a.image)
+      const content = [prompt.pastes?.length ? text : text.trim(), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) id = await materialize(wt.id, chat, "chat");
       useBuffers.getState().setPrompt(id, blankPrompt);
@@ -135,7 +134,7 @@ export function Composer({ wt, chat, focused }: Props) {
       setSending(false);
     }
   };
-  const keyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const keyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
     if (showHints && choices.length && !e.shiftKey) {
@@ -152,7 +151,7 @@ export function Composer({ wt, chat, focused }: Props) {
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      if (!draft && chat.queue?.paused && !hasContent && (e.ctrlKey || e.metaKey)) {
+      if (!draft && chat.queue?.paused && !hasContent && !prompt.pasteMissing && (e.ctrlKey || e.metaKey)) {
         report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
         return;
       }
@@ -187,8 +186,9 @@ export function Composer({ wt, chat, focused }: Props) {
           {file.image ? <img src={imageSource(file.image)} alt={file.name}/> : <Paperclip size={12}/>}
           <span className="truncate">{file.name}</span><X size={12}/>
         </button>)}</div>}
-      <textarea aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
-        onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); report(attach(e.clipboardData.files)); } }}
+      <ComposerInput aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
+        clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
+        onFiles={files => report(attach(files))}
         onKeyDown={keyDown}/>
       <div className="composer-tools">
         <input hidden multiple type="file" ref={upload} aria-label="选择附件" onChange={e => {

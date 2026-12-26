@@ -4,6 +4,7 @@ import { persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { keepWorkflowDrafts } from "./workflowDrafts";
+import { loadPromptTexts, savePromptTexts, type PasteDraft } from "./pastedText";
 
 export type Panel = "files" | "search" | "diff" | "events";
 type Preferences = {
@@ -103,7 +104,7 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 
 // Keep file contents and attachment data out of persistent preferences.
 export type Attachment = { name: string; text: string; image?: ChatImage };
-export type PromptDraft = { text: string; attachments: Attachment[] };
+export type PromptDraft = PasteDraft & { attachments: Attachment[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 interface Buffers {
   prompts: Record<string, PromptDraft>;
@@ -113,13 +114,14 @@ interface Buffers {
 }
 
 const storageKey = "flow.prompt-text.v1";
+export const usePasteWarning = create(() => ({ readError: false, saveError: false, skipped: false }));
 function loadDrafts(): Buffers["prompts"] {
-  if (!useDesk.getState().prefs.rememberDrafts) return {};
+  if (typeof window === "undefined" || !useDesk.getState().prefs.rememberDrafts) return {};
   try {
-    const entries = Object.entries(JSON.parse(localStorage.getItem(storageKey) || "{}"));
-    return Object.fromEntries(entries.flatMap(([id, text]) =>
-      typeof text === "string" && text ? [[id, { text, attachments: [] }]] : []));
+    const texts = loadPromptTexts(localStorage.getItem(storageKey) ?? "{}");
+    return Object.fromEntries(Object.entries(texts).map(([id, draft]) => [id, { ...draft, attachments: [] }]));
   } catch {
+    usePasteWarning.setState({ readError: true });
     return {};
   }
 }
@@ -130,7 +132,7 @@ export const useBuffers = create<Buffers>((set) => ({
   setPrompt: (key, value) => set(s => {
     const prompts = { ...s.prompts };
     delete prompts[key];
-    if (value.text || value.attachments.length) prompts[key] = value;
+    if (value.text || value.attachments.length || value.pasteMissing) prompts[key] = value;
     return { prompts };
   }),
   setFile: (key, value) => set(s => {
@@ -140,6 +142,11 @@ export const useBuffers = create<Buffers>((set) => ({
     return { files };
   }),
 }));
+
+export function updatePrompt(id: string, patch: Partial<PromptDraft>) {
+  const { prompts, setPrompt } = useBuffers.getState();
+  setPrompt(id, { ...(prompts[id] ?? blankPrompt), ...patch });
+}
 
 export function reconcileRemoved(snapshot: AppStateSnapshot) {
   keepWorkflowDrafts(snapshot.workflows);
@@ -169,19 +176,17 @@ function saveDrafts() {
   clearTimeout(saveTimer);
   const { layouts, prefs } = useDesk.getState();
   try {
-    if (!prefs.rememberDrafts) return localStorage.removeItem(storageKey);
-    const ids = retainedTabs(layouts);
-    const recent = Object.entries(useBuffers.getState().prompts).reverse();
-    let remaining = 512 * 1024;
-    const saved: [string, string][] = [];
-    for (const [id, { text }] of recent) {
-      if (!ids.has(id) || !text || text.length > remaining) continue;
-      remaining -= text.length;
-      saved.push([id, text]);
+    if (!prefs.rememberDrafts) {
+      localStorage.removeItem(storageKey);
+      usePasteWarning.setState({ readError: false, saveError: false, skipped: false });
+      return;
     }
-    localStorage.setItem(storageKey, JSON.stringify(Object.fromEntries(saved.reverse())));
+    if (usePasteWarning.getState().readError) return;
+    const saved = savePromptTexts(Object.entries(useBuffers.getState().prompts), retainedTabs(layouts));
+    localStorage.setItem(storageKey, saved.serialized);
+    usePasteWarning.setState({ skipped: saved.skipped, saveError: false });
   } catch {
-    // The in-memory drafts remain usable in a read-only or full profile.
+    usePasteWarning.setState({ saveError: true });
   }
 }
 
