@@ -11,6 +11,7 @@ import type {
   WsServerMessage,
 } from "@flow/shared";
 import { FlowSqliteStore } from "./db/sqliteStore.js";
+import { reviewNotes } from "./db/reviewNotes.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
@@ -201,6 +202,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       ensureGitIdle(id);
     }
     switch (cmd.type) {
+      case "review.notes": {
+        try {
+          return reviewNotes(store, cmd.worktreeId, cmd.operation) as FlowCommandResultMap[C["type"]];
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ERR_SQLITE_ERROR") throw error;
+          throw new Error(cmd.operation.action === "list" ? "无法读取评审意见，请稍后重试。" :
+            "未能保存评审意见，请检查本机存储后重试。");
+        }
+      }
       case "agents.update":
         return await agents.update(cmd.change, cmd.confirmFullAccess) as FlowCommandResultMap[C["type"]];
       case "agents.refresh":
@@ -415,7 +425,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "session.send": {
-        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images)) as FlowCommandResultMap[C["type"]];
+        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images, undefined, cmd.reviewRefs)) as FlowCommandResultMap[C["type"]];
       }
       case "session.queue": {
         return (await sessions.manageQueue(cmd.sessionId, cmd.operation)) as FlowCommandResultMap[C["type"]];

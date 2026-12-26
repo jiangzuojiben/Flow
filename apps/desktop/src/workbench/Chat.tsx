@@ -49,7 +49,7 @@ async function editAgain(message: SessionMessageRecord) {
   const attachments = [...(draft?.attachments ?? []), ...images.map(image => ({ name: image.name, image, text: "" }))];
   checkLimits(attachments);
   buffers.setPrompt(message.sessionId, {
-    text: [draft?.text, message.content].filter(Boolean).join("\n"), attachments,
+    ...draft, text: [draft?.text, message.content].filter(Boolean).join("\n"), attachments,
   });
   document.querySelector<HTMLTextAreaElement>(".pane.focused .composer textarea")?.focus();
 }

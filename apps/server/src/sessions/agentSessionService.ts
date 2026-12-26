@@ -7,6 +7,7 @@ import type {
   ChatImage,
   FlowCommand,
   AgentPermission,
+  ReviewRef,
   SessionMessageRecord,
   SessionSurfaceMode,
   SessionToolEvent,
@@ -14,6 +15,7 @@ import type {
 } from "@flow/shared";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { changeQueue, nextPrompt, type QueueOperation } from "../db/promptQueue.js";
+import { finishReviews, linkReviews } from "../db/reviewNotes.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { quoteArg } from "../adapters/agentLaunch.js";
@@ -210,7 +212,7 @@ export class AgentSessionService {
     if (this.stopping || this.activeControllers.has(sessionId)) return;
     try {
       const item = nextPrompt(this.store.db, sessionId);
-      if (item) await this.sendMessage(sessionId, item.prompt, item.images, item.id);
+      if (item) await this.sendMessage(sessionId, item.prompt, item.images, item.id, item.reviewRefs);
     } catch (error) {
       changeQueue(this.store, sessionId, { action: "pause" }, false);
       throw error;
@@ -221,14 +223,15 @@ export class AgentSessionService {
     sessionId: string,
     prompt: string,
     images: ChatImage[] = [],
-    queuedId?: string
+    queuedId?: string,
+    reviewRefs?: ReviewRef[]
   ): Promise<{ userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord }> {
     const session = this.store.getAgentSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
     }
     if (this.stopping) throw new Error("服务正在退出。");
-    if (queuedId && session.surface !== "chat") throw new Error("请先切回聊天。");
+    if ((queuedId || reviewRefs?.length) && session.surface !== "chat") throw new Error("请先切回聊天。");
     if (this.activeControllers.has(sessionId)) {
       throw new Error("A turn is already running in this session. Wait or abort it first.");
     }
@@ -277,9 +280,12 @@ export class AgentSessionService {
       createdAt: new Date(Date.now() + 1).toISOString(),
     };
 
-    this.store.insertSessionMessage(userMessage, images, queuedId);
-    this.store.insertSessionMessage(assistantMessage);
-    this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined });
+    this.store.runInTx(() => {
+      this.store.insertSessionMessage(userMessage, images, queuedId);
+      this.store.insertSessionMessage(assistantMessage);
+      linkReviews(this.store.db, sessionId, prompt, reviewRefs, { replyId: assistantMessage.id });
+      this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined });
+    });
     this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
 
     const controller = new AbortController();
@@ -340,13 +346,6 @@ export class AgentSessionService {
       )
       .then((res) => {
         if (controller.signal.aborted) throw new Error("回合已停止");
-        this.store.updateSessionMessage(assistantMessage.id, {
-          content: res.outputText || accText,
-          thinking: res.thinkingText || accThinking || undefined,
-          toolEvents: finishTools("done"),
-          status: "completed",
-        });
-
         // Resolve transcript path immediately after first real turn if not set
         const resolvedTranscript =
           res.transcriptPath ||
@@ -357,17 +356,26 @@ export class AgentSessionService {
             env: launchEnv,
           })?.transcriptPath;
 
-        this.store.updateAgentSession(
-          sessionId,
-          {
-            providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
-            transcriptPath: resolvedTranscript ?? currentSession.transcriptPath,
-            lastTurnCompletedAt: new Date().toISOString(),
-            status: "idle",
-            lastError: undefined,
-          },
-          "session.turn.completed"
-        );
+        this.store.runInTx(() => {
+          this.store.updateSessionMessage(assistantMessage.id, {
+            content: res.outputText || accText,
+            thinking: res.thinkingText || accThinking || undefined,
+            toolEvents: finishTools("done"),
+            status: "completed",
+          });
+          if (reviewRefs?.length) finishReviews(this.store.db, assistantMessage.id);
+          this.store.updateAgentSession(
+            sessionId,
+            {
+              providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
+              transcriptPath: resolvedTranscript ?? currentSession.transcriptPath,
+              lastTurnCompletedAt: new Date().toISOString(),
+              status: "idle",
+              lastError: undefined,
+            },
+            "session.turn.completed"
+          );
+        });
         this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
         if (currentSession.policy !== "plan_readonly") {
           this.events.onWorktreeMayHaveChanged(wt.id);

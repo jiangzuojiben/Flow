@@ -13,7 +13,7 @@ import { Panes } from "./Panes";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
-import { useReviews } from "./review";
+import { useReviewSync } from "./review";
 
 const FloatingTerminal = lazy(() => import("./TerminalView").then(m => ({ default: m.FloatingTerminal })));
 
@@ -79,6 +79,7 @@ export function Workspace() {
   const rightWidth = Math.min(prefs.rightWidth, Math.max(276, width - (prefs.leftOpen && !compact ? leftWidth : 0) - 360));
   useShortcuts();
   useConversationActivity();
+  useReviewSync(selected);
 
   useEffect(() => {
     if (!watchChanges || !selected) return;
@@ -88,17 +89,6 @@ export function Workspace() {
     }, 6500);
     return () => clearInterval(timer);
   }, [watchChanges, selected]);
-  useEffect(() => {
-    const clean = () => {
-      if (!flow().ready) return;
-      const { notes } = useReviews.getState();
-      const kept = notes.filter(n => flow().snapshot.worktrees.some(w => w.id === n.wtId));
-      if (kept.length !== notes.length) useReviews.setState({ notes: kept });
-    };
-    return useFlowStore.subscribe((s, prev) => {
-      if (s.snapshot.worktrees !== prev.snapshot.worktrees) clean();
-    });
-  }, []);
 
   useEffect(() => {
     void flow().initialize();

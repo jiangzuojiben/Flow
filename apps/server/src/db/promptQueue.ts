@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { AgentSessionRecord, ChatImage, FlowCommand } from "@flow/shared";
 import type { FlowSqliteStore } from "./sqliteStore.js";
+import { linkReviews, queuedReviews } from "./reviewNotes.js";
 
 export type QueueOperation = Extract<FlowCommand, { type: "session.queue" }>["operation"];
 
@@ -21,7 +22,8 @@ export function queuePreviews(db: DatabaseSync) {
 export function nextPrompt(db: DatabaseSync, sessionId: string) {
   const row = db.prepare(`SELECT id, content, images_json FROM queued_prompts
     WHERE session_id = ? AND paused = 0 ORDER BY position LIMIT 1`).get(sessionId);
-  return row && { id: String(row.id), prompt: String(row.content), images: JSON.parse(String(row.images_json)) as ChatImage[] };
+  return row && { id: String(row.id), prompt: String(row.content), images: JSON.parse(String(row.images_json)) as ChatImage[],
+    reviewRefs: queuedReviews(db, String(row.id)) };
 }
 
 export function changeQueue(store: FlowSqliteStore, sessionId: string, op: QueueOperation, working: boolean) {
@@ -35,9 +37,11 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
     if (op.action === "add") {
       if (rows.length >= 20) throw new Error("每个会话最多保留 20 条待发消息。");
       const images = op.images ?? [];
+      const queuedId = randomUUID();
       db.prepare(`INSERT INTO queued_prompts (id, session_id, position, paused, image_count, content, images_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), sessionId, Number(rows.at(-1)?.position ?? 0) + 1,
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(queuedId, sessionId, Number(rows.at(-1)?.position ?? 0) + 1,
           Number(rows.length ? rows[0].paused : !working), images.length, op.prompt, JSON.stringify(images));
+      linkReviews(db, sessionId, op.prompt, op.reviewRefs, { queuedId });
       return;
     }
     if (op.action === "pause" || op.action === "resume") {
@@ -60,6 +64,7 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
         const updated = db.prepare("UPDATE queued_prompts SET content = ? WHERE id = ? AND content = ?")
           .run(op.prompt, op.id, op.original);
         if (!updated.changes) throw new Error("消息已更新，请重新编辑。");
+        linkReviews(db, sessionId, op.prompt, queuedReviews(db, op.id), { queuedId: op.id });
         break;
       }
       case "remove": db.prepare("DELETE FROM queued_prompts WHERE id = ?").run(op.id); break;

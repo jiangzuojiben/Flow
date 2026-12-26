@@ -1,17 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity, Camera, Check, ChevronDown, ChevronRight, File, FilePlus, Files, Folder, FolderOpen, GitBranch,
-  FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, X,
+  FileDiff, GitCommitHorizontal, RefreshCw, Search, X,
 } from "lucide-react";
 import type { WorkspaceMatch, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, newFile, notice, openDiff, openFile, report, show, useDiffTarget } from "./actions";
 import { useDesk } from "./desk";
 import { IconButton } from "./ui";
-import { ChatTarget } from "./ChatTarget";
+import { ReviewList } from "./ReviewList";
 import { sectionFor } from "./patchRows";
 import { useFiles } from "./useFiles";
-import { draftReview, locationLabel, removeNote, useReviews } from "./review";
 
 type Tree = { name: string; path: string; children: Map<string, Tree> };
 function makeTree(paths: string[]) {
@@ -102,28 +101,6 @@ function ContentSearch({ wt, refresh }: { wt: WorktreeRecord; refresh: number })
         <span className="truncate">{match.path} · {match.line}</span><code className="truncate">{match.preview}</code>
       </button>)}</div>
   </>;
-}
-
-function ReviewList({ wtId }: { wtId: string }) {
-  const notes = useReviews(s => s.notes).filter(n => n.wtId === wtId);
-  if (!notes.length) return null;
-  return <div className="review-list">
-    <div className="inspector-title"><strong>评审意见 · {notes.length}</strong>
-      <button className="secondary" onClick={() => draftReview(wtId)}>带入新聊天</button>
-      <ChatTarget wtId={wtId} choose={tab => draftReview(wtId, tab)}/>
-    </div>
-    {notes.map(note => <div className="row" key={note.id}>
-      <button className="match-row" title={note.text} onClick={() => {
-        if (!note.side) return openFile(wtId, note.path, note.from);
-        useReviews.setState({ reveal: note.id });
-        openDiff(wtId, note.path);
-      }}>
-        <span className="truncate">{locationLabel(note)}</span><small className="truncate">{note.text}</small>
-      </button>
-      <IconButton label="编辑评审意见" onClick={() => show({ type: "review", scope: note, edit: note })}><Pencil size={13}/></IconButton>
-      <IconButton label="移除评审意见" onClick={() => removeNote(note.id)}><X/></IconButton>
-    </div>)}
-  </div>;
 }
 
 function GitPanel({ wt }: { wt: WorktreeRecord }) {

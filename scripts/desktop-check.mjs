@@ -849,7 +849,14 @@ try {
   await page.getByTitle("移除附件 src/queue.ts:4（修改前）").waitFor();
   await page.getByTitle("移除附件 src/queue.ts:8–9（修改后）").waitFor();
   assert.equal(snapshot().agentSessions.length, 1);
-  await count(page.locator(".review-list"), 0);
+  const reviewList = page.locator(".review-list");
+  await count(button("已带入", reviewList), 2);
+  const reviewDraft = await composer.inputValue();
+  await button("带入已有聊天", reviewList).click();
+  await item("本地文件检查").click();
+  assert.equal(await composer.inputValue(), reviewDraft);
+  await count(page.locator(".attachment-list button"), 2);
+  await count(button("已带入", reviewList), 2);
   console.log("Checking selective staging and local commit in the temporary repository");
   const head = git("rev-parse", "HEAD").toString().trim();
   await button("暂存与提交").click();

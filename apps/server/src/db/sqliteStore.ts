@@ -20,6 +20,7 @@ import type {
   WorktreeRecord,
 } from "@flow/shared";
 import { queuePreviews } from "./promptQueue.js";
+import { initReviewNotes } from "./reviewNotes.js";
 
 export type StoreListener = (event: DomainEventRecord, snapshot: AppStateSnapshot) => void;
 
@@ -304,6 +305,7 @@ export class FlowSqliteStore {
         ON team_room_messages (room_id, created_at);
     `);
 
+    initReviewNotes(this.db);
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
       this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
     }
