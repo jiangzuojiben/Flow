@@ -26,6 +26,7 @@ import type {
   WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
+import { desk, show } from "../../workbench/actions";
 
 interface CandidatePreset {
   key: string;
@@ -74,9 +75,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
     return list;
   }, [installedAgents]);
 
-  const [prompt, setPrompt] = useState(
-    "修复 src/csvExporter.ts 在空数组时直接抛错以及未转义逗号/双引号的缺陷，补充单元测试并确保 npm test 全部通过。"
-  );
+  const [prompt, setPrompt] = useState("");
   const [selectedPresets, setSelectedPresets] = useState<string[]>([
     "mock-minimal",
     "mock-refactor",
@@ -203,7 +202,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
   };
 
   return (
-    <div className="flex flex-1 flex-col overflow-hidden bg-[#070b12]">
+    <div className="flex flex-1 flex-col overflow-hidden bg-[var(--canvas)]">
       {/* Top Arena Launcher */}
       <form
         onSubmit={(e) => void handleGenerateArena(e)}
@@ -213,7 +212,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
           <div className="flex items-center gap-2">
             <Layers className="h-4 w-4 text-cyan-400" />
             <h2 className="text-sm font-bold text-slate-100">
-              Multi-Plan Arena · 多 Agent 只读规划比选与并行竞赛
+              比较方案
             </h2>
             <span className="rounded bg-slate-800 px-2 py-0.5 font-mono text-[10px] text-slate-300">
               Base: {worktree.branch} ({worktree.baseCommit.slice(0, 7)})
@@ -226,7 +225,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
               onChange={(e) => setShowSuperseded(e.target.checked)}
               className="accent-cyan-500"
             />
-            <span>显示历史旧版本 (Superseded)</span>
+            <span>显示历史版本</span>
           </label>
         </div>
 
@@ -235,7 +234,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
             rows={2}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
-            placeholder="输入同一需求，同时派发多个 Agent 以只读模式出方案并排比选..."
+            placeholder="描述要解决的问题，选择下方的智能体分别制定方案…"
             className="flex-1 resize-none rounded-xl border border-slate-800 bg-slate-900/90 px-3.5 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-cyan-500 focus:outline-none"
           />
           <button
@@ -248,13 +247,13 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
             ) : (
               <Sparkles className="h-4 w-4" />
             )}
-            <span>{generating ? "并发规划中..." : `并发出 ${selectedPresets.length} 套方案`}</span>
+            <span>{generating ? "正在规划…" : `生成 ${selectedPresets.length} 个方案`}</span>
           </button>
         </div>
 
         {/* Multi-Agent Candidate Toggle Chips */}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          <span className="mr-1 text-[11px] text-slate-400">参赛规划者：</span>
+          <span className="mr-1 text-[11px] text-slate-400">规划智能体</span>
           {presets.map((preset) => {
             const active = selectedPresets.includes(preset.key);
             return (
@@ -350,14 +349,11 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
           <div className="mx-auto mt-14 max-w-lg rounded-2xl border border-dashed border-slate-800 bg-slate-900/40 p-8 text-center">
             <Layers className="mx-auto h-9 w-9 text-cyan-400" />
             <h3 className="mt-3 text-sm font-semibold text-slate-100">
-              尚未生成候选 Plan
+              还没有方案
             </h3>
             <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-              点击上方「并发出 2 套方案」即可零额度体验双策略规划对比、Orca 风格逐条{" "}
-              <strong className="text-emerald-300">Take</strong> /{" "}
-              <strong className="text-slate-300">Skip</strong> /{" "}
-              <strong className="text-amber-300">Needs work</strong> 批量裁决、跨方案融合以及多 Worktree
-              并行实测竞赛。
+              在上方输入需求，比较不同的实现步骤。默认的两个 Mock 选项使用本地示例，
+              选择已安装的智能体可以生成项目方案。
             </p>
           </div>
         ) : (
@@ -416,7 +412,13 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
 
                     <button
                       type="button"
-                      onClick={() => void dispatchCommand({ type: "plan.delete", planId: plan.id })}
+                      onClick={() => show({
+                        type: "confirm", title: "删除方案？", accept: "删除方案", message: plan.title,
+                        run: async () => {
+                          await dispatchCommand({ type: "plan.delete", planId: plan.id });
+                          setSelectedPlanIds(ids => ids.filter(id => id !== plan.id));
+                        },
+                      })}
                       className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
                       title="删除此 Plan"
                     >
@@ -596,7 +598,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
                             type="button"
                             onClick={() => {
                               selectWorktree(plan.raceWorktreeId!);
-                              setActiveNav("workspace");
+                              desk().showPanel("diff", false);
                             }}
                             className="flex items-center gap-1 rounded-md bg-cyan-500/15 px-2.5 py-1 text-[11px] font-medium text-cyan-300 hover:bg-cyan-500/25"
                           >
@@ -627,7 +629,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
                       <details className="rounded-xl border border-emerald-500/30 bg-emerald-950/10 p-2.5">
                         <summary className="flex cursor-pointer items-center gap-1.5 text-[11px] font-semibold text-emerald-300 select-none">
                           <Workflow className="h-3.5 w-3.5" />
-                          <span>已编译 Workflow DAG 蓝图（Step 4 可直接载入画布执行）</span>
+                          <span>已生成工作流，可在画布中查看和运行</span>
                         </summary>
                         <pre className="mt-2 max-h-44 overflow-auto rounded bg-slate-950 p-2 font-mono text-[10px] text-emerald-200/90">
                           {plan.compiledDagJson}

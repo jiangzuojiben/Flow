@@ -1,0 +1,209 @@
+import { lazy, Suspense, useLayoutEffect, useRef } from "react";
+import {
+  ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
+  MessageSquarePlus, PanelLeftOpen, Pencil, Plus, Rows2, SquareTerminal, Trash2, Users, X,
+} from "lucide-react";
+import type { WorktreeRecord } from "@flow/shared";
+import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
+import { useFlowStore } from "../store/useFlowStore";
+import { useBuffers, useDesk } from "./desk";
+import { useActivity } from "./activity";
+import {
+  closeTab, deleteChat, desk, flow, merge, newBrowser, newChat, newFile, newTerminal, reopen, report, show, split, switchSurface, toggleExpanded,
+} from "./actions";
+import { activeTab, getChat, moveTab, providerNames, tabName, type Group, type Tab } from "./tabs";
+import { AppMenu } from "./Sidebar";
+import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui";
+import { Chat } from "./Chat";
+import { BrowserTab, usePreviews } from "./BrowserTab";
+import { Room } from "./Room";
+
+const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m.TerminalView })));
+const Editor = lazy(() => import("./Editor").then(m => ({ default: m.Editor })));
+const DiffReview = lazy(() => import("./DiffReview"));
+
+function NewTab({ index }: { index: number }) {
+  const agents = useFlowStore(s => s.snapshot.installedAgents);
+  return <Popup label="新标签页" className="icon-btn add-tab" trigger={<Plus/>} width={236}>
+    <Action icon={<MessageSquarePlus/>} onClick={() => newChat(undefined, undefined, index)}>新建聊天</Action>
+    <Action icon={<SquareTerminal/>} hint="Ctrl T" onClick={() => report(newTerminal(undefined, index))}>新建终端</Action>
+    <Action icon={<Globe/>} hint="Ctrl ⇧ B" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
+    <Action icon={<FileText/>} hint="Ctrl P" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
+    <Action icon={<FileText/>} hint="Ctrl ⇧ M" onClick={() => newFile(true)}>新建 Markdown</Action>
+    <hr/><div className="menu-title">智能体聊天</div>
+    {agents.map(a => <Action key={a.providerId} icon={<AgentIcon id={a.providerId}/>}
+      disabled={!a.installed} hint={!a.installed ? "未安装" : undefined}
+      onClick={() => newChat(a.providerId, undefined, index)}>
+      {providerNames[a.providerId]} Chat
+    </Action>)}
+    <hr/><div className="menu-title">交互式命令行</div>
+    {agents.filter(a => a.installed && a.supportsInteractiveCli).map(a =>
+      <Action key={a.providerId} icon={<AgentIcon id={a.providerId}/>}
+        onClick={() => report(newTerminal(a.providerId, index))}>{providerNames[a.providerId]} CLI</Action>)}
+    <hr/>
+    <Action icon={<History/>} onClick={() => show({ type: "search", scope: "chats" })}>会话历史</Action>
+  </Popup>;
+}
+
+function TabStrip({ wt, group, index, last, splitView, down }: {
+  wt: WorktreeRecord; group: Group; index: number; last: boolean; splitView: boolean; down: boolean;
+}) {
+  const snap = useFlowStore(s => s.snapshot);
+  const prefs = useDesk(s => s.prefs);
+  const closed = useDesk(s => s.layouts[wt.id]?.closed.length);
+  const expanded = useDesk(s => s.layouts[wt.id]?.expanded);
+  const dirty = useBuffers(s => s.files);
+  const unread = useActivity(s => s.unread);
+  const previews = usePreviews();
+  const strip = useRef<HTMLDivElement>(null);
+  const popup = useRef<HTMLDivElement>(null);
+  const tab = activeTab(group);
+  const chat = getChat(tab, snap);
+  const cli = chat && "surface" in chat && chat.surface === "cli";
+  const top = expanded || !down || index === 0;
+  useLayoutEffect(() => {
+    strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [group.active, expanded]);
+  const drop = (e: React.DragEvent, before?: string) => {
+    const id = e.dataTransfer.getData("application/x-flow-tab");
+    if (!id) return;
+    e.preventDefault();
+    e.stopPropagation();
+    desk().update(wt.id, l => moveTab(l, id, index, before));
+  };
+  return <div className={"tab-bar title-drag" + (top && (last || down) ? " native-inset" : "")}>
+    {(index === 0 || expanded) && !prefs.leftOpen && <>
+      <AppMenu/>
+      <IconButton label="显示侧边栏 (Ctrl+B)" onClick={() => desk().configure({ leftOpen: true })}><PanelLeftOpen/></IconButton>
+    </>}
+    <div ref={strip} role="tablist" aria-label="工作区标签页" className="tab-scroll"
+      onWheel={e => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY; }}
+      onDragOver={e => { if (e.dataTransfer.types.includes("application/x-flow-tab")) e.preventDefault(); }}
+      onDrop={e => drop(e)}>
+      {group.tabs.map(t => {
+        const active = t.id === tab.id;
+        const agent = getChat(t, snap);
+        const bot = agent && snap.roleBots.find(b => b.id === agent.botId);
+        const title = previews[t.id]?.title || tabName(t, snap);
+        const isCli = agent && "surface" in agent && agent.surface === "cli";
+        const running = agent && "status" in agent && agent.status === "running";
+        const activate = () => desk().open(wt.id, t, index);
+        return <div role="tab" aria-selected={active} aria-label={title} tabIndex={active ? 0 : -1}
+          key={t.id} className="tab" draggable title={t.kind === "file" || t.kind === "diff" ? t.path : title}
+          onDragStart={e => { e.dataTransfer.setData("application/x-flow-tab", t.id); e.dataTransfer.effectAllowed = "move"; }}
+          onDrop={e => drop(e, t.id)}
+          onClick={activate}
+          onKeyDown={e => {
+            if (e.target !== e.currentTarget) return;
+            if (e.key === "Enter" || e.key === " ") activate();
+            if (e.key === "Delete") closeTab(wt.id, t);
+            if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+              const tabs = group.tabs;
+              const next = (tabs.indexOf(t) + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+              desk().open(wt.id, tabs[next], index);
+              (strip.current?.children[next] as HTMLElement)?.focus();
+            }
+          }}
+          onAuxClick={e => { if (e.button === 1) closeTab(wt.id, t); }}
+          onDoubleClick={() => { if (agent || t.kind === "terminal") show({ type: "rename", wtId: wt.id, tab: t }); }}
+          onContextMenu={e => {
+            e.preventDefault();
+            activate();
+            popup.current?.querySelector("button")?.click();
+          }}>
+          {running ? <LoaderCircle size={13} className="animate-spin"/> :
+            t.kind === "file" ? <FileText size={13}/> :
+            t.kind === "diff" ? <FileDiff size={13}/> :
+            t.kind === "browser" ? <Globe size={13}/> :
+            t.kind === "room" ? <Users size={13}/> :
+            isCli || t.kind === "terminal" ? <SquareTerminal size={13}/> :
+            bot ? <Avatar bot={bot} size={14}/> : agent ? <AgentIcon id={agent.providerId} size={12}/> : <MessageSquare size={13}/>}
+          <span className="truncate">{title}</span>
+          {unread.includes(t.id) && <span className="message-dot" title="有未读消息"/>}
+          {dirty[wt.id + ":" + t.id] && <span className="modified" title="未保存"/>}
+          <IconButton label={"关闭选项卡 " + title} className="tab-close"
+            onClick={e => { e.stopPropagation(); closeTab(wt.id, t); }}><X/></IconButton>
+        </div>;
+      })}
+    </div>
+    <NewTab index={index}/>
+    <div className="spacer" onDragOver={e => { if (e.dataTransfer.types.includes("application/x-flow-tab")) e.preventDefault(); }} onDrop={e => drop(e)}/>
+    {expanded && <IconButton label="还原窗格 (Ctrl+Shift+Enter)" onClick={toggleExpanded}><Minimize2/></IconButton>}
+    <div className="tab-tools" ref={popup}>
+      <Popup label="窗格操作" trigger={<Ellipsis/>} align="end" width={244}>
+        {chat && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} hint="Ctrl ⇧ J"
+          disabled={"status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
+          {cli ? "返回聊天" : "切换至 CLI"}
+        </Action>}
+        {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
+        <Action icon={<Columns2/>} hint="Ctrl ⇧ D" onClick={() => split("right")}>向右拆分</Action>
+        <Action icon={<Rows2/>} hint="Alt ⇧ D" onClick={() => split("down")}>向下拆分</Action>
+        {splitView && <>
+          <Action icon={expanded ? <Minimize2/> : <Maximize2/>} hint="Ctrl ⇧ Enter" onClick={toggleExpanded}>
+            {expanded ? "还原窗格" : "展开窗格"}
+          </Action>
+          <Action icon={<ArrowRightLeft/>} onClick={() => desk().update(wt.id, l => moveTab(l, tab.id, 1 - index))}>移至另一个窗格</Action>
+          <Action onClick={merge}>合并窗格</Action>
+        </>}
+        <hr/>
+        <Action icon={<History/>} hint="Ctrl ⇧ T" disabled={!closed} onClick={reopen}>重新打开已关闭标签页</Action>
+        <Action icon={<X/>} hint="Ctrl W" onClick={() => closeTab(wt.id, tab)}>关闭标签页</Action>
+        {tab.kind === "session" && <Action icon={<Trash2/>} danger disabled={chat && "status" in chat && chat.status === "running"}
+          onClick={() => deleteChat(tab)}>删除会话</Action>}
+      </Popup>
+      {top && (last || down) && <RightToggle/>}
+    </div>
+  </div>;
+}
+
+export function RightToggle() {
+  const open = useDesk(s => s.prefs.rightOpen);
+  return <IconButton label="切换右侧边栏 (Ctrl+L)" aria-pressed={open} onClick={() => {
+    flow().setActiveNav("workspace"); desk().showPanel();
+  }}><SidebarToggleIcon side="right"/></IconButton>;
+}
+
+function Surface({ wt, tab, focused }: { wt: WorktreeRecord; tab: Tab; focused: boolean }) {
+  const session = useFlowStore(s => s.snapshot.agentSessions.find(chat => chat.id === tab.id));
+  if (tab.kind === "terminal") return <TerminalView id={tab.id} focused={focused}/>;
+  if (tab.kind === "file") return <Editor wt={wt} tab={tab} focused={focused}/>;
+  if (tab.kind === "diff") return <DiffReview wt={wt} path={tab.path} focused={focused}/>;
+  if (tab.kind === "draft") return <Chat wt={wt} chat={tab} focused={focused}/>;
+  if (tab.kind === "room") return <Room id={tab.id} wt={wt} focused={focused}/>;
+  if (!session) return null;
+  if (session.surface === "cli") return <TerminalView id={session.activeTerminalId} sessionId={session.id} focused={focused}/>;
+  return <Chat wt={wt} chat={session} focused={focused}/>;
+}
+
+export function Panes({ wt }: { wt: WorktreeRecord }) {
+  const layout = useDesk(s => s.layouts[wt.id]);
+  const frame = useRef<HTMLDivElement>(null);
+  if (!layout) return null;
+  const splitView = layout.groups.length > 1;
+  const expanded = splitView && layout.expanded;
+  const down = splitView && !expanded && layout.direction === "down";
+  const length = () => (down ? frame.current?.clientHeight : frame.current?.clientWidth) || 1;
+  const setRatio = (ratio: number) => desk().update(wt.id, l => ({ ...l, ratio: Math.max(0.24, Math.min(0.76, ratio)) }));
+  return <div ref={frame} className={"panes" + (down ? " vertical" : "")}>
+    {layout.groups.map((g, index) => {
+      const tab = activeTab(g);
+      const focused = layout.focused === index;
+      return <section className={`pane${focused ? " focused" : ""}`} key={index} aria-label={`窗格 ${index + 1}`}
+        style={expanded ? { display: focused ? undefined : "none", border: "none" } :
+          splitView && !index ? { flex: "0 0 " + layout.ratio * 100 + "%" } : undefined}
+        onFocusCapture={() => { if (!focused) desk().update(wt.id, l => ({ ...l, focused: index })); }}
+        onPointerDownCapture={() => { if (!focused) desk().update(wt.id, l => ({ ...l, focused: index })); }}>
+        <TabStrip wt={wt} group={g} index={index} last={expanded || index === layout.groups.length - 1} splitView={splitView} down={down}/>
+        <div className="surface" role="tabpanel">
+          {g.tabs.filter(t => t.kind === "browser").map(t =>
+            <BrowserTab key={t.id} wtId={wt.id} id={t.id} active={tab.id === t.id} focused={focused}/>)}
+          <Suspense fallback={<div className="chat-empty"><LoaderCircle size={18} className="animate-spin"/></div>}>
+            {tab.kind !== "browser" && <Surface wt={wt} key={tab.id} tab={tab} focused={focused}/>}
+          </Suspense>
+        </div>
+        {splitView && !expanded && index === 0 && <ResizeHandle axis={down ? "y" : "x"} label="调整窗格大小"
+          size={() => layout.ratio * length()} onSize={size => setRatio(size / length())} reset={() => setRatio(0.5)}/>}
+      </section>;
+    })}
+  </div>;
+}

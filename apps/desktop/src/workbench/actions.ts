@@ -1,0 +1,338 @@
+import { create } from "zustand";
+import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
+import { useFlowStore } from "../store/useFlowStore";
+import { blankPrompt, useBuffers, useDesk } from "./desk";
+import type { CodeContext, ReviewNote } from "./review";
+import {
+  activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, tabName, worktreeName,
+  type ChatConfig, type Direction, type DraftTab, type Tab,
+} from "./tabs";
+
+export type Overlay =
+  | { type: "settings" | "import" | "orcaProjects" | "shortcuts" }
+  | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
+  | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean }
+  | { type: "commit"; wt: WorktreeRecord }
+  | { type: "review"; scope: CodeContext; edit?: ReviewNote }
+  | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
+  | { type: "editWorktree"; wt: WorktreeRecord }
+  | { type: "bot"; bot?: RoleBotRecord }
+  | { type: "room"; wt: WorktreeRecord }
+  | { type: "history"; id: string; title: string }
+  | { type: "rename"; wtId: string; tab: Tab }
+  | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean };
+export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));
+export const useMessageTarget = create<{ target?: {
+  conversationId: string; messageId: string; query: string;
+} }>(() => ({}));
+export const useDiffTarget = create<{ target?: { wtId: string; path: string } }>(() => ({}));
+export const show = (overlay: Overlay | null) => useOverlay.setState({ overlay });
+export const flow = useFlowStore.getState;
+export const desk = useDesk.getState;
+
+export function fail(error: unknown) {
+  useFlowStore.setState({ lastError: error instanceof Error ? error.message : String(error) });
+}
+export function report(action: Promise<unknown>) {
+  void action.catch(fail);
+}
+export const notice = (message: string) => flow().setSessionNotice(message);
+export function copyText(text: string) {
+  report(navigator.clipboard.writeText(text).then(() => notice("已复制")));
+}
+export function selected() {
+  const wt = flow().snapshot.worktrees.find(w => w.id === flow().selectedWorktreeId);
+  const layout = wt && desk().layouts[wt.id];
+  const group = layout?.groups[layout.focused];
+  return { wt, layout, group, tab: group && activeTab(group) };
+}
+
+export async function importProject(path: string, name?: string) {
+  const { mainWorktree } = await flow().dispatchCommand({ type: "project.import", repoPath: path.trim(), name });
+  flow().selectWorktree(mainWorktree.id);
+  desk().configure({
+    leftOpen: true, collapsed: desk().prefs.collapsed.filter(id => id !== "projects" && id !== mainWorktree.projectId),
+  });
+}
+
+export async function addProject() {
+  if (!window.flowDesktop) return show({ type: "import" });
+  const path = await window.flowDesktop.pickDirectory();
+  if (path) await importProject(path);
+}
+
+export function createWorktree(project?: ProjectRecord) {
+  const p = project ?? flow().snapshot.projects.find(p => p.id === flow().selectedProjectId);
+  if (!p) return report(addProject());
+  if (!p.isGitRepo) return notice("文件夹共享同一目录，可通过新标签页并行工作。");
+  show({ type: "newWorktree", project: p });
+}
+
+export function assertSaved(wtIds: string[]) {
+  const dirty = Object.entries(useBuffers.getState().files).find(([key]) =>
+    wtIds.some(id => key.startsWith(id + ":")));
+  if (dirty) throw new Error("请先保存或关闭未保存的文件 · " + dirty[1].path);
+}
+
+export function removeWorktree(wt: WorktreeRecord) {
+  if (wt.isMainCheckout) return;
+  show({
+    type: "confirm", title: "移除工作区？", accept: "移除工作区",
+    message: `将关闭“${worktreeName(wt)}”的终端、移除工作树目录及其在 Flow 中的会话。Git 分支会保留。`,
+    run: async () => {
+      assertSaved([wt.id]);
+      await flow().dispatchCommand({ type: "worktree.remove", worktreeId: wt.id });
+    },
+  });
+}
+
+export function openFile(wtId: string, path: string, line?: number) {
+  flow().selectWorktree(wtId);
+  desk().open(wtId, { kind: "file", id: "file:" + path, path, line });
+}
+
+export function openDiff(wtId: string, path: string) {
+  flow().selectWorktree(wtId);
+  desk().open(wtId, { kind: "diff", id: "diff:" + path, path });
+  if (innerWidth < 980) desk().configure({ rightOpen: false });
+}
+
+export function showChange(wtId: string, path: string) {
+  useDiffTarget.setState({ target: { wtId, path } });
+  flow().selectWorktree(wtId);
+  desk().showPanel("diff", false);
+}
+
+export function newFile(markdown = false) {
+  const { wt } = selected();
+  if (!wt) return report(addProject());
+  show({ type: "newFile", wt, markdown });
+}
+
+export function openChat(wtId: string, id: string) {
+  flow().selectWorktree(wtId);
+  desk().open(wtId, { kind: "session", id });
+}
+
+export function createRoom() {
+  const { wt } = selected();
+  if (!wt) return report(addProject());
+  show({ type: "room", wt });
+}
+
+export function openRoom(room: TeamRoomRecord) {
+  flow().selectWorktree(room.worktreeId);
+  desk().open(room.worktreeId, { kind: "room", id: room.id });
+}
+
+export function deleteRoom(room: TeamRoomRecord) {
+  show({
+    type: "confirm", title: "删除群聊？", message: `将删除“${room.name}”及所有群聊消息。`, accept: "删除群聊",
+    run: async () => {
+      await flow().dispatchCommand({ type: "team.room.delete", roomId: room.id });
+      useBuffers.getState().setPrompt(room.id, blankPrompt);
+    },
+  });
+}
+
+export function newChat(providerId?: AgentProviderId, bot?: RoleBotRecord, group?: number) {
+  const { wt } = selected();
+  if (!wt) return report(addProject());
+  const tab = desk().createDraft(flow().snapshot, bot);
+  if (providerId) tab.providerId = providerId;
+  flow().setActiveNav("workspace");
+  desk().open(wt.id, tab, group);
+}
+
+export function newBrowser(group?: number) {
+  const { wt } = selected();
+  if (!wt) return report(addProject());
+  flow().setActiveNav("workspace");
+  desk().open(wt.id, { kind: "browser", id: "browser:" + crypto.randomUUID() }, group);
+}
+
+export function botChat(bot: RoleBotRecord) {
+  const { wt } = selected();
+  if (!wt) return report(addProject());
+  if (desk().prefs.collapsed.includes(bot.id)) desk().toggleCollapsed(bot.id);
+  const session = flow().snapshot.agentSessions.filter(s => s.worktreeId === wt.id && s.botId === bot.id)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
+  if (session) return openChat(wt.id, session.id);
+  const pending = desk().layouts[wt.id]?.groups.flatMap(g => g.tabs)
+    .find(t => t.kind === "draft" && t.botId === bot.id);
+  if (!pending) return newChat(undefined, bot);
+  flow().setActiveNav("workspace");
+  desk().open(wt.id, pending);
+}
+
+export function split(direction: Direction) {
+  const { wt, tab, layout } = selected();
+  if (!wt || !layout || !tab) return;
+  const config = getChat(tab, flow().snapshot);
+  if (tab.kind === "terminal" || config && "surface" in config && config.surface === "cli") {
+    report(flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "终端" })
+      .then(({ terminal }) => desk().update(wt.id, current =>
+        splitTab(current, { kind: "terminal", id: terminal.id }, direction))));
+    return;
+  }
+  if (tab.kind === "browser") {
+    desk().update(wt.id, current => splitTab(current, { kind: "browser", id: "browser:" + crypto.randomUUID() }, direction));
+    return;
+  }
+  const next = desk().createDraft(flow().snapshot);
+  if (config) Object.assign(next, {
+    providerId: config.providerId, model: config.model, effort: config.effort, policy: config.policy,
+  });
+  desk().update(wt.id, current => splitTab(current, next, direction));
+}
+export function toggleExpanded() {
+  const { wt, layout } = selected();
+  if (wt && layout?.groups.length === 2) desk().update(wt.id, l => ({ ...l, expanded: !l.expanded }));
+}
+export function merge() {
+  const { wt } = selected();
+  if (wt) desk().update(wt.id, mergeGroups);
+}
+
+const startingFloating = new Set<string>();
+export async function toggleFloating() {
+  const { wt, layout } = selected();
+  if (!wt) return addProject();
+  if (startingFloating.has(wt.id)) return;
+  if (layout?.floating) {
+    const { id, visible } = layout.floating;
+    desk().update(wt.id, l => ({ ...l, floating: { id, visible: !visible } }));
+    return;
+  }
+  startingFloating.add(wt.id);
+  try {
+    const { terminal } = await flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "浮动终端" });
+    desk().update(wt.id, l => ({
+      ...removeTab(l, terminal.id, false), floating: { id: terminal.id, visible: true },
+    }));
+  } finally { startingFloating.delete(wt.id); }
+}
+
+export function dockFloating() {
+  const { wt, layout } = selected();
+  if (!wt || !layout?.floating) return;
+  const id = layout.floating.id;
+  flow().setActiveNav("workspace");
+  desk().update(wt.id, l => openTab({ ...l, floating: undefined }, { kind: "terminal", id, title: "终端" }));
+}
+
+export async function newTerminal(providerId?: AgentProviderId, group?: number) {
+  const { wt } = selected();
+  if (!wt) return addProject();
+  flow().setActiveNav("workspace");
+  if (providerId) {
+    const { session } = await flow().dispatchCommand({
+      type: "session.create", worktreeId: wt.id, providerId, surface: "cli", policy: desk().prefs.policy,
+      title: providerNames[providerId] + " CLI",
+    });
+    desk().open(wt.id, { kind: "session", id: session.id }, group);
+  } else {
+    const { terminal } = await flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "终端" });
+    desk().open(wt.id, { kind: "terminal", id: terminal.id }, group);
+  }
+}
+
+const starting = new Set<string>();
+export async function materialize(wtId: string, tab: DraftTab, surface: "chat" | "cli") {
+  if (starting.has(tab.id)) throw new Error("聊天正在启动");
+  starting.add(tab.id);
+  try {
+    const bot = flow().snapshot.roleBots.find(b => b.id === tab.botId);
+    const { session } = await flow().dispatchCommand({
+      type: "session.create", worktreeId: wtId, surface,
+      title: tab.title || bot?.name || providerNames[tab.providerId] + " Chat",
+      providerId: tab.providerId, model: tab.model, policy: tab.policy, effort: tab.effort, botId: tab.botId,
+    });
+    const buffers = useBuffers.getState();
+    const prompt = buffers.prompts[tab.id];
+    if (prompt) {
+      buffers.setPrompt(session.id, prompt);
+      buffers.setPrompt(tab.id, blankPrompt);
+    }
+    desk().update(wtId, layout => replaceDraft(layout, tab.id, session.id));
+    return session.id;
+  } finally {
+    starting.delete(tab.id);
+  }
+}
+
+export async function switchSurface(wtId: string, tab: Tab) {
+  if (tab.kind === "draft") {
+    await materialize(wtId, tab, "cli");
+  } else if (tab.kind === "session") {
+    const session = flow().snapshot.agentSessions.find(s => s.id === tab.id);
+    if (session) await flow().switchSessionSurface(tab.id, session.surface === "cli" ? "chat" : "cli");
+  }
+}
+
+export function changeChat(wtId: string, tab: Tab, config: Partial<ChatConfig>) {
+  if (tab.kind === "draft") {
+    desk().open(wtId, { ...tab, ...config, placeholder: false });
+  } else if (tab.kind === "session") {
+    report(flow().dispatchCommand({
+      type: "session.update", sessionId: tab.id, policy: config.policy,
+      model: config.model, effort: config.effort,
+    }));
+  }
+}
+
+export function closeTab(wtId: string, tab: Tab) {
+  const buffers = useBuffers.getState();
+  const fileKey = wtId + ":" + tab.id;
+  const hide = () => {
+    desk().update(wtId, l => {
+      const temporary = tab.kind === "draft" && tab.placeholder && !buffers.prompts[tab.id] && !tab.title;
+      const next = removeTab(l, tab.id, !temporary);
+      return next.groups.length ? next : openTab(next, { ...desk().createDraft(flow().snapshot), placeholder: true });
+    });
+  };
+  if (tab.kind === "terminal") {
+    const close = async () => {
+      await flow().dispatchCommand({ type: "terminal.close", terminalId: tab.id });
+      hide();
+      if (flow().selectedWorktreeId === wtId) void flow().refreshDiff();
+    };
+    if (flow().snapshot.terminals.find(t => t.id === tab.id)?.status !== "running") return report(close());
+    return show({
+      type: "confirm", title: "关闭终端？", message: "终端和其中运行的进程将停止。", accept: "关闭终端", run: close,
+    });
+  }
+  if (tab.kind === "file" && buffers.files[fileKey]) {
+    return show({
+      type: "confirm", title: "放弃未保存的更改？", message: tab.path, accept: "放弃更改",
+      run: () => { buffers.setFile(fileKey, undefined); hide(); },
+    });
+  }
+  hide();
+  if (tab.kind === "session") {
+    const s = flow().snapshot.agentSessions.find(s => s.id === tab.id);
+    if (s?.surface === "cli" || s?.status === "running") notice("会话仍在后台运行，可在搜索中重新打开。");
+  }
+}
+
+export function deleteChat(tab: Tab) {
+  if (tab.kind !== "session") return;
+  show({
+    type: "confirm", title: "删除会话？", message: `“${tabName(tab, flow().snapshot)}”的 Flow 聊天记录将被删除，关联终端也会关闭。`,
+    accept: "删除会话", run: async () => {
+      await flow().dispatchCommand({ type: "session.delete", sessionId: tab.id });
+      useBuffers.getState().setPrompt(tab.id, blankPrompt);
+    },
+  });
+}
+
+export function reopen() {
+  const { wt, layout } = selected();
+  const tab = layout?.closed[0];
+  if (!wt || !tab) return;
+  desk().update(wt.id, current => {
+    const active = activeTab(current.groups[current.focused]);
+    const temporary = active.kind === "draft" && active.placeholder && !active.title && !useBuffers.getState().prompts[active.id];
+    return openTab(temporary ? removeTab(current, active.id, false) : current, tab);
+  });
+}

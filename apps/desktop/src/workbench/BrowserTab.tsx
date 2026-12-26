@@ -1,0 +1,187 @@
+import { useEffect, useRef, useState } from "react";
+import { create } from "zustand";
+import { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ExternalLink, Globe, RotateCw, Search, SquareDashedMousePointer, X } from "lucide-react";
+import type { WebviewTag } from "electron";
+import { IconButton } from "./ui";
+import { desk, flow } from "./actions";
+import { ElementPicker } from "./ElementPicker";
+
+type Preview = { title?: string; url?: string };
+// URLs (including potential query tokens) stay out of saved workbench layouts.
+export const usePreviews = create<Record<string, Preview>>(() => ({}));
+function remember(id: string, partial: Preview) {
+  usePreviews.setState(current => ({ [id]: { ...current[id], ...partial } }));
+}
+
+function address(value: string) {
+  const typed = value.trim();
+  const local = /^(localhost|127(?:\.\d+){3}|\[::1\]|0\.0\.0\.0)(?=[:/]|$)/i.test(typed);
+  const prefixed = /^https?:\/\//i.test(typed);
+  if (!prefixed && /^[a-z][\w+.-]*:(?!\d)/i.test(typed)) throw new Error("请输入 HTTP 或 HTTPS 地址");
+  const url = new URL(prefixed ? typed : (local ? "http://" : "https://") + typed);
+  if (url.username || url.password || !/^https?:$/.test(url.protocol)) throw new Error("不支持此地址");
+  if (url.port && (url.port === new URL(flow().serverUrl).port || url.port === location.port)) {
+    throw new Error("不能在预览标签中打开 Flow 自身的服务。");
+  }
+  return url.href;
+}
+
+export function BrowserTab({ wtId, id, active, focused }: {
+  wtId: string; id: string; active: boolean; focused: boolean;
+}) {
+  const current = usePreviews(s => s[id]);
+  const [initial, setInitial] = useState(() => current?.url ?? "");
+  const [value, setValue] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [canBack, setBack] = useState(false);
+  const [canForward, setForward] = useState(false);
+  const [find, setFind] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [query, setQuery] = useState("");
+  const [matches, setMatches] = useState("");
+  const element = useRef<HTMLWebViewElement>(null);
+  const field = useRef<HTMLInputElement>(null);
+  const findField = useRef<HTMLInputElement>(null);
+  const ready = useRef(false);
+  const supported = Boolean(window.flowDesktop?.onPreviewShortcut);
+  const guest = () => ready.current ? element.current as unknown as WebviewTag : undefined;
+  const go = () => {
+    try {
+      const url = address(value);
+      setValue(url);
+      setError("");
+      if (!initial) setInitial(url);
+      else if (guest()) {
+        void guest()!.loadURL(url).catch(e => {
+          if (!String(e).includes("ERR_ABORTED")) setError("无法加载网页，请检查网址或本地服务。");
+        });
+      } else setInitial(url);
+    } catch (e) { setError(e instanceof TypeError ? "请输入正确的网址" : String((e as Error).message)); }
+  };
+  const reload = (hard = false) => {
+    setError("");
+    if (!guest()) { go(); return; }
+    if (hard) guest()?.reloadIgnoringCache();
+    else guest()?.reload();
+  };
+  const stopFind = () => {
+    setFind(false);
+    setMatches("");
+    guest()?.stopFindInPage("clearSelection");
+    guest()?.focus();
+  };
+  const search = (text: string, next = false, forward = true) => {
+    if (!text) {
+      setMatches("");
+      guest()?.stopFindInPage("clearSelection");
+    } else guest()?.findInPage(text, { forward, findNext: !next });
+  };
+
+  useEffect(() => { if (!active || !focused) setPicking(false); }, [active, focused]);
+  useEffect(() => {
+    if (!active || !focused) return;
+    if (!initial) field.current?.focus();
+    const onShortcut = (event: Event) => {
+      const { id: target, code, shift } = (event as CustomEvent).detail;
+      if (id !== target) return;
+      setPicking(false);
+      if (code === "KeyL") { field.current?.focus(); field.current?.select(); }
+      if (code === "KeyF") { setFind(true); findField.current?.select(); }
+      if (code === "KeyR") reload(shift);
+      if (code === "ArrowLeft" && guest()?.canGoBack()) guest()?.goBack();
+      if (code === "ArrowRight" && guest()?.canGoForward()) guest()?.goForward();
+    };
+    window.addEventListener("flow:browser", onShortcut);
+    return () => window.removeEventListener("flow:browser", onShortcut);
+  }, [active, focused, id, initial, value]);
+
+  useEffect(() => {
+    if (!initial || !supported || !element.current) return;
+    const view = element.current as unknown as WebviewTag;
+    const sync = () => {
+      if (!ready.current) return;
+      const url = view.getURL();
+      if (!/^https?:\/\//i.test(url)) return;
+      if (document.activeElement !== field.current) setValue(url);
+      setBack(view.canGoBack());
+      setForward(view.canGoForward());
+      remember(id, { url, title: view.getTitle() || new URL(url).host });
+    };
+    const cleanups: (() => void)[] = [];
+    const on = (type: string, listener: EventListener) => {
+      element.current!.addEventListener(type, listener);
+      cleanups.push(() => view.removeEventListener(type, listener));
+    };
+    on("dom-ready", () => { ready.current = true; sync(); });
+    on("did-start-loading", () => { setBusy(true); setError(""); setPicking(false); });
+    on("did-stop-loading", () => { setBusy(false); sync(); });
+    on("did-navigate-in-page", () => { setPicking(false); sync(); });
+    on("page-title-updated", sync);
+    on("did-fail-load", event => {
+      const e = event as unknown as Electron.DidFailLoadEvent;
+      if (e.isMainFrame && e.errorCode !== -3) {
+        setBusy(false);
+        setError("无法加载网页 · " + e.errorDescription);
+      }
+    });
+    on("found-in-page", event => {
+      const { result } = event as unknown as Electron.FoundInPageEvent;
+      setMatches(`${Math.max(0, result.activeMatchOrdinal)}/${Math.max(0, result.matches)}`);
+    });
+    const unsubscribe = window.flowDesktop!.onPreviewShortcut(key => {
+      if (!ready.current || view.getWebContentsId() !== key.id || !view.closest(".browser-pane:not([hidden])")) return;
+      if (!view.closest(".pane.focused")) desk().open(wtId, { kind: "browser", id });
+      window.dispatchEvent(new KeyboardEvent("keydown", { ...key, cancelable: true }));
+    });
+    return () => {
+      ready.current = false;
+      cleanups.forEach(dispose => dispose());
+      unsubscribe();
+    };
+  }, [initial, id, wtId, supported]);
+
+  return <div className="browser-pane" hidden={!active}>
+    <form className="browser-toolbar" onSubmit={e => { e.preventDefault(); go(); field.current?.blur(); }}>
+      <IconButton label="网页后退" disabled={!canBack} onClick={() => guest()?.goBack()}><ArrowLeft/></IconButton>
+      <IconButton label="网页前进" disabled={!canForward} onClick={() => guest()?.goForward()}><ArrowRight/></IconButton>
+      <IconButton label={busy ? "停止加载" : "重新加载网页"} disabled={!initial} onClick={() => busy ? guest()?.stop() : reload()}>
+        {busy ? <X/> : <RotateCw/>}
+      </IconButton>
+      <input ref={field} placeholder="输入网址或 localhost 地址" aria-label="网址" value={value} spellCheck={false}
+        disabled={!supported} onFocus={e => e.currentTarget.select()} onChange={e => setValue(e.target.value)}
+        onKeyDown={e => { if (e.key === "Escape") { setValue(current?.url || ""); e.currentTarget.blur(); } }}/>
+      {window.flowDesktop?.pickPreviewElement && <IconButton label="选择页面元素" disabled={busy || !!error || !current?.url}
+        aria-pressed={picking} onClick={() => { if (find) stopFind(); setPicking(!picking); }}>
+        <SquareDashedMousePointer/>
+      </IconButton>}
+      <IconButton label="查找网页内容" disabled={!initial} onClick={() => {
+        setPicking(false);
+        if (find) stopFind(); else setFind(true);
+      }}><Search/></IconButton>
+      {current?.url && <a className="icon-btn" title="在默认浏览器中打开" href={current.url} rel="noreferrer" target="_blank"><ExternalLink/></a>}
+    </form>
+    {find && <div className="inline-find browser-find">
+      <input ref={findField} autoFocus aria-label="网页内查找" placeholder="查找" value={query}
+        onChange={e => { setQuery(e.target.value); search(e.target.value); }}
+        onKeyDown={e => {
+          if (e.key === "Enter") search(query, true, !e.shiftKey);
+          if (e.key === "Escape") stopFind();
+        }}/>
+      <small>{matches}</small>
+      <IconButton label="上一个" onClick={() => search(query, true, false)}><ArrowUp/></IconButton>
+      <IconButton label="下一个" onClick={() => search(query, true)}><ArrowDown/></IconButton>
+      <IconButton label="关闭查找" onClick={stopFind}><X/></IconButton>
+    </div>}
+    {error && <div className="page-error" role="alert">{error}</div>}
+    {initial && supported ? <div className="browser-frame">
+      <webview ref={element} src={initial} partition={"flow-preview-" + wtId}/>
+      {picking && <ElementPicker wtId={wtId} guest={guest} close={() => setPicking(false)}/>}
+    </div> :
+      <div className="chat-empty">
+        <div className="empty-icon"><Globe/></div>
+        <h2>浏览器</h2>
+        <p>{supported ? "在地址栏输入网址，预览项目或查看文档" : "请使用新版 Flow 桌面窗口打开浏览器"}</p>
+      </div>}
+  </div>;
+}

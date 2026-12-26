@@ -4,6 +4,9 @@ import {
   Background,
   Controls,
   MiniMap,
+  useNodesInitialized,
+  useReactFlow,
+  useStore,
   Handle,
   Position,
   MarkerType,
@@ -43,6 +46,8 @@ import type {
   WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
+import { desk, notice, report, show } from "../../workbench/actions";
+import { clearWorkflow, editWorkflow, useWorkflowDrafts } from "../../workbench/workflowDrafts";
 
 interface DagNodeCardData extends Record<string, unknown> {
   label: string;
@@ -101,11 +106,12 @@ function FlowDagNode({ data }: NodeProps<Node<DagNodeCardData>>) {
 
       <div className="mt-1.5 flex items-center gap-1.5">
         <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[9px] uppercase text-slate-300">
-          {data.kind}
+          {data.kind === "agent_task" ? "智能体" : data.kind === "shell_verify" ? "命令验证" :
+            data.kind === "decision_gate" ? "人工确认" : "代码步骤"}
         </span>
         {data.worktreeStrategy === "isolated_child" && (
           <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] text-cyan-300">
-            isolated worktree
+            独立工作树
           </span>
         )}
         {status && (
@@ -219,6 +225,26 @@ interface WorkflowStudioProps {
   decisionGates: DecisionGateRecord[];
 }
 
+function CanvasTools({ graph }: { graph: string }) {
+  const width = useStore(s => s.width);
+  const height = useStore(s => s.height);
+  const ready = useNodesInitialized();
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    if (!ready || !width || !height) return;
+    // Fit on structural/layout changes only. Typing in the inspector or
+    // dragging a node should not override the user's zoom and pan.
+    const frame = requestAnimationFrame(() => { void fitView({ padding: 0.14, maxZoom: 1.22 }); });
+    return () => cancelAnimationFrame(frame);
+  }, [graph, ready, width, height, fitView]);
+  return <>
+    <Background color="#424242" gap={20}/>
+    <Controls showInteractive={false} fitViewOptions={{ padding: 0.14, maxZoom: 1.22 }}/>
+    {width >= 720 && height >= 480 && <MiniMap nodeColor="#9c9c9c" maskColor="rgba(25, 25, 25, 0.7)"
+      className="!bg-slate-950 !border !border-slate-800" style={{ width: 155, height: 96 }}/>}
+  </>;
+}
+
 export function WorkflowStudio({
   worktree,
   workflows,
@@ -237,11 +263,15 @@ export function WorkflowStudio({
     [workflowRuns, worktree.projectId]
   );
 
+  const drafts = useWorkflowDrafts(s => s.drafts);
+  const pending = projectWorkflows.find(w => drafts[w.id]);
   const [selectedWorkflowId, setSelectedWorkflowId] = useState<string | null>(
-    projectWorkflows[0]?.id ?? null
+    pending?.id ?? projectRuns[0]?.workflowId ?? projectWorkflows[0]?.id ?? null
   );
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(projectRuns[0]?.id ?? null);
-  const [viewMode, setViewMode] = useState<"canvas" | "editor">("canvas");
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(pending ? null : projectRuns[0]?.id ?? null);
+  const [viewMode, setViewMode] = useState<"canvas" | "editor">(
+    (pending || !projectRuns.length) && (pending ?? projectWorkflows[0])?.kind === "ts_code" ? "editor" : "canvas"
+  );
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
   // Local editable drafts for active workflow definition
@@ -249,18 +279,19 @@ export function WorkflowStudio({
     projectWorkflows.find((w) => w.id === selectedWorkflowId) ?? projectWorkflows[0] ?? null;
   const activeRun = projectRuns.find((r) => r.id === selectedRunId) ?? null;
 
-  const [draftName, setDraftName] = useState("");
-  const [draftTs, setDraftTs] = useState("");
-  const [draftNodes, setDraftNodes] = useState<WorkflowNodeDef[]>([]);
+  const edited = activeWorkflow && drafts[activeWorkflow.id];
+  const stale = edited && edited.version !== activeWorkflow?.version;
+  const draftName = edited?.name ?? activeWorkflow?.name ?? "";
+  const draftTs = edited?.source ?? activeWorkflow?.tsSource ?? "";
+  const draftNodes = edited?.nodes ?? activeWorkflow?.nodes ?? [];
+  const setDraftName = (name: string) => activeWorkflow && editWorkflow(activeWorkflow, { name });
+  const setDraftTs = (source: string) => activeWorkflow && editWorkflow(activeWorkflow, { source });
+  const setDraftNodes = (change: (nodes: WorkflowNodeDef[]) => WorkflowNodeDef[]) => {
+    if (!activeWorkflow) return;
+    const current = useWorkflowDrafts.getState().drafts[activeWorkflow.id]?.nodes ?? draftNodes;
+    editWorkflow(activeWorkflow, { nodes: change(current) });
+  };
   const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (activeWorkflow) {
-      setDraftName(activeWorkflow.name);
-      setDraftTs(activeWorkflow.tsSource ?? "");
-      setDraftNodes(activeWorkflow.nodes ?? []);
-    }
-  }, [activeWorkflow?.id, activeWorkflow?.version]);
 
   // Build React Flow graph either from live activeRun OR from activeWorkflow definition
   const graphData = useMemo(() => {
@@ -297,6 +328,14 @@ export function WorkflowStudio({
     return { nodes: [], edges: [] };
   }, [activeRun, activeWorkflow, draftNodes, workflows]);
 
+  // Controlled nodes need to retain their dimensions after a metadata edit.
+  // Otherwise React Flow can't refit the graph when the inspector changes width.
+  // Measurements belong to this canvas only and must not dirty the saved DAG.
+  const [measured, setMeasured] = useState(new Map<string, { width: number; height: number }>());
+  const canvasNodes = useMemo(() => graphData.nodes.map(node => ({
+    ...node, measured: measured.get(node.id),
+  })), [graphData.nodes, measured]);
+
   const activeRunWaitingGate = useMemo(() => {
     if (!activeRun || activeRun.status !== "waiting_gate") return null;
     const gateNode = activeRun.nodes.find((n) => n.status === "waiting_gate" && n.gateId);
@@ -319,22 +358,22 @@ export function WorkflowStudio({
     const res = await dispatchCommand({
       type: "workflow.save",
       projectId: worktree.projectId,
-      name: kind === "json_dag" ? `Custom DAG ${projectWorkflows.length + 1}` : `custom-flow-${projectWorkflows.length + 1}.ts`,
+      name: kind === "json_dag" ? `工作流 ${projectWorkflows.length + 1}` : `workflow-${projectWorkflows.length + 1}.ts`,
       kind,
       nodes:
         kind === "json_dag"
           ? [
               {
                 id: "step_1",
-                title: "Agent Analysis",
+                title: "分析代码",
                 kind: "agent_task",
                 dependsOn: [],
                 worktreeStrategy: "inherit",
-                config: { providerId: "mock", policy: "plan_readonly", prompt: "Analyze codebase" },
+                config: { providerId: "mock", policy: "plan_readonly", prompt: "检查当前项目的结构和代码。" },
               },
               {
                 id: "verify_1",
-                title: "Run Tests",
+                title: "运行测试",
                 kind: "shell_verify",
                 dependsOn: ["step_1"],
                 worktreeStrategy: "inherit",
@@ -349,12 +388,13 @@ export function WorkflowStudio({
   };
 
   const handleSaveActive = async () => {
-    if (!activeWorkflow || saving) return;
+    if (!activeWorkflow || !edited || saving || stale) return;
     setSaving(true);
     try {
-      await dispatchCommand({
+      const { workflow } = await dispatchCommand({
         type: "workflow.save",
         id: activeWorkflow.id,
+        expectedVersion: edited.version,
         projectId: activeWorkflow.projectId,
         name: draftName.trim() || activeWorkflow.name,
         description: activeWorkflow.description,
@@ -362,16 +402,33 @@ export function WorkflowStudio({
         nodes: activeWorkflow.kind === "json_dag" ? draftNodes : undefined,
         tsSource: activeWorkflow.kind === "ts_code" ? draftTs : undefined,
       });
+      clearWorkflow(workflow.id, { draft: edited, version: workflow.version });
+      notice(workflow.validationError ? "已保存，请修正校验错误后再运行" :
+        !workflow.filePath ? "已保存在 Flow 中，未能写入项目目录" :
+        activeWorkflow.filePath && activeWorkflow.filePath !== workflow.filePath ?
+          "已保留原文件，另存到 " + workflow.filePath : "已保存工作流 · " + workflow.name);
     } finally {
       setSaving(false);
     }
   };
 
+  useEffect(() => {
+    const save = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey ||
+        e.code !== "KeyS" || document.querySelector("dialog[open], .popup, .floating-terminal:focus-within")) return;
+      e.preventDefault();
+      if (!e.repeat && !activeRun) report(handleSaveActive());
+    };
+    window.addEventListener("keydown", save);
+    return () => window.removeEventListener("keydown", save);
+  });
+
   const handleRunWorkflow = async () => {
-    if (!activeWorkflow) return;
+    if (!activeWorkflow || edited || saving) return;
     const res = await dispatchCommand({
       type: "workflow.run.start",
       workflowId: activeWorkflow.id,
+      expectedVersion: activeWorkflow.version,
       worktreeId: worktree.id,
       input: { target: worktree.branch },
     });
@@ -391,26 +448,27 @@ export function WorkflowStudio({
   };
 
   const handleAddDagNode = (kind: WorkflowNodeKind) => {
-    const idx = draftNodes.length + 1;
+    let idx = draftNodes.length + 1;
+    while (draftNodes.some(node => node.id === `${kind}_${idx}`)) idx++;
     const id = `${kind}_${idx}`;
     const lastId = draftNodes[draftNodes.length - 1]?.id;
     const newNode: WorkflowNodeDef = {
       id,
       title:
         kind === "agent_task"
-          ? `Agent Step ${idx}`
+          ? `智能体任务 ${idx}`
           : kind === "shell_verify"
-            ? `Shell Verify ${idx}`
-            : `Decision Gate ${idx}`,
+            ? `命令验证 ${idx}`
+            : `人工确认 ${idx}`,
       kind,
       dependsOn: lastId ? [lastId] : [],
       worktreeStrategy: kind === "agent_task" ? "isolated_child" : "inherit",
       config:
         kind === "agent_task"
-          ? { providerId: "mock", policy: "worktree_write", prompt: "Implement step" }
+          ? { providerId: "mock", policy: "worktree_write", prompt: "完成当前任务。" }
           : kind === "shell_verify"
             ? { command: "npm test" }
-            : { question: "Approve continuation?", choices: ["Approve", "Hold"] },
+            : { question: "请记录本轮评审意见。", choices: ["通过", "需要改进"] },
     };
     setDraftNodes((prev) => [...prev, newNode]);
     setSelectedNodeId(id);
@@ -427,18 +485,18 @@ export function WorkflowStudio({
       : null;
 
   return (
-    <div className="flex flex-1 overflow-hidden bg-[#070b12]">
+    <div className="flex flex-1 overflow-hidden bg-[var(--canvas)]">
       {/* Left Rail: Definitions + Runs */}
-      <aside className="flex w-72 shrink-0 flex-col border-r border-slate-800/80 bg-slate-950/80">
+      <aside className="flex w-56 shrink-0 flex-col border-r border-slate-800/80 bg-slate-950/80">
         <div className="border-b border-slate-800/80 p-3">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-              Workflows (DAG &amp; .ts)
+              工作流
             </span>
             <div className="flex items-center gap-1">
               <button
                 type="button"
-                onClick={() => void handleCreateBlank("json_dag")}
+                onClick={() => report(handleCreateBlank("json_dag"))}
                 className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-cyan-300 hover:bg-slate-700"
                 title="新建声明式 JSON DAG 工作流"
               >
@@ -446,25 +504,15 @@ export function WorkflowStudio({
               </button>
               <button
                 type="button"
-                onClick={() => void handleCreateBlank("ts_code")}
+                onClick={() => report(handleCreateBlank("ts_code"))}
                 className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-purple-300 hover:bg-slate-700"
-                title="新建 T3 风格 .ts 代码工作流"
+                title="新建 TypeScript 工作流"
               >
                 + .ts
               </button>
             </div>
           </div>
 
-          {projectWorkflows.length === 0 && (
-            <button
-              type="button"
-              onClick={() => void handleSeedTemplates()}
-              className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-500/20 px-3 py-2 text-xs font-semibold text-cyan-200 ring-1 ring-cyan-500/40 hover:bg-cyan-500/30"
-            >
-              <Sparkles className="h-3.5 w-3.5" />
-              <span>一键加载 JSON DAG + .ts 示例模板</span>
-            </button>
-          )}
         </div>
 
         {/* Definitions List */}
@@ -497,10 +545,11 @@ export function WorkflowStudio({
                     >
                       {wf.kind === "ts_code" ? ".TS" : "DAG"}
                     </span>
-                    <span className="truncate font-semibold">{wf.name}</span>
+                    <span className="truncate font-semibold">{drafts[wf.id]?.name || wf.name}</span>
                   </div>
                   <div className="mt-0.5 flex items-center gap-2 text-[10px] text-slate-500">
                     <span>v{wf.version}</span>
+                    {drafts[wf.id] && <span>未保存</span>}
                     {wf.validationError && (
                       <span className="text-rose-400">语法错误</span>
                     )}
@@ -510,7 +559,10 @@ export function WorkflowStudio({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    void dispatchCommand({ type: "workflow.delete", workflowId: wf.id });
+                    show({
+                      type: "confirm", title: "删除工作流？", accept: "删除工作流", message: wf.name,
+                      run: async () => { await dispatchCommand({ type: "workflow.delete", workflowId: wf.id }); },
+                    });
                   }}
                   className="hidden rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300 group-hover:block"
                 >
@@ -524,12 +576,12 @@ export function WorkflowStudio({
         {/* Runs History */}
         <div className="flex flex-1 flex-col overflow-hidden">
           <div className="px-3 py-2 text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
-            Execution Runs ({projectRuns.length})
+            运行记录 ({projectRuns.length})
           </div>
           <div className="flex-1 overflow-y-auto px-2 pb-2 space-y-1">
             {projectRuns.length === 0 ? (
               <div className="px-2 py-3 text-[11px] text-slate-500">
-                选中任一工作流后点击右上角「运行」即可在画布中实时观测节点状态与断点恢复。
+                运行工作流后，可在这里查看进度或恢复已暂停的任务。
               </div>
             ) : (
               projectRuns.map((run) => {
@@ -583,13 +635,13 @@ export function WorkflowStudio({
           <>
             {/* Studio Header */}
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-950/80 px-4 py-2">
-              <div className="flex items-center gap-2 min-w-0">
+              <div className="flex flex-1 items-center gap-2 min-w-0">
                 <Workflow className="h-4 w-4 text-cyan-400" />
-                <span className="truncate text-sm font-bold text-slate-100">
+                <span className="truncate shrink-0 max-w-52 text-sm font-bold text-slate-100">
                   {activeRun ? activeRun.title : activeWorkflow.name}
                 </span>
                 <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-                  {activeRun ? `Run · ${activeRun.status}` : `Def v${activeWorkflow.version}`}
+                  {activeRun ? `运行 · ${activeRun.status}` : `v${activeWorkflow.version}`}
                 </span>
                 {activeWorkflow.filePath && (
                   <span className="hidden xl:inline truncate font-mono text-[10px] text-slate-500">
@@ -657,8 +709,9 @@ export function WorkflowStudio({
 
                 <button
                   type="button"
-                  disabled={Boolean(activeWorkflow.validationError)}
-                  onClick={() => void handleRunWorkflow()}
+                  disabled={Boolean(activeWorkflow.validationError || edited || saving)}
+                  title={edited ? "请先保存工作流" : activeWorkflow.validationError}
+                  onClick={() => report(handleRunWorkflow())}
                   className="flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400 disabled:opacity-40"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
@@ -667,6 +720,17 @@ export function WorkflowStudio({
               </div>
             </div>
 
+            {!activeRun && edited && <div className="workflow-dirty">
+              <span>{stale ? "版本已更新。请保留需要的内容，再载入最新版本。" : "有未保存的修改，按 Ctrl+S 保存后可运行。"}</span>
+              <span className="spacer"/>
+              <button type="button" className="secondary" disabled={saving} onClick={() => show({
+                type: "confirm", title: "放弃工作流修改？", message: "将恢复到上次保存的版本。",
+                accept: "放弃修改", run: () => clearWorkflow(activeWorkflow.id),
+              })}>{stale ? "载入最新版本" : "放弃修改"}</button>
+            </div>}
+            {!activeRun && !edited && activeWorkflow.kind === "json_dag" && activeWorkflow.validationError &&
+              <div className="workflow-dirty error-text">{activeWorkflow.validationError}</div>}
+
             {/* Inline Needs You Decision Gate Banner */}
             {activeRunWaitingGate && (
               <div className="border-b border-amber-500/40 bg-amber-950/35 px-4 py-3">
@@ -674,7 +738,7 @@ export function WorkflowStudio({
                   <div>
                     <div className="flex items-center gap-2 text-xs font-bold text-amber-300">
                       <ShieldQuestion className="h-4 w-4" />
-                      <span>决策门挂起 (Needs You)：{activeRunWaitingGate.title}</span>
+                      <span>等待确认 · {activeRunWaitingGate.title}</span>
                     </div>
                     <p className="mt-1 text-xs text-amber-100/90">{activeRunWaitingGate.question}</p>
                   </div>
@@ -707,16 +771,16 @@ export function WorkflowStudio({
             {/* Main View: React Flow Canvas OR Code/Node Editor */}
             <div className="flex flex-1 overflow-hidden">
               {viewMode === "canvas" ? (
-                <div className="relative flex-1">
+                <div className="relative flex flex-col flex-1 min-w-0">
                   {!activeRun && activeWorkflow.kind === "json_dag" && (
-                    <div className="absolute top-3 left-3 z-10 flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-950/90 p-1.5 shadow-lg">
+                    <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-800 bg-slate-950/90 px-3 py-2">
                       <button
                         type="button"
                         onClick={() => handleAddDagNode("agent_task")}
                         className="flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-cyan-300 hover:bg-slate-700"
                       >
                         <Plus className="h-3 w-3" />
-                        <span>Agent 节点</span>
+                        <span>智能体任务</span>
                       </button>
                       <button
                         type="button"
@@ -732,12 +796,12 @@ export function WorkflowStudio({
                         className="flex items-center gap-1 rounded-lg bg-slate-800 px-2.5 py-1 text-[11px] text-amber-300 hover:bg-slate-700"
                       >
                         <Plus className="h-3 w-3" />
-                        <span>决策门</span>
+                        <span>人工确认</span>
                       </button>
                       <button
                         type="button"
-                        disabled={saving}
-                        onClick={() => void handleSaveActive()}
+                        disabled={saving || !edited || !!stale}
+                        onClick={() => report(handleSaveActive())}
                         className="flex items-center gap-1 rounded-lg bg-cyan-500 px-2.5 py-1 text-[11px] font-semibold text-slate-950 hover:bg-cyan-400"
                       >
                         <Save className="h-3 w-3" />
@@ -751,32 +815,49 @@ export function WorkflowStudio({
                       <Code2 className="h-9 w-9 text-purple-400" />
                       <h3 className="mt-3 text-sm font-semibold text-slate-100">
                         {activeWorkflow.kind === "ts_code"
-                          ? ".ts 代码工作流将在运行后实时投影为 React Flow DAG 拓扑"
+                          ? "运行后将在这里显示每个步骤"
                           : "画布暂无节点"}
                       </h3>
                       <p className="mt-1.5 max-w-md text-xs text-slate-400">
-                        点击右上角「运行工作流」，每个 <code>agent()</code> / <code>shell()</code> /{" "}
-                        <code>ask()</code> / <code>step()</code> 原语将自动落盘 Checkpoint 并在此动态渲染。
+                        你可以先编辑代码。点击「运行工作流」后，Flow 会记录每个步骤的执行结果。
                       </p>
                     </div>
                   ) : (
-                    <ReactFlow
-                      nodes={graphData.nodes}
+                    <div className="relative flex-1 min-h-0"><ReactFlow
+                      nodes={canvasNodes}
                       edges={graphData.edges}
                       nodeTypes={NODE_TYPES}
                       onConnect={handleConnect}
+                      nodesDraggable={!activeRun}
+                      nodesConnectable={!activeRun}
+                      deleteKeyCode={null}
+                      onNodesChange={changes => {
+                        const positions = new Map<string, { x: number; y: number }>();
+                        const sizes = new Map(measured);
+                        for (const change of changes) {
+                          if (change.type === "dimensions" && change.dimensions) sizes.set(change.id, change.dimensions);
+                          if (change.type === "position" && change.position) positions.set(change.id, change.position);
+                        }
+                        if ([...sizes].some(([id, size]) => size.width !== measured.get(id)?.width ||
+                          size.height !== measured.get(id)?.height)) setMeasured(sizes);
+                        if (activeRun) return;
+                        if (positions.size) setDraftNodes(nodes => nodes.map(node =>
+                          positions.has(node.id) ? { ...node, position: positions.get(node.id) } : node));
+                      }}
+                      onPaneClick={() => setSelectedNodeId(null)}
+                      onEdgeDoubleClick={(_, edge) => {
+                        if (activeRun) return;
+                        setDraftNodes(nodes => nodes.map(node => node.id !== edge.target ? node :
+                          { ...node, dependsOn: node.dependsOn.filter(dep => dep !== edge.source) }));
+                      }}
                       onNodeClick={(_ev, node) => setSelectedNodeId(node.id)}
                       fitView
-                      className="bg-[#070b12]"
+                      fitViewOptions={{ padding: 0.14, maxZoom: 1.22 }}
+                      minZoom={0.1}
+                      className="bg-[var(--canvas)]"
                     >
-                      <Background color="#1e293b" gap={20} />
-                      <Controls />
-                      <MiniMap
-                        nodeColor="#0ea5e9"
-                        maskColor="rgba(9, 13, 22, 0.78)"
-                        className="!bg-slate-950 !border !border-slate-800"
-                      />
-                    </ReactFlow>
+                      <CanvasTools graph={(activeRun?.id ?? activeWorkflow.id) + ":" + graphData.nodes.map(n => n.id).join(",")}/>
+                    </ReactFlow></div>
                   )}
                 </div>
               ) : activeWorkflow.kind === "ts_code" ? (
@@ -786,11 +867,11 @@ export function WorkflowStudio({
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
-                        value={draftName}
+                        aria-label="工作流名称" value={draftName}
                         onChange={(e) => setDraftName(e.target.value)}
                         className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1 text-xs font-semibold text-slate-100 focus:border-cyan-500 focus:outline-none"
                       />
-                      {activeWorkflow.validationError ? (
+                      {activeWorkflow.validationError && !edited ? (
                         <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-1 text-[11px] text-rose-300">
                           <AlertTriangle className="h-3.5 w-3.5" />
                           <span>{activeWorkflow.validationError}</span>
@@ -798,15 +879,15 @@ export function WorkflowStudio({
                       ) : (
                         <span className="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-1 text-[11px] text-emerald-300">
                           <CheckCircle2 className="h-3.5 w-3.5" />
-                          <span>TypeScript DSL Valid (Node 24 Native)</span>
+                          <span>{edited ? "保存后校验" : "校验通过"}</span>
                         </span>
                       )}
                     </div>
 
                     <button
                       type="button"
-                      disabled={saving}
-                      onClick={() => void handleSaveActive()}
+                      disabled={saving || !edited || !!stale}
+                      onClick={() => report(handleSaveActive())}
                       className="flex items-center gap-1.5 rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
                     >
                       <Save className="h-3.5 w-3.5" />
@@ -815,10 +896,11 @@ export function WorkflowStudio({
                   </div>
 
                   <textarea
+                    aria-label="工作流代码"
                     value={draftTs}
                     onChange={(e) => setDraftTs(e.target.value)}
                     spellCheck={false}
-                    className="flex-1 resize-none rounded-xl border border-slate-800 bg-[#05080f] p-4 font-mono text-xs leading-relaxed text-cyan-100 focus:border-cyan-500/60 focus:outline-none"
+                    className="flex-1 resize-none rounded-xl border border-slate-800 bg-[#181818] p-4 font-mono text-xs leading-relaxed text-cyan-100 focus:border-cyan-500/60 focus:outline-none"
                   />
                 </div>
               ) : (
@@ -827,20 +909,21 @@ export function WorkflowStudio({
                   <div className="mb-2.5 flex items-center justify-between">
                     <input
                       type="text"
-                      value={draftName}
+                      aria-label="工作流名称" value={draftName}
                       onChange={(e) => setDraftName(e.target.value)}
                       className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1 text-xs font-semibold text-slate-100"
                     />
                     <button
                       type="button"
-                      onClick={() => void handleSaveActive()}
+                      disabled={saving || !edited || !!stale}
+                      onClick={() => report(handleSaveActive())}
                       className="flex items-center gap-1 rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950"
                     >
                       <Save className="h-3.5 w-3.5" />
                       <span>保存 JSON DAG</span>
                     </button>
                   </div>
-                  <pre className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-[#05080f] p-4 font-mono text-xs text-emerald-200">
+                  <pre className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-[#181818] p-4 font-mono text-xs text-emerald-200">
                     {JSON.stringify(draftNodes, null, 2)}
                   </pre>
                 </div>
@@ -848,7 +931,7 @@ export function WorkflowStudio({
 
               {/* Right Node Inspector Drawer */}
               {(inspectedRunNode || inspectedDraftNode) && (
-                <aside className="flex w-84 shrink-0 flex-col border-l border-slate-800/80 bg-slate-950/90 p-4 overflow-y-auto">
+                <aside className="flex w-72 shrink-0 flex-col border-l border-slate-800/80 bg-slate-950/90 p-4 overflow-y-auto">
                   {inspectedRunNode ? (
                     <div className="space-y-3 text-xs">
                       <div className="flex items-center justify-between border-b border-slate-800 pb-2">
@@ -863,12 +946,12 @@ export function WorkflowStudio({
                           type="button"
                           onClick={() => {
                             selectWorktree(inspectedRunNode.worktreeId!);
-                            setActiveNav("workspace");
+                            desk().showPanel("diff", false);
                           }}
                           className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-cyan-500/15 px-3 py-2 text-xs font-medium text-cyan-300 ring-1 ring-cyan-500/30 hover:bg-cyan-500/25"
                         >
                           <GitBranch className="h-3.5 w-3.5" />
-                          <span>打开该节点 Worktree 查看 Diff</span>
+                          <span>在工作区查看文件变更</span>
                         </button>
                       )}
 
@@ -914,6 +997,7 @@ export function WorkflowStudio({
                         <label className="block text-[11px] text-slate-400">节点标题</label>
                         <input
                           type="text"
+                          aria-label="节点标题"
                           value={inspectedDraftNode.title}
                           onChange={(e) =>
                             setDraftNodes((prev) =>
@@ -929,7 +1013,7 @@ export function WorkflowStudio({
                       {inspectedDraftNode.kind === "agent_task" && (
                         <>
                           <div>
-                            <label className="block text-[11px] text-slate-400">Agent Provider</label>
+                            <label className="block text-[11px] text-slate-400">智能体</label>
                             <select
                               value={inspectedDraftNode.config.providerId || "mock"}
                               onChange={(e) =>
@@ -957,7 +1041,7 @@ export function WorkflowStudio({
                           </div>
 
                           <div>
-                            <label className="block text-[11px] text-slate-400">Worktree 隔离策略</label>
+                            <label className="block text-[11px] text-slate-400">工作区隔离方式</label>
                             <select
                               value={inspectedDraftNode.worktreeStrategy || "inherit"}
                               onChange={(e) =>
@@ -980,7 +1064,7 @@ export function WorkflowStudio({
                           </div>
 
                           <div>
-                            <label className="block text-[11px] text-slate-400">任务 Prompt</label>
+                            <label className="block text-[11px] text-slate-400">任务说明</label>
                             <textarea
                               rows={4}
                               value={inspectedDraftNode.config.prompt || ""}
@@ -1048,19 +1132,18 @@ export function WorkflowStudio({
           <div className="flex flex-1 flex-col items-center justify-center p-8 text-center">
             <Workflow className="h-10 w-10 text-cyan-400" />
             <h3 className="mt-3 text-sm font-bold text-slate-100">
-              Workflow Studio · 双引擎编排就绪
+              创建第一个工作流
             </h3>
             <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-400">
-              同时支持 <strong>声明式 JSON DAG (React Flow 可视化画布)</strong> 与{" "}
-              <strong>T3 Code 风格手写 .ts 代码工作流 DSL</strong>，共享 SQLite Step Journal 断点持久化与 Needs You 决策门。
+              从左上角新建 DAG 或 TypeScript 工作流。你也可以先加载示例，查看如何安排代码检查、运行命令和人工确认。
             </p>
             <button
               type="button"
-              onClick={() => void handleSeedTemplates()}
+              onClick={() => report(handleSeedTemplates())}
               className="mt-4 flex items-center gap-1.5 rounded-lg bg-cyan-500 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
             >
               <Sparkles className="h-4 w-4" />
-              <span>一键加载 JSON DAG + .ts 示例工作流</span>
+              <span>加载示例工作流</span>
             </button>
           </div>
         )}

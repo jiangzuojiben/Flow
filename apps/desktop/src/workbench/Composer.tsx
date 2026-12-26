@@ -1,0 +1,222 @@
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import {
+  ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
+  ListPlus, LockKeyhole, Mic, Paperclip, Plus, Server, Slash, Square, SquareTerminal, X,
+} from "lucide-react";
+import type { AgentSessionRecord, WorktreeRecord } from "@flow/shared";
+import { useFlowStore } from "../store/useFlowStore";
+import { useBuffers, useDesk, blankPrompt } from "./desk";
+import { checkLimits, imageSource, readAttachments } from "./attachments";
+import {
+  changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
+  notice, report, show, switchSurface,
+} from "./actions";
+import { providerNames, type DraftTab } from "./tabs";
+import { Action, IconButton, Popup } from "./ui";
+import { ModelPicker, PermissionPicker } from "./ModelPicker";
+import { BranchPicker } from "./BranchPicker";
+import { PromptQueue } from "./PromptQueue";
+import { useComposerField } from "./useComposerField";
+import { matchingFiles, useFiles } from "./useFiles";
+
+type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean };
+const actions = [
+  ["/new", "新建聊天"], ["/terminal", "在工作区打开终端"], ["/diff", "查看 Git 变更"],
+  ["/files", "打开资源管理器"], ["/plan", "设为只读规划"], ["/write", "允许修改工作区"],
+  ["/help", "显示快捷键"],
+];
+
+export function Composer({ wt, chat, focused }: Props) {
+  const snapshot = useFlowStore(s => s.snapshot);
+  const connected = useFlowStore(s => s.connected);
+  const prompt = useBuffers(s => s.prompts[chat.id] ?? blankPrompt);
+  const sendWithMod = useDesk(s => s.prefs.sendWithMod);
+  const [sending, setSending] = useState(false);
+  const [reading, setReading] = useState(0);
+  const [index, setIndex] = useState(0);
+  const [dragging, setDragging] = useState(false);
+  const [host, setHost] = useState("本机");
+  const upload = useRef<HTMLInputElement>(null);
+  const suggestions = useRef<HTMLDivElement>(null);
+  const draft = "kind" in chat;
+  const tab = draft ? chat : { kind: "session" as const, id: chat.id };
+  const running = !draft && chat.status === "running";
+  const queued = running || !draft && !!chat.queue?.items.length;
+  const hasContent = !!prompt.text.trim() || !!prompt.attachments.length;
+  const unavailable = snapshot.installedAgents.find(a => a.providerId === chat.providerId)?.installed === false;
+  const allowImages = chat.providerId === "codex" || chat.providerId === "mock";
+  const unsupported = !allowImages && prompt.attachments.some(a => a.image);
+  const disabled = !connected || unavailable || !hasContent || sending || reading > 0 || unsupported;
+  const project = snapshot.projects.find(p => p.id === wt.projectId);
+  const text = prompt.text;
+  const update = (next: Partial<typeof prompt>) => {
+    const buffers = useBuffers.getState();
+    buffers.setPrompt(chat.id, { ...(buffers.prompts[chat.id] ?? blankPrompt), ...next });
+  };
+  const change = (config: Parameters<typeof changeChat>[2]) => changeChat(wt.id, tab, config);
+
+  const { fieldProps, input, insert, composing, setCursor, hide, prefix } = useComposerField(text, text => update({ text }));
+  const match = prefix.match(/(?:^|\s)(@[^@\n\s]*|\/[a-z]*)$/i);
+  const token = match?.[1] ?? "";
+  const mention = token.startsWith("@");
+  const files = useFiles(mention ? wt.id : undefined);
+  const choices = mention
+    ? matchingFiles(files.paths, token.slice(1), 10).map(path => [path, ""])
+    : actions.filter(([cmd]) => cmd.startsWith(token.toLowerCase()));
+  const showHints = Boolean(token) && (mention || choices.length > 0);
+
+  useEffect(() => {
+    if (window.flowDesktop?.getHostname) void window.flowDesktop.getHostname().then(setHost).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
+  }, [focused, chat.id]);
+  useEffect(() => { setIndex(0); }, [token]);
+  useEffect(() => {
+    suggestions.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [index]);
+
+  const attach = async (list: FileList) => {
+    setReading(n => n + 1);
+    try {
+      const next = await readAttachments([...list], allowImages);
+      const attachments = [...(useBuffers.getState().prompts[chat.id]?.attachments ?? []), ...next];
+      checkLimits(attachments);
+      update({ attachments });
+      input.current?.focus();
+    } finally { setReading(n => n - 1); }
+  };
+
+  const choose = (choice: string) => {
+    if (mention) {
+      insert((/\s/.test(choice) ? '@"' + choice + '"' : "@" + choice) + " ", token);
+      return;
+    }
+    insert("", token);
+    switch (choice) {
+      case "/terminal": report(newTerminal()); break;
+      case "/new": newChat(chat.providerId); break;
+      case "/diff": desk().showPanel("diff", false); break;
+      case "/files": desk().showPanel("files", false); break;
+      case "/help": show({ type: "shortcuts" }); break;
+      case "/plan": change({ policy: "plan_readonly" }); break;
+      case "/write": change({ policy: "worktree_write" }); break;
+    }
+  };
+  const send = async () => {
+    if (disabled) return;
+    if (actions.some(([cmd]) => cmd === text.trim()) && token === text.trim()) return choose(token);
+    input.current?.focus({ preventScroll: true });
+    setSending(true);
+    let id = chat.id;
+    try {
+      const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
+      const content = [text.trim(), ...prompt.attachments.filter(a => !a.image)
+        .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
+      if (draft) id = await materialize(wt.id, chat, "chat");
+      useBuffers.getState().setPrompt(id, blankPrompt);
+      if (queued) await flow().dispatchCommand({
+        type: "session.queue", sessionId: id, operation: { action: "add", prompt: content, images },
+      });
+      else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images });
+      setCursor(0);
+    } catch (error) {
+      const current = useBuffers.getState().prompts[id];
+      if (!current) useBuffers.getState().setPrompt(id, prompt);
+      fail(error);
+    } finally {
+      setSending(false);
+    }
+  };
+  const keyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
+    if (showHints && choices.length && !e.shiftKey) {
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        setIndex(i => (i + (e.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length);
+        return;
+      }
+      if ((e.key === "Enter" || e.key === "Tab") && choices[index]) {
+        e.preventDefault();
+        choose(choices[index][0]);
+        return;
+      }
+    }
+    if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      if (!draft && chat.queue?.paused && !hasContent && (e.ctrlKey || e.metaKey)) {
+        report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
+        return;
+      }
+      void send();
+    }
+    if (e.key === "Escape" && running) report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id }));
+  };
+
+  return <div className="composer-wrap">
+    {!draft && <PromptQueue session={chat}/>}
+    {unsupported && <div className="composer-alert">请切回 Codex 聊天或移除图片。</div>}
+    {unavailable && <div className="composer-alert">未检测到 {providerNames[chat.providerId]} CLI，请安装后重启 Flow，或切换智能体。</div>}
+    <div className={"composer" + (dragging ? " dropping" : "")}
+      onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
+      onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
+      onDrop={e => { e.preventDefault(); setDragging(false); if (e.dataTransfer.files.length) report(attach(e.dataTransfer.files)); }}>
+      {showHints && <div role="listbox" className="completion-list" ref={suggestions}>
+        <div className="menu-title">{mention ? "引用工作区文件" : "快捷命令"}</div>
+        {choices.map(([choice, hint], i) => <button key={choice} role="option" className="menu-row"
+          aria-selected={i === index} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
+          {mention ? <File/> : <Slash/>}<span className="truncate">{choice}</span><small>{hint}</small>
+        </button>)}
+        {!choices.length && <div className="empty-note">{files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件"}</div>}
+      </div>}
+      {prompt.attachments.length > 0 && <div className="attachment-list">{prompt.attachments.map((file, i) =>
+        <button key={i} title={"移除附件 " + file.name} onClick={() => update({ attachments: prompt.attachments.filter((_, n) => n !== i) })}>
+          {file.image ? <img src={imageSource(file.image)} alt={file.name}/> : <Paperclip size={12}/>}
+          <span className="truncate">{file.name}</span><X size={12}/>
+        </button>)}</div>}
+      <textarea aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
+        onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); report(attach(e.clipboardData.files)); } }}
+        onKeyDown={keyDown}/>
+      <div className="composer-tools">
+        <input hidden multiple type="file" ref={upload} aria-label="选择附件" onChange={e => {
+          if (e.target.files?.length) report(attach(e.target.files));
+          e.target.value = "";
+        }}/>
+        <Popup label="附加文件" trigger={<Plus/>} above>
+          <Action icon={<FilePlus/>} onClick={() => upload.current?.click()}>{allowImages ? "添加图片或文本文件" : "添加文本或代码文件"}</Action>
+          <Action icon={<AtSign/>} hint="@" onClick={() => insert("@")}>引用工作区文件</Action>
+          <Action icon={<Slash/>} hint="/" onClick={() => insert("/")}>快捷命令</Action>
+        </Popup>
+        <PermissionPicker config={chat} change={change} busy={running || sending}/>
+        <div className="spacer"/>
+        <ModelPicker config={chat} change={change} busy={running || sending} draft={draft}/>
+        <IconButton className="dictate" label="系统听写" onClick={() => {
+          input.current?.focus();
+          notice(window.flowDesktop?.platform === "win32" ? "按 Win + H 开始系统听写" : "使用系统听写快捷键开始语音输入");
+        }}><Mic/></IconButton>
+        {running && !hasContent
+          ? <IconButton className="send-button" label="停止 (Esc)" onClick={() => report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id }))}>
+              <Square size={12} fill="currentColor"/>
+            </IconButton>
+          : <IconButton className="send-button" label={queued ? "加入待发队列" : "发送"}
+              title={queued ? "加入待发队列 · Esc 停止当前回合" : sendWithMod ? "Ctrl+Enter 发送" : "Enter 发送 · Shift+Enter 换行"}
+              disabled={disabled} onClick={() => void send()}>{queued ? <ListPlus/> : <ArrowUp/>}</IconButton>}
+      </div>
+    </div>
+    <div className="context-bar">
+      <button className="host-label" title="复制主机名" onClick={() => copyText(host)}><Server/><span>{host}</span></button>
+      <button title={"复制路径 · " + wt.path} onClick={() => copyText(wt.path)}><Folder/><span>{project?.name || wt.name}</span></button>
+      {project?.isGitRepo && <BranchPicker wt={wt}/>}
+      <div className="spacer"/>
+      <Popup label="当前智能体" align="end" above className="context-provider"
+        trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
+        <div className="menu-title">本机 · {chat.policy === "plan_readonly" ? "只读规划" : "工作区可写"}</div>
+        <Action icon={<SquareTerminal/>} hint="Ctrl ⇧ J" disabled={running || sending || unavailable}
+          onClick={() => report(switchSurface(wt.id, tab))}>切换至 CLI</Action>
+        <Action icon={<LockKeyhole/>} onClick={() => show({ type: "settings" })}>智能体设置</Action>
+        <Action icon={<CircleHelp/>} onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
+      </Popup>
+    </div>
+  </div>;
+}

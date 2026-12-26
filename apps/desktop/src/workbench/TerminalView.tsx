@@ -1,0 +1,160 @@
+import { useEffect, useRef, useState } from "react";
+import { Terminal } from "@xterm/xterm";
+import { FitAddon } from "@xterm/addon-fit";
+import { SearchAddon } from "@xterm/addon-search";
+import { ArrowDown, ArrowUp, Columns2, Maximize2, MessageSquare, Minimize2, Minus, PanelTop, RefreshCw, Search, SquareTerminal, X } from "lucide-react";
+import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowStore";
+import { closeTab, desk, dockFloating, fail, flow, report, split, toggleFloating } from "./actions";
+import { useDesk } from "./desk";
+import { IconButton, ResizeHandle } from "./ui";
+
+export function TerminalView({ id, sessionId, focused, floating }: {
+  id?: string; sessionId?: string; focused: boolean; floating?: boolean;
+}) {
+  const host = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const search = useRef<SearchAddon | null>(null);
+  const [find, setFind] = useState(false);
+  const [value, setValue] = useState("");
+  const connected = useFlowStore(s => s.connected);
+  const record = useFlowStore(s => s.snapshot.terminals.find(t => t.id === id));
+  const fontSize = useDesk(s => s.prefs.terminalFont);
+  const running = record?.status === "running";
+  useEffect(() => {
+    if (!id || !host.current || !connected || !record) return;
+    const terminal = new Terminal({
+      fontFamily: '"Cascadia Mono", Consolas, monospace', fontSize, lineHeight: 1.25,
+      cursorBlink: true, scrollback: 10_000,
+      theme: {
+        background: "#151515", foreground: "#e7e7e7", cursor: "#eeeeee",
+        selectionBackground: "#484848", black: "#242424", red: "#fe777b",
+        green: "#75d69c", yellow: "#e9c46a", blue: "#78adf3", magenta: "#c3a2fc",
+        cyan: "#6dd9d4", white: "#eeeeee",
+      },
+    });
+    const fit = new FitAddon();
+    const addon = new SearchAddon();
+    terminal.loadAddon(fit);
+    terminal.loadAddon(addon);
+    termRef.current = terminal;
+    search.current = addon;
+    terminal.open(host.current);
+    terminal.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown" || !event.ctrlKey || !event.shiftKey) return true;
+      if (event.code === "KeyA") {
+        event.preventDefault();
+        terminal.selectAll();
+        return false;
+      }
+      if (event.code === "KeyC" && terminal.hasSelection()) {
+        event.preventDefault();
+        report(navigator.clipboard.writeText(terminal.getSelection()));
+        return false;
+      }
+      if (event.code === "KeyV") {
+        event.preventDefault();
+        navigator.clipboard.readText().then(text => terminal.paste(text)).catch(fail);
+        return false;
+      }
+      return true;
+    });
+    const onData = terminal.onData(data => sendWsFrame({ kind: "pty.input", terminalId: id, data }));
+    let ready = false;
+    const unsubscribe = subscribePtyStream(id, event => {
+      if (event.type === "scrollback") {
+        ready = true;
+        terminal.reset();
+        terminal.write(event.data);
+      } else if (event.type === "output" && ready) terminal.write(event.data);
+    });
+    const resize = () => {
+      if (!host.current?.clientWidth) return;
+      fit.fit();
+      if (ready) sendWsFrame({ kind: "pty.resize", terminalId: id, cols: terminal.cols, rows: terminal.rows });
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(host.current);
+    const firstFrame = requestAnimationFrame(() => {
+      resize();
+      sendWsFrame({ kind: "pty.attach", terminalId: id, cols: terminal.cols, rows: terminal.rows });
+      if (host.current?.closest(".focused")) terminal.focus();
+    });
+    return () => {
+      cancelAnimationFrame(firstFrame);
+      observer.disconnect();
+      unsubscribe();
+      onData.dispose();
+      search.current = null;
+      termRef.current = null;
+      terminal.dispose();
+    };
+  }, [id, connected, fontSize, Boolean(record)]);
+  useEffect(() => {
+    if (!focused) return;
+    termRef.current?.focus();
+    const listener = () => setFind(true);
+    const event = floating ? "flow:find-floating" : "flow:find";
+    window.addEventListener(event, listener);
+    return () => window.removeEventListener(event, listener);
+  }, [focused, floating]);
+  const closeFind = () => { setFind(false); termRef.current?.clearSelection(); termRef.current?.focus(); };
+  return <div className="terminal-pane">
+    <div className="pane-actions">
+      {sessionId && <button className="back-chat" onClick={() => report(flow().switchSessionSurface(sessionId, "chat"))}>
+        <MessageSquare size={13}/>返回聊天
+      </button>}
+      <IconButton label="查找 (Ctrl+F)" onClick={() => setFind(true)}><Search/></IconButton>
+      {!floating && <IconButton label="向右拆分" onClick={() => split("right")}><Columns2/></IconButton>}
+    </div>
+    {find && <div className="inline-find">
+      <input placeholder="查找终端输出" autoFocus value={value} onChange={e => {
+        setValue(e.target.value); search.current?.findNext(e.target.value, { incremental: true });
+      }} onKeyDown={e => {
+        if (e.key === "Escape") closeFind();
+        if (e.key === "Enter") e.shiftKey ? search.current?.findPrevious(value) : search.current?.findNext(value);
+      }}/>
+      <IconButton label="上一个" onClick={() => search.current?.findPrevious(value)}><ArrowUp/></IconButton>
+      <IconButton label="下一个" onClick={() => search.current?.findNext(value)}><ArrowDown/></IconButton>
+      <IconButton label="关闭查找" onClick={closeFind}><X/></IconButton>
+    </div>}
+    <div ref={host} className="terminal-body"/>
+    {!connected || !running ? <div className="terminal-ended">
+      {!connected ? "正在重新连接…" : "终端已退出" + (record?.exitCode !== undefined ? " · " + record.exitCode : "")}
+      {sessionId && connected && <button className="secondary" onClick={() => report(flow().switchSessionSurface(sessionId, "cli"))}>
+        <RefreshCw size={14}/>重新连接 CLI
+      </button>}
+    </div> : null}
+  </div>;
+}
+
+export function FloatingTerminal({ wtId, id, name }: { wtId: string; id: string; name: string }) {
+  const height = useDesk(s => s.prefs.floatingHeight);
+  const [large, setLarge] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const outside = (event: PointerEvent) => {
+      const target = event.target as Element;
+      if (target.closest(".floating-terminal, .floating-toggle, .popup, dialog")) return;
+      if (desk().layouts[wtId]?.floating?.visible) report(toggleFloating());
+    };
+    document.addEventListener("pointerdown", outside, true);
+    return () => document.removeEventListener("pointerdown", outside, true);
+  }, [wtId]);
+  return <aside ref={panel} className={"floating-terminal focused" + (large ? " maximized" : "")}
+    aria-label="浮动终端" style={{ height: large ? undefined : height }}>
+    {!large && <ResizeHandle axis="y" label="调整浮动终端高度" className="top-seam" reverse
+      size={() => panel.current?.offsetHeight || height}
+      onSize={size => desk().configure({ floatingHeight: Math.max(180, Math.min(innerHeight - 100, size)) })}
+      reset={() => desk().configure({ floatingHeight: 350 })}/>}
+    <header className="editor-header">
+      <SquareTerminal size={14}/><strong>浮动终端</strong><span className="truncate">{name}</span><span className="spacer"/>
+      <IconButton label="移入工作区标签" onClick={dockFloating}><PanelTop/></IconButton>
+      <IconButton label={large ? "还原浮动终端" : "最大化浮动终端"} onClick={() => setLarge(v => !v)}>
+        {large ? <Minimize2/> : <Maximize2/>}
+      </IconButton>
+      <IconButton label="隐藏浮动终端" onClick={() => report(toggleFloating())}><Minus/></IconButton>
+      <IconButton label="关闭浮动终端" onClick={() => closeTab(wtId, { kind: "terminal", id })}><X/></IconButton>
+    </header>
+    <TerminalView id={id} focused floating/>
+  </aside>;
+}

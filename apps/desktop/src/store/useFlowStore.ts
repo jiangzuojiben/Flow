@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { reconcileRemoved, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
   AppStateSnapshot,
@@ -21,6 +22,7 @@ type PtyListener = (
 const ptyListeners = new Map<string, Set<PtyListener>>();
 let activeSocket: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let diffRequest = 0;
 
 export function subscribePtyStream(terminalId: string, listener: PtyListener): () => void {
   let set = ptyListeners.get(terminalId);
@@ -31,6 +33,10 @@ export function subscribePtyStream(terminalId: string, listener: PtyListener): (
   set.add(listener);
   return () => {
     set?.delete(listener);
+    if (!set?.size) {
+      ptyListeners.delete(terminalId);
+      sendWsFrame({ kind: "pty.detach", terminalId });
+    }
   };
 }
 
@@ -78,15 +84,16 @@ function applyStreamEvent(
   });
 }
 
-interface FlowUiState {
+export interface FlowUiState {
   serverUrl: string;
   connected: boolean;
   snapshot: AppStateSnapshot;
   activeNav: NavSection;
   selectedProjectId: string | null;
   selectedWorktreeId: string | null;
-  selectedTerminalId: string | null;
-  selectedSessionId: string | null;
+  back: string[];
+  forward: string[];
+  ready: boolean;
   messagesBySession: Record<string, SessionMessageRecord[]>;
   roomMessagesByRoom: Record<string, TeamRoomMessageRecord[]>;
   activeDiff: WorktreeDiffSnapshot | null;
@@ -97,9 +104,8 @@ interface FlowUiState {
 
   initialize: () => Promise<void>;
   setActiveNav: (nav: NavSection) => void;
-  selectWorktree: (worktreeId: string) => void;
-  selectTerminal: (terminalId: string | null) => void;
-  selectSession: (sessionId: string | null) => void;
+  selectWorktree: (worktreeId: string, navigating?: boolean) => void;
+  navigate: (direction: "back" | "forward") => void;
   clearError: () => void;
   setSessionNotice: (notice: string | null) => void;
 
@@ -135,8 +141,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   activeNav: "workspace",
   selectedProjectId: null,
   selectedWorktreeId: null,
-  selectedTerminalId: null,
-  selectedSessionId: null,
+  back: [],
+  forward: [],
+  ready: false,
   messagesBySession: {},
   roomMessagesByRoom: {},
   activeDiff: null,
@@ -178,36 +185,39 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
           if (msg.kind === "state.snapshot" || msg.kind === "domain.event") {
             const snap = msg.snapshot;
             const prevWtId = get().selectedWorktreeId;
-            const wtStillExists = snap.worktrees.some((w) => w.id === prevWtId);
-            const nextWt = wtStillExists ? prevWtId : snap.worktrees[0]?.id ?? null;
+            const preferred = prevWtId ?? localStorage.getItem("flow.selected");
+            const exists = (id: string | null) => snap.worktrees.some(w => w.id === id);
+            const nextWt = exists(preferred) ? preferred : snap.worktrees[0]?.id ?? null;
             const nextProj =
               snap.worktrees.find((w) => w.id === nextWt)?.projectId ??
               snap.projects[0]?.id ??
               null;
 
-            const wtTerminals = snap.terminals.filter((t) => t.worktreeId === nextWt);
-            const prevTermId = get().selectedTerminalId;
-            const termExists = wtTerminals.some((t) => t.id === prevTermId);
-            const nextTermId = termExists ? prevTermId : wtTerminals[0]?.id ?? null;
-
-            const wtSessions = snap.agentSessions.filter((s) => s.worktreeId === nextWt);
-            const prevSessId = get().selectedSessionId;
-            const sessExists = wtSessions.some((s) => s.id === prevSessId);
-            const nextSessId = sessExists ? prevSessId : wtSessions[0]?.id ?? null;
-
+            const cleanup = msg.kind === "state.snapshot" || /\.(removed|deleted)$/.test(msg.event.type);
+            if (cleanup) {
+              reconcileRemoved(snap);
+              if (nextWt) localStorage.setItem("flow.selected", nextWt);
+              else localStorage.removeItem("flow.selected");
+            }
+            if (nextWt) useDesk.getState().sync(nextWt, snap);
             set({
               snapshot: snap,
+              ...(cleanup ? {
+                messagesBySession: Object.fromEntries(Object.entries(get().messagesBySession)
+                  .filter(([id]) => snap.agentSessions.some(s => s.id === id))),
+                roomMessagesByRoom: Object.fromEntries(Object.entries(get().roomMessagesByRoom)
+                  .filter(([id]) => snap.teamRooms.some(room => room.id === id))),
+              } : {}),
+              ready: true,
               selectedProjectId: nextProj,
               selectedWorktreeId: nextWt,
-              selectedTerminalId: nextTermId,
-              selectedSessionId: nextSessId,
+              back: get().back.filter(exists),
+              forward: get().forward.filter(exists),
+              activeDiff: nextWt === prevWtId ? get().activeDiff : null,
             });
 
-            if (nextWt && nextWt !== prevWtId) {
+            if (nextWt && (nextWt !== prevWtId || msg.kind === "state.snapshot" && !get().activeDiff)) {
               void get().refreshDiff(nextWt);
-            }
-            if (nextSessId && nextSessId !== prevSessId) {
-              void get().fetchSessionMessages(nextSessId);
             }
           } else if (msg.kind === "pty.scrollback") {
             const subs = ptyListeners.get(msg.terminalId);
@@ -265,39 +275,34 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
 
   setActiveNav: (nav) => set({ activeNav: nav }),
 
-  selectWorktree: (worktreeId) => {
-    const { snapshot } = get();
+  selectWorktree: (worktreeId, navigating = false) => {
+    const { snapshot, selectedWorktreeId, back } = get();
     const wt = snapshot.worktrees.find((w) => w.id === worktreeId);
-    const wtTerms = snapshot.terminals.filter((t) => t.worktreeId === worktreeId);
-    const wtSessions = snapshot.agentSessions.filter((s) => s.worktreeId === worktreeId);
-    const nextSessId = wtSessions[0]?.id ?? null;
-
+    localStorage.setItem("flow.selected", worktreeId);
+    if (wt) useDesk.getState().sync(worktreeId, snapshot);
+    if (selectedWorktreeId === worktreeId) {
+      set({ activeNav: "workspace" });
+      return;
+    }
     set({
+      activeNav: "workspace",
+      activeDiff: null,
+      ...(!navigating && selectedWorktreeId ? { back: [...back.slice(-79), selectedWorktreeId], forward: [] } : {}),
       selectedWorktreeId: worktreeId,
       selectedProjectId: wt?.projectId ?? get().selectedProjectId,
-      selectedTerminalId: wtTerms[0]?.id ?? null,
-      selectedSessionId: nextSessId,
       sessionNotice: null,
     });
     void get().refreshDiff(worktreeId);
-    if (nextSessId) {
-      void get().fetchSessionMessages(nextSessId);
-    }
   },
 
-  selectTerminal: (terminalId) => set({ selectedTerminalId: terminalId }),
-
-  selectSession: (sessionId) => {
-    const { snapshot } = get();
-    const sess = sessionId ? snapshot.agentSessions.find((s) => s.id === sessionId) : null;
-    set({
-      selectedSessionId: sessionId,
-      selectedTerminalId: sess?.activeTerminalId ?? get().selectedTerminalId,
-      sessionNotice: null,
-    });
-    if (sessionId) {
-      void get().fetchSessionMessages(sessionId);
-    }
+  navigate: (direction) => {
+    const { selectedWorktreeId: current, back, forward } = get();
+    const id = (direction === "back" ? back : forward).at(-1);
+    if (!id || !current) return;
+    set(direction === "back"
+      ? { back: back.slice(0, -1), forward: [...forward, current] }
+      : { forward: forward.slice(0, -1), back: [...back, current] });
+    get().selectWorktree(id, true);
   },
 
   clearError: () => set({ lastError: null }),
@@ -311,6 +316,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
+    }).catch(error => {
+      if (cmd.type !== "files.search") set({ lastError: "无法连接本地运行时，请稍后重试。" });
+      throw error;
     });
     const payload = (await res.json()) as {
       ok: boolean;
@@ -319,19 +327,20 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     };
     if (!res.ok || !payload.ok || payload.result === undefined) {
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
-      set({ lastError: errMsg });
+      if (!cmd.type.startsWith("files.")) set({ lastError: errMsg });
       throw new Error(errMsg);
     }
     return payload.result;
   },
 
   fetchSessionMessages: async (sessionId) => {
+    const previous = get().messagesBySession[sessionId];
     try {
       const res = await fetch(
         `${get().serverUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`
       );
       const json = (await res.json()) as { ok: boolean; messages?: SessionMessageRecord[] };
-      if (json.ok && json.messages) {
+      if (json.ok && json.messages && previous === get().messagesBySession[sessionId]) {
         set((state) => ({
           messagesBySession: {
             ...state.messagesBySession,
@@ -345,12 +354,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   },
 
   fetchRoomMessages: async (roomId) => {
+    const previous = get().roomMessagesByRoom[roomId];
     try {
       const res = await fetch(
         `${get().serverUrl}/api/team/rooms/${encodeURIComponent(roomId)}/messages`
       );
       const json = (await res.json()) as { ok: boolean; messages?: TeamRoomMessageRecord[] };
-      if (json.ok && json.messages) {
+      if (json.ok && json.messages && previous === get().roomMessagesByRoom[roomId]) {
         set((state) => ({
           roomMessagesByRoom: {
             ...state.roomMessagesByRoom,
@@ -364,6 +374,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   },
 
   switchSessionSurface: async (sessionId, targetSurface) => {
+    if (get().switchingSurface) return;
     set({ switchingSurface: true, sessionNotice: null });
     try {
       const res = await get().dispatchCommand({
@@ -371,22 +382,15 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         sessionId,
         targetSurface,
       });
-      if (res.terminal) {
-        set({ selectedTerminalId: res.terminal.id });
-      }
       if (targetSurface === "cli") {
-        set({
-          sessionNotice: res.resumeCommand
-            ? `已无缝切换至 CLI 终端：${res.resumeCommand}`
-            : "已切换至 CLI 终端",
-        });
+        set({ sessionNotice: "已切换至 CLI" });
       } else {
         await get().fetchSessionMessages(sessionId);
         set({
           sessionNotice:
             res.importedCount > 0
-              ? `已切回 Chat 模式，并从 CLI Transcript 自动同步了 ${res.importedCount} 条消息`
-              : "已切回 Chat 模式（上下文已就绪）",
+              ? `已从 CLI 同步 ${res.importedCount} 条消息`
+              : "已返回聊天",
         });
       }
     } finally {
@@ -406,8 +410,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       },
       sessionNotice:
         res.importedCount > 0
-          ? `已从本地 Transcript 同步 ${res.importedCount} 条新消息`
-          : "本地 Transcript 已是最新",
+          ? `已从本地记录同步 ${res.importedCount} 条新消息`
+          : "未发现新的本地消息",
     }));
   },
 
@@ -417,19 +421,21 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       set({ activeDiff: null });
       return;
     }
+    const request = ++diffRequest;
     set({ diffLoading: true });
     try {
       const res = await fetch(
         `${get().serverUrl}/api/worktrees/${encodeURIComponent(targetId)}/diff`
       );
       const json = (await res.json()) as { ok: boolean; diff?: WorktreeDiffSnapshot };
+      if (request !== diffRequest || targetId !== get().selectedWorktreeId) return;
       if (json.ok && json.diff) {
         set({ activeDiff: json.diff, diffLoading: false });
       } else {
         set({ diffLoading: false });
       }
     } catch {
-      set({ diffLoading: false });
+      if (request === diffRequest) set({ diffLoading: false });
     }
   },
 

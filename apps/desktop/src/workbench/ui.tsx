@@ -1,0 +1,190 @@
+import {
+  useEffect, useLayoutEffect, useRef, useState,
+  type ButtonHTMLAttributes, type ReactNode, type PointerEvent as ReactPointerEvent,
+} from "react";
+import { createPortal } from "react-dom";
+import { Bot, Check, X } from "lucide-react";
+import type { AgentProviderId, RoleBotRecord } from "@flow/shared";
+import { OpenAIIcon, ClaudeIcon } from "../assets/providerIcons";
+import gemini from "../assets/gemini.png";
+import { useDesk } from "./desk";
+
+export function AgentIcon({ id, size = 14 }: { id: AgentProviderId; size?: number }) {
+  if (id === "codex") return <OpenAIIcon size={size}/>;
+  if (id === "claude") return <ClaudeIcon size={size}/>;
+  if (id === "gemini") return <img width={size} height={size} alt="" src={gemini}/>;
+  return <Bot size={size}/>;
+}
+
+const mascots = Object.values(import.meta.glob<string>("../assets/bots/*.webp", {
+  eager: true, import: "default", query: "?url",
+}));
+export const mascotCount = mascots.length;
+const colors = ["#acdbf4", "#b1def4", "#a8d8f3", "#efbdca", "#c1e1c4", "#ecd2ad", "#d5c6ee"];
+const roles = { coordinator: 2, architect: 16, implementer: 9, reviewer: 7, qa: 11, custom: 5 };
+
+export function Avatar({ bot, index, size = 32 }: { bot?: RoleBotRecord; index?: number; size?: number }) {
+  const pref = useDesk(s => bot ? s.prefs.avatars[bot.id] : undefined);
+  const n = index ?? pref ?? (bot && bot.isBuiltin ? roles[bot.role] :
+    [...(bot?.id ?? "")].reduce((sum, char) => sum + char.charCodeAt(0), 0) % mascots.length);
+  return <span className="avatar" style={{ width: size, height: size, background: n === 7 ? colors[3] : colors[n % colors.length] }}>
+    <img src={mascots[n % mascots.length]} alt="" draggable={false}/>
+  </span>;
+}
+
+export function relativeTime(iso?: string) {
+  if (!iso) return "";
+  const minutes = Math.floor((Date.now() - Date.parse(iso)) / 60_000);
+  if (minutes < 1) return "现在";
+  if (minutes < 60) return minutes + "分钟";
+  if (minutes < 1440) return Math.floor(minutes / 60) + "小时";
+  if (minutes < 1440 * 30) return Math.floor(minutes / 1440) + "天";
+  return new Date(iso).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
+}
+
+type IconProps = ButtonHTMLAttributes<HTMLButtonElement> & { label: string };
+export function IconButton({ label, className = "", ...props }: IconProps) {
+  return <button type="button" className={"icon-btn " + className} title={label} aria-label={label} {...props}/>;
+}
+
+type PopupProps = {
+  label: string;
+  trigger: ReactNode;
+  className?: string;
+  align?: "start" | "end";
+  above?: boolean;
+  width?: number;
+  disabled?: boolean;
+  children: ReactNode | ((close: () => void) => ReactNode);
+};
+
+export function Popup({ label, trigger, className = "icon-btn", align = "start", above, width = 220, disabled, children }: PopupProps) {
+  const [open, setOpen] = useState(false);
+  const anchor = useRef<HTMLButtonElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const close = () => setOpen(false);
+  useLayoutEffect(() => {
+    const panel = box.current;
+    const button = anchor.current;
+    if (!open || !panel || !button) return;
+    const position = () => {
+      const b = button.getBoundingClientRect();
+      const left = align === "start" ? b.left : b.right - panel.offsetWidth;
+      const top = above || (b.bottom + panel.offsetHeight + 6 > innerHeight && b.top > innerHeight / 2)
+        ? b.top - panel.offsetHeight - 5 : b.bottom + 5;
+      panel.style.left = Math.max(6, Math.min(innerWidth - panel.offsetWidth - 6, left)) + "px";
+      panel.style.top = Math.max(6, Math.min(innerHeight - panel.offsetHeight - 6, top)) + "px";
+    };
+    position();
+    const observer = new ResizeObserver(position);
+    observer.observe(panel);
+    const outside = (e: Event) => {
+      if (!panel.contains(e.target as Node) && !button.contains(e.target as Node)) close();
+    };
+    const keys = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+        button.focus();
+      }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) || e.target instanceof HTMLInputElement) return;
+      const nodes = [...panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      if (!nodes.length) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const active = nodes.indexOf(document.activeElement as HTMLButtonElement);
+      const next = e.key === "Home" ? 0 : e.key === "End" ? nodes.length - 1 :
+        (active + nodes.length + (e.key === "ArrowDown" ? 1 : -1)) % nodes.length;
+      nodes[next].focus();
+    };
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("focusin", outside, true);
+    document.addEventListener("keydown", keys, true);
+    window.addEventListener("resize", position);
+    (panel.querySelector<HTMLElement>("[data-focus]") ?? panel).focus({ preventScroll: true });
+    return () => {
+      observer.disconnect();
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("focusin", outside, true);
+      document.removeEventListener("keydown", keys, true);
+      window.removeEventListener("resize", position);
+    };
+  }, [open, align, above]);
+  return <>
+    <button type="button" ref={anchor} title={label} aria-label={label} className={className}
+      aria-haspopup="menu" aria-expanded={open} disabled={disabled}
+      onClick={() => setOpen(v => !v)}>{trigger}</button>
+    {open && createPortal(
+      <div className="popup" role="menu" tabIndex={-1} aria-label={label} ref={box}
+        style={{ width }} onClick={e => {
+          e.stopPropagation();
+          if ((e.target as Element).closest("[data-close]")) close();
+        }}>
+        {typeof children === "function" ? children(close) : children}
+      </div>, anchor.current?.closest("dialog") ?? document.body)}
+  </>;
+}
+
+export function Action({ icon, children, hint, checked, danger, disabled, onClick }: {
+  icon?: ReactNode; children: ReactNode; hint?: string; checked?: boolean;
+  danger?: boolean; disabled?: boolean; onClick: () => unknown;
+}) {
+  return <button type="button" role="menuitem" data-close className={"menu-row" + (danger ? " danger" : "")}
+    disabled={disabled} onClick={() => void onClick()}>
+    {icon}<span className="truncate">{children}</span>
+    {hint && <kbd>{hint}</kbd>}{checked && <Check size={14}/>}
+  </button>;
+}
+
+export function Modal({ title, children, close, width = 440, search = false }: {
+  title: string; children: ReactNode; close: () => void; width?: number; search?: boolean;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    dialog.querySelector<HTMLElement>("[data-autofocus]")?.focus();
+    return () => dialog.close();
+  }, []);
+  return createPortal(<dialog ref={ref} aria-label={title}
+    className={"modal" + (search ? " palette" : "")} style={{ width }}
+    onCancel={e => { e.preventDefault(); close(); }}
+    onPointerDown={e => {
+      if (e.target !== e.currentTarget) return;
+      const b = e.currentTarget.getBoundingClientRect();
+      if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) close();
+    }}>
+    {!search && <div className="modal-title"><h2>{title}</h2><IconButton label="关闭" onClick={close}><X/></IconButton></div>}
+    {children}
+  </dialog>, document.body);
+}
+
+export function ResizeHandle({ label, axis = "x", size, onSize, reset, reverse = false, className = "" }: {
+  label: string; axis?: "x" | "y"; size: number | (() => number); onSize: (size: number) => void;
+  reset: () => void; reverse?: boolean; className?: string;
+}) {
+  const start = useRef<{ pos: number; size: number } | null>(null);
+  const point = (e: ReactPointerEvent) => axis === "x" ? e.clientX : e.clientY;
+  const current = () => typeof size === "function" ? size() : size;
+  const change = (delta: number) => delta * (reverse ? -1 : 1);
+  useEffect(() => () => { if (start.current) delete document.body.dataset.resizing; }, []);
+  return <div role="separator" tabIndex={0} aria-label={label} title={label + " · 双击重置"}
+    aria-orientation={axis === "x" ? "vertical" : "horizontal"}
+    className={`resize resize-${axis} ${className}`} onDoubleClick={reset}
+    onPointerDown={e => {
+      if (e.button !== 0) return;
+      e.currentTarget.setPointerCapture(e.pointerId);
+      start.current = { pos: point(e), size: current() };
+      document.body.dataset.resizing = axis;
+    }} onLostPointerCapture={() => { start.current = null; delete document.body.dataset.resizing; }}
+    onPointerMove={e => { if (start.current) onSize(start.current.size + change(point(e) - start.current.pos)); }}
+    onKeyDown={e => {
+      if (e.key === "Home" || e.key === "Enter") reset();
+      const keys = axis === "x" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+      if (keys.includes(e.key)) {
+        e.preventDefault();
+        onSize(current() + change(e.key === keys[0] ? -12 : 12));
+      }
+    }}/>;
+}

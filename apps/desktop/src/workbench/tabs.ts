@@ -1,0 +1,211 @@
+import type {
+  AgentCliHealth, AgentProviderId, AgentSessionRecord, AppStateSnapshot,
+  PermissionPolicy, RoleBotRecord, WorktreeRecord,
+} from "@flow/shared";
+
+export const providerNames = { codex: "Codex", claude: "Claude", gemini: "Gemini", mock: "Flow Mock" };
+export const effortNames: Record<string, string> = {
+  minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高", ultra: "极高", persistent: "持续",
+};
+
+export type ChatConfig = {
+  providerId: AgentProviderId;
+  policy: PermissionPolicy;
+  model?: string;
+  effort?: string;
+  botId?: string;
+};
+
+export type DraftTab = ChatConfig & { id: string; kind: "draft"; title?: string; placeholder?: boolean };
+export type Tab = DraftTab
+  | { id: string; kind: "browser" }
+  | { id: string; kind: "room" }
+  | { id: string; kind: "session" }
+  | { id: string; kind: "terminal"; title?: string }
+  | { id: string; kind: "diff"; path: string }
+  | { id: string; kind: "file"; path: string; line?: number };
+export type Direction = "right" | "down";
+export type Group = { tabs: Tab[]; active: string; previous?: string };
+export type Layout = {
+  groups: Group[];
+  focused: number;
+  expanded?: boolean;
+  floating?: { id: string; visible: boolean };
+  direction: Direction;
+  ratio: number;
+  closed: Tab[];
+};
+
+export function draft(agents: AgentCliHealth[], preferred: AgentProviderId, policy: PermissionPolicy, bot?: RoleBotRecord): DraftTab {
+  const providerId = bot?.providerId ?? (agents.some(a => a.providerId === preferred && a.installed)
+    ? preferred : agents.find(a => a.installed && a.supportsStructuredChat)?.providerId ?? "codex");
+  return {
+    kind: "draft", id: "draft:" + crypto.randomUUID(), providerId,
+    policy: bot?.policy ?? policy, model: bot?.model, botId: bot?.id,
+  };
+}
+
+export function worktreeName(wt: WorktreeRecord) {
+  return wt.isMainCheckout && wt.name.endsWith(" (main)") ? wt.branch : wt.name;
+}
+
+export function projectWorktrees(worktrees: WorktreeRecord[], projectId: string, pinned: string[]) {
+  return worktrees.filter(w => w.projectId === projectId)
+    .sort((a, b) => Number(pinned.includes(b.id)) - Number(pinned.includes(a.id)));
+}
+
+export function workspaceShortcuts(snapshot: Pick<AppStateSnapshot, "projects" | "worktrees">,
+  { pinned, collapsed }: { pinned: string[]; collapsed: string[] }) {
+  return snapshot.projects.filter(project => !collapsed.includes(project.id))
+    .flatMap(project => projectWorktrees(snapshot.worktrees, project.id, pinned));
+}
+
+export function tabName(tab: Tab, snap: AppStateSnapshot) {
+  if (tab.kind === "browser") return "浏览器";
+  if (tab.kind === "diff") return "变更 · " + tab.path.split("/").pop();
+  if (tab.kind === "room") return snap.teamRooms.find(room => room.id === tab.id)?.name || "群聊";
+  if (tab.kind === "file") return tab.path.split("/").pop()!;
+  if (tab.kind === "terminal") {
+    return tab.title || snap.terminals.find(t => t.id === tab.id)?.title || "终端";
+  }
+  const chat = tab.kind === "draft" ? tab : snap.agentSessions.find(s => s.id === tab.id);
+  if (!chat) return "聊天";
+  const bot = snap.roleBots.find(b => b.id === chat.botId);
+  const cli = "surface" in chat && chat.surface === "cli";
+  const provider = providerNames[chat.providerId];
+  if (chat.title && chat.title !== provider + " CLI" && chat.title !== provider + " Chat") return chat.title;
+  return bot?.name || provider + (cli ? " CLI" : " Chat");
+}
+
+export function getChat(tab: Tab, snap: AppStateSnapshot): DraftTab | AgentSessionRecord | undefined {
+  if (tab.kind === "draft") return tab;
+  return tab.kind === "session" ? snap.agentSessions.find(s => s.id === tab.id) : undefined;
+}
+
+export function activeTab(group: Group) {
+  return group.tabs.find(tab => tab.id === group.active) ?? group.tabs[0];
+}
+
+function activate(group: Group, id: string): Group {
+  return group.active === id ? group : { ...group, previous: group.active, active: id };
+}
+
+function makeGroup(tab: Tab): Group {
+  return { tabs: [tab], active: tab.id };
+}
+
+export function emptyLayout(): Layout {
+  return { groups: [], focused: 0, direction: "right", ratio: 0.5, closed: [] };
+}
+
+function normalize(layout: Layout): Layout {
+  const groups = layout.groups.filter(g => g.tabs.length).map(g => {
+    const active = g.tabs.some(t => t.id === g.active) ? g.active :
+      g.tabs.find(t => t.id === g.previous)?.id ?? g.tabs.at(-1)!.id;
+    return active === g.active ? g : { ...g, active };
+  });
+  return {
+    ...layout, groups, expanded: groups.length > 1 && !!layout.expanded,
+    focused: Math.max(0, Math.min(groups.length - 1, layout.focused)),
+  };
+}
+
+/** Keep local order, drafts and focus independent of server updates sorted by last activity. */
+export function reconcile(layout: Layout | undefined, wtId: string, snap: AppStateSnapshot, fallback: () => DraftTab): Layout {
+  const available = new Map<string, Tab>();
+  for (const s of snap.agentSessions) {
+    if (s.worktreeId === wtId) available.set(s.id, { kind: "session", id: s.id });
+  }
+  for (const t of snap.terminals) {
+    if (t.worktreeId === wtId && !t.linkedAgentSessionId) available.set(t.id, { kind: "terminal", id: t.id });
+  }
+  const keep = (tab: Tab) => {
+    if (tab.kind === "room") return snap.teamRooms.some(room => room.worktreeId === wtId && room.id === tab.id);
+    if (tab.kind === "draft") return !tab.botId || snap.roleBots.some(bot => bot.id === tab.botId);
+    return tab.kind === "file" || tab.kind === "diff" || tab.kind === "browser" || available.delete(tab.id);
+  };
+  const current = layout ?? emptyLayout();
+  const floating = current.floating && available.delete(current.floating.id) ? current.floating : undefined;
+  const groups = current.groups.map(g => ({ ...g, tabs: g.tabs.filter(keep) }));
+  const closed = current.closed.filter(keep);
+  const target = normalize({ ...current, groups, closed, floating });
+  for (const tab of available.values()) {
+    if (target.groups.length) target.groups[target.focused].tabs.push(tab);
+    else target.groups.push(makeGroup(tab));
+  }
+  if (!target.groups.length) target.groups.push(makeGroup(fallback()));
+  return target;
+}
+
+export function openTab(layout: Layout, tab: Tab, groupIndex = layout.focused): Layout {
+  if (layout.floating) {
+    const visible = tab.id === layout.floating.id;
+    layout = { ...layout, floating: { ...layout.floating, visible } };
+    if (visible) return layout;
+  }
+  const found = layout.groups.findIndex(g => g.tabs.some(t => t.id === tab.id));
+  const focused = found >= 0 ? found : layout.groups[groupIndex] ? groupIndex : layout.focused;
+  const groups = layout.groups.slice();
+  const group = groups[focused];
+  if (!group) groups[focused] = makeGroup(tab);
+  else {
+    const tabs = found < 0 ? [...group.tabs, tab] : group.tabs.map(t => t.id === tab.id ? { ...t, ...tab } as Tab : t);
+    groups[focused] = activate({ ...group, tabs }, tab.id);
+  }
+  return { ...layout, groups, focused, closed: layout.closed.filter(t => t.id !== tab.id) };
+}
+
+export function splitTab(layout: Layout, tab: Tab, direction: Direction): Layout {
+  // The WebSocket can announce a new terminal before terminal.create returns.
+  const cleaned = removeTab(layout, tab.id, false);
+  if (!cleaned.groups.length) return openTab(cleaned, tab);
+  layout = { ...cleaned, expanded: false, closed: cleaned.closed.filter(t => t.id !== tab.id) };
+  if (layout.groups.length === 2) {
+    return { ...openTab(layout, tab, 1 - layout.focused), direction };
+  }
+  return { ...layout, groups: [...layout.groups, makeGroup(tab)], direction, focused: 1, ratio: 0.5 };
+}
+
+export function mergeGroups(layout: Layout): Layout {
+  if (layout.groups.length < 2) return layout;
+  const group = layout.groups[layout.focused];
+  return { ...layout, focused: 0, expanded: false, groups: [{ ...group, tabs: layout.groups.flatMap(g => g.tabs) }] };
+}
+
+export function removeTab(layout: Layout, id: string, remember = true): Layout {
+  if (layout.floating?.id === id) return { ...layout, floating: undefined };
+  const tab = layout.groups.flatMap(g => g.tabs).find(t => t.id === id);
+  if (!tab) return layout;
+  const groups = layout.groups.map(g => ({ ...g, tabs: g.tabs.filter(t => t.id !== id) }));
+  // Hidden server sessions still need to stay hidden on the next snapshot.
+  // Bound the local file and draft history separately.
+  let recent = 0;
+  const closed = remember && tab.kind !== "terminal"
+    ? [tab, ...layout.closed].filter(t => t.kind === "session" || ++recent <= 30) : layout.closed;
+  return normalize({ ...layout, groups, closed });
+}
+
+/** The session snapshot can arrive before the create request returns. Replace the
+ * draft exactly in place without introducing a duplicate or stealing focus. */
+export function replaceDraft(layout: Layout, id: string, sessionId: string): Layout {
+  const tab: Tab = { kind: "session", id: sessionId };
+  const cleaned = removeTab(layout, sessionId, false);
+  const groups = cleaned.groups.map(g => ({
+    tabs: g.tabs.map(t => t.id === id ? tab : t),
+    active: g.active === id ? sessionId : g.active,
+    previous: g.previous === id ? sessionId : g.previous,
+  }));
+  return { ...cleaned, groups, closed: cleaned.closed.map(t => t.id === id ? tab : t) };
+}
+
+export function moveTab(layout: Layout, id: string, to: number, before?: string): Layout {
+  if (id === before || !layout.groups[to]) return layout;
+  const tab = layout.groups.flatMap(g => g.tabs).find(t => t.id === id);
+  if (!tab) return layout;
+  const groups = layout.groups.map(g => ({ ...g, tabs: g.tabs.filter(t => t.id !== id) }));
+  const group = groups[to];
+  const index = group.tabs.findIndex(t => t.id === before);
+  group.tabs.splice(index < 0 ? group.tabs.length : index, 0, tab);
+  groups[to] = activate(group, tab.id);
+  return normalize({ ...layout, groups, focused: to });
+}

@@ -1,0 +1,169 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { MessageMatch } from "@flow/shared";
+import { CornerDownLeft, FileText, FolderOpen, GitBranch, Globe, House, MessageSquare, Plus, Search as SearchIcon, Settings, SquareTerminal, Users } from "lucide-react";
+import { useFlowStore } from "../store/useFlowStore";
+import { addProject, botChat, createRoom, createWorktree, desk, flow, newBrowser, newChat, newTerminal, openChat, openFile, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
+import { worktreeName } from "./tabs";
+import { matchingFiles, useFiles } from "./useFiles";
+import { fileQuery } from "./fileSearch";
+import { AgentIcon, Avatar, Modal } from "./ui";
+
+type SearchScope = Extract<Overlay, { type: "search" }>["scope"];
+const scopes = [
+  ["", "全部"], ["workspace", "工作区"], ["bots", "Bots"], ["chats", "会话"], ["files", "文件"], ["markdown", "Markdown"],
+] as const;
+
+type Row = { label: string; hint: string; icon: ReactNode; run: () => void; keywords?: string; match?: boolean };
+
+function useMessageMatches(query: string) {
+  const [state, set] = useState({ query: "", matches: [] as MessageMatch[], error: "" });
+  useEffect(() => {
+    if (!query) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      flow().dispatchCommand({ type: "messages.search", query }).then(({ matches }) => {
+        if (active) set({ query, matches, error: "" });
+      }).catch(() => {
+        if (active) set({ query, matches: [], error: "暂时无法查询历史消息" });
+      });
+    }, 160);
+    return () => { active = false; clearTimeout(timer); };
+  }, [query]);
+  return query && state.query === query ? { ...state, loading: false } : { matches: [], error: "", loading: !!query };
+}
+
+function Highlight({ preview, query }: { preview: string; query: string }) {
+  const at = preview.toLowerCase().indexOf(query);
+  return at < 0 ? preview : <>{preview.slice(0, at)}<mark>{preview.slice(at, at + query.length)}</mark>{preview.slice(at + query.length)}</>;
+}
+
+export function Search({ scope: start }: { scope?: SearchScope }) {
+  const [scope, setScope] = useState<SearchScope>(start);
+  const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(0);
+  const snap = useFlowStore(s => s.snapshot);
+  const selected = useFlowStore(s => s.selectedWorktreeId);
+  const input = useRef<HTMLInputElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const q = query.trim().toLowerCase();
+  const fileScope = scope === "files" || scope === "markdown";
+  const files = useFiles((fileScope || !scope && q) && selected ? selected : undefined);
+  const history = useMessageMatches(!scope || scope === "chats" ? q : "");
+  const rows: Row[] = [];
+  if (!scope || scope === "workspace") {
+    for (const wt of snap.worktrees) {
+      const project = snap.projects.find(p => p.id === wt.projectId);
+      rows.push({
+        label: project?.name + " / " + worktreeName(wt), icon: wt.isMainCheckout ? <House/> : <GitBranch/>,
+        hint: wt.branch, keywords: wt.path + " " + (wt.comment || ""), run: () => flow().selectWorktree(wt.id),
+      });
+    }
+  }
+  if (!scope || scope === "bots") {
+    for (const bot of snap.roleBots) rows.push({
+      label: bot.name, icon: <Avatar bot={bot} size={21}/>, hint: "Bot · " + bot.providerId, run: () => botChat(bot),
+    });
+  }
+  if (!scope || scope === "chats") {
+    for (const room of snap.teamRooms) rows.push({
+      label: room.name, hint: "群聊 · " + room.topic, icon: <Users/>, run: () => openRoom(room),
+    });
+    for (const session of snap.agentSessions) {
+      const wt = snap.worktrees.find(w => w.id === session.worktreeId);
+      rows.push({
+        label: session.title, hint: (wt?.name || "") + " · " + session.surface.toUpperCase(),
+        icon: <AgentIcon id={session.providerId}/>, keywords: session.providerId,
+        run: () => openChat(session.worktreeId, session.id),
+      });
+    }
+    for (const terminal of snap.terminals.filter(t => !t.linkedAgentSessionId)) rows.push({
+      label: terminal.title, hint: terminal.cwd, icon: <SquareTerminal/>,
+      run: () => {
+        flow().selectWorktree(terminal.worktreeId);
+        desk().open(terminal.worktreeId, { kind: "terminal", id: terminal.id });
+      },
+    });
+  }
+  if (!scope) rows.push(
+    { label: "添加本地项目", hint: "项目", icon: <FolderOpen/>, run: () => report(addProject()) },
+    { label: "新建工作区", hint: "Ctrl N", icon: <GitBranch/>, run: () => createWorktree() },
+    { label: "新建聊天", hint: "智能体", icon: <Plus/>, run: () => newChat() },
+    { label: "新建群聊", hint: "Bots", icon: <Users/>, run: createRoom },
+    { label: "新建浏览器标签", hint: "Ctrl ⇧ B", icon: <Globe/>, run: () => newBrowser() },
+    { label: "新建终端", hint: "Ctrl T", icon: <SquareTerminal/>, run: () => report(newTerminal()) },
+    { label: "设置", hint: "Flow", icon: <Settings/>, run: () => show({ type: "settings" }) },
+  );
+  const filtered = rows.filter(item => !q || (item.label + " " + item.hint + " " + (item.keywords || "")).toLowerCase().includes(q));
+  for (const { kind, conversationId, messageId, preview } of history.matches) {
+    const session = kind === "session" ? snap.agentSessions.find(s => s.id === conversationId) : undefined;
+    const room = kind === "room" ? snap.teamRooms.find(r => r.id === conversationId) : undefined;
+    if (!session && !room) continue;
+    const project = snap.projects.find(p => p.id === (session || room)?.projectId);
+    filtered.push({
+      label: preview, match: true, icon: room ? <Users/> : <MessageSquare/>,
+      hint: [project?.name, session ? session.title : room && room.name].filter(Boolean).join(" · "),
+      run: () => {
+        useMessageTarget.setState({ target: { conversationId, messageId, query: query.trim() } });
+        if (room) openRoom(room);
+        if (session) {
+          openChat(session.worktreeId, session.id);
+          if (session.surface === "cli") show({ type: "history", id: session.id, title: session.title });
+        }
+      },
+    });
+  }
+  if (selected && (fileScope || (!scope && q))) {
+    const paths = scope === "markdown" ? files.paths.filter(p => /\.(md|markdown)$/i.test(p)) : files.paths;
+    const { name, line } = fileQuery(q);
+    for (const path of matchingFiles(paths, name, 100)) filtered.push({
+      label: path.split("/").pop()!, hint: path + (line ? ":" + line : ""), icon: <FileText/>, run: () => openFile(selected, path, line),
+    });
+  }
+  const current = Math.max(0, Math.min(index, filtered.length - 1));
+  const choose = (row: Row | undefined) => {
+    if (!row) return;
+    show(null);
+    row.run();
+  };
+  const switchScope = (next: SearchScope) => { setScope(next); setIndex(0); input.current?.focus(); };
+  useEffect(() => {
+    list.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
+  }, [current, scope]);
+  return <Modal title="搜索" close={() => show(null)} width={560} search>
+    <div className="search-field">
+      <SearchIcon size={18}/><input ref={input} data-autofocus role="combobox" aria-controls="search-list" aria-expanded
+        aria-activedescendant={"result-" + current} aria-label="搜索内容"
+        value={query} maxLength={256} placeholder={fileScope ? "按名称搜索当前工作区的文件…" : "搜索 Bots、工作区、会话与消息…"}
+        onChange={e => { setQuery(e.target.value); setIndex(0); }}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key === "Tab") {
+            e.preventDefault();
+            const at = scopes.findIndex(([key]) => key === (scope ?? ""));
+            switchScope(scopes[(at + (e.shiftKey ? -1 : 1) + scopes.length) % scopes.length][0] || undefined);
+          }
+          if (!filtered.length) return;
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setIndex((current + (e.key === "ArrowDown" ? 1 : -1) + filtered.length) % filtered.length);
+          }
+          if (e.key === "Enter") { e.preventDefault(); choose(filtered[current]); }
+        }}/>
+      <kbd>Esc</kbd>
+    </div>
+    <div className="scope-tabs">{scopes.map(([key, name]) =>
+      <button key={key} aria-pressed={(scope ?? "") === key} onClick={() => switchScope(key || undefined)}>{name}</button>)}</div>
+    <div className="search-results" role="listbox" id="search-list" ref={list}>
+      {filtered.map((item, i) => <button type="button" key={i} id={"result-" + i} role="option" aria-selected={i === current}
+        className="menu-row" onMouseMove={() => setIndex(i)} onClick={() => choose(item)}>
+        {item.icon}<span className="truncate">{item.match ? <Highlight preview={item.label} query={q}/> : item.label}</span>
+        <small className="truncate">{item.hint}</small>
+        {i === current && <CornerDownLeft size={13}/>}
+      </button>)}
+      {!filtered.length && <div className="empty-note">{history.loading ? "正在查找历史消息…" :
+        fileScope && selected && files.loading ? "正在读取文件…" :
+        history.error || files.error || (fileScope && !selected ? "请先添加项目" : "没有匹配的结果")}</div>}
+    </div>
+    <div className="search-foot">↑ ↓ 选择　 Enter 打开　 Tab 切换范围</div>
+  </Modal>;
+}

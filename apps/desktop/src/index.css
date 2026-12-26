@@ -1,36 +1,29 @@
 @import "tailwindcss";
+@import "@fontsource-variable/geist";
 @import "@xterm/xterm/css/xterm.css";
 @import "@xyflow/react/dist/style.css";
+@import "./workbench/controls.css";
+@import "./workbench/shell.css";
+@import "./workbench/chat.css";
+@import "./workbench/panels.css";
+@import "./workbench/review.css";
 
-@layer base {
-  html,
-  body,
-  #root {
-    height: 100%;
-    width: 100%;
-    margin: 0;
-    padding: 0;
-    overflow: hidden;
-    background-color: #090d16;
-    color: #e2e8f0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
-  }
-}
-
-::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
-}
-
-::-webkit-scrollbar-track {
-  background: transparent;
-}
-
-::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.22);
-  border-radius: 4px;
-}
-
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.38);
+/* Keep the plan, workflow and team surfaces on the same neutral palette. */
+@theme {
+  --color-slate-950: #181818;
+  --color-slate-900: #232323;
+  --color-slate-800: #383838;
+  --color-slate-700: #484848;
+  --color-slate-600: #656565;
+  --color-slate-500: #909090;
+  --color-slate-400: #aaa;
+  --color-slate-300: #cdcdcd;
+  --color-slate-200: #dfdfdf;
+  --color-slate-100: #f0f0f0;
+  --color-cyan-950: #272e35;
+  --color-cyan-500: #d5dce5;
+  --color-cyan-400: #c0cee0;
+  --color-cyan-300: #ceddf0;
+  --color-cyan-200: #dce8f5;
+  --color-cyan-100: #eef4ff;
 }
