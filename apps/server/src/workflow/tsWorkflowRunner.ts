@@ -1,6 +1,7 @@
 import * as nodeModule from "node:module";
 import { createRequire } from "node:module";
 import vm from "node:vm";
+import { fileURLToPath } from "node:url";
 import type {
   AgentProviderId,
   PermissionPolicy,
@@ -17,18 +18,29 @@ function compileWorkflowFactory(jsCode: string) {
   });
 }
 
+export interface WorkflowQuestion {
+  title: string;
+  question?: string;
+  choices: Array<string | { id?: string; value?: string; label?: string; description?: string; recommended?: boolean }>;
+  evidence?: string;
+}
+
 export class SuspendForGateSignal extends Error {
-  constructor(
-    public readonly stepKey: string,
-    public readonly gateId: string
-  ) {
-    super(`Suspended on decision gate "${stepKey}" (${gateId})`);
+  readonly node: WorkflowNodeRunState;
+  readonly question: WorkflowQuestion;
+
+  constructor(node: WorkflowNodeRunState, question: WorkflowQuestion) {
+    super(`Suspended on decision gate "${node.nodeId}"`);
+    this.node = node;
+    this.question = question;
   }
 }
 
 export class WorkflowStopSignal extends Error {
-  constructor(public readonly reason: string) {
+  readonly reason: string;
+  constructor(reason: string) {
     super(reason);
+    this.reason = reason;
   }
 }
 
@@ -55,16 +67,6 @@ export interface TsWorkflowRuntimeCallbacks {
       model?: string;
     }
   ) => Promise<{ outputText: string; worktreeId: string }>;
-  createGate: (
-    stepKey: string,
-    opts: {
-      title: string;
-      question?: string;
-      choices: Array<string | { id?: string; value?: string; label?: string; description?: string; recommended?: boolean }>;
-      evidence?: string;
-    }
-  ) => string;
-  signal: AbortSignal;
 }
 
 function stripTsToJs(source: string): string {
@@ -106,9 +108,6 @@ function createFlowDslSurface(
   ): Promise<T> => {
     if (!runtime) {
       throw new Error("Workflow primitive cannot be invoked during definition loading.");
-    }
-    if (runtime.signal.aborted) {
-      throw new Error("Workflow run canceled");
     }
     claimName(name);
     const deps = explicitDeps ?? [...prevDeps];
@@ -246,14 +245,7 @@ function createFlowDslSurface(
 
     async ask(
       name: string,
-      opts: {
-        title: string;
-        question?: string;
-        choices: Array<
-          string | { id?: string; value?: string; label?: string; description?: string; recommended?: boolean }
-        >;
-        evidence?: string;
-      }
+      opts: WorkflowQuestion
     ): Promise<{ optionId: string; choice: string; note?: string; resolvedAt: string }> {
       if (!runtime) {
         throw new Error("ask() cannot be invoked during definition loading.");
@@ -277,18 +269,16 @@ function createFlowDslSurface(
         return { ...res, choice: res.optionId };
       }
 
-      const gateId = runtime.createGate(name, opts);
-      runtime.upsertRunNode({
+      if (!opts.choices?.length) throw new Error("决定步骤需要至少一个选项。");
+      throw new SuspendForGateSignal({
         nodeId: name,
         title: opts.title,
         kind: "decision_gate",
         dependsOn: deps,
         status: "waiting_gate",
-        gateId,
         outputPreview: `Waiting for decision in Needs You (${opts.choices.length} choices)`,
         startedAt: new Date().toISOString(),
-      });
-      throw new SuspendForGateSignal(name, gateId);
+      }, opts);
     },
 
     async parallel<T extends Record<string, () => Promise<unknown>>>(
@@ -356,7 +346,7 @@ export function validateTsWorkflowSource(source: string): {
   }
 }
 
-export async function runTsWorkflowPass(
+async function executePass(
   source: string,
   input: Record<string, unknown>,
   runtime: TsWorkflowRuntimeCallbacks
@@ -374,4 +364,65 @@ export async function runTsWorkflowPass(
     throw new Error('Workflow script did not register a workflow("name", ...) definition.');
   }
   return await def.body(input);
+}
+
+export const workflowRunnerPath = fileURLToPath(import.meta.url);
+export interface WorkflowPass {
+  type: "flow.workflow.pass";
+  source: string;
+  input: Record<string, unknown>;
+  journal: Record<string, { status: string; output: unknown }>;
+}
+
+type Operation =
+  | { type: "shell"; args: Parameters<TsWorkflowRuntimeCallbacks["runShell"]> }
+  | { type: "agent"; args: Parameters<TsWorkflowRuntimeCallbacks["runAgent"]> };
+export type WorkflowMessage =
+  | (Operation & { id: number })
+  | { type: "node"; node: WorkflowNodeRunState }
+  | { type: "title"; title: string }
+  | { type: "journal"; args: Parameters<TsWorkflowRuntimeCallbacks["saveJournal"]> }
+  | { type: "gate"; node: WorkflowNodeRunState; question: WorkflowQuestion }
+  | { type: "stop"; reason: string }
+  | { type: "result"; output: unknown }
+  | { type: "error"; message: string };
+
+// Only the script and its directly spawned children live here. SQLite,
+// Flow.shell and agent processes remain owned by the server across passes.
+async function executeChild(pass: WorkflowPass) {
+  const send = (message: WorkflowMessage) => process.send!(message);
+  let nextId = 0;
+  const requests = new Map<number, (reply: { output?: unknown; error?: string }) => void>();
+  process.on("message", (reply: { id: number; output?: unknown; error?: string }) => {
+    requests.get(reply.id)?.(reply);
+    requests.delete(reply.id);
+  });
+  function request<T>(operation: Operation) {
+    return new Promise<T>((resolve, reject) => {
+      const id = ++nextId;
+      requests.set(id, reply => reply.error === undefined ? resolve(reply.output as T) : reject(new Error(reply.error)));
+      send({ ...operation, id });
+    });
+  }
+  try {
+    const output = await executePass(pass.source, pass.input, {
+      getJournal: name => Object.hasOwn(pass.journal, name) ? pass.journal[name] : undefined,
+      saveJournal: (...args) => send({ type: "journal", args }),
+      upsertRunNode: node => send({ type: "node", node }),
+      setTitle: title => send({ type: "title", title }),
+      runShell: (...args) => request({ type: "shell", args }),
+      runAgent: (...args) => request({ type: "agent", args }),
+    });
+    send({ type: "result", output });
+  } catch (error) {
+    if (error instanceof SuspendForGateSignal) send({ type: "gate", node: error.node, question: error.question });
+    else if (error instanceof WorkflowStopSignal) send({ type: "stop", reason: error.reason });
+    else send({ type: "error", message: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+if (process.argv[1] === workflowRunnerPath && process.send) {
+  process.once("message", (pass: WorkflowPass) => {
+    if (pass.type === "flow.workflow.pass") void executeChild(pass);
+  });
 }

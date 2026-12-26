@@ -1,6 +1,4 @@
-import { exec } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { promisify } from "node:util";
 import type {
   AgentProviderId,
   BotRoleType,
@@ -17,8 +15,7 @@ import type {
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
-
-const execAsync = promisify(exec);
+import { runCommand } from "../workflow/runCommand.js";
 
 export interface TeamWorkEvents {
   onRoomMessagesUpdated: (roomId: string, messages: TeamRoomMessageRecord[]) => void;
@@ -132,6 +129,9 @@ function parseReviewerJson(rawText: string): {
 
 export class TeamWorkEngine {
   private discussions = new Map<string, { controller: AbortController; done: Promise<unknown> }>();
+  private pipelines = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  private verificationShutdown = new AbortController();
+  private closing = false;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -195,23 +195,11 @@ export class TeamWorkEngine {
     cwd: string,
     command: string
   ): Promise<{ passed: boolean; output: string }> {
-    try {
-      const { stdout, stderr } = await execAsync(command, {
-        cwd,
-        timeout: 60_000,
-        windowsHide: true,
-      });
-      return {
-        passed: true,
-        output: [stdout.trim(), stderr.trim()].filter(Boolean).join("\n").slice(-2500) || "Exited 0",
-      };
-    } catch (err: unknown) {
-      const e = err as { stdout?: string; stderr?: string; message?: string };
-      return {
-        passed: false,
-        output: [e.stdout?.trim(), e.stderr?.trim(), e.message].filter(Boolean).join("\n").slice(-2500),
-      };
-    }
+    const { ok, stdout, stderr, exitCode } = await runCommand(cwd, command, this.verificationShutdown.signal);
+    return {
+      passed: ok,
+      output: [stdout, stderr].filter(Boolean).join("\n").slice(-2500) || `Exited ${exitCode}`,
+    };
   }
 
   /**
@@ -250,7 +238,10 @@ export class TeamWorkEngine {
     const project = this.store.getProject(params.projectId);
     if (!project) throw new Error(`Project not found: ${params.projectId}`);
     const baseWt = this.store.getWorktree(params.worktreeId);
-    if (!baseWt) throw new Error(`Worktree not found: ${params.worktreeId}`);
+    if (!baseWt || baseWt.projectId !== project.id) throw new Error("请选择当前项目的工作区。");
+    if (!project.isGitRepo) {
+      throw new Error("团队评审需要有提交记录的 Git 仓库，无法在此项目创建独立工作树。");
+    }
 
     const coordinator = this.store.getRoleBot(params.coordinatorBotId);
     const writer = this.store.getRoleBot(params.writerBotId);
@@ -259,18 +250,16 @@ export class TeamWorkEngine {
       throw new Error("Coordinator, Writer, and Reviewer bots must all exist.");
     }
 
-    // Provision dedicated isolated worktree for this TeamWork Item if Git repo
-    let workWt = baseWt;
-    if (project.isGitRepo) {
-      workWt = await this.worktrees.createIsolatedWorktree({
-        project,
-        name: `team-${params.title.slice(0, 24)}`,
-        baseRef: baseWt.baseCommit !== "UNBORN" ? baseWt.baseCommit : project.defaultBranch,
-        parentWorktreeId: baseWt.id,
-        comment: `TeamWork Pipeline: ${params.title}`,
-      });
-      this.store.insertWorktree(workWt);
-    }
+    if (writer.policy !== "worktree_write") throw new Error("实现者需要工作区可写权限，请选择可写的 Bot。");
+    const workWt = await this.worktrees.createIsolatedWorktree({
+      project,
+      name: `team-${params.title.slice(0, 24)}`,
+      baseRef: baseWt.baseCommit === "UNBORN" ? project.defaultBranch : baseWt.baseCommit,
+      parentWorktreeId: baseWt.id,
+      comment: `TeamWork Pipeline: ${params.title}`,
+    });
+    this.store.insertWorktree(workWt);
+    if (this.closing) throw new Error("服务正在关闭，未启动团队评审。");
 
     const now = new Date().toISOString();
     const pipeline: TeamReviewPipelineRecord = {
@@ -293,17 +282,19 @@ export class TeamWorkEngine {
     };
 
     this.store.insertTeamPipeline(pipeline);
-    void this.executePipelineLoop(pipeline.id);
+    const controller = new AbortController();
+    const done = this.executePipelineLoop(pipeline.id, controller.signal)
+      .finally(() => this.pipelines.delete(pipeline.id));
+    this.pipelines.set(pipeline.id, { controller, done });
     return this.store.getTeamPipeline(pipeline.id) ?? pipeline;
   }
 
-  private async executePipelineLoop(pipelineId: string): Promise<void> {
+  private async executePipelineLoop(pipelineId: string, signal: AbortSignal): Promise<void> {
     const initial = this.store.getTeamPipeline(pipelineId);
     if (!initial) return;
     const wt = this.store.getWorktree(initial.worktreeId);
     if (!wt) return;
 
-    const writer = this.store.getRoleBot(initial.writerBotId)!;
     const reviewer = this.store.getRoleBot(initial.reviewerBotId)!;
     const coordinator = this.store.getRoleBot(initial.coordinatorBotId)!;
 
@@ -315,6 +306,9 @@ export class TeamWorkEngine {
         this.store.updateTeamPipeline(pipelineId, { currentRound: round });
 
         // 1. Writer implements or reworks inside isolated worktree
+        // Permissions may have changed while provisioning the checkout or reviewing a previous round.
+        const writer = this.store.getRoleBot(initial.writerBotId);
+        if (writer?.policy !== "worktree_write") throw new Error("实现者已不可用或失去工作区写入权限，评审已停止。");
         const writerAdapter = this.adapters.get(writer.providerId);
         const writerPrompt = [
           "[FLOW_TEAM_WRITER]",
@@ -330,23 +324,24 @@ export class TeamWorkEngine {
           .filter(Boolean)
           .join("\n");
 
-        const writerCtrl = new AbortController();
         const writerRes = await writerAdapter.runTurn(
           {
             sessionId: `team-writer-${pipelineId}-r${round}`,
             providerId: writer.providerId,
             model: writer.model,
             cwd: wt.path,
-            policy: "worktree_write",
+            policy: writer.policy,
             systemPrompt: writer.systemPrompt,
             prompt: writerPrompt,
           },
           () => {},
-          writerCtrl.signal
+          signal
         );
 
         // 2. Deterministic verification & exact Git Diff capture
+        signal.throwIfAborted();
         const verify = await this.runShellVerify(wt.path, initial.verifyCommand);
+        signal.throwIfAborted();
         const diffSnap = await this.worktrees.getDiffSnapshot(wt);
         const diffSummary = `${diffSnap.changedFiles.length} file(s): ${diffSnap.changedFiles
           .map((f) => `${f.status} ${f.path} (+${f.additions}/-${f.deletions})`)
@@ -368,7 +363,7 @@ export class TeamWorkEngine {
           'Respond ONLY with JSON: {"verdict":"approved"|"changes_requested","blockers":["..."],"summary":"..."}',
         ].join("\n\n");
 
-        const revCtrl = new AbortController();
+        signal.throwIfAborted();
         const reviewerRes = await reviewerAdapter.runTurn(
           {
             sessionId: `team-reviewer-${pipelineId}-r${round}`,
@@ -380,11 +375,12 @@ export class TeamWorkEngine {
             prompt: reviewerPrompt,
           },
           () => {},
-          revCtrl.signal
+          signal
         );
 
         // 5. Verify Post-Review Tamper Fingerprint: detect ANY unauthorized file mutation by Reviewer!
         const fingerprintAfter = await this.computeWorktreeFingerprint(wt.id);
+        signal.throwIfAborted();
         if (fingerprintAfter !== fingerprintBefore) {
           const violationRound: TeamPipelineRoundRecord = {
             roundNumber: round,
@@ -410,19 +406,14 @@ export class TeamWorkEngine {
             title: `安全拦截：只读评审员越权修改文件 (${initial.title})`,
             question: `只读评审员 "${reviewer.name}" 在 Round ${round} 审查期间改变了工作区文件指纹。流水线已立即中止，请决定如何处置：`,
             options: [
-              { id: "inspect_and_revert", label: "检查 Diff 并回退越权改动", recommended: true },
-              { id: "abort_pipeline", label: "终止并废弃该隔离 Worktree" },
+              { id: "inspect_and_revert", label: "接管工作树，检查差异并手动回退", recommended: true },
+              { id: "abort_pipeline", label: "终止评审，保留工作树待手动清理" },
             ],
             evidenceSummary: `Worktree: ${wt.branch}\nBefore SHA: ${fingerprintBefore.slice(0, 12)}\nAfter SHA: ${fingerprintAfter.slice(0, 12)}`,
             status: "needs_you",
             createdAt: new Date().toISOString(),
           };
-          this.store.insertDecisionGate(gate);
-          this.store.updateTeamPipeline(
-            pipelineId,
-            { status: "escalated_gate", gateId: gate.id, rounds },
-            "team.pipeline.policy_violation"
-          );
+          this.escalate(gate, rounds, "team.pipeline.policy_violation");
           return;
         }
 
@@ -477,11 +468,12 @@ export class TeamWorkEngine {
         sourceType: "teamwork",
         sourceId: pipelineId,
         title: `返工熔断升级 (${initial.title}) · 已达 ${initial.maxReworkRounds} 轮上限`,
-        question: `写手 (${writer.name}) 与只读评审 (${reviewer.name}) 在连续 ${initial.maxReworkRounds} 轮返工后仍有阻塞项未收敛。已自动熔断止损，请人类架构师拍板：`,
+        question: `经过 ${initial.maxReworkRounds} 轮评审，${reviewer.name} 仍有未解决的意见。请选择如何处理分支 ${wt.branch}。`,
         options: [
-          { id: "take_over_cli", label: "切入该隔离 Worktree 人工接管修复", recommended: true },
+          { id: "take_over_cli", label: "接管隔离工作树，手动修复", recommended: true },
           { id: "accept_with_risk", label: "豁免剩余风险并采纳当前改动" },
-          { id: "discard_worktree", label: "放弃本轮方案并清理分支" },
+          { id: "discard_worktree", label: "放弃本轮方案，保留工作树待手动清理",
+            description: "可在团队协作中检查差异后移除工作树。Git 分支将保留。" },
         ],
         evidenceSummary: rounds
           .map(
@@ -492,20 +484,23 @@ export class TeamWorkEngine {
         status: "needs_you",
         createdAt: new Date().toISOString(),
       };
-      this.store.insertDecisionGate(gate);
-      this.store.updateTeamPipeline(
-        pipelineId,
-        { status: "escalated_gate", gateId: gate.id, rounds },
-        "team.pipeline.circuit_breaker"
-      );
+      this.escalate(gate, rounds, "team.pipeline.circuit_breaker");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = signal.aborted ? "服务已关闭，评审中断。请检查工作树中的改动后重新发起评审。" :
+        err instanceof Error ? err.message : String(err);
       this.store.updateTeamPipeline(
         pipelineId,
         { status: "failed", error: msg, rounds },
         "team.pipeline.failed"
       );
     }
+  }
+
+  private escalate(gate: DecisionGateRecord, rounds: TeamPipelineRoundRecord[], event: string): void {
+    this.store.runInTx(() => {
+      this.store.insertDecisionGate(gate);
+      this.store.updateTeamPipeline(gate.sourceId, { status: "escalated_gate", gateId: gate.id, rounds }, event);
+    });
   }
 
   /**
@@ -581,16 +576,56 @@ export class TeamWorkEngine {
     return Boolean(discussion);
   }
 
-  async stopAllRooms() {
+  async disposeAll() {
+    this.closing = true;
     const rooms = [...this.discussions.values()];
+    const pipelines = [...this.pipelines.values()];
     for (const room of rooms) room.controller.abort();
-    await Promise.allSettled(rooms.map(room => room.done));
+    for (const pipeline of pipelines) pipeline.controller.abort();
+    // Let a short verification finish flushing its output, but do not start a review
+    // or keep the application open for the full command timeout.
+    const timer = setTimeout(() => this.verificationShutdown.abort(), 2500);
+    try {
+      await Promise.allSettled([...rooms, ...pipelines].map(task => task.done));
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   onGateResolved(gate: DecisionGateRecord) {
-    if (gate.sourceType !== "teamwork") return;
+    if (gate.sourceType !== "teamwork" || !gate.resolution) return;
+    const pipeline = this.store.getTeamPipeline(gate.sourceId);
+    if (pipeline && pipeline.projectId === gate.projectId && pipeline.gateId === gate.id && pipeline.status === "escalated_gate") {
+      const choice = gate.resolution.optionId;
+      const branch = this.store.getWorktree(pipeline.worktreeId)?.branch ?? "原工作区";
+      let status: TeamReviewPipelineRecord["status"];
+      let summary: string;
+      switch (choice) {
+        case "accept_with_risk":
+          status = "approved";
+          summary = "已人工接受评审风险。改动留在当前工作树，尚未合并。";
+          break;
+        case "take_over_cli":
+        case "inspect_and_revert":
+          status = "handed_off";
+          summary = choice === "take_over_cli" ? "已转为人工接管。请在工作树中继续修复。" : "已停止自动评审。请检查差异并手动回退越权改动。";
+          break;
+        case "abort_pipeline":
+        case "discard_worktree":
+          status = "canceled";
+          summary = "已放弃本轮方案。文件与分支均已保留，请检查差异后手动清理工作树。";
+          break;
+        default:
+          throw new Error("无法识别这项评审决定。");
+      }
+      const finalReport = [branch, summary, gate.resolution.note].filter(Boolean).join("\n");
+      this.store.updateTeamPipeline(pipeline.id, { status, finalReport }, "team.pipeline.decision");
+      return;
+    }
     const room = this.store.getTeamRoom(gate.sourceId);
-    if (!room || room.deliverableGateId !== gate.id) return;
+    if (!room || room.projectId !== gate.projectId || room.deliverableGateId !== gate.id || room.status !== "escalated_gate") {
+      throw new Error("团队任务已结束或不再等待该决定。");
+    }
     const retry = gate.resolution?.optionId === "request_another_round";
     this.store.updateTeamRoom(room.id, retry ? {
       status: "idle", currentRound: room.maxRounds - 1, deliverableGateId: undefined,
@@ -828,76 +863,79 @@ export class TeamWorkEngine {
         ];
       }
 
-      let deliverablePlanId: string | undefined;
-      let deliverableGateId: string | undefined;
-      let nextStatus: TeamRoomRecord["status"] = "converged";
+      // A gate is actionable only once its owner, message and delivery are durable.
+      updatedRoom = this.store.runInTx(() => {
+        let deliverablePlanId: string | undefined;
+        let deliverableGateId: string | undefined;
+        let nextStatus: TeamRoomRecord["status"] = "converged";
 
-      if (room.deliverableKind === "plan") {
-        const now = new Date().toISOString();
-        const plan: PlanRecord = {
+        if (room.deliverableKind === "plan") {
+          const now = new Date().toISOString();
+          const plan: PlanRecord = {
+            id: randomUUID(),
+            projectId: room.projectId,
+            worktreeId: room.worktreeId,
+            version: 1,
+            title: parsedTitle,
+            prompt: room.topic,
+            providerId: moderator.providerId,
+            strategyLabel: `Team Room (${room.name})`,
+            baseCommit: wt.baseCommit,
+            summary: parsedSummary,
+            steps: parsedSteps,
+            risks: parsedRisks,
+            status: "reviewing",
+            raceStatus: "idle",
+            createdAt: now,
+            updatedAt: now,
+          };
+          this.store.insertPlan(plan);
+          deliverablePlanId = plan.id;
+        } else if (room.deliverableKind === "decision_gate") {
+          const gate: DecisionGateRecord = {
+            id: randomUUID(),
+            projectId: room.projectId,
+            sourceType: "teamwork",
+            sourceId: room.id,
+            title: `群聊决策 · ${parsedTitle}`,
+            question: parsedSummary,
+            options: [
+              { id: "approve_consensus", label: "采纳方案", recommended: true },
+              { id: "request_another_round", label: "退回补充讨论" },
+            ],
+            evidenceSummary: parsedRisks.join("\n") || undefined,
+            status: "needs_you",
+            createdAt: new Date().toISOString(),
+          };
+          this.store.insertDecisionGate(gate);
+          deliverableGateId = gate.id;
+          nextStatus = "escalated_gate";
+        }
+
+        this.store.insertTeamRoomMessage({
           id: randomUUID(),
-          projectId: room.projectId,
-          worktreeId: room.worktreeId,
-          version: 1,
-          title: parsedTitle,
-          prompt: room.topic,
-          providerId: moderator.providerId,
-          strategyLabel: `Team Room (${room.name})`,
-          baseCommit: wt.baseCommit,
-          summary: parsedSummary,
-          steps: parsedSteps,
-          risks: parsedRisks,
-          status: "reviewing",
-          raceStatus: "idle",
-          createdAt: now,
-          updatedAt: now,
-        };
-        this.store.insertPlan(plan);
-        deliverablePlanId = plan.id;
-      } else if (room.deliverableKind === "decision_gate") {
-        const gate: DecisionGateRecord = {
-          id: randomUUID(),
-          projectId: room.projectId,
-          sourceType: "teamwork",
-          sourceId: room.id,
-          title: `群聊决策 · ${parsedTitle}`,
-          question: parsedSummary,
-          options: [
-            { id: "approve_consensus", label: "采纳方案", recommended: true },
-            { id: "request_another_round", label: "退回补充讨论" },
-          ],
-          evidenceSummary: parsedRisks.join("\n") || undefined,
-          status: "needs_you",
+          roomId: room.id,
+          round: roundCounter,
+          senderType: "bot",
+          senderBotId: moderator.id,
+          senderName: `${moderator.name} · 主持人`,
+          senderRole: moderator.role,
+          mentionedBotIds: [],
+          content: `**${parsedTitle}**\n\n${parsedSummary}`,
           createdAt: new Date().toISOString(),
-        };
-        this.store.insertDecisionGate(gate);
-        deliverableGateId = gate.id;
-        nextStatus = "escalated_gate";
-      }
+        });
 
-      this.store.insertTeamRoomMessage({
-        id: randomUUID(),
-        roomId: room.id,
-        round: roundCounter,
-        senderType: "bot",
-        senderBotId: moderator.id,
-        senderName: `${moderator.name} · 主持人`,
-        senderRole: moderator.role,
-        mentionedBotIds: [],
-        content: `**${parsedTitle}**\n\n${parsedSummary}`,
-        createdAt: new Date().toISOString(),
+        return this.store.updateTeamRoom(
+          room.id,
+          {
+            status: nextStatus,
+            deliverablePlanId,
+            deliverableGateId,
+            deliverableSummary: `${parsedTitle} — ${parsedSummary}`,
+          },
+          "team.room.converged"
+        );
       });
-
-      updatedRoom = this.store.updateTeamRoom(
-        room.id,
-        {
-          status: nextStatus,
-          deliverablePlanId,
-          deliverableGateId,
-          deliverableSummary: `${parsedTitle} — ${parsedSummary}`,
-        },
-        "team.room.converged"
-      );
       this.events.onRoomMessagesUpdated(room.id, this.store.listTeamRoomMessages(room.id));
     } else {
       updatedRoom = this.store.updateTeamRoom(room.id, { status: "idle" });

@@ -1,7 +1,6 @@
-import { exec } from "node:child_process";
+import { runCommand } from "./runCommand.js";
 import { randomUUID } from "node:crypto";
 import { mirrorWorkflow } from "./workflowFile.js";
-import { promisify } from "node:util";
 import type {
   AgentProviderId,
   DecisionGateRecord,
@@ -15,14 +14,13 @@ import type {
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
+import { runTsWorkflowPass } from "./tsWorkflowHost.js";
 import {
-  runTsWorkflowPass,
   SuspendForGateSignal,
   validateTsWorkflowSource,
   WorkflowStopSignal,
 } from "./tsWorkflowRunner.js";
 
-const execAsync = promisify(exec);
 const MAX_DAG_CONCURRENCY = 3;
 
 function slugify(name: string): string {
@@ -194,7 +192,8 @@ function createDefaultDagTemplateNodes(): WorkflowNodeDef[] {
 }
 
 export class WorkflowEngine {
-  private readonly activeRunControllers = new Map<string, AbortController>();
+  private readonly activeRuns = new Map<string, { controller: AbortController; done: Promise<void>; wake?: boolean }>();
+  private closing = false;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -386,6 +385,7 @@ export class WorkflowEngine {
     const run: WorkflowRunRecord = {
       id: randomUUID(),
       workflowId: def.id,
+      workflowVersion: def.version,
       workflowName: def.name,
       workflowKind: def.kind,
       projectId: def.projectId,
@@ -398,8 +398,8 @@ export class WorkflowEngine {
       updatedAt: now,
     };
 
-    this.store.insertWorkflowRun(run);
-    void this.driveRun(run.id);
+    this.store.insertWorkflowRun(run, def);
+    this.driveRun(run.id);
     return this.store.getWorkflowRun(run.id) ?? run;
   }
 
@@ -408,7 +408,7 @@ export class WorkflowEngine {
     if (!run) {
       throw new Error(`Workflow run not found: ${runId}`);
     }
-    if (run.status === "completed" || run.status === "canceled") {
+    if (run.status !== "paused" || this.activeRuns.get(runId)?.controller.signal.aborted) {
       return run;
     }
 
@@ -422,19 +422,21 @@ export class WorkflowEngine {
       "workflow.run.resumed"
     );
 
-    void this.driveRun(runId);
+    this.driveRun(runId);
     return updated;
   }
 
-  cancelRun(runId: string): WorkflowRunRecord {
-    const controller = this.activeRunControllers.get(runId);
-    controller?.abort();
-    this.activeRunControllers.delete(runId);
-    return this.store.updateWorkflowRun(
-      runId,
-      { status: "canceled", stopReason: "Canceled by user" },
-      "workflow.run.canceled"
-    );
+  async cancelRun(runId: string): Promise<WorkflowRunRecord> {
+    const run = this.store.getWorkflowRun(runId);
+    if (!run) throw new Error("找不到这次工作流运行。");
+    if (!["running", "waiting_gate", "paused"].includes(run.status)) return run;
+
+    const active = this.activeRuns.get(runId);
+    if (active) {
+      active.controller.abort();
+      await active.done;
+    }
+    return this.store.cancelWorkflowRun(run);
   }
 
   /**
@@ -444,10 +446,13 @@ export class WorkflowEngine {
   onGateResolved(gate: DecisionGateRecord): void {
     if (gate.sourceType !== "workflow" || !gate.resolution) return;
     const run = this.store.getWorkflowRun(gate.sourceId);
-    if (!run || run.status === "canceled" || run.status === "completed") return;
+    if (!run || run.projectId !== gate.projectId || this.activeRuns.get(run.id)?.controller.signal.aborted ||
+        !["waiting_gate", "running", "paused"].includes(run.status)) {
+      throw new Error("工作流已结束或不再等待该决定。");
+    }
 
-    const waitingNode = run.nodes.find((n) => n.gateId === gate.id);
-    if (!waitingNode) return;
+    const waitingNode = run.nodes.find((n) => n.gateId === gate.id && n.status === "waiting_gate");
+    if (!waitingNode) throw new Error("这条待决事项已不属于当前工作流。");
 
     // Persist human choice in durable SQLite Step Journal
     this.store.upsertJournalEntry(run.id, waitingNode.nodeId, "completed", gate.resolution);
@@ -467,70 +472,55 @@ export class WorkflowEngine {
     this.store.updateWorkflowRun(
       run.id,
       {
-        status: "running",
+        status: run.status === "paused" ? "paused" : "running",
         nodes: updatedNodes,
       },
       "workflow.gate.resumed"
     );
-
-    void this.driveRun(run.id);
   }
 
-  private async driveRun(runId: string): Promise<void> {
-    if (this.activeRunControllers.has(runId)) {
+  driveRun(runId: string): void {
+    if (this.closing) return;
+    // A subscriber can answer a gate or resume as soon as the state commits,
+    // before the pass which published it has left its finally block.
+    const active = this.activeRuns.get(runId);
+    if (active) {
+      active.wake = true;
       return;
     }
     const run = this.store.getWorkflowRun(runId);
     if (!run || run.status !== "running") return;
 
-    const def = this.store.getWorkflowDef(run.workflowId);
+    const def = this.store.getRunDefinition(run.id);
     if (!def) {
       this.store.updateWorkflowRun(runId, {
         status: "failed",
-        error: `Workflow definition ${run.workflowId} no longer exists.`,
+        error: "无法确认运行时的工作流版本，请检查当前定义并重新运行。",
       });
       return;
     }
 
     const controller = new AbortController();
-    this.activeRunControllers.set(runId, controller);
-
-    try {
+    const { signal } = controller;
+    const done = Promise.resolve().then(async () => {
+      if (signal.aborted) return;
       if (def.kind === "json_dag") {
-        await this.executeJsonDagRun(runId, def, controller.signal);
+        await this.executeJsonDagRun(runId, def, signal);
       } else {
-        await this.executeTsCodeRun(runId, def, controller.signal);
+        await this.executeTsCodeRun(runId, def, signal);
       }
-    } finally {
-      this.activeRunControllers.delete(runId);
-    }
-  }
-
-  private async runShellCommand(
-    cwd: string,
-    command: string
-  ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
-    try {
-      const { stdout, stderr } = await execAsync(command, {
-        cwd,
-        timeout: 60_000,
-        windowsHide: true,
-      });
-      return {
-        ok: true,
-        exitCode: 0,
-        stdout: stdout.trim().slice(-2500),
-        stderr: stderr.trim().slice(-1500),
-      };
-    } catch (err: unknown) {
-      const e = err as { code?: number; stdout?: string; stderr?: string; message?: string };
-      return {
-        ok: false,
-        exitCode: typeof e.code === "number" ? e.code : 1,
-        stdout: (e.stdout ?? "").trim().slice(-2500),
-        stderr: [e.stderr?.trim(), e.message].filter(Boolean).join("\n").slice(-1500),
-      };
-    }
+    }).catch(error => {
+      if (!signal.aborted && this.store.getWorkflowRun(runId)) {
+        this.store.updateWorkflowRun(runId, {
+          status: "paused", error: error instanceof Error ? error.message : String(error),
+        }, "workflow.run.paused");
+      }
+    }).finally(() => {
+      const wake = this.activeRuns.get(runId)?.wake;
+      this.activeRuns.delete(runId);
+      if (wake && !signal.aborted) this.driveRun(runId);
+    });
+    this.activeRuns.set(runId, { controller, done });
   }
 
   private async resolveNodeWorktree(
@@ -547,8 +537,8 @@ export class WorkflowEngine {
     }
 
     const project = this.store.getProject(run.projectId);
-    if (!project || !project.isGitRepo) {
-      return { worktreeId: baseWt.id, cwd: baseWt.path };
+    if (!project?.isGitRepo) {
+      throw new Error("此节点需要独立 Git 工作树，无法在普通文件夹中执行。");
     }
 
     const childWt = await this.worktrees.createIsolatedWorktree({
@@ -570,6 +560,7 @@ export class WorkflowEngine {
     const defMap = new Map(def.nodes.map((n) => [n.id, n]));
 
     const patchNode = (nodeId: string, patch: Partial<WorkflowNodeRunState>) => {
+      if (signal.aborted) return;
       const cur = this.store.getWorkflowRun(runId);
       if (!cur) return;
       const nextNodes = cur.nodes.map((n) => (n.nodeId === nodeId ? { ...n, ...patch } : n));
@@ -605,6 +596,7 @@ export class WorkflowEngine {
             nodeId,
             nodeDef.worktreeStrategy
           );
+          signal.throwIfAborted();
           patchNode(nodeId, { worktreeId });
 
           const providerId = (nodeDef.config.providerId ?? "mock") as AgentProviderId;
@@ -641,6 +633,7 @@ export class WorkflowEngine {
             signal
           );
 
+          signal.throwIfAborted();
           const output = { outputText: res.outputText, worktreeId };
           this.store.upsertJournalEntry(runId, nodeId, "completed", output);
           patchNode(nodeId, {
@@ -654,16 +647,19 @@ export class WorkflowEngine {
         }
 
         if (nodeDef.kind === "shell_verify") {
-          const baseWt = this.store.getWorktree(curRun.worktreeId)!;
+          const { worktreeId, cwd } = await this.resolveNodeWorktree(curRun, nodeId, nodeDef.worktreeStrategy);
+          signal.throwIfAborted();
+          patchNode(nodeId, { worktreeId });
           const cmd = String(nodeDef.config.command || "npm test");
-          const res = await this.runShellCommand(baseWt.path, cmd);
+          const res = await runCommand(cwd, cmd, signal);
+          signal.throwIfAborted();
           if (!res.ok) {
             throw new Error(`Command "${cmd}" failed (exit ${res.exitCode}): ${res.stderr || res.stdout}`);
           }
           this.store.upsertJournalEntry(runId, nodeId, "completed", res);
           patchNode(nodeId, {
             status: "completed",
-            worktreeId: baseWt.id,
+            worktreeId,
             output: res,
             outputPreview: res.stdout.slice(-260) || `Exited 0 (${cmd})`,
             completedAt: new Date().toISOString(),
@@ -700,11 +696,13 @@ export class WorkflowEngine {
             status: "needs_you",
             createdAt: new Date().toISOString(),
           };
-          this.store.insertDecisionGate(gate);
-          patchNode(nodeId, {
-            status: "waiting_gate",
-            gateId: gate.id,
-            outputPreview: `Waiting in Needs You (${choices.join(" / ")})`,
+          this.store.runInTx(() => {
+            this.store.insertDecisionGate(gate);
+            patchNode(nodeId, {
+              status: "waiting_gate",
+              gateId: gate.id,
+              outputPreview: `Waiting in Needs You (${choices.join(" / ")})`,
+            });
           });
           return;
         }
@@ -784,6 +782,7 @@ export class WorkflowEngine {
     if (!baseWt) return;
 
     const upsertRunNode = (node: WorkflowNodeRunState) => {
+      if (signal.aborted) return;
       const latest = this.store.getWorkflowRun(runId);
       if (!latest) return;
       const idx = latest.nodes.findIndex((n) => n.nodeId === node.nodeId);
@@ -794,86 +793,104 @@ export class WorkflowEngine {
       this.store.updateWorkflowRun(runId, { nodes: nextNodes });
     };
 
-    try {
-      const result = await runTsWorkflowPass(def.tsSource || "", curRun.input, {
-        signal,
-        getJournal: (stepKey) => this.store.getJournalEntry(runId, stepKey),
-        saveJournal: (stepKey, status, output) =>
-          this.store.upsertJournalEntry(runId, stepKey, status, output),
-        upsertRunNode,
-        setTitle: (title) => {
-          this.store.updateWorkflowRun(runId, { title });
-        },
-        runShell: async (_stepKey, command) => {
-          return this.runShellCommand(baseWt.path, command);
-        },
-        runAgent: async (stepKey, opts) => {
-          const runSnap = this.store.getWorkflowRun(runId)!;
-          const { worktreeId, cwd } = await this.resolveNodeWorktree(
-            runSnap,
-            stepKey,
-            opts.isolatedWorktree ? "isolated_child" : "inherit"
-          );
-          const providerId = opts.provider ?? "mock";
-          const policy = opts.policy ?? "plan_readonly";
-          if (policy !== "plan_readonly" && policy !== "worktree_write")
-            throw new Error("工作流只支持只读规划或工作区可写权限");
-          const adapter = this.adapters.get(providerId);
-          const res = await adapter.runTurn(
-            {
-              sessionId: `wf-ts-${runId}-${stepKey}`,
-              providerId,
-              model: opts.model,
-              cwd,
-              policy,
-              prompt: opts.prompt,
-            },
-            () => {},
-            signal
-          );
-          return { outputText: res.outputText, worktreeId };
-        },
-        createGate: (stepKey, opts) => {
-          const gate: DecisionGateRecord = {
-            id: randomUUID(),
-            projectId: curRun.projectId,
-            sourceType: "workflow",
-            sourceId: runId,
-            title: opts.title,
-            question: opts.question || opts.title,
-            options: opts.choices.map((c, idx) =>
-              typeof c === "string"
-                ? { id: c, label: c, recommended: idx === 0 }
-                : {
-                    id: c.id || c.value || c.label || `opt-${idx}`,
-                    label: c.label || c.value || c.id || `Option ${idx + 1}`,
-                    description: c.description,
-                    recommended: c.recommended,
-                  }
-            ),
-            evidenceSummary: opts.evidence,
-            status: "needs_you",
-            createdAt: new Date().toISOString(),
-          };
-          this.store.insertDecisionGate(gate);
-          return gate.id;
-        },
-      });
+    // A containing step can yield at ask() or exit early at stop(). Once
+    // the script process has ended, those frames are no longer running.
+    const finishNodes = (status: "pending" | "skipped" | "failed") =>
+      this.store.getWorkflowRun(runId)!.nodes.map(n => n.status === "running" ? { ...n, status } : n);
 
+    try {
+      const result = await runTsWorkflowPass(
+        {
+          type: "flow.workflow.pass",
+          source: def.tsSource || "",
+          input: curRun.input,
+          journal: this.store.listJournalEntries(runId),
+        },
+        signal,
+        {
+          saveJournal: (stepKey, status, output) =>
+            this.store.upsertJournalEntry(runId, stepKey, status, output),
+          upsertRunNode,
+          setTitle: (title) => {
+            if (!signal.aborted) this.store.updateWorkflowRun(runId, { title });
+          },
+          runShell: (childSignal, _stepKey, command) => runCommand(baseWt.path, command, childSignal),
+          runAgent: async (childSignal, stepKey, opts) => {
+            const runSnap = this.store.getWorkflowRun(runId)!;
+            const { worktreeId, cwd } = await this.resolveNodeWorktree(
+              runSnap,
+              stepKey,
+              opts.isolatedWorktree ? "isolated_child" : "inherit"
+            );
+            childSignal.throwIfAborted();
+            const active = this.store.getWorkflowRun(runId)?.nodes.find(n => n.nodeId === stepKey);
+            if (active) upsertRunNode({ ...active, worktreeId });
+            const providerId = opts.provider ?? "mock";
+            const policy = opts.policy ?? "plan_readonly";
+            if (policy !== "plan_readonly" && policy !== "worktree_write")
+              throw new Error("工作流只支持只读规划或工作区可写权限");
+            const adapter = this.adapters.get(providerId);
+            const res = await adapter.runTurn(
+              {
+                sessionId: `wf-ts-${runId}-${stepKey}`,
+                providerId,
+                model: opts.model,
+                cwd,
+                policy,
+                prompt: opts.prompt,
+              },
+              () => {},
+              childSignal
+            );
+            return { outputText: res.outputText, worktreeId };
+          },
+        }
+      );
+
+      if (signal.aborted) return;
       this.store.updateWorkflowRun(
         runId,
-        { status: "completed", result: result ?? null },
+        { status: "completed", result: result ?? null, nodes: finishNodes("skipped") },
         "workflow.run.completed"
       );
     } catch (err) {
+      if (signal.aborted) return;
       if (err instanceof SuspendForGateSignal) {
-        this.store.updateWorkflowRun(runId, { status: "waiting_gate" }, "workflow.run.waiting_gate");
+        const opts = err.question;
+        const gate: DecisionGateRecord = {
+          id: randomUUID(),
+          projectId: curRun.projectId,
+          sourceType: "workflow",
+          sourceId: runId,
+          title: opts.title,
+          question: opts.question || opts.title,
+          options: opts.choices.map((c, idx) =>
+            typeof c === "string"
+              ? { id: c, label: c, recommended: idx === 0 }
+              : {
+                  id: c.id || c.value || c.label || `opt-${idx}`,
+                  label: c.label || c.value || c.id || `Option ${idx + 1}`,
+                  description: c.description,
+                  recommended: c.recommended,
+                }
+          ),
+          evidenceSummary: opts.evidence,
+          status: "needs_you",
+          createdAt: new Date().toISOString(),
+        };
+        this.store.runInTx(() => {
+          this.store.insertDecisionGate(gate);
+          upsertRunNode({ ...err.node, gateId: gate.id });
+          this.store.updateWorkflowRun(runId, {
+            status: "waiting_gate", nodes: finishNodes("pending"),
+          }, "workflow.run.waiting_gate");
+        });
         return;
       }
       if (err instanceof WorkflowStopSignal) {
         this.store.updateWorkflowRun(
           runId,
-          { status: "stopped", stopReason: err.reason },
+          { status: "stopped", stopReason: err.reason, nodes: finishNodes("skipped") },
           "workflow.run.stopped"
         );
         return;
@@ -881,16 +898,16 @@ export class WorkflowEngine {
       const message = err instanceof Error ? err.message : String(err);
       this.store.updateWorkflowRun(
         runId,
-        { status: "paused", error: message },
+        { status: "paused", error: message, nodes: finishNodes("failed") },
         "workflow.run.paused"
       );
     }
   }
 
-  disposeAll(): void {
-    for (const c of this.activeRunControllers.values()) {
-      c.abort();
-    }
-    this.activeRunControllers.clear();
+  async disposeAll(): Promise<void> {
+    this.closing = true;
+    const active = [...this.activeRuns.values()];
+    for (const { controller } of active) controller.abort();
+    await Promise.allSettled(active.map(run => run.done));
   }
 }

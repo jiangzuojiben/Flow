@@ -327,6 +327,7 @@ export type WorkflowRunStatus =
 export interface WorkflowRunRecord {
   id: string;
   workflowId: string;
+  workflowVersion?: number;
   workflowName: string;
   workflowKind: WorkflowKind;
   projectId: string;
@@ -413,7 +414,7 @@ export interface TeamReviewPipelineRecord {
   reviewerBotId: string;
   maxReworkRounds: number;
   currentRound: number;
-  status: "running" | "approved" | "escalated_gate" | "failed" | "canceled";
+  status: "running" | "approved" | "escalated_gate" | "handed_off" | "failed" | "canceled";
   gateId?: string;
   rounds: TeamPipelineRoundRecord[];
   finalReport?: string;
