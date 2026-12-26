@@ -35,6 +35,8 @@ node scripts/desktop-check.mjs
 node scripts/agent-check.mjs
 ```
 
+界面布局基准使用 1460 × 920 的初始内容区域。托管运行器在临时目录中放置仅供检测的离线 `codex.cmd`，使设置页按默认智能体已安装的布局进行检查。该文件一旦被调用就返回失败，不连接任何服务。
+
 在 GitHub 的 **Actions → Windows regression → Run workflow** 中选择 `main`。PR 编号留空时验证此次选中的主分支提交，填写纯数字时验证本仓库仍打开且目标为 `main` 的 PR 源提交。以摘要中的 SHA 为准。手动测试不替代合并版本的必需检查。
 
 发生界面测试失败时，工作流仅尝试保存临时测试环境生成的 `failure.png` 和 `agents-failure.png`，保留 7 天。公开产物可能被其他人查看。不要在测试夹具、日志或截图中放入密钥、真实对话或私人配置。

@@ -88,6 +88,12 @@ jobs:
       - id: startup
         timeout-minutes: 5
         run: node scripts/start-check.mjs
+      - name: Provide offline default CLI for layout tests
+        run: |
+          # The baseline assumes an installed default. Discover only, never launch a real CLI.
+          $bin = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'flow-offline-bin')
+          Set-Content -LiteralPath (Join-Path $bin 'codex.cmd') -Encoding ascii -Value '@exit /b 1'
+          $bin.FullName >> $env:GITHUB_PATH
       - id: desktop
         timeout-minutes: 8
         run: node scripts/desktop-check.mjs
