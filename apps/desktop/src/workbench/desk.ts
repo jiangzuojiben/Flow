@@ -5,7 +5,7 @@ import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, Ro
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 
-export type Panel = "files" | "search" | "diff" | "events";
+export type Panel = "files" | "search" | "diff" | "events" | "services";
 type Preferences = {
   leftOpen: boolean;
   leftWidth: number;

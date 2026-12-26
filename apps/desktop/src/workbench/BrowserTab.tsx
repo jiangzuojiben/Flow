@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
-import { create } from "zustand";
 import { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ExternalLink, Globe, RotateCw, Search, SquareDashedMousePointer, X } from "lucide-react";
 import type { WebviewTag } from "electron";
+import type { LocalService } from "@flow/shared";
 import { IconButton } from "./ui";
 import { desk, flow } from "./actions";
 import { ElementPicker } from "./ElementPicker";
+import { localRuntime, webPort } from "../previewAddress";
+import { usePreviews, verifiedAddress, type Preview } from "./previews";
+import { LocalServices } from "./LocalServices";
 
-type Preview = { title?: string; url?: string };
-// URLs (including potential query tokens) stay out of saved workbench layouts.
-export const usePreviews = create<Record<string, Preview>>(() => ({}));
+export { usePreviews } from "./previews";
 function remember(id: string, partial: Preview) {
   usePreviews.setState(current => ({ [id]: { ...current[id], ...partial } }));
 }
@@ -20,7 +21,7 @@ function address(value: string) {
   if (!prefixed && /^[a-z][\w+.-]*:(?!\d)/i.test(typed)) throw new Error("请输入 HTTP 或 HTTPS 地址");
   const url = new URL(prefixed ? typed : (local ? "http://" : "https://") + typed);
   if (url.username || url.password || !/^https?:$/.test(url.protocol)) throw new Error("不支持此地址");
-  if (url.port && (url.port === new URL(flow().serverUrl).port || url.port === location.port)) {
+  if (webPort(url) === webPort(new URL(flow().serverUrl)) || webPort(url) === webPort(new URL(location.href))) {
     throw new Error("不能在预览标签中打开 Flow 自身的服务。");
   }
   return url.href;
@@ -30,7 +31,8 @@ export function BrowserTab({ wtId, id, active, focused }: {
   wtId: string; id: string; active: boolean; focused: boolean;
 }) {
   const current = usePreviews(s => s[id]);
-  const [initial, setInitial] = useState(() => current?.url ?? "");
+  const [restoring, setRestoring] = useState(() => current?.service);
+  const [initial, setInitial] = useState(() => restoring ? "" : current?.url ?? "");
   const [value, setValue] = useState(initial);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -46,9 +48,10 @@ export function BrowserTab({ wtId, id, active, focused }: {
   const ready = useRef(false);
   const supported = Boolean(window.flowDesktop?.onPreviewShortcut);
   const guest = () => ready.current ? element.current as unknown as WebviewTag : undefined;
-  const go = () => {
+  const go = (target = value, service?: LocalService) => {
     try {
-      const url = address(value);
+      const url = address(target);
+      if (service || current?.service) remember(id, { url, service });
       setValue(url);
       setError("");
       if (!initial) setInitial(url);
@@ -77,6 +80,30 @@ export function BrowserTab({ wtId, id, active, focused }: {
       guest()?.stopFindInPage("clearSelection");
     } else guest()?.findInPage(text, { forward, findNext: !next });
   };
+
+  // Switching workspaces remounts all their browser tabs, including hidden
+  // ones. Only restore a service page when selected and still owned.
+  useEffect(() => {
+    if (!restoring || !active || !supported) return;
+    let stale = false;
+    const resume = async () => {
+      if (restoring.worktreeId !== wtId || !localRuntime(flow().serverUrl)) return;
+      const scan = await flow().dispatchCommand({ type: "services.list", fresh: true });
+      return verifiedAddress(restoring, scan, flow(), location.href, current?.url);
+    };
+    void resume().catch(() => undefined).then(url => {
+      if (stale) return;
+      if (url) {
+        setInitial(url);
+        setValue(url);
+      } else {
+        usePreviews.setState({ [id]: {} });
+        setError("无法确认原服务仍属于此工作区，请重新选择本地服务。");
+      }
+      setRestoring(undefined);
+    });
+    return () => { stale = true; };
+  }, [restoring, active, supported, wtId, id]);
 
   useEffect(() => { if (!active || !focused) setPicking(false); }, [active, focused]);
   useEffect(() => {
@@ -149,9 +176,9 @@ export function BrowserTab({ wtId, id, active, focused }: {
         {busy ? <X/> : <RotateCw/>}
       </IconButton>
       <input ref={field} placeholder="输入网址或 localhost 地址" aria-label="网址" value={value} spellCheck={false}
-        disabled={!supported} onFocus={e => e.currentTarget.select()} onChange={e => setValue(e.target.value)}
+        disabled={!supported || !!restoring} onFocus={e => e.currentTarget.select()} onChange={e => setValue(e.target.value)}
         onKeyDown={e => { if (e.key === "Escape") { setValue(current?.url || ""); e.currentTarget.blur(); } }}/>
-      {window.flowDesktop?.pickPreviewElement && <IconButton label="选择页面元素" disabled={busy || !!error || !current?.url}
+      {window.flowDesktop?.pickPreviewElement && <IconButton label="选择页面元素" disabled={busy || !!error || !!restoring || !current?.url}
         aria-pressed={picking} onClick={() => { if (find) stopFind(); setPicking(!picking); }}>
         <SquareDashedMousePointer/>
       </IconButton>}
@@ -159,7 +186,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
         setPicking(false);
         if (find) stopFind(); else setFind(true);
       }}><Search/></IconButton>
-      {current?.url && <a className="icon-btn" title="在默认浏览器中打开" href={current.url} rel="noreferrer" target="_blank"><ExternalLink/></a>}
+      {!restoring && current?.url && <a className="icon-btn" title="在默认浏览器中打开" href={current.url} rel="noreferrer" target="_blank"><ExternalLink/></a>}
     </form>
     {find && <div className="inline-find browser-find">
       <input ref={findField} autoFocus aria-label="网页内查找" placeholder="查找" value={query}
@@ -174,7 +201,8 @@ export function BrowserTab({ wtId, id, active, focused }: {
       <IconButton label="关闭查找" onClick={stopFind}><X/></IconButton>
     </div>}
     {error && <div className="page-error" role="alert">{error}</div>}
-    {initial && supported ? <div className="browser-frame">
+    {restoring && supported ? <div className="chat-empty"><p>正在核对服务归属…</p></div> :
+      initial && supported ? <div className="browser-frame">
       <webview ref={element} src={initial} partition={"flow-preview-" + wtId}/>
       {picking && <ElementPicker wtId={wtId} guest={guest} close={() => setPicking(false)}/>}
     </div> :
@@ -182,6 +210,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
         <div className="empty-icon"><Globe/></div>
         <h2>浏览器</h2>
         <p>{supported ? "在地址栏输入网址，预览项目或查看文档" : "请使用新版 Flow 桌面窗口打开浏览器"}</p>
+        {supported && active && focused && <LocalServices wtId={wtId} openHere={go}/>}
       </div>}
   </div>;
 }

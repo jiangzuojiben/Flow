@@ -15,6 +15,7 @@ import { GitWorktreeManager } from "./git/worktreeManager.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
+import { createServiceScanner } from "./services/localServices.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
@@ -406,6 +407,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { closedId: cmd.terminalId } as FlowCommandResultMap[C["type"]];
       }
 
+      case "services.list":
+        if (!["127.0.0.1", "::1", "localhost"].includes(host)) throw new Error("仅本地运行时支持查看本机服务。");
+        return await listServices(cmd.fresh === true) as FlowCommandResultMap[C["type"]];
+
       case "session.create": {
         return await sessions.createSession(cmd) as FlowCommandResultMap[C["type"]];
       }
@@ -718,6 +723,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   const addr = httpServer.address();
   store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
   const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  const listServices = createServiceScanner(() => ptys.listSessions(), actualPort);
 
   return {
     port: actualPort,

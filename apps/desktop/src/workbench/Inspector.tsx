@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Activity, Camera, Check, ChevronDown, ChevronRight, File, FilePlus, Files, Folder, FolderOpen, GitBranch,
-  FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, X,
+  FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, Server, X,
 } from "lucide-react";
 import type { WorkspaceMatch, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
@@ -11,6 +11,7 @@ import { IconButton } from "./ui";
 import { ChatTarget } from "./ChatTarget";
 import { sectionFor } from "./patchRows";
 import { useFiles } from "./useFiles";
+import { LocalServices } from "./LocalServices";
 import { draftReview, locationLabel, removeNote, useReviews } from "./review";
 
 type Tree = { name: string; path: string; children: Map<string, Tree> };
@@ -204,6 +205,7 @@ const tabs = [
   { id: "search", label: "搜索", icon: Search },
   { id: "diff", label: "源代码管理", icon: GitBranch },
   { id: "events", label: "事件", icon: Activity },
+  { id: "services", label: "本地服务", icon: Server },
 ] as const;
 
 export function Inspector({ wt }: { wt: WorktreeRecord }) {
@@ -230,5 +232,6 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
     {panel === "search" && <ContentSearch wt={wt} refresh={refresh}/>}
     {panel === "diff" && <><ReviewList wtId={wt.id}/><GitPanel wt={wt}/></>}
     {panel === "events" && <Events/>}
+    {panel === "services" && <LocalServices wtId={wt.id} refresh={refresh}/>}
   </aside>;
 }
