@@ -9,7 +9,7 @@ import { useBuffers, useDesk, blankPrompt } from "./desk";
 import { checkLimits, imageSource, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
-  notice, report, show, switchSurface,
+  notice, report, show, splitFromChat, switchSurface,
 } from "./actions";
 import { providerNames, surfaceAction, type DraftTab } from "./tabs";
 import { Action, IconButton, Popup } from "./ui";
@@ -24,7 +24,7 @@ type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused:
 const actions = [
   ["/new", "新建聊天"], ["/terminal", "在工作区打开终端"], ["/diff", "查看 Git 变更"],
   ["/files", "打开资源管理器"], ["/plan", "设为只读规划"], ["/write", "允许修改工作区"],
-  ["/help", "显示快捷键"],
+  ["/split", "从当前对话拆单"], ["/help", "显示快捷键"],
 ];
 
 export function Composer({ wt, chat, focused }: Props) {
@@ -107,10 +107,15 @@ export function Composer({ wt, chat, focused }: Props) {
       case "/files": desk().showPanel("files", false); break;
       case "/help": show({ type: "shortcuts" }); break;
       case "/plan": change({ policy: "plan_readonly" }); break;
+      case "/split": splitFromChat(wt, chat); break;
       case "/write": change({ policy: "worktree_write" }); break;
     }
   };
   const send = async () => {
+    if (/^\/split(?:\s|$)/i.test(text.trim())) {
+      update({ text: text.trim().replace(/^\/split\s*/i, "") });
+      return splitFromChat(wt, chat);
+    }
     if (disabled) return;
     if (choices.some(([cmd]) => cmd === text.trim()) && token === text.trim() && !mention) return choose(token);
     input.current?.focus({ preventScroll: true });

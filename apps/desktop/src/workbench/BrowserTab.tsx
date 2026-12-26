@@ -26,6 +26,10 @@ function address(value: string) {
   return url.href;
 }
 
+export function preparePreview(id: string, targetUrl: string) {
+  remember(id, { url: address(targetUrl), title: undefined });
+}
+
 export function BrowserTab({ wtId, id, active, focused }: {
   wtId: string; id: string; active: boolean; focused: boolean;
 }) {

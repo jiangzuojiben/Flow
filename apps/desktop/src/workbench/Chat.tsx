@@ -1,12 +1,12 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown, ArrowUp, Columns2, Copy, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
-  RefreshCw, Search, Settings, SquareTerminal, Timer, Trash2, X,
+  RefreshCw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import type { AgentSessionRecord, ChatImage, RoleBotRecord, SessionMessageRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk } from "./desk";
-import { copyText, deleteChat, flow, newChat, report, show, split, switchSurface, useMessageTarget } from "./actions";
+import { copyText, deleteChat, flow, newChat, report, show, split, splitFromChat, switchSurface, useMessageTarget } from "./actions";
 import { type DraftTab, providerNames, surfaceAction } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
@@ -257,6 +257,7 @@ export function Chat({ wt, chat, focused }: {
     <div className="pane-actions">
       {!draft && chat.providerId === "claude" && chat.status === "idle" && chat.lastTurnCompletedAt &&
         <PromptCacheTimer completed={chat.lastTurnCompletedAt}/>}
+      <IconButton label="拆单" className="split-ticket" onClick={() => splitFromChat(wt, chat)}><Tickets/>拆单</IconButton>
       <IconButton label="新建聊天" onClick={() => newChat(chat.providerId, bot)}><MessageSquarePlus/></IconButton>
       <IconButton label="向右拆分 (Ctrl+Shift+D)" onClick={() => split("right")}><Columns2/></IconButton>
       <Popup label="聊天设置" align="end" trigger={<Settings/>} width={246}>

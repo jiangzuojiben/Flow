@@ -10,6 +10,8 @@ import { Search } from "./Search";
 import { Timeline } from "./Chat";
 import { OrcaProjects } from "./OrcaProjects";
 import { GitCommit } from "./GitCommit";
+import { TicketSplitDialog } from "../components/teamwork/TicketSplitDialog";
+import { TeamHubDialog } from "../components/teamwork/TeamHubDialog";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
 import { shortcutList } from "./shortcuts";
 
@@ -239,6 +241,8 @@ export function Dialogs() {
     case "history": return <SessionHistory id={overlay.id} title={overlay.title}/>;
     case "bot": return <BotForm bot={overlay.bot}/>;
     case "room": return <RoomForm wt={overlay.wt}/>;
+    case "ticketSplit": return <TicketSplitDialog {...overlay}/>;
+    case "teamHub": return <TeamHubDialog/>;
     case "import": return <ImportForm/>;
     case "orcaProjects": return <OrcaProjects/>;
     case "newFile": return <FileForm {...overlay}/>;

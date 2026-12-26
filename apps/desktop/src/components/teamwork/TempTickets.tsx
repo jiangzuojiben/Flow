@@ -1,0 +1,178 @@
+import { useState } from "react";
+import { Pencil, Trash2 } from "lucide-react";
+import type { LocalTempTicketRecord, TeamTicketRecord, TicketEpicRecord, TicketPriority, WorktreeRecord } from "@flow/shared";
+import { useFlowStore } from "../../store/useFlowStore";
+import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
+import { useBuffers } from "../../workbench/desk";
+import { IconButton, Modal } from "../../workbench/ui";
+import { AssigneeField } from "./TeamHubDialog";
+import { TicketCriteria } from "./TicketSplitDialog";
+import { useTicketFiles } from "./TicketAttachments";
+
+const labels = { pending_handoff: "待流转", local_fixing: "本地修复中", done: "已处理" };
+
+function Priority({ value, change }: { value: TicketPriority; change: (p: TicketPriority) => void }) {
+  return <label>优先级<select value={value} onChange={e => change(e.target.value as TicketPriority)}>
+    {["P0", "P1", "P2", "P3"].map(p => <option key={p}>{p}</option>)}
+  </select></label>;
+}
+
+function useSubmit(close: () => void) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submit = async (action: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try { await action(); close(); }
+    catch (err) { setError((err as Error).message); flow().clearError(); }
+    finally { setBusy(false); }
+  };
+  return { busy, submit, error, dismiss: () => { if (!busy) close(); } };
+}
+
+export function TempTicketDialog({ wt, temp, close }: {
+  wt: WorktreeRecord; temp?: LocalTempTicketRecord; close: () => void;
+}) {
+  const [title, setTitle] = useState(temp?.title ?? "");
+  const [summary, setSummary] = useState(temp?.summary ?? "");
+  const [priority, setPriority] = useState<TicketPriority>(temp?.priority ?? "P1");
+  const [status, setStatus] = useState<LocalTempTicketRecord["status"]>(temp?.status ?? "pending_handoff");
+  const [startLocalFix, setStart] = useState(false);
+  const git = useFlowStore(s => s.snapshot.projects.find(p => p.id === wt.projectId)?.isGitRepo);
+  const { busy, submit, error, dismiss } = useSubmit(close);
+  const save = async () => {
+    const fields = { projectId: wt.projectId, title, summary, priority };
+    if (temp) {
+      await flow().dispatchCommand({ type: "ticket.temp.update", ...fields, tempTicketId: temp.id, status });
+      return;
+    }
+    const { tempTicket, worktree, session } = await flow().dispatchCommand({
+      type: "ticket.temp.create", ...fields, baseWorktreeId: wt.id, startLocalFix,
+      status: status === "done" ? undefined : status, providerId: desk().createDraft(flow().snapshot).providerId,
+    });
+    if (worktree && session) {
+      openChat(worktree.id, session.id);
+      useBuffers.getState().setPrompt(session.id, { text: `[${tempTicket.id}] ${title}\n${summary}`, attachments: [] });
+    } else notice(tempTicket.id + " 已保存在本机");
+  };
+  return <Modal title={temp ? "编辑 " + temp.id : "新建临时单"} width={490} close={dismiss}>
+    <form className="form-body" onSubmit={e => { e.preventDefault(); void submit(save); }}>
+      <label>标题<input required data-autofocus value={title} onChange={e => setTitle(e.target.value)}/></label>
+      <label>现象或临时修复说明<textarea required rows={4} value={summary} onChange={e => setSummary(e.target.value)}/></label>
+      <div className="form-pair">
+        <Priority value={priority} change={setPriority}/>
+        <label>{temp ? "本地状态" : "初始状态"}
+          <select value={status} onChange={e => setStatus(e.target.value as typeof status)}>
+            {Object.entries(labels).filter(([key]) => temp || key !== "done").map(([key, label]) =>
+              <option key={key} value={key}>{label}</option>)}
+          </select>
+        </label>
+      </div>
+      {!temp && <label className="ticket-check"><input type="checkbox" checked={startLocalFix} disabled={!git}
+        onChange={e => { setStart(e.target.checked); setStatus(e.target.checked ? "local_fixing" : "pending_handoff"); }}/>
+        立即拉出本地隔离会话先行修复{!git && "（需要 Git 项目）"}</label>}
+      <p className="modal-sub">仅保存在本机。后续可单独派发正式单，保留本地分支和会话。</p>
+      {error && <span className="error-text" role="alert">{error}</span>}
+      <footer><button className="secondary" type="button" onClick={dismiss}>取消</button>
+        <button className="primary" disabled={busy}>{busy ? "保存中…" : temp ? "保存" : "创建临时单"}</button></footer>
+    </form>
+  </Modal>;
+}
+
+function HandoffDialog({ temp, epics, close }: {
+  temp: LocalTempTicketRecord; epics: TicketEpicRecord[]; close: () => void;
+}) {
+  const [epicId, setEpic] = useState("");
+  const [assignee, setOwner] = useState("");
+  const [title, setTitle] = useState(temp.title);
+  const [priority, setPriority] = useState(temp.priority);
+  const [useCase, setDescription] = useState(temp.summary);
+  const [criteria, setCriteria] = useState<Pick<TeamTicketRecord, "verifyCommand" | "uiVerify"> & { acceptance: string[] }>({ acceptance: [] });
+  const { busy, submit, error, dismiss } = useSubmit(close);
+  const files = useTicketFiles();
+  const publish = async () => {
+    const acceptance = criteria.acceptance.map(s => s.trim()).filter(Boolean);
+    if (!assignee.trim()) throw new Error("请指定执行人");
+    if (!acceptance.length) throw new Error("请填写验收项");
+    const { formalTicket } = await flow().dispatchCommand({
+      type: "ticket.temp.spawnFormal", projectId: temp.projectId, tempTicketId: temp.id, epicId: epicId || undefined,
+      title, priority, useCase, assignee, ...criteria, acceptance, attachments: files.attachments,
+    });
+    notice(`${formalTicket.id} 已指派给 ${formalTicket.assignee} · ${temp.id} 继续保留`);
+  };
+  return <Modal title={`关联派发正式单 · ${temp.id}`} width={620} close={dismiss}>
+    <form className="form-body handoff-form" onPaste={files.paste} onDrop={files.drop} onDragOver={e => e.preventDefault()}
+      onSubmit={e => { e.preventDefault(); if (!files.reading) void submit(publish); }}>
+      <p className="handoff-note">将在团队池生成一条平行的正式单挂给指定负责人，当前本地临时单继续保留供你并行开发。</p>
+      <div className="form-pair">
+        <label>执行人（挂给具体的人）<AssigneeField value={assignee} onChange={setOwner}/></label>
+        <label>归属母单<select value={epicId} onChange={e => setEpic(e.target.value)}>
+          <option value="">自动归入「缺陷与协作流转」</option>
+          {epics.map(epic => <option key={epic.id} value={epic.id}>{epic.id} · {epic.title}</option>)}
+        </select></label>
+      </div>
+      <div className="form-pair handoff-title">
+        <label>正式单标题<input required value={title} onChange={e => setTitle(e.target.value)}/></label>
+        <Priority value={priority} change={setPriority}/>
+      </div>
+      <label>简短描述 · {Array.from(useCase).length}/200
+        <textarea required rows={3} value={useCase} onChange={e => setDescription(e.target.value)}/>
+      </label>
+      <TicketCriteria item={criteria} update={patch => setCriteria({ ...criteria, ...patch })}/>
+      {files.picker}
+      {error && <span className="error-text" role="alert">{error}</span>}
+      <footer>
+        <button type="button" className="secondary" onClick={dismiss}>取消</button>
+        <button className="primary" disabled={busy || files.reading}>{busy ? "派发中…" : "确认派发"}</button>
+      </footer>
+    </form>
+  </Modal>;
+}
+
+export function TempCard({ temp, wt, epics, formal, formalStatus, reveal }: {
+  temp: LocalTempTicketRecord; wt: WorktreeRecord; epics: TicketEpicRecord[];
+  formal?: TeamTicketRecord; formalStatus?: string; reveal: () => void;
+}) {
+  const [dialog, setDialog] = useState<"edit" | "handoff">();
+  const { id, projectId, status, linkedFormalTicketId, sessionId, worktreeId } = temp;
+  const cleanup = status !== "done" && formal?.status === "done";
+  const close = () => setDialog(undefined);
+  const update = (status: LocalTempTicketRecord["status"]) =>
+    report(flow().dispatchCommand({ type: "ticket.temp.update", tempTicketId: id, projectId, status }));
+  const enter = () => {
+    const session = flow().snapshot.agentSessions.find(s => s.id === sessionId && s.worktreeId === worktreeId);
+    if (!session) return notice("本地修复会话已移除");
+    openChat(session.worktreeId, session.id);
+  };
+  return <article className="ticket-card temp-card" data-cleanup={cleanup}>
+    <div className="ticket-row">
+      <span className="ticket-priority" data-priority={temp.priority}>{temp.priority}</span>
+      <code>{id}</code><strong>{temp.title}</strong>
+      <span className="ticket-status" data-status={status}>{labels[status]}</span>
+      <span className="spacer"/>
+      <IconButton label={"编辑 " + id} onClick={() => setDialog("edit")}><Pencil/></IconButton>
+      <IconButton label={"删除 " + id} onClick={() => show({
+        type: "confirm", title: `删除 ${id}？`, accept: "删除临时单",
+        message: "仅删除本地临时单，保留正式单、工作区和聊天。",
+        run: async () => { await flow().dispatchCommand({ type: "ticket.temp.delete", projectId, tempTicketId: id }); },
+      })}><Trash2/></IconButton>
+    </div>
+    <p>{temp.summary}</p>
+    {cleanup && <strong className="temp-alert">关联正式单已完成 · 请清理本地临时绕过</strong>}
+    <div className="ticket-row">
+      {linkedFormalTicketId && <button className="temp-link" disabled={!formal} onClick={reveal}>
+        ⇄ 关联正式单 {linkedFormalTicketId}（{formal ? `负责人：${formal.assignee} · ${formalStatus}` : "当前单池未找到"}）
+      </button>}
+      {temp.branch && <code>{temp.branch}</code>}
+      <span className="spacer"/>
+      {sessionId && <button className="secondary" onClick={enter}>进入本地修复会话</button>}
+      {status === "local_fixing" && <button className="secondary" onClick={() => update("pending_handoff")}>置为待流转</button>}
+      {status !== "done" && (!linkedFormalTicketId || !formal) &&
+        <button className="primary" onClick={() => setDialog("handoff")}>关联派发正式单</button>}
+      {cleanup && <button className="primary" onClick={() => update("done")}>完成并关闭临时单</button>}
+    </div>
+    {dialog === "edit" && <TempTicketDialog wt={wt} temp={temp} close={close}/>}
+    {dialog === "handoff" && <HandoffDialog temp={temp} epics={epics} close={close}/>}
+  </article>;
+}

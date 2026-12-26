@@ -93,6 +93,7 @@ export function revealWorktree(wt: WorktreeRecord, focus = false) {
 }
 
 export function Rail() {
+  const hub = useFlowStore(s => s.snapshot.teamHub);
   const active = useFlowStore(s => s.activeNav);
   const unread = useActivity(s => s.unread.length);
   const pending = useFlowStore(s => s.snapshot.decisionGates.filter(g => g.status === "needs_you").length +
@@ -120,6 +121,9 @@ export function Rail() {
     </Popup>
     <div className="spacer"/>
     <IconButton label="显示当前项" onClick={reveal}><Crosshair/></IconButton>
+    <IconButton label="团队服务器与成员" onClick={() => show({ type: "teamHub" })}>
+      {hub.paired ? <Avatar index={hub.self?.avatarIndex} size={22}/> : <Users strokeWidth={1.7}/>}
+    </IconButton>
     <IconButton label="Flow 设置" onClick={() => show({ type: "settings" })}><span className="account">F</span></IconButton>
   </nav>;
 }

@@ -1,0 +1,158 @@
+import { userInfo } from "node:os";
+import { WebSocket } from "ws";
+import type { FlowCommand, TeamHubStatus, TeamMemberRecord } from "@flow/shared";
+import type { FlowSqliteStore, HubConfig } from "../db/sqliteStore.js";
+import { runGit } from "../git/runGit.js";
+import type { TicketService } from "../tickets/ticketService.js";
+import { HttpTicketRepository, requestHub } from "./httpTicketRepository.js";
+
+type PairCommand = Extract<FlowCommand, { type: "team.hub.pair" }>;
+
+function pairing(cmd: PairCommand) {
+  const input = cmd.pairInput?.trim() ?? "";
+  const link = /^(flow|orca):\/\/pair\b/i.test(input) ? URL.parse(input) : undefined;
+  const server = cmd.serverUrl?.trim() || link?.searchParams.get("server") || input;
+  const code = cmd.code?.trim() || link?.searchParams.get("code")?.trim() || (cmd.serverUrl && !link ? input : "");
+  const url = URL.parse(server);
+  if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password ||
+      url.search || url.hash || url.pathname !== "/") throw new Error("请填写有效的 HTTP 或 HTTPS 团队服务器地址");
+  if (!code) throw new Error("请填写配对码");
+  return { serverUrl: url.origin, code };
+}
+
+export class HubClient {
+  private socket?: WebSocket;
+  private reconnect?: NodeJS.Timeout;
+  private watchdog?: NodeJS.Timeout;
+  private repo?: HttpTicketRepository;
+  private local!: TeamMemberRecord;
+  private changing = false;
+  private stopped = false;
+
+  constructor(private store: FlowSqliteStore, private tickets: TicketService, private notify: () => void) {}
+
+  private status(hub: TeamHubStatus) {
+    this.store.teamHub = hub;
+    this.notify();
+  }
+
+  private async refresh(key?: string) {
+    const projects = this.store.getSnapshot().projects.filter(p => !key || this.repo?.keys.get(p.id) === key);
+    await Promise.all(projects.map(p => this.tickets.reload(p.id)));
+  }
+
+  async start() {
+    const config = this.store.getHubConfig();
+    const git = await runGit(process.cwd(), ["config", "--global", "user.name"]).catch(() => undefined);
+    const name = git?.stdout.trim() || userInfo().username;
+    this.local = { name, id: "local", handle: name, lastSeenAt: new Date().toISOString() };
+    await this.activate(config, [], false);
+  }
+
+  async pair(cmd: PairCommand) {
+    return this.change(async () => {
+      const { serverUrl, code } = pairing(cmd);
+      const memberName = cmd.memberName?.trim() || this.local.name;
+      const result = await requestHub<HubConfig & { members: TeamMemberRecord[] }>(
+        serverUrl, "/pair", undefined,
+        { code, memberName, memberKey: this.store.hubMemberKey(serverUrl, memberName), avatarIndex: cmd.avatarIndex },
+      );
+      if (!result.token || !result.self?.id || !Array.isArray(result.members)) throw new Error("服务器返回的配对信息无效");
+      const { token, hubName, self } = result;
+      await this.activate({ serverUrl, token, hubName, self }, result.members, true);
+    });
+  }
+
+  disconnect() {
+    return this.change(() => this.activate(undefined, [], true));
+  }
+
+  private async change(run: () => Promise<void>) {
+    if (this.changing) throw new Error("正在切换团队服务器");
+    this.changing = true;
+    try {
+      await run();
+      return { hub: this.store.teamHub };
+    } finally { this.changing = false; }
+  }
+
+  private async activate(config: HubConfig | undefined, members: TeamMemberRecord[], save: boolean) {
+    if (this.stopped) throw new Error("Flow 服务已关闭");
+    this.stopSocket();
+    const repo = config && new HttpTicketRepository(config);
+    await this.tickets.switchRepository(repo, () => {
+      if (save) this.store.setHubConfig(config);
+      this.repo = repo;
+      this.status({
+        paired: !!config, connected: false, members, self: config?.self ?? this.local,
+        hubName: config?.hubName, serverUrl: config?.serverUrl,
+      });
+    });
+    if (this.stopped) return;
+    if (config) {
+      await this.connect(config);
+      if (this.stopped || !save && !this.store.teamHub.connected) return;
+    }
+    await this.refresh();
+  }
+
+  private connect(config: HubConfig, retry = 0) {
+    return new Promise<void>(resolve => {
+      const ws = new WebSocket(config.serverUrl.replace(/^http/, "ws") + "/ws", {
+        headers: { Authorization: "Bearer " + config.token }, handshakeTimeout: 3500,
+      });
+      this.socket = ws;
+      let error = "团队服务器连接中断，正在重连";
+      const heartbeat = () => {
+        if (ws !== this.socket) return;
+        clearTimeout(this.watchdog);
+        this.watchdog = setTimeout(() => ws.terminate(), 50_000);
+      };
+      ws.on("ping", heartbeat);
+      ws.on("open", () => {
+        if (ws === this.socket) this.watchdog = setTimeout(() => ws.terminate(), 5000);
+      });
+      ws.on("message", raw => {
+        if (ws !== this.socket) return;
+        try {
+          const msg = JSON.parse(String(raw));
+          if (msg.kind === "hub.roster" && Array.isArray(msg.members)) {
+            heartbeat();
+            const members: TeamMemberRecord[] = msg.members;
+            const self = members.find(m => m.id === config.self.id) ?? config.self;
+            this.status({ ...this.store.teamHub, connected: true, lastError: undefined, members, self });
+            if (retry) void this.refresh();
+            retry = 0;
+            resolve();
+          } else if (msg.kind === "hub.project.updated" && typeof msg.projectKey === "string") {
+            void this.refresh(msg.projectKey);
+          }
+        } catch { ws.terminate(); }
+      });
+      ws.on("error", err => { error = err.message; });
+      ws.on("close", () => {
+        resolve();
+        if (ws !== this.socket || this.stopped) return;
+        clearTimeout(this.watchdog);
+        const members = this.store.teamHub.members.map(m => ({ ...m, online: false }));
+        this.status({ ...this.store.teamHub, connected: false, members,
+          self: { ...config.self, online: false }, lastError: error });
+        this.reconnect = setTimeout(() => void this.connect(config, retry + 1), Math.min(1000 * 2 ** retry, 15_000));
+      });
+    });
+  }
+
+  private stopSocket() {
+    clearTimeout(this.reconnect);
+    clearTimeout(this.watchdog);
+    const socket = this.socket;
+    this.socket = undefined;
+    socket?.terminate();
+  }
+
+  async close() {
+    this.stopped = true;
+    this.stopSocket();
+    await this.tickets.drain();
+  }
+}

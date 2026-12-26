@@ -10,7 +10,7 @@ import {
 } from "./tabs";
 
 export type Overlay =
-  | { type: "import" | "orcaProjects" | "shortcuts" }
+  | { type: "import" | "orcaProjects" | "shortcuts" | "teamHub" }
   | { type: "settings"; agent?: AgentProviderId }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean }
@@ -20,6 +20,7 @@ export type Overlay =
   | { type: "editWorktree"; wt: WorktreeRecord }
   | { type: "bot"; bot?: RoleBotRecord }
   | { type: "room"; wt: WorktreeRecord }
+  | { type: "ticketSplit"; wt: WorktreeRecord; sessionId?: string; initialPrompt?: string; providerId?: AgentProviderId; model?: string }
   | { type: "history"; id: string; title: string }
   | { type: "rename"; wtId: string; tab: Tab }
   | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean };
@@ -114,6 +115,14 @@ export function newFile(markdown = false) {
 export function openChat(wtId: string, id: string) {
   flow().selectWorktree(wtId);
   desk().open(wtId, { kind: "session", id });
+}
+
+export function splitFromChat(wt: WorktreeRecord, chat: ChatConfig & { id: string; kind?: "draft" }) {
+  show({
+    type: "ticketSplit", wt, sessionId: chat.kind === "draft" ? undefined : chat.id,
+    initialPrompt: useBuffers.getState().prompts[chat.id]?.text.trim(),
+    providerId: chat.providerId, model: chat.model,
+  });
 }
 
 export function createRoom() {

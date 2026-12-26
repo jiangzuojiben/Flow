@@ -7,6 +7,7 @@
 @import "./workbench/chat.css";
 @import "./workbench/panels.css";
 @import "./workbench/review.css";
+@import "./components/teamwork/tickets.css";
 
 /* Keep the plan, workflow and team surfaces on the same neutral palette. */
 @theme {

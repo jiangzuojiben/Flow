@@ -14,6 +14,12 @@ import type {
   TeamReviewPipelineRecord,
   TeamRoomMessageRecord,
   TeamRoomRecord,
+  TeamTicketRecord,
+  TeamHubStatus,
+  TeamMemberRecord,
+  LocalTempTicketRecord,
+  TicketAttachmentPayload,
+  TicketEpicRecord,
   TerminalSessionRecord,
   WorkflowDefinitionRecord,
   WorkflowRunRecord,
@@ -28,12 +34,20 @@ const runColumns = `id, workflow_id, workflow_name, workflow_kind, project_id, w
   title, status, input_json, nodes_json, result_json, stop_reason, error, created_at, updated_at,
   json_extract(definition_json, '$.version') AS workflow_version`;
 
+export interface HubConfig {
+  serverUrl: string;
+  token: string;
+  hubName: string;
+  self: TeamMemberRecord;
+}
+
 export class FlowSqliteStore {
   readonly db: DatabaseSync;
   private listeners = new Set<StoreListener>();
   private pendingEvents?: DomainEventRecord[];
   private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals"> =
     () => ({ installedAgents: [] });
+  teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
 
   constructor(dbPath: string) {
@@ -246,6 +260,42 @@ export class FlowSqliteStore {
         updated_at TEXT NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS hub_config (
+        id INTEGER PRIMARY KEY CHECK(id = 1),
+        server_url TEXT NOT NULL, token TEXT NOT NULL, hub_name TEXT NOT NULL, self_json TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS hub_member_keys (
+        server_url TEXT NOT NULL, member_name TEXT NOT NULL, member_key TEXT NOT NULL,
+        PRIMARY KEY(server_url, member_name)
+      );
+      CREATE TABLE IF NOT EXISTS local_temp_counters (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        last_number INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS local_temp_tickets (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        id TEXT NOT NULL, record_json TEXT NOT NULL,
+        PRIMARY KEY (project_id, id)
+      );
+      CREATE TABLE IF NOT EXISTS local_ticket_attachments (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        ticket_id TEXT NOT NULL, id TEXT NOT NULL, payload_json TEXT NOT NULL,
+        PRIMARY KEY (project_id, ticket_id, id)
+      );
+      CREATE TABLE IF NOT EXISTS ticket_epics (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY (project_id, id)
+      );
+
+      CREATE TABLE IF NOT EXISTS team_tickets (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY (project_id, id)
+      );
+
       CREATE TABLE IF NOT EXISTS team_pipelines (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -422,6 +472,7 @@ export class FlowSqliteStore {
              VALUES (?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(repo_path) DO UPDATE SET
                name = excluded.name,
+               is_git_repo = excluded.is_git_repo,
                default_branch = excluded.default_branch,
                updated_at = excluded.updated_at`
           )
@@ -1669,6 +1720,101 @@ export class FlowSqliteStore {
     });
   }
 
+  getHubConfig(): HubConfig | undefined {
+    const row = this.db.prepare("SELECT * FROM hub_config WHERE id=1").get();
+    if (row) return {
+      serverUrl: String(row.server_url), token: String(row.token), hubName: String(row.hub_name),
+      self: JSON.parse(String(row.self_json)),
+    };
+  }
+
+  // Re-pairing still requires a valid code. This key never grants API access.
+  hubMemberKey(serverUrl: string, name: string) {
+    const row = this.db.prepare("SELECT member_key FROM hub_member_keys WHERE server_url=? AND member_name=?")
+      .get(serverUrl, name);
+    if (row) return String(row.member_key);
+    const key = randomUUID();
+    this.db.prepare("INSERT INTO hub_member_keys VALUES (?,?,?)").run(serverUrl, name, key);
+    return key;
+  }
+
+  setHubConfig(config?: HubConfig) {
+    this.runInTx(() => {
+      this.db.exec("DELETE FROM hub_config; DELETE FROM ticket_epics; DELETE FROM team_tickets");
+      if (config) this.db.prepare("INSERT INTO hub_config VALUES (1,?,?,?,?)")
+        .run(config.serverUrl, config.token, config.hubName, JSON.stringify(config.self));
+    });
+  }
+
+  nextTempId(projectId: string) {
+    const row = this.db.prepare("SELECT last_number FROM local_temp_counters WHERE project_id=?").get(projectId);
+    return "TMP-" + String(Number(row?.last_number ?? 0) + 1).padStart(2, "0");
+  }
+
+  getTempTicket(projectId: string, id: string): LocalTempTicketRecord {
+    const row = this.db.prepare("SELECT record_json FROM local_temp_tickets WHERE project_id=? AND id=?").get(projectId, id);
+    if (!row) throw new Error("找不到本地临时单");
+    return JSON.parse(String(row.record_json));
+  }
+
+  private writeTemp(ticket: LocalTempTicketRecord) {
+    this.db.prepare("INSERT OR REPLACE INTO local_temp_tickets VALUES (?,?,?)")
+      .run(ticket.projectId, ticket.id, JSON.stringify(ticket));
+  }
+
+  saveTemp(ticket: LocalTempTicketRecord, create = false) {
+    this.appendEvent(create ? "ticket.temp.created" : "ticket.temp.updated", ticket.id, { projectId: ticket.projectId }, () => {
+      if (create) this.db.prepare("INSERT OR REPLACE INTO local_temp_counters VALUES (?,?)")
+        .run(ticket.projectId, Number(ticket.id.slice(4)));
+      this.writeTemp(ticket);
+    });
+  }
+
+  deleteTemp(projectId: string, id: string) {
+    this.appendEvent("ticket.temp.deleted", id, { projectId }, () => {
+      if (!this.db.prepare("DELETE FROM local_temp_tickets WHERE project_id=? AND id=?").run(projectId, id).changes) {
+        throw new Error("找不到本地临时单");
+      }
+    });
+  }
+
+  readLocalAttachment(projectId: string, ticketId: string, attachmentId: string): TicketAttachmentPayload {
+    const row = this.db.prepare(`SELECT payload_json FROM local_ticket_attachments
+      WHERE project_id=? AND ticket_id=? AND id=?`).get(projectId, ticketId, attachmentId);
+    if (!row) throw new Error("本机没有此附件，Git 模式仅在创建端保存附件内容");
+    return JSON.parse(String(row.payload_json));
+  }
+
+  replaceTickets(projectId: string, epics: TicketEpicRecord[], tickets: TeamTicketRecord[],
+    event: string, entityId = projectId, linked?: LocalTempTicketRecord, files: TicketAttachmentPayload[] = []): void {
+    this.appendEvent(event, entityId, { projectId, epics: epics.length, tickets: tickets.length }, () => {
+      // Include deletions received by sync or WebSocket, without unlinking tickets in another pool.
+      const removed = new Set(this.db.prepare("SELECT id FROM team_tickets WHERE project_id=?")
+        .all(projectId).map(row => String(row.id)));
+      if (event === "ticket.deleted") removed.add(entityId);
+      for (const ticket of tickets) removed.delete(ticket.id);
+      if (removed.size) {
+        const unlink = this.db.prepare(`UPDATE local_temp_tickets
+          SET record_json = json_set(json_remove(record_json, '$.linkedFormalTicketId', '$.linkedFormalCreatedAt'), '$.updatedAt', ?)
+          WHERE project_id=? AND json_extract(record_json, '$.linkedFormalTicketId')=?`);
+        const now = new Date().toISOString();
+        for (const id of removed) unlink.run(now, projectId, id);
+      }
+      for (const [table, records] of [["ticket_epics", epics], ["team_tickets", tickets]] as const) {
+        this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
+        const insert = this.db.prepare(`INSERT INTO ${table} (project_id, id, record_json) VALUES (?, ?, ?)`);
+        for (const record of records) insert.run(projectId, record.id, JSON.stringify(record));
+      }
+      if (linked) this.writeTemp(linked);
+      if (!this.teamHub.paired) {
+        for (const file of files) this.db.prepare("INSERT INTO local_ticket_attachments VALUES (?,?,?,?)")
+          .run(projectId, entityId, file.id, JSON.stringify(file));
+        this.db.prepare(`DELETE FROM local_ticket_attachments WHERE project_id=?
+          AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
+      }
+    });
+  }
+
   getSnapshot(): AppStateSnapshot {
     const projectRows = this.db
       .prepare("SELECT * FROM projects ORDER BY created_at ASC")
@@ -1726,6 +1872,13 @@ export class FlowSqliteStore {
       roleBots: botRows.map((r) => this.mapRoleBot(r)),
       teamPipelines: pipelineRows.map((r) => this.mapTeamPipeline(r)),
       teamRooms: roomRows.map((r) => this.mapTeamRoom(r)),
+      ticketEpics: this.db.prepare("SELECT record_json FROM ticket_epics").all()
+        .map(r => JSON.parse(String(r.record_json)) as TicketEpicRecord),
+      teamTickets: this.db.prepare("SELECT record_json FROM team_tickets").all()
+        .map(r => JSON.parse(String(r.record_json)) as TeamTicketRecord),
+      teamHub: this.teamHub,
+      localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()
+        .map(r => JSON.parse(String(r.record_json)) as LocalTempTicketRecord),
       decisionGates: gateRows.map((r) => this.mapGate(r)),
       ...this.agentState(),
       recentEvents: eventRows.map((r) => ({

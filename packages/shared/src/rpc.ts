@@ -19,6 +19,18 @@ import type {
   TeamReviewPipelineRecord,
   TeamRoomMessageRecord,
   TeamRoomRecord,
+  TeamTicketRecord,
+  TeamHubStatus,
+  LocalTempTicketRecord,
+  TicketAttachmentInput,
+  TicketAttachmentPayload,
+  TicketChecklistItem,
+  TicketEpicRecord,
+  TicketPriority,
+  TicketSplitDraftItem,
+  TicketSplitProposal,
+  TicketStatus,
+  TicketUiVerifySlot,
   TerminalSessionRecord,
   WorkflowDefinitionRecord,
   WorkflowKind,
@@ -295,6 +307,96 @@ export type FlowCommand =
       botId: string;
     }
   | {
+      type: "team.hub.pair";
+      pairInput: string;
+      serverUrl?: string;
+      code?: string;
+      memberName?: string;
+      avatarIndex?: number;
+    }
+  | { type: "team.hub.disconnect" }
+  | {
+      type: "ticket.temp.create";
+      projectId: string;
+      baseWorktreeId?: string;
+      title: string;
+      summary: string;
+      priority?: TicketPriority;
+      status?: Exclude<LocalTempTicketRecord["status"], "done">;
+      startLocalFix?: boolean;
+      providerId?: AgentProviderId;
+    }
+  | {
+      type: "ticket.temp.update";
+      projectId: string;
+      tempTicketId: string;
+      title?: string;
+      summary?: string;
+      priority?: TicketPriority;
+      status?: LocalTempTicketRecord["status"];
+    }
+  | { type: "ticket.temp.delete"; projectId: string; tempTicketId: string }
+  | {
+      type: "ticket.temp.spawnFormal";
+      projectId: string;
+      tempTicketId: string;
+      epicId?: string;
+      epicTitle?: string;
+      title: string;
+      priority: TicketPriority;
+      useCase: string;
+      assignee: string;
+      acceptance: string[];
+      verifyCommand?: string;
+      uiVerify?: TicketUiVerifySlot;
+      attachments?: TicketAttachmentInput[];
+    }
+  | { type: "ticket.attachment.read"; projectId: string; ticketId: string; attachmentId: string }
+  | {
+      type: "ticket.split.propose";
+      projectId: string;
+      worktreeId: string;
+      sessionId?: string;
+      prompt?: string;
+      providerId?: AgentProviderId;
+      model?: string;
+    }
+  | {
+      type: "ticket.split.publish";
+      projectId: string;
+      sourceSessionId?: string;
+      epicTitle: string;
+      epicSummary: string;
+      tickets: TicketSplitDraftItem[];
+    }
+  | {
+      type: "ticket.claim";
+      projectId: string;
+      ticketId: string;
+      baseWorktreeId?: string;
+      assignee?: string;
+      startChat?: boolean;
+      providerId?: AgentProviderId;
+    }
+  | {
+      type: "ticket.update";
+      projectId: string;
+      ticketId: string;
+      title?: string;
+      priority?: TicketPriority;
+      useCase?: string;
+      status?: TicketStatus;
+      expectedStatus?: TicketStatus;
+      dependsOn?: string[];
+      acceptance?: TicketChecklistItem[];
+      toggleAcceptance?: { id: string; checked: boolean };
+      verifyCommand?: string;
+      uiVerify?: TicketUiVerifySlot;
+      assignee?: string;
+    }
+  | { type: "ticket.delete"; projectId: string; ticketId: string }
+  | { type: "ticket.sync"; projectId: string }
+  | {
       type: "team.pipeline.start";
       projectId: string;
       worktreeId: string;
@@ -407,6 +509,19 @@ export type FlowCommandResultMap = {
   "workflow.run.cancel": { run: WorkflowRunRecord };
   "bot.save": { bot: RoleBotRecord };
   "bot.delete": { deletedId: string };
+  "team.hub.pair": { hub: TeamHubStatus };
+  "team.hub.disconnect": { hub: TeamHubStatus };
+  "ticket.temp.create": { tempTicket: LocalTempTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
+  "ticket.temp.update": { tempTicket: LocalTempTicketRecord };
+  "ticket.temp.delete": { deletedId: string };
+  "ticket.temp.spawnFormal": { tempTicket: LocalTempTicketRecord; epic: TicketEpicRecord; formalTicket: TeamTicketRecord };
+  "ticket.attachment.read": { attachment: TicketAttachmentPayload };
+  "ticket.split.propose": { proposal: TicketSplitProposal };
+  "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
+  "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
+  "ticket.update": { ticket: TeamTicketRecord };
+  "ticket.delete": { deletedId: string };
+  "ticket.sync": { syncedEpics: number; syncedTickets: number; remoteSynced: boolean; note: string };
   "team.pipeline.start": { pipeline: TeamReviewPipelineRecord };
   "team.room.create": { room: TeamRoomRecord };
   "team.room.send": { room: TeamRoomRecord; messages: TeamRoomMessageRecord[] };

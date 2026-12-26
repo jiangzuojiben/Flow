@@ -16,6 +16,7 @@ import { record, stringValue, type ObjectValue } from "./agentRpc.js";
 import { AGENT_IDS } from "@flow/shared";
 import { withImagePaths } from "../sessions/chatImages.js";
 import { createFile, readOrSaveFile } from "../git/workspaceFiles.js";
+import { exampleProposal } from "../tickets/ticketData.js";
 
 function toolFiles(name: string, parameters: unknown): SessionToolEvent["files"] {
   if (!parameters || typeof parameters !== "object") return;
@@ -689,6 +690,18 @@ rl.on("line", (line) => {
     });
 
     await wait(45);
+
+    if (req.prompt.includes("[FLOW_TICKET_SPLIT_JSON]")) {
+      const topic = req.prompt.match(/需求：([^\r\n]+)/)?.[1] ?? req.prompt.replace("[FLOW_TICKET_SPLIT_JSON]", "");
+      const proposal = exampleProposal(topic);
+      const extra = req.prompt.split("\n补充：").at(-1)?.trim();
+      if (req.prompt.includes("\n补充：") && extra && extra !== topic) proposal.epicSummary = extra.split(/\r?\n/)[0].slice(0, 100);
+      const outputText = JSON.stringify(proposal);
+      const durationMs = Date.now() - start;
+      onEvent({ type: "text_delta", text: outputText });
+      onEvent({ type: "turn_done", outputText, exitCode: 0, durationMs });
+      return { outputText, providerSessionId, transcriptPath, exitCode: 0, durationMs };
+    }
 
     // Structured JSON Plan Generation / Revision mode (used by Multi-Plan Arena & PlanService)
     if (req.prompt.includes("[FLOW_PLAN_JSON]")) {

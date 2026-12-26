@@ -22,6 +22,9 @@ import { AgentSessionService } from "./sessions/agentSessionService.js";
 import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
+import { GitTicketRepository } from "./tickets/ticketRepository.js";
+import { TicketService } from "./tickets/ticketService.js";
+import { HubClient } from "./hub/hubClient.js";
 
 export interface FlowServerOptions {
   dataDir: string;
@@ -39,6 +42,7 @@ export interface FlowServerHandle {
   plans: PlanService;
   workflows: WorkflowEngine;
   teamwork: TeamWorkEngine;
+  tickets: TicketService;
   executeCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
   close: () => Promise<void>;
 }
@@ -172,6 +176,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     onWorktreeMayHaveChanged: refreshWorktree,
   });
 
+  const tickets = new TicketService(store, new GitTicketRepository(dataDir), worktrees, sessions, adapters);
+  const hub = new HubClient(store, tickets, () => broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() }));
+
   store.subscribe((event, snapshot) => {
     broadcastWs({ kind: "domain.event", event, snapshot });
   });
@@ -248,6 +255,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         };
 
         store.upsertProjectWithMainWorktree(project, mainWorktree);
+        await tickets.reload(project.id);
         return { project, mainWorktree } as FlowCommandResultMap[C["type"]];
       }
 
@@ -516,6 +524,33 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { deletedId: cmd.botId } as FlowCommandResultMap[C["type"]];
       }
 
+      case "team.hub.pair":
+        return await hub.pair(cmd) as FlowCommandResultMap[C["type"]];
+      case "team.hub.disconnect":
+        return await hub.disconnect() as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.create":
+        return await tickets.createTemp(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.update":
+        return await tickets.updateTemp(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.delete":
+        return await tickets.deleteTemp(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.spawnFormal":
+        return await tickets.spawnFormal(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.attachment.read":
+        return await tickets.readAttachment(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.split.propose":
+        return await tickets.proposeSplit(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.split.publish":
+        return await tickets.publishSplit(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.claim":
+        return await tickets.claimTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.update":
+        return await tickets.updateTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.delete":
+        return await tickets.deleteTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.sync":
+        return await tickets.sync(cmd.projectId) as FlowCommandResultMap[C["type"]];
+
       case "team.pipeline.start": {
         const start = teamwork.startReviewPipeline(cmd);
         preparingReviews.set(start, cmd.worktreeId);
@@ -559,10 +594,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     }
   }
 
+  let ready = false;
   const httpServer = createServer(async (req, res) => {
     try {
       if (!localOrigin(req.headers.origin)) {
         sendJson(res, 403, { ok: false, error: "Flow 仅允许本地应用访问" });
+        return;
+      }
+      if (!ready) {
+        sendJson(res, 503, { ok: false, error: "Flow 正在启动" });
         return;
       }
       if (req.method === "OPTIONS") {
@@ -651,6 +691,26 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     }
   });
 
+  const host = options.host ?? "127.0.0.1";
+  const requestedPort = options.port ?? 4317;
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      httpServer.once("error", rejectListen);
+      httpServer.listen(requestedPort, host, () => {
+        httpServer.off("error", rejectListen);
+        resolveListen();
+      });
+    });
+    await hub.start();
+    store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
+    ready = true;
+  } catch (err) {
+    await hub.close();
+    if (httpServer.listening) await new Promise<void>(resolve => httpServer.close(() => resolve()));
+    store.close();
+    throw err;
+  }
+
   const wss = new WebSocketServer({
     server: httpServer, path: "/ws",
     verifyClient: ({ origin }: { origin: string }) => localOrigin(origin),
@@ -707,16 +767,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     });
   });
 
-  const host = options.host ?? "127.0.0.1";
-  const requestedPort = options.port ?? 4317;
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    httpServer.once("error", rejectListen);
-    httpServer.listen(requestedPort, host, () => resolveListen());
-  });
-
   const addr = httpServer.address();
-  store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
   const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
 
   return {
@@ -729,9 +780,11 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     plans,
     workflows,
     teamwork,
+    tickets,
     executeCommand,
     close: async () => {
       closing = true;
+      await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), teamwork.disposeAll(), agents.flush()]);
       await Promise.allSettled(preparingReviews.keys());
       await Promise.allSettled(pendingDiffs.values());

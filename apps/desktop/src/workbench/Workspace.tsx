@@ -10,6 +10,7 @@ import { StatusBar } from "./StatusBar";
 import { Dialogs } from "./Dialogs";
 import { Features } from "./Features";
 import { Panes } from "./Panes";
+import { TicketReview } from "../components/teamwork/TicketReview";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
@@ -143,7 +144,10 @@ export function Workspace() {
           onSize={size => desk().configure({ leftWidth: Math.max(244, Math.min(620, size)) })}
           reset={() => desk().configure({ leftWidth: 344 })}/>}
       </div>}
-      {active !== "workspace" ? <Features wt={wt}/> : wt ? <Panes wt={wt} key={wt.id + wt.branch}/> : <Welcome/>}
+      {active !== "workspace" ? <Features wt={wt}/> : wt ? <div className="ticket-workspace">
+        <TicketReview wt={wt}/>
+        <Panes wt={wt} key={wt.id + wt.branch}/>
+      </div> : <Welcome/>}
       {right && <div className={"inspector-host" + (compact ? " floating" : "")} style={{ width: rightWidth }}>
         <Inspector wt={wt} key={wt.id + wt.branch}/>
         <ResizeHandle label="调整右侧边栏宽度" className="left-seam" size={rightWidth} reverse
