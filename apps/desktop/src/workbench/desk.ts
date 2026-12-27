@@ -9,7 +9,7 @@ import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promp
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
 
-export type Panel = "files" | "search" | "diff" | "events";
+export type Panel = "files" | "search" | "diff" | "events" | "services";
 export type Preferences = {
   leftOpen: boolean;
   leftWidth: number;

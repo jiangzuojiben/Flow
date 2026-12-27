@@ -19,7 +19,7 @@ function validPreferences(prefs: Preferences, defaults: Preferences) {
     (!prefs.rememberDraftAttachments || prefs.rememberDrafts) &&
     strings(prefs.collapsed) && strings(prefs.pinned) && record(prefs.avatars) && Object.values(prefs.avatars).every(Number.isFinite) &&
     Object.hasOwn(agentNames, prefs.preferred) && ["plan_readonly", "worktree_write"].includes(prefs.policy) &&
-    ["diff", "files", "search", "events"].includes(prefs.panel);
+    ["diff", "files", "search", "events", "services"].includes(prefs.panel);
 }
 
 function validTab(tab: Tab) {
