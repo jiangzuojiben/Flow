@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { statfsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { checkDraftOptOut } from "./draft-opt-out-cases.mjs";
+import { assertQueueCommand, checkDraftOptOut } from "./draft-opt-out-cases.mjs";
 import { checkDraftRetries, checkDraftOwners } from "./draft-lifecycle-cases.mjs";
 import { checkDraftRestore } from "./draft-restore-cases.mjs";
 
@@ -104,9 +104,7 @@ export async function checkCommittedDrafts(fixtures) {
     await page.evaluate(() => window.setFault("blocked"));
     await button("加入待发队列").click();
     await page.waitForFunction(() => window.commands.length);
-    assert.deepEqual(await page.evaluate(() => window.commands), [{
-      type: "session.queue", sessionId: projects[0].session, operation: { action: "add", prompt, images },
-    }]);
+    assertQueueCommand(await page.evaluate(() => window.commands), projects[0].session, prompt, images);
     assert.deepEqual(queue(), initialQueue);
   };
 

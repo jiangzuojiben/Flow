@@ -3,7 +3,7 @@ import type { EditorView } from "@codemirror/view";
 import type { FlowCommandResultMap, WorktreeRecord } from "@flow/shared";
 import { desk, flow, useDiffTarget } from "./actions";
 import { useBuffers } from "./desk";
-import { useReviews } from "./review";
+import { canDraft, useReviews } from "./review";
 import { moveEdits } from "./searchPosition";
 import type { Layout, Tab } from "./tabs";
 
@@ -38,6 +38,7 @@ export function renameLayout(layout: Layout, replace: (path: string) => string):
   const groups = layout.groups.map(group => ({
     ...group, tabs: group.tabs.map(rename), active: id(group.active),
     previous: group.previous && id(group.previous),
+    ...(group.recent ? { recent: [...new Set(group.recent.map(id))] } : {}),
   }));
   const seen = new Set(groups.flatMap(group => group.tabs.map(tab => tab.id)));
   const closed = layout.closed.map(rename).filter(tab => {
@@ -88,7 +89,7 @@ export async function renameFileEntry(wt: WorktreeRecord, from: string, name: st
   useBuffers.setState({ files });
   desk().update(wt.id, layout => renameLayout(layout, replace));
   useReviews.setState(s => ({ notes: s.notes.map(note =>
-    note.wtId === wt.id ? { ...note, path: replace(note.path) } : note) }));
+    note.wtId === wt.id && canDraft(note) ? { ...note, path: replace(note.path) } : note) }));
   const pending = useDiffTarget.getState().target;
   if (pending?.wtId === wt.id) useDiffTarget.setState({ target: { ...pending, path: replace(pending.path) } });
   return result;

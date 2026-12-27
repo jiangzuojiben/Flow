@@ -3,7 +3,7 @@ import { defaults, type Attachment, type PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
 import { readDraftSnapshot } from "./draftCommit";
 import { draftTargets, retainedTabs } from "./draftOwnership";
-import { draftsAtRisk, loadDrafts, restoreCopies, saveDrafts as persist, useDraftStatus } from "./promptDrafts";
+import { draftsAtRisk, loadDrafts, markDraftChanged, restoreCopies, saveDrafts as persist, useDraftStatus } from "./promptDrafts";
 import { emptyLayout, openTab } from "./tabs";
 import { readWorkbench } from "./workbenchStorage";
 
@@ -783,4 +783,37 @@ test("paste ranges and pasteMissing participate in whole-version commits, owners
   await saveDrafts({ a: { text: tooLong, attachments: [picture] }, b: missing }, ids, textOnly);
   expect(disk.size).toBe(0);
   expect(readWorkbench(defaults)?.prompts).toEqual({ a: { ...pasted, attachments: [] }, b: missing });
+});
+
+test("a failed save does not repeat on unchanged passive flushes, but retries after a user edit-and-undo", async () => {
+  const prompts = { a: { text: "草稿正文", attachments: [] } };
+  const first = [...ids].reduce((layout, id) => openTab(layout, { kind: "session", id }), emptyLayout());
+  const workbench = { prefs: { ...defaults, ...textOnly }, layouts: { first } };
+  let writes = 0;
+  let block = true;
+  const original = localStorage.setItem;
+  localStorage.setItem = (key: string, value: string) => {
+    if (key === "flow.prompt-text.v1") {
+      writes++;
+      if (block) throw new DOMException("Full", "QuotaExceededError");
+    }
+    original(key, value);
+  };
+  try {
+    await persist(prompts, ids, workbench, false);
+    expect(writes).toBe(1);
+    expect(useDraftStatus.getState().textError).toBe(true);
+    // Passive flushes (e.g. beforeunload/pagehide) with identical content must not hammer quota again.
+    await persist(prompts, ids, workbench, false);
+    expect(writes).toBe(1);
+    // Once storage recovers and the user edits then undoes back to the same text, saving clears the error.
+    block = false;
+    markDraftChanged();
+    await persist(prompts, ids, workbench, false);
+    expect(writes).toBe(2);
+    expect(useDraftStatus.getState().textError).toBe(false);
+    expect(draftsAtRisk()).toBe(false);
+  } finally {
+    localStorage.setItem = original;
+  }
 });

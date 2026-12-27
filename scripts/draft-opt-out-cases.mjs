@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
+const queueRequestIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+
+export function assertQueueCommand(commands, sessionId, prompt, images) {
+  assert.equal(commands.length, 1);
+  const [command] = commands;
+  const requestId = command?.operation?.requestId;
+  assert.equal(typeof requestId, "string");
+  assert.match(requestId, queueRequestIdPattern);
+  assert.deepEqual(command, {
+    type: "session.queue", sessionId, operation: { action: "add", requestId, prompt, images },
+  });
+}
+
 // Suspend one real IndexedDB callback. Record any put or publication issued
 // when the old code resumes after consent has already been withdrawn.
 export function holdDraftWrite(phase) {
@@ -220,10 +233,7 @@ export async function checkDraftOptOut({ open, cancel, close, projects, png, com
     await page.evaluate(() => window.setFault("blocked"));
     await button("加入待发队列").click();
     await page.waitForFunction(() => window.commands.length);
-    assert.deepEqual(await page.evaluate(() => window.commands), [{
-      type: "session.queue", sessionId: projects[0].session,
-      operation: { action: "add", prompt: first, images: [] },
-    }]);
+    assertQueueCommand(await page.evaluate(() => window.commands), projects[0].session, first, []);
     assert.deepEqual(queue(), initialQueue);
   }
   console.log("Attachment opt-out passed at 524288 and above, including late writes, exit, retry and intercepted queue contents");

@@ -201,6 +201,10 @@ let sequence = 0;
 let writes = Promise.resolve();
 let needsSweep: boolean | undefined;
 
+export function markDraftChanged() {
+  lastAttempt = undefined;
+}
+
 export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts }: Workbench, retry = false,
   targets?: DraftTargets) {
   const status = useDraftStatus.getState();
@@ -323,7 +327,6 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
     } catch (error) {
       const part = error instanceof DraftWriteError ? error.part : "workbench";
       if (current()) {
-        lastAttempt = undefined;
         useDraftStatus.setState({
           pending: false, restoring, cleanupError: published || removingFiles, failed,
           textError: !published && part === "text", indexError: !published && part === "index",
