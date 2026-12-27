@@ -1,0 +1,7 @@
+.tab-search-field.filter-input { height: 33px; margin: 3px 3px 6px; padding: 0 9px; }
+.tab-search-field input { font-size: 13px; }
+.tab-search-body { max-height: min(58vh, 480px); overflow-y: auto; }
+.tab-search-body [role=option] { padding: 6px 9px; gap: 10px; }
+.tab-search-body [role=option] small { display: block; margin-top: 2px; }
+.tab-search-body [role=option] kbd { flex: none; }
+.tab-search-body [aria-selected=true] kbd { color: #bddcff; }

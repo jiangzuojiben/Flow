@@ -67,13 +67,28 @@ type PopupProps = {
   above?: boolean;
   width?: number;
   disabled?: boolean;
+  restoreFocus?: boolean;
   children: ReactNode | ((close: () => void) => ReactNode);
 };
 
-export function Popup({ label, trigger, className = "icon-btn", align = "start", above, width = 220, disabled, children }: PopupProps) {
+export function Popup({ label, trigger, className = "icon-btn", align = "start", above, width = 220, disabled, restoreFocus, children }: PopupProps) {
   const [open, setOpen] = useState(false);
   const anchor = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
+  // Remember the original control during capture, before activating a different pane can move focus.
+  const previous = useRef<(() => void) | null>(null);
+  const rememberFocus = () => {
+    if (!restoreFocus) return;
+    const target = document.activeElement;
+    previous.current = null;
+    if (!(target instanceof HTMLElement) || target === document.body) return;
+    const field = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement ? target : null;
+    const start = field?.selectionStart, end = field?.selectionEnd, direction = field?.selectionDirection;
+    previous.current = () => {
+      target.focus({ preventScroll: true });
+      if (field && start != null && end != null) field.setSelectionRange(start, end, direction ?? undefined);
+    };
+  };
   const close = () => setOpen(false);
   useLayoutEffect(() => {
     const panel = box.current;
@@ -94,18 +109,21 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
       if (!panel.contains(e.target as Node) && !button.contains(e.target as Node)) close();
     };
     const keys = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.target instanceof HTMLInputElement && e.target.dataset.composing) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        const restore = previous.current;
         close();
-        button.focus();
+        restore?.();
+        if (!restore || panel.contains(document.activeElement) || document.activeElement === document.body) button.focus();
       }
       if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key) || e.target instanceof HTMLInputElement) return;
-      const nodes = [...panel.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+      const nodes = [...panel.querySelectorAll<HTMLElement>("[data-menu-input], button:not(:disabled)")];
       if (!nodes.length) return;
       e.preventDefault();
       e.stopPropagation();
-      const active = nodes.indexOf(document.activeElement as HTMLButtonElement);
+      const active = nodes.indexOf(document.activeElement as HTMLElement);
       const next = e.key === "Home" ? 0 : e.key === "End" ? nodes.length - 1 :
         (active + nodes.length + (e.key === "ArrowDown" ? 1 : -1)) % nodes.length;
       nodes[next].focus();
@@ -116,6 +134,7 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
     window.addEventListener("resize", position);
     (panel.querySelector<HTMLElement>("[data-focus]") ?? panel).focus({ preventScroll: true });
     return () => {
+      previous.current = null;
       observer.disconnect();
       document.removeEventListener("pointerdown", outside, true);
       document.removeEventListener("focusin", outside, true);
@@ -126,7 +145,8 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
   return <>
     <button type="button" ref={anchor} title={label} aria-label={label} className={className}
       aria-haspopup="menu" aria-expanded={open} disabled={disabled}
-      onClick={() => setOpen(v => !v)}>{trigger}</button>
+      onPointerDownCapture={e => { if (!open && e.button === 0) rememberFocus(); }}
+      onClick={e => { if (!open && !e.detail) rememberFocus(); setOpen(v => !v); }}>{trigger}</button>
     {open && createPortal(
       <div className="popup" role="menu" tabIndex={-1} aria-label={label} ref={box}
         style={{ width }} onClick={e => {

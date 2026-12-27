@@ -1,30 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { create } from "zustand";
 import { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ExternalLink, Globe, RotateCw, Search, SquareDashedMousePointer, X } from "lucide-react";
 import type { WebviewTag } from "electron";
 import { IconButton } from "./ui";
 import { desk, flow } from "./actions";
 import { ElementPicker } from "./ElementPicker";
-
-type Preview = { title?: string; url?: string };
-// URLs (including potential query tokens) stay out of saved workbench layouts.
-export const usePreviews = create<Record<string, Preview>>(() => ({}));
-function remember(id: string, partial: Preview) {
-  usePreviews.setState(current => ({ [id]: { ...current[id], ...partial } }));
-}
-
-function address(value: string) {
-  const typed = value.trim();
-  const local = /^(localhost|127(?:\.\d+){3}|\[::1\]|0\.0\.0\.0)(?=[:/]|$)/i.test(typed);
-  const prefixed = /^https?:\/\//i.test(typed);
-  if (!prefixed && /^[a-z][\w+.-]*:(?!\d)/i.test(typed)) throw new Error("请输入 HTTP 或 HTTPS 地址");
-  const url = new URL(prefixed ? typed : (local ? "http://" : "https://") + typed);
-  if (url.username || url.password || !/^https?:$/.test(url.protocol)) throw new Error("不支持此地址");
-  if (url.port && (url.port === new URL(flow().serverUrl).port || url.port === location.port)) {
-    throw new Error("不能在预览标签中打开 Flow 自身的服务。");
-  }
-  return url.href;
-}
+import { previewAddress, usePreviews } from "./browserPreview";
 
 export function BrowserTab({ wtId, id, active, focused }: {
   wtId: string; id: string; active: boolean; focused: boolean;
@@ -48,7 +28,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
   const guest = () => ready.current ? element.current as unknown as WebviewTag : undefined;
   const go = () => {
     try {
-      const url = address(value);
+      const url = previewAddress(value, flow().serverUrl, location.port);
       setValue(url);
       setError("");
       if (!initial) setInitial(url);
@@ -106,7 +86,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
       if (document.activeElement !== field.current) setValue(url);
       setBack(view.canGoBack());
       setForward(view.canGoForward());
-      remember(id, { url, title: view.getTitle() || new URL(url).host });
+      usePreviews.setState({ [id]: { url, title: view.getTitle() || new URL(url).host } });
     };
     const cleanups: (() => void)[] = [];
     const on = (type: string, listener: EventListener) => {

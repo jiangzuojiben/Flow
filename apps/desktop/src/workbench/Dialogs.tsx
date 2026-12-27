@@ -2,7 +2,8 @@ import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
 import { Check, GitBranch } from "lucide-react";
 import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, importProject, openFile, openRoom, show, useOverlay, type Overlay } from "./actions";
+import { desk, flow, importProject, notice, openFile, openRoom, selected, show, useOverlay, type Overlay } from "./actions";
+import { originPane } from "./tabSearch";
 import { AGENT_CATALOG, canLaunch } from "@flow/shared";
 import { providerNames, tabName, worktreeName } from "./tabs";
 import { Avatar, mascotCount, Modal } from "./ui";
@@ -95,12 +96,20 @@ function ReviewForm({ scope, edit }: { scope: CodeContext; edit?: ReviewNote }) 
   </Form>;
 }
 
-function FileForm({ wt, markdown }: Extract<Overlay, { type: "newFile" }>) {
-  const [name, setName] = useState("");
+function FileForm({ wt, markdown, initialPath, origin }: Extract<Overlay, { type: "newFile" }>) {
+  const [name, setName] = useState(initialPath ?? "");
   const path = name.trim() + (markdown && !/\.(md|markdown)$/i.test(name.trim()) ? ".md" : "");
+  const target = () => {
+    if (!origin) return;
+    const current = selected();
+    return originPane(origin, current.wt, current.layout);
+  };
   return <Form title={markdown ? "新建 Markdown" : "新建文件"} accept="创建文件" disabled={!name.trim()} submit={async () => {
+    if (target() === -1) throw new Error("原工作区或窗格已变更，请重新选择文件位置。");
     const { file } = await flow().dispatchCommand({ type: "files.create", worktreeId: wt.id, path });
-    openFile(wt.id, file.path);
+    const group = target();
+    if (group === -1) return notice("文件已创建，原工作区或窗格已变更。");
+    openFile(wt.id, file.path, undefined, group);
   }}>
     <p className="modal-sub">{wt.path}</p>
     <label>文件名或相对路径<input data-autofocus required maxLength={260} value={name}

@@ -1,7 +1,7 @@
 import { lazy, Suspense, useLayoutEffect, useRef } from "react";
 import {
   ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, Hand, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
-  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Plus, Rows2, SquareTerminal, Trash2, Users, X,
+  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Rows2, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import { agentSurface, canLaunch, chooseAgent, type WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
@@ -15,26 +15,28 @@ import { activeTab, getChat, moveTab, providerNames, surfaceAction, tabName, typ
 import { AppMenu } from "./Sidebar";
 import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui";
 import { Chat } from "./Chat";
-import { BrowserTab, usePreviews } from "./BrowserTab";
+import { BrowserTab } from "./BrowserTab";
+import { usePreviews } from "./browserPreview";
+import { NewTabMenu } from "./NewTabMenu";
 import { Room } from "./Room";
 
 const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m.TerminalView })));
 const Editor = lazy(() => import("./Editor").then(m => ({ default: m.Editor })));
 const DiffReview = lazy(() => import("./DiffReview"));
 
-function NewTab({ index }: { index: number }) {
+function NewTab({ index, wt }: { index: number; wt: WorktreeRecord }) {
   const snap = useFlowStore(s => s.snapshot);
   const settings = agentPreferences(snap);
   const agents = snap.installedAgents.filter(a => canLaunch(a));
   const preferred = settings.preferred === "blank" ? undefined : chooseAgent(agents, settings.preferred);
-  return <Popup label="新标签页" className="icon-btn add-tab" trigger={<Plus/>} width={262}>
+  return <NewTabMenu index={index} wt={wt}>
     <Action icon={preferred ? <AgentIcon id={preferred.providerId}/> : <SquareTerminal/>}
       hint="Ctrl ⇧ U" onClick={() => newAgent(undefined, index)}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat(undefined, undefined, index)}>新建聊天</Action>
     <Action icon={<SquareTerminal/>} hint="Ctrl T" onClick={() => report(newTerminal(undefined, index))}>新建终端</Action>
     <Action icon={<Globe/>} hint="Ctrl ⇧ B" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
     <Action icon={<FileText/>} hint="Ctrl P" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
-    <Action icon={<FileText/>} hint="Ctrl ⇧ M" onClick={() => newFile(true)}>新建 Markdown</Action>
+    <Action icon={<FileText/>} hint="Ctrl ⇧ M" onClick={() => newFile(true, index)}>新建 Markdown</Action>
     <hr/><div className="menu-title">智能体</div>
     {agents.map(a => {
       const cli = agentSurface(settings, a) === "cli";
@@ -53,7 +55,7 @@ function NewTab({ index }: { index: number }) {
     <Action icon={<Settings/>} onClick={() => show({ type: "settings" })}>管理智能体</Action>
     <hr/>
     <Action icon={<History/>} onClick={() => show({ type: "search", scope: "chats" })}>会话历史</Action>
-  </Popup>;
+  </NewTabMenu>;
 }
 
 function TabStrip({ wt, group, index, last, splitView, down }: {
@@ -140,7 +142,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
         </div>;
       })}
     </div>
-    <NewTab index={index}/>
+    <NewTab index={index} wt={wt}/>
     <div className="spacer" onDragOver={e => { if (e.dataTransfer.types.includes("application/x-flow-tab")) e.preventDefault(); }} onDrop={e => drop(e)}/>
     {expanded && <IconButton label="还原窗格 (Ctrl+Shift+Enter)" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>

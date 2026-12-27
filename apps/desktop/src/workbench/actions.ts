@@ -3,6 +3,8 @@ import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, pe
 import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
+import { previewAddress, usePreviews } from "./browserPreview";
+import { tabOrigin, type TabOrigin } from "./tabSearch";
 import type { CodeContext, ReviewNote } from "./review";
 import {
   activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, surfaceAction, tabName, worktreeName,
@@ -13,7 +15,7 @@ export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" }
   | { type: "settings"; agent?: AgentProviderId }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
-  | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean }
+  | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; initialPath?: string; origin?: TabOrigin }
   | { type: "commit"; wt: WorktreeRecord }
   | { type: "review"; scope: CodeContext; edit?: ReviewNote }
   | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
@@ -88,9 +90,9 @@ export function removeWorktree(wt: WorktreeRecord) {
   });
 }
 
-export function openFile(wtId: string, path: string, line?: number) {
+export function openFile(wtId: string, path: string, line?: number, group?: number) {
   flow().selectWorktree(wtId);
-  desk().open(wtId, { kind: "file", id: "file:" + path, path, line });
+  desk().open(wtId, { kind: "file", id: "file:" + path, path, line }, group);
 }
 
 export function openDiff(wtId: string, path: string) {
@@ -105,10 +107,12 @@ export function showChange(wtId: string, path: string) {
   desk().showPanel("diff", false);
 }
 
-export function newFile(markdown = false) {
-  const { wt } = selected();
+export function newFile(markdown = false, group?: number, initialPath?: string) {
+  const { wt, layout } = selected();
   if (!wt) return report(addProject());
-  show({ type: "newFile", wt, markdown });
+  if (group !== undefined && !layout?.groups[group]) return;
+  const origin = group !== undefined && layout ? tabOrigin(wt, layout.groups, group) : undefined;
+  show({ type: "newFile", wt, markdown, initialPath, origin });
 }
 
 export function openChat(wtId: string, id: string) {
@@ -184,11 +188,16 @@ export function newChat(providerId?: AgentProviderId, bot?: RoleBotRecord, group
   desk().open(wt.id, tab, group);
 }
 
-export function newBrowser(group?: number) {
+export function newBrowser(group?: number, value?: string) {
   const { wt } = selected();
   if (!wt) return report(addProject());
+  const id = "browser:" + crypto.randomUUID();
+  if (value) {
+    const url = previewAddress(value, flow().serverUrl, location.port);
+    usePreviews.setState({ [id]: { url, title: new URL(url).host } });
+  }
   flow().setActiveNav("workspace");
-  desk().open(wt.id, { kind: "browser", id: "browser:" + crypto.randomUUID() }, group);
+  desk().open(wt.id, { kind: "browser", id }, group);
 }
 
 export function botChat(bot: RoleBotRecord) {
