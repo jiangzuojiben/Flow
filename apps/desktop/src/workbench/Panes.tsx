@@ -7,6 +7,7 @@ import { agentSurface, canLaunch, chooseAgent, type WorktreeRecord } from "@flow
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
 import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, useBuffers, useDesk } from "./desk";
+import { useDraftStatus } from "./promptDrafts";
 import { useActivity } from "./activity";
 import {
   closeTab, deleteChat, desk, flow, merge, newAgent, newBrowser, newChat, newFile, newTerminal, reopen, report, show, split, switchSurface, toggleExpanded,
@@ -15,6 +16,7 @@ import { activeTab, getChat, moveTab, providerNames, surfaceAction, tabName, typ
 import { AppMenu } from "./Sidebar";
 import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui";
 import { Chat } from "./Chat";
+import { Composer } from "./Composer";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { Room } from "./Room";
 
@@ -180,9 +182,17 @@ export function RightToggle() {
 
 function Surface({ wt, tab, focused }: { wt: WorktreeRecord; tab: Tab; focused: boolean }) {
   const session = useFlowStore(s => s.snapshot.agentSessions.find(chat => chat.id === tab.id));
+  const isolated = useDraftStatus(s => s.isolated.has(tab.id));
+  if (isolated) return <div role="alert" className="composer-alert">此聊天的草稿归属待核对，暂时无法发送。</div>;
   if (tab.kind === "terminal") return <TerminalView id={tab.id} focused={focused}/>;
   if (tab.kind === "file") return <Editor wt={wt} tab={tab} focused={focused}/>;
   if (tab.kind === "diff") return <DiffReview wt={wt} path={tab.path} focused={focused}/>;
+  if (tab.kind === "draft" && tab.recoveryOnly) return <div className="chat">
+    <div className="chat-empty"><h2>恢复期间的输入</h2>
+      <p>聊天归属与原稿不一致，输入已单独保留。请核对工作区，复制到正确的聊天后再发送。</p>
+    </div>
+    <Composer wt={wt} chat={tab} focused={focused}/>
+  </div>;
   if (tab.kind === "draft") return <Chat wt={wt} chat={tab} focused={focused}/>;
   if (tab.kind === "room") return <Room id={tab.id} wt={wt} focused={focused}/>;
   if (!session) return null;

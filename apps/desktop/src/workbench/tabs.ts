@@ -17,7 +17,9 @@ export type ChatConfig = {
   botId?: string;
 };
 
-export type DraftTab = ChatConfig & { id: string; kind: "draft"; title?: string; placeholder?: boolean; confirmFullAccess?: boolean };
+export type DraftTab = ChatConfig & {
+  id: string; kind: "draft"; title?: string; placeholder?: boolean; confirmFullAccess?: boolean; recoveryOnly?: boolean;
+};
 export type FileSelection = { column: number; length: number; search?: true };
 export type Tab = DraftTab
   | { id: string; kind: "browser" }
@@ -82,7 +84,7 @@ export function tabName(tab: Tab, snap: AppStateSnapshot) {
 }
 
 export function getChat(tab: Tab, snap: AppStateSnapshot): DraftTab | AgentSessionRecord | undefined {
-  if (tab.kind === "draft") return tab;
+  if (tab.kind === "draft") return tab.recoveryOnly ? undefined : tab;
   return tab.kind === "session" ? snap.agentSessions.find(s => s.id === tab.id) : undefined;
 }
 
