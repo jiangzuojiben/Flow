@@ -56,16 +56,7 @@ export function worktreeName(wt: WorktreeRecord) {
   return wt.isMainCheckout && wt.name.endsWith(" (main)") ? wt.branch : wt.name;
 }
 
-export function projectWorktrees(worktrees: WorktreeRecord[], projectId: string, pinned: string[]) {
-  return worktrees.filter(w => w.projectId === projectId)
-    .sort((a, b) => Number(pinned.includes(b.id)) - Number(pinned.includes(a.id)));
-}
-
-export function workspaceShortcuts(snapshot: Pick<AppStateSnapshot, "projects" | "worktrees">,
-  { pinned, collapsed }: { pinned: string[]; collapsed: string[] }) {
-  return snapshot.projects.filter(project => !collapsed.includes(project.id))
-    .flatMap(project => projectWorktrees(snapshot.worktrees, project.id, pinned));
-}
+export { workspaceShortcuts } from "./workspaceList";
 
 export function tabName(tab: Tab, snap: AppStateSnapshot) {
   if (tab.kind === "browser") return "浏览器";

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bell, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
   CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, House, Layers,
@@ -14,7 +14,9 @@ import { useWorkflowDrafts } from "./workflowDrafts";
 import {
   addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
 } from "./actions";
-import { projectWorktrees, worktreeName, type DraftTab } from "./tabs";
+import { worktreeName, type DraftTab } from "./tabs";
+import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
+import { FilterSummary, WorkspaceControls } from "./WorkspaceControls";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
 
 export const navigation = [
@@ -81,10 +83,12 @@ function navigateTo(key: NavSection) {
   }
 }
 
-export function revealWorktree(wt: WorktreeRecord, focus = false) {
-  desk().configure({
-    leftOpen: true, collapsed: desk().prefs.collapsed.filter(id => id !== "projects" && id !== wt.projectId),
-  });
+export function revealWorktree(wt: WorktreeRecord | undefined, focus = false, clear = false) {
+  desk().configure(revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, wt?.id ?? null, clear));
+  if (wt) scrollToWorktree(wt, focus);
+}
+
+export function scrollToWorktree(wt: WorktreeRecord, focus = false) {
   requestAnimationFrame(() => {
     const target = document.getElementById("wt-" + wt.id)?.querySelector<HTMLButtonElement>(".wt-top");
     target?.scrollIntoView({ block: "nearest" });
@@ -197,16 +201,11 @@ function focusActiveSurface() {
   Array.from(fields).find(field => field.getClientRects().length)?.focus();
 }
 
-function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
+function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: boolean }) {
+  const { wt, sessions, terminals, pinned } = row;
   const selected = useFlowStore(s => s.selectedWorktreeId === wt.id);
-  const snap = useFlowStore(s => s.snapshot);
-  const unread = useActivity(s => s.unread);
-  const hasUnread = [...snap.teamRooms, ...snap.agentSessions].some(item => item.worktreeId === wt.id && unread.includes(item.id));
-  const sessions = snap.agentSessions.filter(s => s.worktreeId === wt.id);
   const layout = useDesk(s => s.layouts[wt.id]);
   const drafts = layout?.groups.flatMap(g => g.tabs).filter((t): t is DraftTab => t.kind === "draft") ?? [];
-  const terminals = snap.terminals.filter(t => t.worktreeId === wt.id && !t.linkedAgentSessionId);
-  const pinned = useDesk(s => s.prefs.pinned.includes(wt.id));
   const name = worktreeName(wt);
   const ref = useRef<HTMLDivElement>(null);
   const pin = () => {
@@ -237,11 +236,13 @@ function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
       <span className="truncate">{name}</span>
       {wt.isMainCheckout && <House/>}
       {pinned && <Pin/>}
-      {hasUnread && <span className="message-dot" title="有未读消息"/>}
-      <time>{relativeTime(sessions[0]?.updatedAt ?? wt.updatedAt)}</time>
+      {row.pending && <Bell className="workspace-pending" aria-label="待审批"/>}
+      {row.unread && <span className="message-dot" title="有未读消息"/>}
+      <time>{relativeTime(row.activity ? new Date(row.activity).toISOString() : undefined)}</time>
     </button>
     {wt.comment && <button className="wt-comment truncate" onClick={() => show({ type: "editWorktree", wt })}>{wt.comment}</button>}
     <div className="wt-meta">
+      {showProject && <span className="workspace-project truncate" title={row.project.repoPath}>{row.project.name}</span>}
       {sessions.slice(0, 7).map(s => <button key={s.id} className={"tiny-agent " + s.status}
         title={s.title + " · " + (s.surface === "cli" ? "CLI" : "聊天")} onClick={() => openChat(wt.id, s.id)}>
         <AgentIcon id={s.providerId} size={12}/>
@@ -279,14 +280,12 @@ function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {
   </div>;
 }
 
-function Project({ project }: { project: ProjectRecord }) {
-  const expanded = !useDesk(s => s.prefs.collapsed.includes(project.id));
-  const pins = useDesk(s => s.prefs.pinned);
-  const wts = projectWorktrees(useFlowStore(s => s.snapshot.worktrees), project.id, pins);
+function ProjectHeading({ project, expanded }: { project: ProjectRecord; expanded: boolean }) {
+  const worktrees = () => flow().snapshot.worktrees.filter(w => w.projectId === project.id);
   const toggle = () => desk().toggleCollapsed(project.id);
   const ref = useRef<HTMLDivElement>(null);
   const tint = [...project.name].reduce((n, c) => n + c.charCodeAt(0), 0) % 6;
-  return <section className="project">
+  return (
     <div className="project-head hover-row" ref={ref}
       onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
       <button aria-expanded={expanded} className="project-title" title={project.repoPath} onClick={toggle}>
@@ -304,7 +303,7 @@ function Project({ project }: { project: ProjectRecord }) {
             type: "confirm", title: "移除项目？", accept: "移除项目",
             message: `将从 Flow 移除“${project.name}”及它的会话、计划和工作流。磁盘上的项目文件将保留。`,
             run: async () => {
-              assertSaved(wts.map(w => w.id));
+              assertSaved(worktrees().map(w => w.id));
               const draft = Object.values(useWorkflowDrafts.getState().drafts).find(d => d.projectId === project.id);
               if (draft) throw new Error("请先保存或放弃工作流修改 · " + draft.name);
               await flow().dispatchCommand({ type: "project.remove", projectId: project.id });
@@ -313,12 +312,25 @@ function Project({ project }: { project: ProjectRecord }) {
         </Popup>
         <IconButton label={project.isGitRepo ? "为 " + project.name + " 创建新工作树" : "新建文件夹聊天"}
           onClick={() => {
-            if (project.isGitRepo) createWorktree(project);
-            else if (wts[0]) { flow().selectWorktree(wts[0].id); newChat(); }
+            if (project.isGitRepo) return createWorktree(project);
+            const first = worktrees()[0];
+            if (first) { flow().selectWorktree(first.id); newChat(); }
           }}><Plus/></IconButton>
       </div>
     </div>
-    {expanded && <div className="worktrees">{wts.map(w => <WorkspaceRow key={w.id} wt={w}/>)}</div>}
+  );
+}
+
+function WorkspaceSection({ group }: { group: WorkspaceGroup }) {
+  const { id, project, expanded, rows } = group;
+  return <section className="project">
+    {project ? <ProjectHeading project={project} expanded={expanded}/> : id !== "projects" &&
+      <button className="project-head project-title workspace-status-heading hover-row" aria-expanded={expanded}
+        onClick={() => desk().toggleCollapsed(id)}>
+        {expanded ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}
+        {group.label} · {rows.length}
+      </button>}
+    {expanded && <div className="worktrees">{rows.map(row => <WorkspaceRow key={row.wt.id} row={row} showProject={!project}/>)}</div>}
   </section>;
 }
 
@@ -328,7 +340,10 @@ export function Sidebar() {
   const wtId = useFlowStore(s => s.selectedWorktreeId);
   const layout = useDesk(s => s.layouts[wtId ?? ""]);
   const active = layout?.groups[layout.focused]?.active;
-  const { collapsed, botsHeight } = useDesk(s => s.prefs);
+  const { collapsed, botsHeight, pinned, workspaceView } = useDesk(s => s.prefs);
+  const groups = useMemo(() => workspaceGroups(snap, { collapsed, pinned, workspaceView }, unread),
+    [snap, collapsed, pinned, workspaceView, unread]);
+  const clear = () => revealWorktree(snap.worktrees.find(w => w.id === wtId), true, true);
   const [query, setQuery] = useState<string | null>(null);
   const botsRef = useRef<HTMLElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -400,9 +415,11 @@ export function Sidebar() {
           <button className="collapse-heading" aria-expanded={projectsOpen} onClick={() => desk().toggleCollapsed("projects")}>
             项目 {!projectsOpen && <ChevronRight/>}
           </button>
-          {snap.projects.length > 0 && <IconButton className="on-hover" label="折叠或展开所有项目 (Ctrl+Shift+H)" onClick={toggleProjects}>
+          {groups.length > 0 && workspaceView.groupBy !== "none" && <IconButton className="on-hover"
+            label={workspaceView.groupBy === "project" ? "折叠或展开所有项目 (Ctrl+Shift+H)" : "折叠或展开所有分组 (Ctrl+Shift+H)"} onClick={toggleProjects}>
             <ChevronsDownUp/>
           </IconButton>}
+          {snap.projects.length > 0 && <WorkspaceControls projects={snap.projects} view={workspaceView} clear={clear}/>}
           <Popup label="添加项目或工作区" trigger={<Plus/>} align="end">
             <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加本地项目</Action>
             <Action icon={<Pencil/>} onClick={() => show({ type: "import" })}>输入文件夹路径</Action>
@@ -411,8 +428,11 @@ export function Sidebar() {
               <Action key={p.id} icon={<GitBranch/>} onClick={() => createWorktree(p)}>为 {p.name} 新建工作区</Action>)}</>}
           </Popup>
         </div>
+        {projectsOpen && snap.projects.length > 0 && <FilterSummary projects={snap.projects} view={workspaceView} clear={clear}
+          hidden={!!wtId && !groups.some(group => group.rows.some(row => row.wt.id === wtId))}/>}
         {projectsOpen && <div className="side-scroll project-list">
-          {snap.projects.map(p => <Project key={p.id} project={p}/>)}
+          {groups.map(group => <WorkspaceSection key={group.id} group={group}/>)}
+          {!!snap.projects.length && !groups.length && <p className="empty-note" role="status">没有匹配的工作区</p>}
           {!snap.projects.length && <button className="import-link" onClick={() => report(addProject())}><Plus size={14}/>添加项目</button>}
         </div>}
       </section>
@@ -421,8 +441,10 @@ export function Sidebar() {
 }
 
 export function toggleProjects() {
-  const ids = flow().snapshot.projects.map(p => p.id);
-  const { collapsed } = desk().prefs;
+  const { prefs } = desk();
+  if (prefs.workspaceView.groupBy === "none") return desk().toggleCollapsed("projects");
+  const ids = workspaceGroups(flow().snapshot, prefs, useActivity.getState().unread).map(g => g.id);
+  const { collapsed } = prefs;
   const other = collapsed.filter(id => !ids.includes(id) && id !== "projects");
-  desk().configure({ collapsed: ids.every(id => collapsed.includes(id)) ? other : [...other, ...ids] });
+  desk().configure({ collapsed: collapsed.includes("projects") || ids.every(id => collapsed.includes(id)) ? other : [...other, ...ids] });
 }

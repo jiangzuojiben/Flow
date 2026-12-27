@@ -4,6 +4,7 @@ import { ownersOf, readDraftSnapshot, sameOwners } from "./draftCommit";
 import { draftTargets } from "./draftOwnership";
 import { loadDrafts, useDraftStatus } from "./promptDrafts";
 import { getChat, openTab, type DraftTab, type Layout, type Tab } from "./tabs";
+import { readWorkspaceView, type WorkspaceView } from "./workspaceList";
 
 export type Workbench = { prefs: Preferences; layouts: Record<string, Layout> };
 type Buffers = Record<string, PromptDraft>;
@@ -69,7 +70,11 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
     const state = saved.state;
     if (!record(state) || !record(state.prefs) || !record(state.layouts) ||
         (raw !== null && typeof state.prefs.rememberDrafts !== "boolean")) throw new Error("工作台数据无效");
-    const prefs = { ...defaults, ...state.prefs };
+    if (state.prefs.workspaceView !== undefined && !record(state.prefs.workspaceView)) throw new Error("偏好设置无效");
+    const prefs = {
+      ...defaults, ...state.prefs,
+      workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
+    };
     if (!validPreferences(prefs, defaults)) throw new Error("偏好设置无效");
     const layouts = state.layouts as Workbench["layouts"];
     if (!Object.values(layouts).every(validLayout)) throw new Error("工作区布局无效");
