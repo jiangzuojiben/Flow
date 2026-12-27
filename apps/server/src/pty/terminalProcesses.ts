@@ -28,23 +28,68 @@ function windowsApi() {
     error: kernel.func("uint32_t __stdcall GetLastError()"),
     open: kernel.func("intptr_t __stdcall OpenProcess(uint32_t, int, uint32_t)"),
     times: kernel.func("int __stdcall GetProcessTimes(intptr_t, void *, void *, void *, void *)"),
+    now: kernel.func("void __stdcall GetSystemTimePreciseAsFileTime(void *)"),
+    terminate: kernel.func("int __stdcall TerminateProcess(intptr_t, uint32_t)"),
+    wait: kernel.func("uint32_t __stdcall WaitForSingleObject(intptr_t, uint32_t)"),
     close: kernel.func("int __stdcall CloseHandle(intptr_t)"),
   };
 }
 
 let windows: ReturnType<typeof windowsApi> | undefined;
 
+function processStart(api: ReturnType<typeof windowsApi>, handle: number | bigint) {
+  const times = Buffer.alloc(32);
+  if (!api.times(handle, times, times.subarray(8), times.subarray(16), times.subarray(24)) ||
+      times.readBigUInt64LE(8)) throw new Error("终端进程已变更");
+  return times.readBigUInt64LE().toString();
+}
+
 function windowsStart(pid: number) {
   const api = windows ??= windowsApi();
   const handle = api.open(0x1000, 0, pid); // PROCESS_QUERY_LIMITED_INFORMATION
   if (!handle) throw new Error("无法读取终端进程");
   try {
-    const times = Buffer.alloc(32);
-    if (!api.times(handle, times, times.subarray(8), times.subarray(16), times.subarray(24)) ||
-        times.readBigUInt64LE(8)) throw new Error("终端进程已变更");
-    return times.readBigUInt64LE().toString();
+    return processStart(api, handle);
   } finally {
     api.close(handle);
+  }
+}
+
+// Pin every authorized process before doing anything destructive. A handle
+// cannot retarget a new process, even if its numeric PID is reused.
+export function pinTerminalProcesses(tree: readonly TerminalProcess[]) {
+  if (!tree.length || tree.some(row => !Number.isSafeInteger(row.pid) || row.pid <= 0 ||
+    row.pid === process.pid || row.pid > 0xffffffff)) return;
+  const api = windows ??= windowsApi();
+  const handles: (number | bigint)[] = [];
+  const release = () => { for (const handle of handles.splice(0)) api.close(handle); };
+  const exited = (handle: number | bigint) => api.wait(handle, 0) === 0;
+  const running = (handle: number | bigint) => api.wait(handle, 0) === 258; // WAIT_TIMEOUT
+  try {
+    for (const row of tree) {
+      // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
+      const handle = api.open(0x101001, 0, row.pid);
+      if (!handle) throw new Error("无法核实终端进程");
+      handles.push(handle);
+      if (processStart(api, handle) !== row.started) throw new Error("终端进程已变更");
+    }
+    return {
+      running: () => handles.length > 0 && handles.every(running),
+      stop() {
+        // Stop launchers first so the end of A cannot normally advance a
+        // batch to B. A successor that won the race is never in this list.
+        for (const handle of handles) {
+          if (exited(handle)) continue;
+          if (!running(handle) || !api.terminate(handle, 1) && !exited(handle)) return false;
+        }
+        return handles.length > 0;
+      },
+      exited: () => handles.length > 0 && handles.every(exited),
+      release,
+    };
+  } catch {
+    release();
+    return undefined;
   }
 }
 
@@ -83,19 +128,55 @@ export function terminalStart(pid: number) {
   } catch { return undefined; }
 }
 
+// Parent PID is historical on Windows. An older process that once had a
+// different parent with this PID (and all its descendants) is unrelated.
+// Read only candidate descendants and compare FILETIMEs without rounding.
+export function treeFromSnapshot(pid: number, rows: TerminalProcess[], captured?: bigint,
+  startOf: (row: TerminalProcess) => string | undefined = row => row.started): TerminalProcess[] | undefined {
+  const byId = new Map<number, TerminalProcess | undefined>();
+  const children = new Map<number, TerminalProcess[]>();
+  for (const row of rows) {
+    byId.set(row.pid, byId.has(row.pid) ? undefined : row);
+    const siblings = children.get(row.parent);
+    if (siblings) siblings.push(row);
+    else children.set(row.parent, [row]);
+  }
+  const root = byId.get(pid);
+  if (!root || !pid) return;
+  const tree: TerminalProcess[] = [];
+  const pending = [{ row: root, parentTime: 0n }];
+  const seen = new Set<number>();
+  for (const { row, parentTime } of pending) {
+    if (!byId.get(row.pid) || seen.has(row.pid) || !Number.isSafeInteger(row.pid) || row.pid <= 0 || !row.name) return;
+    seen.add(row.pid);
+    const started = startOf(row);
+    if (typeof started !== "string" || !started) return;
+    let created: bigint;
+    if (captured !== undefined) {
+      if (!/^[1-9]\d{0,19}$/.test(started)) return;
+      created = BigInt(started);
+      // OpenProcess may have found a replacement after the snapshot.
+      if (created > captured || created === parentTime) return;
+    } else {
+      const time = Date.parse(started);
+      if (!Number.isFinite(time)) return;
+      created = BigInt(time);
+    }
+    if (created < parentTime) continue;
+    tree.push({ ...row, started });
+    const next = children.get(row.pid) ?? [];
+    if (pending.length + next.length > 256) return;
+    for (const child of next.sort((a, b) => a.pid - b.pid)) pending.push({ row: child, parentTime: created });
+  }
+  return tree;
+}
+
 export function terminalTree(pid: number): TerminalProcess[] | undefined {
   try {
-    const rows = process.platform === "win32" ? windowsRows() : unixRows();
-    const root = rows.find(row => row.pid === pid);
-    if (!root) return;
-    const tree = [root];
-    for (const processRow of tree) {
-      if (process.platform === "win32") processRow.started = windowsStart(processRow.pid);
-      const children = rows.filter(row => row.parent === processRow.pid).sort((a, b) => a.pid - b.pid);
-      if (tree.length + children.length > 256 || children.includes(root)) return;
-      tree.push(...children);
-    }
-    return tree;
+    if (process.platform !== "win32") return treeFromSnapshot(pid, unixRows());
+    const captured = Buffer.alloc(8);
+    (windows ??= windowsApi()).now(captured);
+    return treeFromSnapshot(pid, windowsRows(), captured.readBigUInt64LE(), row => windowsStart(row.pid));
   } catch {
     // Access denied, an incomplete snapshot or a child vanishing mid-read
     // must never count as evidence that a terminal is safe to close.

@@ -4,7 +4,7 @@ import type { AgentProviderId } from "@flow/shared";
 import { initialCmdTree } from "./cmdJob.js";
 import { terminalStart, terminalTree, type TerminalProcess } from "./terminalProcesses.js";
 
-type CliWork = { verdict: "agent" | "other"; fingerprint: string } | { verdict: "exited" | "unknown" };
+type CliWork = { verdict: "agent" | "other"; tree: TerminalProcess[] } | { verdict: "exited" } | { verdict: "unknown" };
 
 const shell = /^(?:powershell|pwsh|cmd|bash|zsh|sh|fish|wsl)$/i;
 const identity = (tree: TerminalProcess[]) => JSON.stringify(tree.map(p => [p.pid, p.parent, p.started, p.name]));
@@ -48,8 +48,6 @@ export class CliWorkTracker {
     const tree = terminalTree(this.pid);
     if (!tree?.length || !this.started || tree.some(p => !p.started)) return { verdict: "unknown" };
     if (tree[0].started !== this.started) throw new Error("终端进程已变更，已保留终端。");
-    const fingerprint = identity(tree);
-
     if (this.batch) {
       if (!this.terminalId || !this.file || tree.length < 3) return { verdict: "unknown" };
       const initial = initialCmdTree(this.terminalId, tree.map(p => p.pid));
@@ -59,20 +57,20 @@ export class CliWorkTracker {
       const original = initial && cmd.name === "cmd" && cmd.parent === shim.pid && program.parent === cmd.pid &&
         ["node", expected, this.provider].includes(program.name) && (tree.length === 3 ||
           tree.length === 4 && program.name === "node" && native.parent === program.pid && native.name === this.provider);
-      return { verdict: original ? "agent" : "other", fingerprint };
+      return { verdict: original ? "agent" : "other", tree };
     }
 
     if (this.provider === "mock") {
       if (!this.anchor) return { verdict: "unknown" };
       if (tree.length === 1) return { verdict: "exited" };
-      return { verdict: fingerprint === this.anchor ? "agent" : "other", fingerprint };
+      return { verdict: identity(tree) === this.anchor ? "agent" : "other", tree };
     }
 
-    if (tree.length > 1) return { verdict: "other", fingerprint };
+    if (tree.length > 1) return { verdict: "other", tree };
     const name = tree[0].name;
     const expected = this.file && basename(this.file).replace(/\.exe$/i, "").toLowerCase();
     // POSIX exec can replace the program while retaining the PID.
-    const original = this.anchor ? this.anchor === fingerprint : name.toLowerCase() === expected;
-    return !shell.test(name) && original ? { verdict: "agent", fingerprint } : { verdict: "unknown" };
+    const original = this.anchor ? this.anchor === identity(tree) : name.toLowerCase() === expected;
+    return !shell.test(name) && original ? { verdict: "agent", tree } : { verdict: "unknown" };
   }
 }

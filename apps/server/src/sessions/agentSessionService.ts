@@ -46,6 +46,7 @@ export interface SessionServiceEvents {
 
 export class AgentSessionService {
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly returning = new Map<string, Promise<unknown>>();
   private readonly pending = new Set<Promise<void>>();
   private stopping = false;
   private readonly transcriptResolver: TranscriptResolver;
@@ -444,6 +445,7 @@ export class AgentSessionService {
     }
 
     if (targetSurface !== "cli" && targetSurface !== "chat") throw new Error("无效的会话类型");
+    if (this.returning.has(sessionId)) throw new Error("正在返回聊天，请稍后重试。");
     if (options?.sourceTerminalId !== undefined && options.sourceTerminalId !== session.activeTerminalId ||
         options?.confirmTerminalClose !== undefined && (targetSurface !== "chat" || session.surface !== "cli")) {
       throw new Error("会话状态已变更，请重新打开会话。");
@@ -521,7 +523,22 @@ export class AgentSessionService {
     const decision = this.ptys.prepareChatReturn({ ...session, providerSessionId }, options?.confirmTerminalClose);
     if ("warning" in decision) return { session, importedCount: 0, terminalWarning: decision.warning };
     const syncRes = this.adoptTranscript(session, resolved);
-    const terminal = decision.finish();
+    // Windows can keep a PTY alive after the original launcher exits.
+    // Do not start a second switch or a structured turn while it drains.
+    const closing = decision.finish();
+    this.returning.set(sessionId, closing);
+    let terminal;
+    try {
+      terminal = await closing;
+    } finally {
+      this.returning.delete(sessionId);
+    }
+    const current = this.store.getAgentSession(sessionId);
+    if (this.stopping || !current || current.surface !== "cli" || current.activeTerminalId !== session.activeTerminalId ||
+        current.providerSessionId !== syncRes.session.providerSessionId || current.policy !== session.policy) {
+      throw new Error("会话状态已变更，请重新打开会话。");
+    }
+    this.adapters.settings.assertAvailable(current.providerId, "chat", current.policy);
 
     const updated = this.store.updateAgentSession(
       sessionId,
@@ -654,6 +671,7 @@ export class AgentSessionService {
   }
 
   deleteSession(sessionId: string): void {
+    if (this.returning.has(sessionId)) throw new Error("正在返回聊天，请稍后重试。");
     if (this.activeControllers.has(sessionId)) throw new Error("请先停止运行，再删除会话");
     const session = this.store.getAgentSession(sessionId);
     if (session?.activeTerminalId) {
@@ -667,7 +685,7 @@ export class AgentSessionService {
     for (const controller of this.activeControllers.values()) {
       controller.abort();
     }
-    await Promise.allSettled([...this.pending]);
+    await Promise.allSettled([...this.pending, ...this.returning.values()]);
     this.activeControllers.clear();
   }
 }
