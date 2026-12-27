@@ -17,15 +17,20 @@ const spaced = join(project, "src", "target " + "component ".repeat(9) + "view.t
 mkdirSync(join(project, "src"), { recursive: true });
 mkdirSync(outside);
 writeFileSync(join(project, "src", "relative.ts"), "first\nabcdef\n");
+writeFileSync(join(project, "src", "same.ts"), "same file\n");
+writeFileSync(join(project, "src", "other.ts"), "line1\nline2\nthird123\n");
 writeFileSync(join(project, "guide.md"), "# Guide\npreview target\n");
 writeFileSync(spaced, "one\ntwo\nzyxwvuts\n");
 writeFileSync(join(outside, "outside.ts"), "outside\n");
+writeFileSync(join(outside, "out.ts"), "outside\n");
 symlinkSync(outside, join(project, "escape"), process.platform === "win32" ? "junction" : "dir");
 const fixture = createServer((req, res) => {
   res.setHeader("Content-Type", "text/html");
-  res.end("<title>Flow preview fixture</title>");
+  res.end(req.url === "/after-rel" ? "<title>After relative preview</title>" : "<title>Flow preview fixture</title>");
 });
-const preview = "http://localhost:" + await bindTestPort(fixture) + "/demo?q=transient-link#test";
+const previewPort = await bindTestPort(fixture);
+const preview = "http://localhost:" + previewPort + "/demo?q=transient-link#test";
+const afterRelPreview = "http://localhost:" + previewPort + "/after-rel";
 const reservation = createServer();
 const port = await bindTestPort(reservation);
 await new Promise(done => reservation.close(done));
@@ -36,7 +41,10 @@ try {
   const output = [
     "错误 ./src/relative.ts:2:4", "at render (" + spaced + ":3:6)", "src/relative.ts:2:99",
     "guide.md:1", "guide.md:2:5",
-    "../Other Project/outside.ts:1", "escape/outside.ts:1",
+    "../Other Project/outside.ts:1", "TAIL_LEAK C:\\My.App src\\same.ts",
+    outside + "\\out.ts and src/other.ts:3:2",
+    "../outside.ts localhost:" + previewPort + "/after-rel",
+    "escape/outside.ts:1",
     "http://localhost:" + port + "/api/health", "Local: " + preview,
   ].join("\n") + "\n";
   const script = join(dir, "diagnostics.cjs");
@@ -101,6 +109,7 @@ try {
 
   await click("relative.ts", false);
   await click("Project/outside");
+  await click("src\\same.ts");
   await click("/api/health");
   await page.getByText("不能在预览标签中打开 Flow 自身的服务。").waitFor();
   await page.getByRole("button", { name: "关闭提示" }).click();
@@ -136,6 +145,13 @@ try {
   await page.keyboard.press("Control+w");
   await click("view.ts:3:6");
   await expectCaret("zyxwvuts", 6);
+  await page.keyboard.press("Control+w");
+  await click("src/other.ts:3:2");
+  await expectCaret("third123", 2);
+  await page.keyboard.press("Control+w");
+  await click("/after-rel");
+  await page.getByRole("tab", { name: "After relative preview" }).waitFor();
+  assert.equal(await page.getByLabel("网址", { exact: true }).inputValue(), afterRelPreview);
   await page.keyboard.press("Control+w");
   await click("transient-link");
   await page.getByRole("tab", { name: "Flow preview fixture" }).waitFor();
