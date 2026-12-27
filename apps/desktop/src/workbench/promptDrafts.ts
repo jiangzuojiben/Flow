@@ -4,6 +4,7 @@ import type { Attachment, PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
 import { DraftWriteError, ownersOf, prepareDraftCommit, readDraftSnapshot, sameOwners, type DraftSnapshot } from "./draftCommit";
 import { retainedTabs, withoutRemoved, type DraftTargets } from "./draftOwnership";
+import { loadPromptTexts, pasteIndexKey, savePromptTexts } from "./pastedText";
 import type { Workbench } from "./workbenchStorage";
 
 type Prompts = Record<string, PromptDraft>;
@@ -49,8 +50,8 @@ export function loadDrafts(prefs: Partial<Options>, snapshot?: DraftSnapshot): P
     if (read(snapshot.text).length) throw new Error("草稿文字偏好不匹配");
     return prompts;
   }
-  for (const [id, text] of read(snapshot.text)) {
-    if (typeof text === "string" && text) prompts[id] = { text, attachments: [] };
+  for (const [id, draft] of Object.entries(loadPromptTexts(snapshot.text ?? "{}"))) {
+    prompts[id] = { ...draft, attachments: [] };
   }
   if (prefs.rememberDraftAttachments !== true) return prompts;
   for (const [id, entries] of read(snapshot.index)) {
@@ -160,27 +161,29 @@ function retainVersion(previous: DraftSnapshot, keepFiles: boolean, workbench: s
   if (!previous.workbench || !previous.owners) throw new Error("无法核验草稿归属");
   const saved = JSON.parse(previous.workbench);
   const { prefs, layouts } = saved.state as Workbench;
-  const texts = read(previous.text);
+  const rawTexts = read(previous.text);
+  const prevTexts = previous.text ? loadPromptTexts(previous.text) : {};
   const files = read(previous.index);
-  const allIds = new Set([...texts, ...files].map(([id]) => id));
+  const allIds = new Set([...Object.keys(prevTexts), ...files.map(([id]) => id)]);
   if (saved.version !== 0 || prefs.rememberDrafts !== true ||
       (files.length > 0 && prefs.rememberDraftAttachments !== true) ||
       files.some(([, list]) => !Array.isArray(list) || !list.length ||
         list.some(slot => typeof slot?.key !== "string" || !slot.key)) ||
-      texts.some(([, value]) => typeof value !== "string" || !value) ||
+      rawTexts.some(([id, value]) => id !== pasteIndexKey && (typeof value !== "string" || !value)) ||
       !sameOwners(ownersOf(layouts, allIds), previous.owners)) throw new Error("无法核验草稿版本");
   prefs.rememberDraftAttachments = keepFiles;
   const next = targets ? withoutRemoved(layouts, targets) : layouts;
   saved.state.layouts = next;
   if (targets && prefs.pinned) prefs.pinned = prefs.pinned.filter(id => !targets.removedWorktrees.has(id));
   const kept = retainedTabs(next);
-  const body = texts.filter(([id]) => kept.has(id));
+  const retainedText = savePromptTexts(Object.entries(prevTexts), kept);
+  if (retainedText.skipped) throw new Error("无法核验草稿版本");
   const index = keepFiles ? files.filter(([id]) => kept.has(id)) : [];
   return {
     workbench: JSON.stringify(saved),
-    text: body.length ? JSON.stringify(Object.fromEntries(body)) : null,
+    text: retainedText.empty ? null : retainedText.serialized,
     index: index.length ? JSON.stringify(Object.fromEntries(index)) : null,
-    owners: ownersOf(next, new Set([...body, ...index].map(([id]) => id))),
+    owners: ownersOf(next, new Set([...retainedText.savedIds, ...index.map(([id]) => id)])),
   };
 }
 
@@ -198,24 +201,18 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
   targets?: DraftTargets) {
   const status = useDraftStatus.getState();
   if (status.readError) return writes;
-  const recent = prefs.rememberDrafts ? Object.entries(prompts).filter(([id]) => ids.has(id)).reverse() : [];
-  const skipped = new Set<string>();
-  const texts: [string, string][] = [];
-  let remaining = 512 * 1024;
-  for (const [id, { text }] of recent) {
-    if (!text) continue;
-    if (text.length > remaining) { skipped.add(id); continue; }
-    remaining -= text.length;
-    texts.push([id, text]);
-  }
-  const overflow = skipped.size > 0;
-  const text = !overflow && texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null;
+  const entries = prefs.rememberDrafts ? Object.entries(prompts).filter(([id]) => ids.has(id)) : [];
+  const savedText = savePromptTexts(entries, ids);
+  const skipped = savedText.skippedIds;
+  const overflow = savedText.skipped;
+  const text = !overflow && !savedText.empty ? savedText.serialized : null;
+  const textIds = !overflow ? savedText.savedIds : [];
   const files = new Map<string, Attachment>();
   const isolated = new Set<Attachment>();
   const waiting: string[] = [];
   const index: Record<string, Slot[]> = Object.create(null);
   if (prefs.rememberDraftAttachments) {
-    for (const [id, prompt] of recent.sort(([a], [b]) => a.localeCompare(b))) {
+    for (const [id, prompt] of [...entries].sort(([a], [b]) => a.localeCompare(b))) {
       // Keep already indexed files for absent owners, but do not recreate
       // revoked copies until their workspace and tab can be verified again.
       const held = status.isolated.has(id);
@@ -267,7 +264,7 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
         if (overflow) return retainVersion(previous, prefs.rememberDraftAttachments, workbench, targets);
         return {
           workbench, text, index: files.size ? JSON.stringify(index) : null,
-          owners: ownersOf(layouts, new Set([...texts.map(([id]) => id), ...Object.keys(index)])),
+          owners: ownersOf(layouts, new Set([...textIds, ...Object.keys(index)])),
         };
       });
       const old = indexedSlots(commit.previous.index);
@@ -321,11 +318,14 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
       });
     } catch (error) {
       const part = error instanceof DraftWriteError ? error.part : "workbench";
-      if (current()) useDraftStatus.setState({
-        pending: false, restoring, cleanupError: published || removingFiles, failed,
-        textError: !published && part === "text", indexError: !published && part === "index",
-        preferencesError: !published && part === "workbench",
-      });
+      if (current()) {
+        lastAttempt = undefined;
+        useDraftStatus.setState({
+          pending: false, restoring, cleanupError: published || removingFiles, failed,
+          textError: !published && part === "text", indexError: !published && part === "index",
+          preferencesError: !published && part === "workbench",
+        });
+      }
     }
   };
   // Publish revocations synchronously, even if a previous open is stalled
