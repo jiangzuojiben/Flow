@@ -21,6 +21,30 @@ function epicKey(projectId: string, epicId: string): string {
   return `${projectId}:${epicId}`;
 }
 
+const ANSI_PATTERN = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
+const CONTROL_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const DIVIDER_LINE_PATTERN = /^[\u23af\u2500\u2501\-=_*\s[\]0-9/]+$/;
+const FAILURE_LINE_PATTERN = /(?:^FAIL\b|AssertionError|TypeError|ReferenceError|SyntaxError|\berror TS\d+|\bError:|\bERR_)/;
+
+export function summarizeVerifyFailure(stderr: string, stdout: string, maxChars = 240): string {
+  const clean = (text: string) =>
+    text
+      .replace(/\r\n?/g, "\n")
+      .replace(ANSI_PATTERN, "")
+      .replace(CONTROL_PATTERN, "");
+  const raw = clean(stderr).trim() || clean(stdout).trim();
+  if (!raw) return "";
+  const lines = raw
+    .split("\n")
+    .map(line => line.replace(/\s+/g, " ").trim())
+    .filter(line => line.length > 0 && !DIVIDER_LINE_PATTERN.test(line));
+  if (!lines.length) return "";
+  const hitIndex = lines.findIndex(line => FAILURE_LINE_PATTERN.test(line));
+  const picked = hitIndex >= 0 ? lines.slice(hitIndex, hitIndex + 3) : lines.slice(-3);
+  const joined = picked.join(" | ");
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
+}
+
 const MAX_ATTACHMENT_TEXT_CHARS = 12_000;
 
 export class EpicAutoRunner {
@@ -644,10 +668,10 @@ export class EpicAutoRunner {
             return;
           }
           if (!cmdRes.ok) {
-            const tail = (cmdRes.stderr || cmdRes.stdout).slice(-240);
+            const summary = summarizeVerifyFailure(cmdRes.stderr, cmdRes.stdout);
             this.patchRun(key, controller, {
               status: "failed",
-              lastError: `${claimedTicket.id} 验收命令失败 (exit ${cmdRes.exitCode})${tail ? `: ${tail}` : ""}`,
+              lastError: `${claimedTicket.id} 验收命令失败 (exit ${cmdRes.exitCode})${summary ? `: ${summary}` : ""}`,
             });
             return;
           }
