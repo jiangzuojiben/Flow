@@ -6,6 +6,7 @@ import {
 import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk, blankPrompt, updatePrompt, type Attachment } from "./desk";
+import { inputMethodActive } from "./inputMethod";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
 import { DraftAttachment } from "./DraftAttachment";
@@ -22,6 +23,8 @@ import { ContextUsage } from "./ContextUsage";
 import { AgentPrompt } from "./AgentPrompt";
 import { useNoticeTarget } from "./notifications";
 import { PromptQueue } from "./PromptQueue";
+import { useReviews } from "./review";
+import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
@@ -140,15 +143,20 @@ export function Composer({ wt, chat, focused }: Props) {
     let id = chat.id;
     try {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
+      const reviewRefs = reviewsForSend(prompt, useReviews.getState().notes);
       const body = prompt.pastes?.length ? text : text.trim();
       const content = [formatReply(body, prompt.quote), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) id = await materialize(wt.id, chat, "chat");
+      if (draft && useBuffers.getState().prompts[id] !== prompt) {
+        notice("草稿已更新，请检查后再发送。");
+        return;
+      }
       useBuffers.getState().setPrompt(id, blankPrompt);
       if (queued) await flow().dispatchCommand({
-        type: "session.queue", sessionId: id, operation: { action: "add", prompt: content, images },
+        type: "session.queue", sessionId: id, operation: { action: "add", prompt: content, images, reviewRefs },
       });
-      else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images });
+      else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images, reviewRefs });
       setCursor(0);
     } catch (error) {
       const current = useBuffers.getState().prompts[id];
@@ -159,7 +167,7 @@ export function Composer({ wt, chat, focused }: Props) {
     }
   };
   const keyDown = (e: KeyboardEvent<HTMLElement>) => {
-    if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (composing || inputMethodActive(e.nativeEvent)) return;
     if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
     if (showHints && choices.length && !e.shiftKey) {
@@ -276,10 +284,10 @@ export function Composer({ wt, chat, focused }: Props) {
       <Popup label="当前智能体" align="end" above className="context-provider"
         trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
         <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>
-        <Action icon={<SquareTerminal/>} hint="Ctrl ⇧ J" disabled={running || sending || unavailable || !agent?.supportsInteractiveCli}
+        <Action icon={<SquareTerminal/>} shortcut="switchSurface" disabled={running || sending || unavailable || !agent?.supportsInteractiveCli}
           onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, agent).label}</Action>
         <Action icon={<LockKeyhole/>} onClick={() => show({ type: "settings", agent: chat.providerId })}>智能体设置</Action>
-        <Action icon={<CircleHelp/>} onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
+        <Action icon={<CircleHelp/>} shortcut="help" onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
       </Popup>
     </div>
   </div>;

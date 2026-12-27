@@ -1,10 +1,11 @@
 import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings, type TerminalShellId } from "@flow/shared";
-import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
+import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { defaultWorkspaceView, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
+import type { ShortcutOverrides } from "./keybindings";
 import type { PasteDraft } from "./pastedText";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
@@ -31,6 +32,7 @@ export type Preferences = {
   wrapLines: boolean;
   floatingHeight: number;
   sendWithMod: boolean;
+  shortcuts: ShortcutOverrides;
   rail: boolean;
   rememberDrafts: boolean;
   rememberDraftAttachments: boolean;
@@ -48,7 +50,7 @@ export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, avatars: {}, preferred: "codex", policy: "worktree_write",
   zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
-  rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350,
+  rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350, shortcuts: {},
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
   notifyCompletion: false, notifyInput: false, muteFocused: true,
 };
@@ -111,7 +113,7 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 
 // Keep file contents and attachment data out of persistent preferences.
 export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
-export type PromptDraft = PasteDraft & { attachments: Attachment[]; quote?: MessageQuote };
+export type PromptDraft = PasteDraft & { attachments: Attachment[]; quote?: MessageQuote; reviewRefs?: ReviewRef[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 interface Buffers {
   prompts: Record<string, PromptDraft>;

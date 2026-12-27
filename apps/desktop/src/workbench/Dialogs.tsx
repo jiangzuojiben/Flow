@@ -12,7 +12,8 @@ import { Timeline } from "./Chat";
 import { OrcaProjects } from "./OrcaProjects";
 import { GitCommit } from "./GitCommit";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
-import { shortcutList } from "./shortcuts";
+import { useDesk } from "./desk";
+import { scopeNames, shortcutIds, shortcutListLabel, shortcuts, shortcutScopes } from "./keybindings";
 import { useNoticeEditor } from "./notifications";
 
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
@@ -91,13 +92,15 @@ function WorktreeForm({ project, wt, initialBase }: { project: ProjectRecord; wt
 
 function ReviewForm({ scope, edit }: { scope: CodeContext; edit?: ReviewNote }) {
   const [text, setText] = useState(edit?.text ?? "");
+  const [id] = useState(() => crypto.randomUUID());
   return <Form title={edit ? "编辑评审意见" : "添加评审意见"} accept={edit ? "保存意见" : "添加意见"}
-    disabled={!text.trim()} width={520} submit={() => addNote(scope, text, edit?.id)}>
+    disabled={!text.trim()} width={520} submit={() => addNote(scope, text, id, edit)}>
     <p className="modal-sub">{locationLabel(scope)}</p>
     {scope.excerpt && <pre className="review-code">{scope.excerpt}</pre>}
     <label>评审意见<textarea data-autofocus value={text} rows={4} maxLength={5000}
       placeholder="说明需要修改或确认的内容…" onChange={e => setText(e.target.value)}/></label>
-    <p className="modal-sub">可在右侧「源代码管理」中汇总意见，再带入聊天。</p>
+    <p className="modal-sub">{edit ? "保存不会改写已带入的草稿或待发消息。" :
+      "意见和选中原文保存在本机。可在「源代码管理」中带入聊天，发送成功后自动移除。"}</p>
   </Form>;
 }
 
@@ -268,6 +271,23 @@ function SessionHistory({ id, title }: { id: string; title: string }) {
   </Modal>;
 }
 
+function ShortcutList() {
+  const prefs = useDesk(s => s.prefs);
+  return <Modal title="键盘快捷键" close={close} width={520}>
+    <div className="form-body setting-list">
+      <button className="secondary" onClick={() => show({ type: "settings", page: "shortcuts" })}>自定义快捷键</button>
+      {shortcutScopes.map(scope => <section key={scope}>
+        <h3>{scopeNames[scope]}</h3>
+        {shortcutIds.filter(id => shortcuts[id].scope === scope).map(id =>
+          <div className="agent-info" key={id}>{shortcuts[id].label}<kbd>{shortcutListLabel(id, prefs.shortcuts) || "未设置"}</kbd></div>)}
+      </section>)}
+      <h3>输入与列表导航</h3>
+      <div className="agent-info">发送消息<kbd>{prefs.sendWithMod ? "Ctrl+Enter" : "Enter"}</kbd></div>
+      <div className="agent-info">在项目列表中切换、打开或编辑<kbd>↑ ↓ / Enter / F2</kbd></div>
+    </div>
+  </Modal>;
+}
+
 export function Dialogs() {
   const overlay = useOverlay(s => s.overlay);
   if (!overlay) return null;
@@ -294,10 +314,6 @@ export function Dialogs() {
     case "confirm": return <Form title={overlay.title} accept={overlay.accept} submit={overlay.run} danger={!overlay.neutral}>
       <p className="confirm-copy">{overlay.message}</p>
     </Form>;
-    case "shortcuts": return <Modal title="键盘快捷键" close={close} width={490}>
-      <div className="form-body setting-list">
-        {shortcutList.map(([label, shortcut]) => <div className="agent-info" key={label}>{label}<kbd>{shortcut}</kbd></div>)}
-      </div>
-    </Modal>;
+    case "shortcuts": return <ShortcutList/>;
   }
 }

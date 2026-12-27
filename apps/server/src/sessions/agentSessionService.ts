@@ -9,6 +9,7 @@ import type {
   FlowCommand,
   FlowCommandResultMap,
   AgentPermission,
+  ReviewRef,
   SessionMessageRecord,
   SessionSurfaceMode,
   SessionToolEvent,
@@ -16,6 +17,7 @@ import type {
 } from "@flow/shared";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { changeQueue, nextPrompt, type QueueOperation } from "../db/promptQueue.js";
+import { finishReviews, linkReviews } from "../db/reviewNotes.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { discoverComposerCatalog } from "../adapters/composerCatalog.js";
@@ -283,7 +285,7 @@ export class AgentSessionService {
     if (this.stopping || this.activeControllers.has(sessionId)) return;
     try {
       const item = nextPrompt(this.store.db, sessionId);
-      if (item) await this.sendMessage(sessionId, item.prompt, item.images, item.id);
+      if (item) await this.sendMessage(sessionId, item.prompt, item.images, item.id, item.reviewRefs);
     } catch (error) {
       changeQueue(this.store, sessionId, { action: "pause" }, false);
       throw error;
@@ -294,14 +296,15 @@ export class AgentSessionService {
     sessionId: string,
     prompt: string,
     images: ChatImage[] = [],
-    queuedId?: string
+    queuedId?: string,
+    reviewRefs?: ReviewRef[]
   ): Promise<{ userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord }> {
     const session = this.store.getAgentSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
     }
     if (this.stopping) throw new Error("服务正在退出。");
-    if (queuedId && session.surface !== "chat") throw new Error("请先切回聊天。");
+    if ((queuedId || reviewRefs?.length) && session.surface !== "chat") throw new Error("请先切回聊天。");
     if (this.activeControllers.has(sessionId)) {
       throw new Error("A turn is already running in this session. Wait or abort it first.");
     }
@@ -358,6 +361,7 @@ export class AgentSessionService {
     const turn = this.admitWriter(currentSession, () => {
       this.store.insertSessionMessage(userMessage, images, queuedId);
       this.store.insertSessionMessage(assistantMessage);
+      linkReviews(this.store.db, sessionId, prompt, reviewRefs, { replyId: assistantMessage.id });
       this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined, contextUsage: undefined });
       return {
         releaseWriter: this.ptys.protectTurn(currentSession, assistantMessage.id),
@@ -464,13 +468,6 @@ export class AgentSessionService {
         }
         if (controller.signal.aborted) throw new Error("回合已停止");
         if (!this.store.getAgentSession(sessionId)) return;
-        this.store.updateSessionMessage(assistantMessage.id, {
-          content: res.outputText || accText,
-          thinking: res.thinkingText || accThinking || undefined,
-          toolEvents: finishTools("done"),
-          status: "completed",
-        });
-
         // Codex exec only streams billing totals. Reuse the already validated
         // transcript read, never a different session or an earlier prompt.
         const resolved = res.transcriptPath ? null : this.transcriptResolver.resolveAndParse({
@@ -482,19 +479,30 @@ export class AgentSessionService {
             ? { model: currentSession.model, prompt, startedAt: Date.parse(now) } : undefined,
         });
 
-        if (!this.store.getAgentSession(sessionId)) return;
-        this.store.updateAgentSession(
-          sessionId,
-          {
-            providerSessionId: boundNativeId,
-            transcriptPath: res.transcriptPath || resolved?.transcriptPath || currentSession.transcriptPath,
-            ...(resolved?.contextUsage ? { contextUsage: resolved.contextUsage } : {}),
-            lastTurnCompletedAt: new Date().toISOString(),
-            status: "idle",
-            lastError: undefined,
-          },
-          "session.turn.completed"
-        );
+        const completed = this.store.runInTx(() => {
+          if (!this.store.getAgentSession(sessionId)) return false;
+          this.store.updateSessionMessage(assistantMessage.id, {
+            content: res.outputText || accText,
+            thinking: res.thinkingText || accThinking || undefined,
+            toolEvents: finishTools("done"),
+            status: "completed",
+          });
+          if (reviewRefs?.length) finishReviews(this.store.db, assistantMessage.id);
+          this.store.updateAgentSession(
+            sessionId,
+            {
+              providerSessionId: boundNativeId,
+              transcriptPath: res.transcriptPath || resolved?.transcriptPath || currentSession.transcriptPath,
+              ...(resolved?.contextUsage ? { contextUsage: resolved.contextUsage } : {}),
+              lastTurnCompletedAt: new Date().toISOString(),
+              status: "idle",
+              lastError: undefined,
+            },
+            "session.turn.completed"
+          );
+          return true;
+        });
+        if (!completed) return;
         this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
         if (currentSession.policy !== "plan_readonly") {
           this.events.onWorktreeMayHaveChanged(wt.id);

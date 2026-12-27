@@ -5,16 +5,25 @@ import { useFlowStore } from "../store/useFlowStore";
 import { desk, selected, useOverlay } from "./actions";
 import { usePreviews } from "./BrowserTab";
 import { useBuffers, useDesk } from "./desk";
+import { matchShortcut, shortcutLabel } from "./keybindings";
 import { useNoticeTarget } from "./notifications";
 import { shortcutBlocked } from "./shortcuts";
 import { tabColor } from "./tabAppearance";
 import { getChat, recentTabs, tabName, type Group, type Tab } from "./tabs";
 
-type Preview = { tabs: Tab[]; index: number; modifier: "Control" | "Meta" };
+type Modifier = "Control" | "Meta" | "Alt";
+type Preview = { tabs: Tab[]; index: number; modifier: Modifier };
 
 function consume(event: KeyboardEvent) {
   event.preventDefault();
   event.stopImmediatePropagation();
+}
+
+function holdModifier(event: KeyboardEvent): Modifier | undefined {
+  if (event.ctrlKey) return "Control";
+  if (event.metaKey) return "Meta";
+  if (event.altKey) return "Alt";
+  return undefined;
 }
 
 export function RecentTabSwitcher({ wtId }: { wtId?: string }) {
@@ -28,9 +37,9 @@ export function RecentTabSwitcher({ wtId }: { wtId?: string }) {
   const blocked = overlayBlocked || noticeBlocked;
   // A physical press outlives its preview, including the listener replacement
   // when the new pane, editor or terminal gets focus. A fresh down also ends
-  // the previous press if another window received the missing Tab keyup.
-  const held = useRef(false);
-  const setHeld = useCallback((value: boolean) => {
+  // the previous press if another window received the missing keyup.
+  const held = useRef<string | false>(false);
+  const setHeld = useCallback((value: string | false) => {
     if (held.current === value) return;
     held.current = value;
     window.flowDesktop?.setSwitchTabHeld(value);
@@ -51,26 +60,35 @@ export function RecentTabSwitcher({ wtId }: { wtId?: string }) {
         cancel();
         return;
       }
-      if (event.code !== "Tab") {
-        if (pending && !["Shift", "Control", "Meta"].includes(event.key)) cancel();
+      const action = matchShortcut(event, "global", desk().prefs.shortcuts);
+      const match = action === "recentTab" || action === "reverseRecentTab";
+      const sameHeld = held.current && event.code === held.current;
+      if (!match && !sameHeld) {
+        if (pending && !["Shift", "Control", "Meta", "Alt"].includes(event.key)) cancel();
         return;
       }
-      const cycle = !!group && !!wtId && !blocked && !event.altKey && (event.ctrlKey || event.metaKey) &&
+      const cycle = match && !!group && !!wtId && !blocked &&
         !shortcutBlocked(event) && !(event.target as Element)?.closest?.(".floating-terminal");
-      if (!event.repeat) setHeld(cycle);
-      if (held.current) consume(event);
-      if (!cycle || !held.current) {
+      if (!event.repeat) setHeld(cycle ? event.code : false);
+      if (held.current && event.code === held.current) consume(event);
+      if (!cycle || held.current !== event.code) {
         cancel();
         return;
       }
       if (group.tabs.length < 2 || event.repeat && !pending) return;
       const tabs = pending?.tabs ?? recentTabs(group);
-      const index = ((pending?.index ?? 0) + (event.shiftKey ? -1 : 1) + tabs.length) % tabs.length;
-      pending = { tabs, index, modifier: event.ctrlKey ? "Control" : "Meta" };
+      const index = ((pending?.index ?? 0) + (action === "reverseRecentTab" ? -1 : 1) + tabs.length) % tabs.length;
+      const modifier = holdModifier(event);
+      if (!modifier) {
+        cancel();
+        if (!event.repeat && tabs[index].id !== group.active) desk().open(wtId, tabs[index]);
+        return;
+      }
+      pending = { tabs, index, modifier };
       setPreview(pending);
     };
     const keyUp = (event: KeyboardEvent) => {
-      if (event.code === "Tab" && held.current) {
+      if (held.current && event.code === held.current) {
         setHeld(false);
         consume(event);
         return;
@@ -121,6 +139,10 @@ function RecentList({ wtId, group, preview }: { wtId: string; group: Group; prev
     if (!label) return "";
     return counts.get(label.title) === 1 ? label.title : label.title + " · 标签 " + label.position;
   });
+  const overrides = useDesk(s => s.prefs.shortcuts);
+  const forward = shortcutLabel("recentTab", overrides) || "Tab";
+  const reverse = shortcutLabel("reverseRecentTab", overrides);
+  const release = modifier === "Control" ? "Ctrl" : modifier === "Alt" ? "Alt" : "⌘";
   return createPortal(<div className="recent-tabs">
     <header><History size={14}/>最近访问<span>{index + 1} / {tabs.length}</span></header>
     <div className="sr-only" role="status">{titles[index]}，第 {index + 1} 项，共 {tabs.length} 项</div>
@@ -140,6 +162,6 @@ function RecentList({ wtId, group, preview }: { wtId: string; group: Group; prev
         </div>;
       })}
     </div>
-    <footer>Tab 选择　Shift + Tab 反向　松开 {modifier === "Control" ? "Ctrl" : "⌘"} 切换　Esc 取消</footer>
+    <footer>{forward} 选择{reverse ? `　${reverse} 反向` : ""}　松开 {release} 切换　Esc 取消</footer>
   </div>, document.body);
 }

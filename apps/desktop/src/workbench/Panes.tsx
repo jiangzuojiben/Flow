@@ -35,12 +35,12 @@ function NewTab({ index }: { index: number }) {
   const preferred = settings.preferred === "blank" ? undefined : chooseAgent(agents, settings.preferred);
   return <Popup label="新标签页" className="icon-btn add-tab" trigger={<Plus/>} width={262}>
     <Action icon={preferred ? <AgentIcon id={preferred.providerId}/> : <SquareTerminal/>}
-      hint="Ctrl ⇧ U" onClick={() => newAgent(undefined, index)}>新建智能体</Action>
+      shortcut="newAgent" onClick={() => newAgent(undefined, index)}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat(undefined, undefined, index)}>新建聊天</Action>
-    <Action icon={<SquareTerminal/>} hint="Ctrl T" onClick={() => report(newTerminal(undefined, index))}>新建终端</Action>
-    <Action icon={<Globe/>} hint="Ctrl ⇧ B" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
-    <Action icon={<FileText/>} hint="Ctrl P" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
-    <Action icon={<FileText/>} hint="Ctrl ⇧ M" onClick={() => newFile(true)}>新建 Markdown</Action>
+    <Action icon={<SquareTerminal/>} shortcut="newTerminal" onClick={() => report(newTerminal(undefined, index))}>新建终端</Action>
+    <Action icon={<Globe/>} shortcut="newBrowser" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
+    <Action icon={<FileText/>} shortcut="openFile" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
+    <Action icon={<FileText/>} shortcut="newMarkdown" onClick={() => newFile(true)}>新建 Markdown</Action>
     <TerminalShellMenu index={index}/>
     <hr/><div className="menu-title">智能体</div>
     {agents.map(a => {
@@ -94,7 +94,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
   return <div className={"tab-bar title-drag" + (top && (last || down) ? " native-inset" : "")}>
     {(index === 0 || expanded) && !prefs.leftOpen && <>
       <AppMenu/>
-      <IconButton label="显示侧边栏 (Ctrl+B)" onClick={() => desk().configure({ leftOpen: true })}><PanelLeftOpen/></IconButton>
+      <IconButton label="显示侧边栏" shortcut="toggleLeft" onClick={() => desk().configure({ leftOpen: true })}><PanelLeftOpen/></IconButton>
     </>}
     <div ref={strip} role="tablist" aria-label="工作区标签页" className="tab-scroll"
       onWheel={e => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY; }}
@@ -155,28 +155,28 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
     </div>
     <NewTab index={index}/>
     <div className="spacer" onDragOver={e => { if (e.dataTransfer.types.includes("application/x-flow-tab")) e.preventDefault(); }} onDrop={e => drop(e)}/>
-    {expanded && <IconButton label="还原窗格 (Ctrl+Shift+Enter)" onClick={toggleExpanded}><Minimize2/></IconButton>}
+    {expanded && <IconButton label="还原窗格" shortcut="expandPane" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>
       <Popup label="窗格操作" trigger={<Ellipsis/>} align="end" width={244}>
-        {chat && agent?.supportsStructuredChat && agent.supportsInteractiveCli && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} hint="Ctrl ⇧ J"
+        {chat && agent?.supportsStructuredChat && agent.supportsInteractiveCli && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} shortcut="switchSurface"
           disabled={switching || "status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
           {surfaceAction(chat, agent).label}
         </Action>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
         <TabOptions wtId={wt.id} tab={tab}/>
         <hr/>
-        <Action icon={<Columns2/>} hint="Ctrl ⇧ D" onClick={() => split("right")}>向右拆分</Action>
-        <Action icon={<Rows2/>} hint="Alt ⇧ D" onClick={() => split("down")}>向下拆分</Action>
+        <Action icon={<Columns2/>} shortcut="splitRight" onClick={() => split("right")}>向右拆分</Action>
+        <Action icon={<Rows2/>} shortcut="splitDown" onClick={() => split("down")}>向下拆分</Action>
         {splitView && <>
-          <Action icon={expanded ? <Minimize2/> : <Maximize2/>} hint="Ctrl ⇧ Enter" onClick={toggleExpanded}>
+          <Action icon={expanded ? <Minimize2/> : <Maximize2/>} shortcut="expandPane" onClick={toggleExpanded}>
             {expanded ? "还原窗格" : "展开窗格"}
           </Action>
           <Action icon={<ArrowRightLeft/>} onClick={() => desk().update(wt.id, l => moveTab(l, tab.id, 1 - index))}>移至另一个窗格</Action>
           <Action onClick={merge}>合并窗格</Action>
         </>}
         <hr/>
-        <Action icon={<History/>} hint="Ctrl ⇧ T" disabled={!closed} onClick={reopen}>重新打开已关闭标签页</Action>
-        <Action icon={<X/>} hint="Ctrl W" onClick={() => closeTab(wt.id, tab)}>关闭标签页</Action>
+        <Action icon={<History/>} shortcut="reopen" disabled={!closed} onClick={reopen}>重新打开已关闭标签页</Action>
+        <Action icon={<X/>} shortcut="closeTab" onClick={() => closeTab(wt.id, tab)}>关闭标签页</Action>
         {tab.kind === "session" && <Action icon={<Trash2/>} danger disabled={chat && "status" in chat && chat.status === "running"}
           onClick={() => deleteChat(tab)}>删除会话</Action>}
       </Popup>
@@ -187,7 +187,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
 
 export function RightToggle() {
   const open = useDesk(s => s.prefs.rightOpen);
-  return <IconButton label="切换右侧边栏 (Ctrl+L)" aria-pressed={open} onClick={() => {
+  return <IconButton label="切换右侧边栏" shortcut="toggleRight" aria-pressed={open} onClick={() => {
     flow().setActiveNav("workspace"); desk().showPanel();
   }}><SidebarToggleIcon side="right"/></IconButton>;
 }

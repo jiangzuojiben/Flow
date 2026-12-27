@@ -3,15 +3,18 @@ import { supportsImages, type AppStateSnapshot } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, fail, flow, notice } from "./actions";
 import { checkLimits } from "./attachments";
-import { useBuffers, useDesk, type Attachment } from "./desk";
+import { useBuffers, useDesk, type Attachment, type PromptDraft } from "./desk";
 import { getChat, tabName, type Layout, type Tab } from "./tabs";
 import { Action, Popup } from "./ui";
 
+type ChatContext = { title: string; prompt: string; attachments: Attachment[] } & Pick<PromptDraft, "reviewRefs">;
+export function isChatTarget(wtId: string, tab: Tab, snapshot: AppStateSnapshot) {
+  const chat = getChat(tab, snapshot);
+  return !!chat && (!("surface" in chat) || chat.surface === "chat" && chat.worktreeId === wtId);
+}
+
 function chatTargets(wtId: string, layout: Layout | undefined, snapshot: AppStateSnapshot) {
-  return layout?.groups.flatMap(group => group.tabs).filter(t => {
-    const chat = getChat(t, snapshot);
-    return chat && ("kind" in chat || chat.surface === "chat" && chat.worktreeId === wtId);
-  }) ?? [];
+  return layout?.groups.flatMap(group => group.tabs).filter(t => isChatTarget(wtId, t, snapshot)) ?? [];
 }
 
 export function useChatTargets(wtId: string) {
@@ -22,11 +25,11 @@ export function useChatTargets(wtId: string) {
 
 // Transfer user-reviewed context to a local draft, preserving other input.
 // Sending the completed prompt always requires a separate user action.
-export function appendContext(wtId: string, context: { title: string; prompt: string; attachments: Attachment[] }, target?: Tab) {
+export function appendContext(wtId: string, context: ChatContext, target?: Tab) {
   const { snapshot } = flow();
   // A picker may outlive the selected tab or its original agent settings.
   const tab = target ? chatTargets(wtId, desk().layouts[wtId], snapshot).find(t => t.id === target.id && t.kind === target.kind)
-    : { ...desk().createDraft(snapshot), title: context.title };
+    : snapshot.worktrees.some(w => w.id === wtId) ? { ...desk().createDraft(snapshot), title: context.title } : undefined;
   if (!tab) {
     notice("请先打开这个工作区的聊天。");
     return false;
@@ -39,12 +42,19 @@ export function appendContext(wtId: string, context: { title: string; prompt: st
     }
   }
   const existing = useBuffers.getState().prompts[tab.id];
-  const attachments = [...(existing?.attachments ?? []), ...context.attachments];
+  const attachments = [...(existing?.attachments ?? [])];
+  for (const file of context.attachments) {
+    const slot = context.reviewRefs ? attachments.findIndex(item =>
+      item.unavailable && !item.image && item.name === file.name) : -1;
+    if (slot >= 0) attachments[slot] = file;
+    else attachments.push(file);
+  }
   try { checkLimits(attachments); } catch (e) { fail(e); return false; }
   const text = [existing?.text, context.prompt].filter(Boolean).join("\n\n");
   flow().selectWorktree(wtId);
   desk().open(wtId, tab);
-  useBuffers.getState().setPrompt(tab.id, { ...existing, text, attachments });
+  useBuffers.getState().setPrompt(tab.id, { ...existing, text, attachments,
+    ...(context.reviewRefs && { reviewRefs: context.reviewRefs }) });
   if (innerWidth < 980) desk().configure({ rightOpen: false });
   return true;
 }
