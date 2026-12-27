@@ -27,6 +27,14 @@ function address(value: string) {
   return url.href;
 }
 
+export function openPreview(wtId: string, value: string) {
+  const url = address(value);
+  const id = "browser:" + crypto.randomUUID();
+  remember(id, { url });
+  flow().setActiveNav("workspace");
+  desk().open(wtId, { kind: "browser", id });
+}
+
 export function BrowserTab({ wtId, id, active, focused }: {
   wtId: string; id: string; active: boolean; focused: boolean;
 }) {
