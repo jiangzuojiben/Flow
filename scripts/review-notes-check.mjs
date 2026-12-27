@@ -52,6 +52,10 @@ function failDraftStorage(read) {
     }
     return set.call(this, key, value);
   };
+  window.restoreDraftStorage = () => {
+    Storage.prototype.getItem = get;
+    Storage.prototype.setItem = set;
+  };
 }
 async function start({ initial = false, failRead = false } = {}) {
   await app?.close();
@@ -170,6 +174,13 @@ try {
   await page.waitForFunction(() => localStorage.getItem("flow.prompt-text.v1")?.includes("确认旧顺序"));
   assert.doesNotMatch(await page.evaluate(() => JSON.stringify(localStorage)), /return last|return first|保留附件/);
   console.log("Checking that draft storage faults cannot lose or acknowledge independent notes");
+  const settled = () => page.waitForFunction(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
+  const resumePaint = () => app.evaluate(async ({ BrowserWindow }) => {
+    await BrowserWindow.getAllWindows()[0].webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
+  });
+  const ensureInspector = async () => {
+    if (!await page.locator(".inspector").count()) await page.keyboard.press("Control+Shift+g");
+  };
   await page.evaluate(failDraftStorage, false);
   await composer().fill(text + "\n临时编辑");
   await page.waitForFunction(() => window.draftWriteFailed);
@@ -178,13 +189,14 @@ try {
   await page.addInitScript(failDraftStorage, true);
   await page.reload();
   await page.waitForFunction(() => window.draftReadFailed);
-  await status("带入草稿");
   // A hidden Electron window stops producing frames after a full reload.
   // Resume painting for Playwright's normal visibility and stability checks.
-  await app.evaluate(async ({ BrowserWindow }) => {
-    await BrowserWindow.getAllWindows()[0].webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
-  });
+  await resumePaint();
+  await page.getByRole("alert").filter({ hasText: "工作台或草稿读取失败" }).waitFor();
+  await ensureInspector();
+  await status("带入草稿");
   await bring();
+  assert.ok(await button("发送").isDisabled());
   const temporary = await composer().inputValue();
   await bring();
   assert.equal(await composer().inputValue(), temporary);
@@ -200,6 +212,69 @@ try {
   await status("已带入");
   assert.equal(await composer().inputValue(), text);
   assert.equal(await page.locator(".attachment-list button").count(), 2);
+  await settled();
+  console.log("Checking recovery tab, partial attachment write failure and attachment opt-out");
+  await page.addInitScript(failDraftStorage, true);
+  await page.reload();
+  await page.waitForFunction(() => window.draftReadFailed);
+  await resumePaint();
+  await ensureInspector();
+  await status("带入草稿");
+  await bring();
+  assert.ok(await button("发送").isDisabled());
+  await page.evaluate(() => window.restoreDraftStorage());
+  await button("重试读取").click();
+  await page.getByRole("tab", { name: "已恢复的草稿" }).waitFor();
+  await status("已带入");
+  await page.getByRole("tab", { name: "已恢复的草稿" }).click();
+  assert.equal(await composer().inputValue(), text);
+  await composer().fill("");
+  await page.keyboard.press("Control+w");
+  await page.getByRole("tab", { name: "原聊天" }).click();
+  await composer().fill("");
+  for (const part of ["前", "后"]) await page.getByTitle("移除附件 queue.ts:2（修改" + part + "）").click();
+  await status("带入草稿");
+  await settled();
+  await page.keyboard.press("Control+,");
+  await button("聊天与输入").click();
+  await page.getByRole("switch", { name: "同时保留草稿附件" }).click();
+  await button("关闭设置").click();
+  await settled();
+  await page.evaluate(() => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = put.apply(this, args);
+      if (args[0]?.name === "queue.ts:2（修改前）") this.transaction.abort();
+      return request;
+    };
+  });
+  await bring();
+  await page.getByText("未保存", { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true }))), false);
+  assert.deepEqual(await notes(), saved);
+  await start();
+  await page.locator(".attachment strong").filter({ hasText: "恢复中" }).first().waitFor({ state: "hidden" });
+  await page.getByText("缺失", { exact: true }).waitFor();
+  assert.ok(await button("发送").isDisabled());
+  await status("补回原文", 1);
+  await status("确认带入", 1);
+  await button("恢复草稿", list()).click();
+  await status("已带入");
+  assert.equal(await page.locator(".attachment-list .attachment").count(), 2);
+  assert.equal(await page.getByText("缺失", { exact: true }).count(), 0);
+  assert.ok(await button("发送").isEnabled());
+  await settled();
+  await page.keyboard.press("Control+,");
+  await button("聊天与输入").click();
+  await page.getByRole("switch", { name: "同时保留草稿附件" }).click();
+  await button("关闭设置").click();
+  await settled();
+  await start();
+  await status("补回原文");
+  assert.equal(await page.locator(".attachment-list .attachment").count(), 0);
+  await button("恢复草稿", list()).click();
+  await status("已带入");
+  assert.equal(await page.locator(".attachment-list .attachment").count(), 2);
   await composer().fill("");
   await status("补回意见");
   for (const part of ["前", "后"]) await page.getByTitle("移除附件 queue.ts:2（修改" + part + "）").click();

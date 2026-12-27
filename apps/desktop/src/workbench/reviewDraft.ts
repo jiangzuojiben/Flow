@@ -6,7 +6,7 @@ const matches = (ref: ReviewRef, note: ReviewNote) =>
   ref.wtId === note.wtId && ref.id === note.id && ref.revision === note.revision;
 
 function hasSource(draft: PromptDraft, note: ReviewNote) {
-  return draft.attachments.some(file => !file.image && file.name === reviewLocation(note) && file.text === note.excerpt);
+  return draft.attachments.some(file => !file.image && !file.unavailable && file.name === reviewLocation(note) && file.text === note.excerpt);
 }
 
 function entry(draft: PromptDraft, note: ReviewNote) {

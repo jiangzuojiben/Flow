@@ -69,7 +69,12 @@ describe("review draft handoff", () => {
 
   it("preserves extra draft fields and the latest tab config, rejecting overflow, closed tabs and foreign targets", async () => {
     vi.stubGlobal("innerWidth", 1460);
-    const storage = { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() };
+    const map = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: vi.fn((key: string, value: string) => { map.set(key, value); }),
+      removeItem: vi.fn((key: string) => { map.delete(key); }),
+    };
     vi.stubGlobal("localStorage", storage);
     vi.stubGlobal("window", { localStorage: storage, addEventListener: vi.fn() });
     const { useBuffers, useDesk } = await import("./desk");
@@ -103,6 +108,53 @@ describe("review draft handoff", () => {
       id: "other", worktreeId: "unrelated", projectId: "p", title: "other", surface: "chat", status: "idle",
       providerId: "mock", policy: "plan_readonly", createdAt: "", updatedAt: "",
     }] })).toBe(false);
+    expect(isChatTarget(wt.id, { ...tab, recoveryOnly: true }, snapshot)).toBe(false);
+  });
+
+  it("treats unavailable attachments as missing sources and replaces missing review slots in place", async () => {
+    vi.stubGlobal("innerWidth", 1460);
+    const map = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: vi.fn((key: string, value: string) => { map.set(key, value); }),
+      removeItem: vi.fn((key: string) => { map.delete(key); }),
+    };
+    vi.stubGlobal("localStorage", storage);
+    vi.stubGlobal("window", { localStorage: storage, addEventListener: vi.fn() });
+    const { useBuffers, useDesk } = await import("./desk");
+    const { useFlowStore } = await import("../store/useFlowStore");
+    const { appendContext } = await import("./ChatTarget");
+    const emptyLine: ReviewNote = { ...first, id: "empty", from: 12, to: 12, side: undefined, excerpt: "", text: "空行备注" };
+    const base = append([emptyLine, second], { text: "", attachments: [] });
+    const missing: PromptDraft = {
+      text: base.text,
+      attachments: [
+        { name: reviewLocation(emptyLine), text: "", unavailable: "missing" },
+        { name: reviewLocation(second), text: second.excerpt },
+      ],
+      reviewRefs: base.reviewRefs,
+    };
+    expect(reviewDraftStatus(missing, emptyLine)).toBe("补回原文");
+    expect(reviewDraftStatus(missing, second)).toBe("已带入");
+    expect(reviewsForSend(missing, [emptyLine, second])).toEqual([
+      { id: second.id, wtId: second.wtId, revision: second.revision },
+    ]);
+    const wt: WorktreeRecord = {
+      id: first.wtId, projectId: "p", name: "tree", path: "tree", branch: "main", baseRef: "main", baseCommit: "one",
+      status: "ready", createdAt: "", updatedAt: "", isMainCheckout: true,
+    };
+    const snapshot = { ...useFlowStore.getState().snapshot, worktrees: [wt] };
+    useFlowStore.setState({ selectedWorktreeId: wt.id, snapshot });
+    const tab = { ...useDesk.getState().createDraft(snapshot), title: "已恢复的草稿" };
+    useDesk.getState().open(wt.id, tab);
+    const fillers = Array.from({ length: 18 }, (_, i) => ({ name: `f${i}.txt`, text: "x" }));
+    const full = { ...missing, attachments: [...fillers, ...missing.attachments] };
+    useBuffers.getState().setPrompt(tab.id, full);
+    expect(appendContext(wt.id, reviewContext([emptyLine, second], full), tab)).toBe(true);
+    const repaired = useBuffers.getState().prompts[tab.id];
+    expect(repaired.attachments).toHaveLength(20);
+    expect(repaired.attachments[18]).toEqual({ name: reviewLocation(emptyLine), text: "" });
+    expect(repaired.attachments.some(file => file.unavailable)).toBe(false);
   });
 
   it("ignores late reads from another workspace and keeps the last good list when refreshing fails", async () => {

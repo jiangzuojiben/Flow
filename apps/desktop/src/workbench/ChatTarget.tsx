@@ -25,7 +25,13 @@ export function appendContext(wtId: string, context: ChatContext, target?: Tab) 
   }
   const tab = current ?? { ...desk().createDraft(snapshot), title: context.title };
   const existing = useBuffers.getState().prompts[tab.id];
-  const attachments = [...(existing?.attachments ?? []), ...context.attachments];
+  const attachments = [...(existing?.attachments ?? [])];
+  for (const file of context.attachments) {
+    const slot = context.reviewRefs ? attachments.findIndex(item =>
+      item.unavailable && !item.image && item.name === file.name) : -1;
+    if (slot >= 0) attachments[slot] = file;
+    else attachments.push(file);
+  }
   try { checkLimits(attachments); } catch (e) { fail(e); return false; }
   const text = [existing?.text, context.prompt].filter(Boolean).join("\n\n");
   flow().selectWorktree(wtId);
