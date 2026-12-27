@@ -11,6 +11,7 @@ import { copyText, deleteChat, flow, newChat, report, show, split, switchSurface
 import { type DraftTab, providerNames, surfaceAction } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
+import { ChatForks, ForkAction, ForkOrigin } from "./ChatFork";
 import { SelectionReply } from "./SelectionReply";
 import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
 import { activityState, ToolActivity } from "./ToolActivity";
@@ -99,8 +100,10 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
       {message.source === "cli_imported" && <span>来自 CLI</span>}
       <time>{new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
       <IconButton label="复制消息" onClick={() => copyText(message.content)}><Copy/></IconButton>
+      {!user && <ForkAction message={message}/>}
       {user && <IconButton label="再次编辑" onClick={() => report(editAgain(message))}><RefreshCw/></IconButton>}
     </div>
+    {!user && <ForkOrigin message={message}/>}
   </article>;
 });
 
@@ -257,7 +260,9 @@ export function Chat({ wt, chat, focused }: {
         {bot ? <Avatar bot={bot} size={48}/> : <div className="empty-icon"><MessageSquare size={24}/></div>}
         <h2>开始与 {bot?.name ?? agent} 聊天</h2>
         <p>{bot?.systemPrompt ?? `让 ${agent} 检查代码、解释输出或进行修改`}</p>
-      </div> : <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind} assistantName={bot?.name ?? agent}/>}
+      </div> : <ChatForks session={draft ? undefined : chat}>
+        <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind} assistantName={bot?.name ?? agent}/>
+      </ChatForks>}
     <Composer wt={wt} chat={chat} focused={focused}/>
   </div>;
 }
