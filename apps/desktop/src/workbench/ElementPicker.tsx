@@ -71,7 +71,7 @@ export function ElementPicker({ wtId, guest, close }: {
     {hit && <div className="element-box" style={{
       left: hit.left * 100 + "%", top: hit.top * 100 + "%", width: hit.width * 100 + "%", height: hit.height * 100 + "%",
     }}>
-      <span style={hit.top * cover.current!.clientHeight < 26 ? { top: 0 } : { bottom: "100%" }}>{hit.tag} · {hit.size}</span>
+      <span style={hit.top * (cover.current?.clientHeight ?? 0) < 26 ? { top: 0 } : { bottom: "100%" }}>{hit.tag} · {hit.size}</span>
     </div>}
     {!detail && <div className="picker-hint"><MousePointer2 size={13}/>点击元素查看样式，按 Esc 退出</div>}
     {detail && <aside className="element-card" onClick={e => e.stopPropagation()}>

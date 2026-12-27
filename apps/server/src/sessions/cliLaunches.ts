@@ -168,8 +168,13 @@ export class CliLaunches {
   // not use "the last process left" or "the only file left" as ownership.
   owns(session: AgentSessionRecord, nativeId: string, birth: number) {
     if (!session.activeTerminalId || !nativeId || !Number.isFinite(birth) || birth <= 0) return false;
-    const time = Math.floor(birth);
-    if (time > Date.now()) return false;
+    // Windows NTFS birthtimeMs can exceed Date.now() by ~1ms right after file creation.
+    // Reject genuinely future timestamps, and clamp sub-5ms FS clock skew back to now
+    // so competing launches ending at `now` still fence this file.
+    const now = Date.now();
+    const raw = Math.floor(birth);
+    if (raw > now + 5) return false;
+    const time = Math.min(raw, now);
     this.flushTurnClaims();
     this.reapDeadTurnClaims();
     const db = this.store.db;

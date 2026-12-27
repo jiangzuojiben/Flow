@@ -57,7 +57,8 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
   function save(position?: ReadingPosition) {
     reader.current = position;
     remember(key, memory, position);
-    setJump(!!position && !atEnd(ref.current!));
+    const view = ref.current;
+    setJump(!!position && (!view || !atEnd(view)));
   }
 
   // Record the actual (possibly clamped or rounded) landing synchronously. A delayed
@@ -69,8 +70,8 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
     draw(view.scrollTop - padding.current, view.clientHeight);
   }
 
-  function read(view: HTMLDivElement) {
-    if (!view.clientHeight || landing.current === undefined || view.scrollTop === landing.current) return;
+  function read(view: HTMLDivElement | null) {
+    if (!view?.clientHeight || landing.current === undefined || view.scrollTop === landing.current) return;
     const bottom = atEnd(view);
     // A shorter layout can clamp scrollTop before observers run. This is not
     // a request to abandon a search or resume following the conversation.
@@ -92,7 +93,8 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
     // Expanding a historical tool is a reading gesture. Don't keep centering
     // the search hit below it or let a tall output move its summary offscreen.
     reveal.current = undefined;
-    const view = ref.current!;
+    const view = ref.current;
+    if (!view) return;
     if (!reader.current) save(layout.anchor(view.scrollTop - padding.current));
   }
 
@@ -146,7 +148,8 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
   function observe() {
     resize.current?.disconnect();
     align();
-    const view = ref.current!;
+    const view = ref.current;
+    if (!view) return;
     const observer = new ResizeObserver(align);
     observer.observe(view);
     view.querySelectorAll(".conversation > [data-message]").forEach(row => observer.observe(row));
@@ -169,5 +172,5 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
     };
   }, [range, hit, find]);
 
-  return { ...range, jump, memory, scrollToEnd, inspectActivity, onScroll: () => read(ref.current!) };
+  return { ...range, jump, memory, scrollToEnd, inspectActivity, onScroll: () => read(ref.current) };
 }

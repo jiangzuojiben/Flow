@@ -23,6 +23,11 @@ export async function checkCliReturn({ server, sessionId, page, button, until, c
   await button("返回聊天").click();
   await warning.getByText(/子进程.*丢失/).waitFor();
   await button("取消", warning).click();
+  await warning.waitFor({ state: "hidden" });
+  // Cancel dispatches session.cancelTerminalClose while switchingSurface stays true.
+  // Wait for the button to re-enable before testing the keyboard shortcut again.
+  await until(async () => !(await button("返回聊天").isDisabled()),
+    "Cancel terminal close did not release surface switch lock");
   assert.equal(session().activeTerminalId, id);
   assert.equal(session().surface, "cli");
   line("ping");

@@ -28,10 +28,11 @@ node scripts/start-check.mjs
 
 ## 完整回归
 
-[Windows regression](.github/workflows/regression.yml) 在独立环境中重新构建并检查 Electron 启停、桌面交互和智能体交互。后两项使用临时工作区和离线测试数据。真实 CLI、模型账号和 Orca 不属于自动回归。可在上面构建成功后用以下命令复现。
+[Windows regression](.github/workflows/regression.yml) 在独立环境中并行运行 Electron 启停、3 个桌面交互切片（`core`、`editor-git`、`collab-workspaces`）和智能体交互回归。后两类使用临时工作区和离线测试数据。真实 CLI、模型账号和 Orca 不属于自动回归。可在上面构建成功后用以下命令本地复现（支持按切片单跑）。
 
 ```powershell
-node scripts/desktop-check.mjs
+node scripts/desktop-check.mjs                     # 依次运行全部 3 个桌面切片
+node scripts/desktop-check.mjs --suite=core        # 可选：core / editor-git / collab-workspaces
 node scripts/agent-check.mjs
 ```
 
@@ -41,7 +42,7 @@ CI 使用 `node scripts/agent-check.mjs --require-first-setup` 验证 [Antigravi
 
 在 GitHub 的 **Actions → Windows regression → Run workflow** 中选择 `main`。PR 编号留空时验证此次选中的主分支提交，填写纯数字时验证本仓库仍打开且目标为 `main` 的 PR 源提交。以摘要中的 SHA 为准。手动测试不替代合并版本的必需检查。
 
-发生界面测试失败时，工作流仅尝试保存临时测试环境生成的 `failure.png` 和 `agents-failure.png`，保留 7 天。公开产物可能被其他人查看。不要在测试夹具、日志或截图中放入密钥、真实对话或私人配置。
+各桌面切片和智能体回归在首次失败时会自动重试 1 次：若重试通过，运行摘要会显式标示 `⚠️ flaky (passed on retry)` 并保留首轮截图（不自动创建回归失败单）；连续两次失败才判定为回归失败并自动建单。工作流仅尝试保存临时测试环境生成的失败截图（`failure.png`、`agents-failure.png` 及首轮副本），保留 7 天。公开产物可能被其他人查看。不要在测试夹具、日志或截图中放入密钥、真实对话或私人配置。
 
 ## 失败归属与恢复
 
