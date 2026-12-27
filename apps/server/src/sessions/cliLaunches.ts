@@ -1,12 +1,17 @@
 import { fork } from "node:child_process";
 import type { AgentSessionRecord } from "@flow/shared";
-import type { FlowSqliteStore } from "../db/sqliteStore.js";
+import { nativeClaimHash, type FlowSqliteStore } from "../db/sqliteStore.js";
 import { observeCmdJob } from "../pty/cmdJob.js";
-import { terminalStart } from "../pty/terminalProcesses.js";
+import { hasExited, terminalStart } from "../pty/terminalProcesses.js";
 
 // A launch can outlive its tab. Keep its attribution interval even after all
 // writers exit: a file born during two unbound launches stays ambiguous.
 export class CliLaunches {
+  private readonly pendingTurnBinds = new Map<string, {
+    turnId: string; sessionId: string; worktreeId: string; providerId: AgentSessionRecord["providerId"]; nativeId: string; boundAt: number;
+  }>();
+  private readonly pendingTurnEnds = new Map<string, number>();
+
   constructor(private readonly store: FlowSqliteStore) {
     store.db.exec(`CREATE TABLE IF NOT EXISTS cli_launches (
       terminal_id TEXT PRIMARY KEY,
@@ -32,6 +37,24 @@ export class CliLaunches {
         0, CASE WHEN s.provider_session_id IS NOT NULL THEN 0 END, 1
       FROM agent_sessions s WHERE s.surface = 'cli' AND s.provider_id <> 'mock' AND EXISTS
         (SELECT 1 FROM cli_writers w WHERE w.terminal_id = s.active_terminal_id AND w.session_id = s.id)`);
+    const legacyClis = store.db.prepare(`SELECT s.id, s.worktree_id, s.provider_id, s.cli_started_at
+      FROM agent_sessions s
+      WHERE s.surface = 'cli' AND s.provider_session_id IS NULL AND s.cli_started_at IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM cli_launches l WHERE l.terminal_id = s.active_terminal_id)
+        AND NOT EXISTS (SELECT 1 FROM transcript_claims c WHERE c.session_id = s.id)`).all() as Array<Record<string, unknown>>;
+    if (legacyClis.length) {
+      const insert = store.db.prepare(`INSERT OR IGNORE INTO transcript_claims
+        (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at)
+        VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`);
+      const now = Date.now();
+      for (const row of legacyClis) {
+        const started = Date.parse(String(row.cli_started_at));
+        if (Number.isFinite(started) && started > 0) {
+          insert.run(`legacy-cli/${String(row.id)}`, String(row.id), String(row.worktree_id),
+            String(row.provider_id), started, Math.max(started, now));
+        }
+      }
+    }
   }
 
   begin(session: AgentSessionRecord, tracked: boolean) {
@@ -43,12 +66,112 @@ export class CliLaunches {
         session.providerId, session.providerSessionId ?? null, start, session.providerSessionId ? start : null, Number(tracked));
   }
 
+  // Structured chat turns never create a CLI launch row, yet their native
+  // transcript can outlive deletion of the Flow session. Record the turn
+  // interval before spawning so concurrent or post-delete syncs stay fenced.
+  beginTurn(session: AgentSessionRecord, messageId: string): () => void {
+    if (session.providerSessionId) {
+      this.store.recordNativeClaim(session.id, session.worktreeId, session.providerId, session.providerSessionId);
+      return () => {};
+    }
+    const id = `turn/${messageId}`;
+    const startedAt = Date.now();
+    const ownerStarted = process.platform === "win32" ? terminalStart(process.pid) ?? null : null;
+    this.store.db.prepare(`INSERT INTO transcript_claims
+      (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at, owner_pid, owner_started)
+      VALUES (?, ?, ?, ?, NULL, ?, NULL, NULL, ?, ?)`)
+      .run(id, session.id, session.worktreeId, session.providerId, startedAt, process.pid, ownerStarted);
+    return () => {
+      this.pendingTurnEnds.set(id, Date.now());
+      try { this.flushTurnClaims(); } catch { /* A busy peer only delays closing the interval; keep it fenced until flushed. */ }
+    };
+  }
+
+  bindTurn(
+    messageId: string,
+    session: Pick<AgentSessionRecord, "id" | "worktreeId" | "providerId">,
+    nativeId: string,
+    boundAt = Date.now()
+  ): void {
+    if (!nativeId) return;
+    const id = `turn/${messageId}`;
+    const hash = nativeClaimHash(session.providerId, nativeId);
+    const updated = this.store.db.prepare(`UPDATE transcript_claims
+      SET native_hash = ?, bound_at = coalesce(bound_at, ?)
+      WHERE id = ? AND (native_hash IS NULL OR native_hash = ?)`)
+      .run(hash, boundAt, id, hash);
+    if (!updated.changes) {
+      const liveSession = this.store.getAgentSession(session.id) ? session.id : null;
+      this.store.recordNativeClaim(liveSession, session.worktreeId, session.providerId, nativeId);
+    }
+  }
+
+  deferTurnBind(
+    messageId: string,
+    session: Pick<AgentSessionRecord, "id" | "worktreeId" | "providerId">,
+    nativeId: string
+  ): void {
+    if (!nativeId) return;
+    const key = `${messageId}:${nativeId.toLowerCase()}`;
+    if (!this.pendingTurnBinds.has(key)) {
+      this.pendingTurnBinds.set(key, {
+        turnId: messageId,
+        sessionId: session.id,
+        worktreeId: session.worktreeId,
+        providerId: session.providerId,
+        nativeId,
+        boundAt: Date.now(),
+      });
+    }
+    try { this.flushTurnClaims(); } catch { /* Retry on the next DB access. */ }
+  }
+
+  private flushTurnClaims(): void {
+    for (const [key, item] of this.pendingTurnBinds) {
+      this.bindTurn(
+        item.turnId,
+        { id: item.sessionId, worktreeId: item.worktreeId, providerId: item.providerId },
+        item.nativeId,
+        item.boundAt
+      );
+      this.pendingTurnBinds.delete(key);
+    }
+    if (!this.pendingTurnEnds.size) return;
+    const close = this.store.db.prepare(`UPDATE transcript_claims
+      SET ended_at = ?, owner_pid = NULL, owner_started = NULL
+      WHERE id = ? AND ended_at IS NULL`);
+    for (const [id, endedAt] of this.pendingTurnEnds) {
+      close.run(endedAt, id);
+      this.pendingTurnEnds.delete(id);
+    }
+  }
+
+  private reapDeadTurnClaims(): void {
+    if (process.platform !== "win32") return;
+    const open = this.store.db.prepare(`SELECT id, started_at, owner_pid, owner_started FROM transcript_claims
+      WHERE ended_at IS NULL AND owner_pid IS NOT NULL`).all() as Array<Record<string, unknown>>;
+    if (!open.length) return;
+    const now = Date.now();
+    const close = this.store.db.prepare(`UPDATE transcript_claims
+      SET ended_at = ?, owner_pid = NULL, owner_started = NULL
+      WHERE id = ? AND ended_at IS NULL`);
+    for (const row of open) {
+      const started = row.owner_started ? String(row.owner_started) : "";
+      if (!started) continue;
+      if (hasExited({ pid: Number(row.owner_pid), started })) {
+        close.run(Math.max(Number(row.started_at), now), String(row.id));
+      }
+    }
+  }
+
   // Creation time is only evidence inside this launch's own interval. Do
   // not use "the last process left" or "the only file left" as ownership.
   owns(session: AgentSessionRecord, nativeId: string, birth: number) {
     if (!session.activeTerminalId || !nativeId || !Number.isFinite(birth) || birth <= 0) return false;
     const time = Math.floor(birth);
     if (time > Date.now()) return false;
+    this.flushTurnClaims();
+    this.reapDeadTurnClaims();
     const db = this.store.db;
     const launch = db.prepare(`SELECT 1 FROM cli_launches
       WHERE terminal_id = ? AND session_id = ? AND provider_id = ? AND worktree_id = ?
@@ -63,6 +186,15 @@ export class CliLaunches {
           (bound_at IS NULL OR bound_at >= ?) AND (ended_at IS NULL OR ended_at >= ?))) LIMIT 1`)
       .get(session.activeTerminalId, session.providerId, nativeId, session.worktreeId, time, time, time);
     if (other) return false;
+    // Structured chat turns and deleted sessions remain fenced by hashed ID
+    // and unbound turn interval, even after deletion or server restart.
+    const claimed = db.prepare(`SELECT 1 FROM transcript_claims
+      WHERE (session_id IS NULL OR session_id <> ?) AND provider_id = ? AND
+        (native_hash = ? OR (worktree_id = ? AND started_at > 0 AND started_at <= ? AND
+          (bound_at IS NULL OR bound_at >= ?) AND (ended_at IS NULL OR ended_at >= ?))) LIMIT 1`)
+      .get(session.id, session.providerId, nativeClaimHash(session.providerId, nativeId),
+        session.worktreeId, time, time, time);
+    if (claimed) return false;
     // Include chat-originated and legacy sessions, even with no live PTY.
     return !db.prepare(`SELECT 1 FROM agent_sessions s WHERE id <> ? AND provider_id = ?
       AND (provider_session_id = ? COLLATE NOCASE OR (worktree_id = ? AND provider_session_id IS NULL AND

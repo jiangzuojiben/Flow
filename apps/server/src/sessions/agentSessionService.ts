@@ -332,18 +332,21 @@ export class AgentSessionService {
       createdAt: new Date(Date.now() + 1).toISOString(),
     };
 
-    const release = this.admitWriter(currentSession, () => {
+    const adapter = this.adapters.get(currentSession.providerId);
+    const turn = this.admitWriter(currentSession, () => {
       this.store.insertSessionMessage(userMessage, images, queuedId);
       this.store.insertSessionMessage(assistantMessage);
       this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined });
-      return this.ptys.protectTurn(currentSession, assistantMessage.id);
+      return {
+        releaseWriter: this.ptys.protectTurn(currentSession, assistantMessage.id),
+        endClaim: this.ptys.beginTurn(currentSession, assistantMessage.id),
+      };
     });
     this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
 
     const controller = new AbortController();
     this.activeControllers.set(sessionId, controller);
 
-    const adapter = this.adapters.get(currentSession.providerId);
     let accText = "";
     let accThinking = "";
     const toolMap = new Map<string, SessionToolEvent>();
@@ -368,13 +371,23 @@ export class AgentSessionService {
           providerSessionId: currentSession.providerSessionId,
         },
         (ev) => {
-          if (controller.signal.aborted) return;
           if (ev.type === "session_init") {
-            this.store.updateAgentSession(sessionId, {
-              providerSessionId: ev.providerSessionId,
-              transcriptPath: ev.transcriptPath ?? currentSession.transcriptPath,
-            });
-          } else if (ev.type === "turn_error") {
+            try {
+              this.store.runInTx(() => {
+                this.ptys.bindTurn(assistantMessage.id, currentSession, ev.providerSessionId);
+                if (!controller.signal.aborted && this.store.getAgentSession(sessionId)) {
+                  this.store.updateAgentSession(sessionId, {
+                    providerSessionId: ev.providerSessionId,
+                    transcriptPath: ev.transcriptPath ?? currentSession.transcriptPath,
+                  });
+                }
+              });
+            } catch {
+              this.ptys.deferTurnBind(assistantMessage.id, currentSession, ev.providerSessionId);
+            }
+          }
+          if (controller.signal.aborted) return;
+          if (ev.type === "turn_error") {
             ev.message = diagnostic(ev.message, launchEnv);
           } else if (ev.type === "text_delta") {
             accText += ev.text;
@@ -397,7 +410,16 @@ export class AgentSessionService {
         controller.signal
       )
       .then((res) => {
+        const boundNativeId = res.providerSessionId ?? currentSession.providerSessionId;
+        if (boundNativeId) {
+          try {
+            this.store.runInTx(() => this.ptys.bindTurn(assistantMessage.id, currentSession, boundNativeId));
+          } catch {
+            this.ptys.deferTurnBind(assistantMessage.id, currentSession, boundNativeId);
+          }
+        }
         if (controller.signal.aborted) throw new Error("回合已停止");
+        if (!this.store.getAgentSession(sessionId)) return;
         this.store.updateSessionMessage(assistantMessage.id, {
           content: res.outputText || accText,
           thinking: res.thinkingText || accThinking || undefined,
@@ -411,14 +433,15 @@ export class AgentSessionService {
           this.transcriptResolver.resolveAndParse({
             providerId: currentSession.providerId,
             cwd: wt.path,
-            providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
+            providerSessionId: boundNativeId,
             env: launchEnv,
           })?.transcriptPath;
 
+        if (!this.store.getAgentSession(sessionId)) return;
         this.store.updateAgentSession(
           sessionId,
           {
-            providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
+            providerSessionId: boundNativeId,
             transcriptPath: resolvedTranscript ?? currentSession.transcriptPath,
             lastTurnCompletedAt: new Date().toISOString(),
             status: "idle",
@@ -432,6 +455,7 @@ export class AgentSessionService {
         }
       })
       .catch((err) => {
+        if (!this.store.getAgentSession(sessionId)) return;
         const isAborted = controller.signal.aborted;
         changeQueue(this.store, sessionId, { action: "pause" }, false);
         const errMsg = diagnostic(err instanceof Error ? err.message : String(err), launchEnv);
@@ -457,12 +481,15 @@ export class AgentSessionService {
         this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
       })
       .finally(() => {
-        release?.();
+        turn.releaseWriter?.();
+        turn.endClaim();
         this.activeControllers.delete(sessionId);
         this.pending.delete(done);
-        if (!this.stopping && !controller.signal.aborted) {
+        if (!this.stopping && !controller.signal.aborted && this.store.getAgentSession(sessionId)) {
           void this.startNext(sessionId).catch(error => {
-            this.store.updateAgentSession(sessionId, { status: "error", lastError: String(error) }, "session.queue.paused");
+            if (this.store.getAgentSession(sessionId)) {
+              this.store.updateAgentSession(sessionId, { status: "error", lastError: String(error) }, "session.queue.paused");
+            }
           });
         }
       });
@@ -575,6 +602,7 @@ export class AgentSessionService {
       this.ptys.prepareChatReturn({ ...session, providerSessionId }, options?.confirmTerminalClose));
     if ("warning" in decision) return { session, importedCount: 0, terminalWarning: decision.warning };
     const syncRes = this.adoptTranscript(session, resolved);
+    if (!syncRes.session.providerSessionId) return { session: syncRes.session, importedCount: 0, preservedTerminal: true };
     // Windows can keep a PTY alive after the original launcher exits.
     // Do not start a second switch or a structured turn while it drains.
     const closing = decision.finish();
@@ -654,6 +682,10 @@ export class AgentSessionService {
       if (!current || current.activeTerminalId !== session.activeTerminalId || current.surface !== session.surface ||
           current.policy !== session.policy || (current.providerSessionId !== session.providerSessionId &&
           current.providerSessionId !== resolved.providerSessionId)) throw new Error("会话状态已变更，请稍后重试");
+      if (!current.providerSessionId && resolved.createdAt !== undefined &&
+          !this.ptys.ownsTranscript(current, resolved.providerSessionId, resolved.createdAt)) {
+        return { session: current, importedCount: 0, messages: this.store.listSessionMessages(current.id) };
+      }
       const imported = this.importTurns(current, resolved);
       this.ptys.bindCli(imported.session);
       return imported;

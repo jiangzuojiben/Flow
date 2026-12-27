@@ -17,6 +17,7 @@ export interface ResolvedTranscript {
   providerSessionId: string;
   transcriptPath: string;
   turns: ParsedTranscriptTurn[];
+  createdAt?: number;
 }
 
 interface TranscriptSearch {
@@ -305,7 +306,7 @@ export class TranscriptResolver {
     let createdAt: number;
     try { createdAt = statSync(candidate.transcriptPath).birthtimeMs; }
     catch { return null; }
-    return params.ownsCandidate(candidate.providerSessionId, createdAt) ? candidate : null;
+    return params.ownsCandidate(candidate.providerSessionId, createdAt) ? { ...candidate, createdAt } : null;
   }
 
   private findCandidate(params: TranscriptSearch): ResolvedTranscript | null {

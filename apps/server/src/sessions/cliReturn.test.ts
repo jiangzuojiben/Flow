@@ -544,4 +544,89 @@ describe("CLI return admission", () => {
     expect(tree).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
   });
+
+  it("re-verifies candidate ownership atomically if another session binds and deletes it mid-return", async () => {
+    const nativeId = `mock-race-${Date.now()}`;
+    server.store.updateAgentSession(sessionId, { providerSessionId: undefined });
+    server.store.db.prepare("UPDATE cli_launches SET native_id = NULL, bound_at = NULL, started_at = ? WHERE terminal_id = ?")
+      .run(Date.now() - 500, terminalId);
+    const filePath = join(root, "mock-transcripts", `${nativeId}.jsonl`);
+    writeFileSync(filePath, JSON.stringify({ role: "user", content: "race-private" }) + "\n");
+
+    const { session: peerChat } = await server.executeCommand({
+      type: "session.create", worktreeId, providerId: "mock", surface: "chat",
+    });
+    const origPrepare = server.ptys.prepareChatReturn.bind(server.ptys);
+    const hook = vi.spyOn(server.ptys, "prepareChatReturn").mockImplementationOnce((session, token) => {
+      // Simulate peer chat binding and immediately deleting the same native ID
+      // between resolveTranscript and adoptTranscript.
+      server.store.updateAgentSession(peerChat.id, { providerSessionId: nativeId });
+      server.store.deleteAgentSession(peerChat.id);
+      return origPrepare(session, token);
+    });
+    try {
+      const result = await back();
+      expect(result.preservedTerminal).toBe(true);
+      expect(result.importedCount).toBe(0);
+      expect(current().surface).toBe("cli");
+      expect(current().providerSessionId).toBeUndefined();
+      expect(server.sessions.listMessages(sessionId)).toEqual([]);
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      hook.mockRestore();
+    }
+  });
+
+  it("keeps a structured turn claim intact when a peer deletes the chat mid-turn", async () => {
+    server.store.updateAgentSession(sessionId, { providerSessionId: undefined });
+    server.store.db.prepare("UPDATE cli_launches SET native_id = NULL, bound_at = NULL, started_at = ? WHERE terminal_id = ?")
+      .run(Date.now() - 500, terminalId);
+    const { session: chatB } = await server.executeCommand({
+      type: "session.create", worktreeId, providerId: "mock", surface: "chat",
+    });
+    // Clear mock's initial ID so turn 1 runs as an unbound structured turn
+    server.store.db.prepare("DELETE FROM transcript_claims WHERE session_id = ?").run(chatB.id);
+    server.store.updateAgentSession(chatB.id, { providerSessionId: undefined });
+    const nativeId = `mock-midturn-${Date.now()}`;
+    const filePath = join(root, "mock-transcripts", `${nativeId}.jsonl`);
+    writeFileSync(filePath, JSON.stringify({ role: "user", content: "midturn-secret" }) + "\n");
+
+    let finishTurn!: () => void;
+    const turnReady = new Promise<void>(resolve => { finishTurn = resolve; });
+    const adapter = (server.sessions as unknown as {
+      adapters: { get(id: string): { runTurn: (...args: unknown[]) => Promise<unknown> } };
+    }).adapters.get("mock");
+    const runSpy = vi.spyOn(adapter, "runTurn").mockImplementationOnce(async (_req, emit) => {
+      const send = emit as (ev: { type: "session_init"; providerSessionId: string }) => void;
+      // Peer deletes chatB before session_init even arrives
+      server.store.deleteAgentSession(chatB.id);
+      send({ type: "session_init", providerSessionId: nativeId });
+      await turnReady;
+      return { outputText: "ok", providerSessionId: nativeId, exitCode: 0, durationMs: 1 };
+    });
+    try {
+      await server.sessions.sendMessage(chatB.id, "midturn-secret");
+      // Wait for runTurn to emit session_init after deletion
+      await vi.waitFor(() => {
+        const row = server.store.db.prepare("SELECT native_hash, session_id FROM transcript_claims WHERE id LIKE 'turn/%'").get();
+        expect(row?.native_hash).toBeTruthy();
+        expect(row?.session_id).toBeNull();
+      });
+      // A cannot claim the file while turn is still open
+      expect(server.sessions.syncTranscriptFromDisk(sessionId).importedCount).toBe(0);
+      finishTurn();
+      await vi.waitFor(() => {
+        const row = server.store.db.prepare("SELECT ended_at FROM transcript_claims WHERE id LIKE 'turn/%'").get();
+        expect(row?.ended_at).toEqual(expect.any(Number));
+      });
+      // A still cannot claim the file after turn settles
+      expect(server.sessions.syncTranscriptFromDisk(sessionId).importedCount).toBe(0);
+      expect((await back()).preservedTerminal).toBe(true);
+      expect(current().providerSessionId).toBeUndefined();
+      expect(server.sessions.listMessages(sessionId)).toEqual([]);
+    } finally {
+      finishTurn();
+      runSpy.mockRestore();
+    }
+  });
 });

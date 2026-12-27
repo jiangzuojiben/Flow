@@ -245,6 +245,26 @@ export class PtySessionManager {
     return this.writers.protectTurn(session, messageId);
   }
 
+  beginTurn(session: AgentSessionRecord, messageId: string) {
+    return this.writers.launches.beginTurn(session, messageId);
+  }
+
+  bindTurn(
+    messageId: string,
+    session: Pick<AgentSessionRecord, "id" | "worktreeId" | "providerId">,
+    nativeId: string
+  ) {
+    this.writers.launches.bindTurn(messageId, session, nativeId);
+  }
+
+  deferTurnBind(
+    messageId: string,
+    session: Pick<AgentSessionRecord, "id" | "worktreeId" | "providerId">,
+    nativeId: string
+  ) {
+    this.writers.launches.deferTurnBind(messageId, session, nativeId);
+  }
+
   // A sync can be the only observation before a launcher exits voluntarily.
   observeCli(session: AgentSessionRecord) {
     this.bindCli(session);
