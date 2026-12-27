@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { desk, notice } from "./actions";
+import { notice, showChange } from "./actions";
 import { appendContext } from "./ChatTarget";
 import type { Side } from "./patchRows";
 import type { Tab } from "./tabs";
@@ -16,7 +16,7 @@ export const useReviews = create<{ notes: ReviewNote[]; reveal?: string }>(() =>
 export function addNote(scope: CodeContext, text: string, id?: string) {
   useReviews.setState(s => ({ notes: id ? s.notes.map(n => n.id === id ? { ...n, text: text.trim() } : n) :
     [...s.notes, { ...scope, id: crypto.randomUUID(), text: text.trim() }] }));
-  desk().showPanel("diff", false);
+  showChange(scope.wtId, scope.path);
 }
 
 export function removeNote(id: string) {

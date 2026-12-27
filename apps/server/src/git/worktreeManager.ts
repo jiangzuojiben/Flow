@@ -194,7 +194,7 @@ export class GitWorktreeManager {
     }
   }
 
-  async getDiffSnapshot(worktree: WorktreeRecord): Promise<WorktreeDiffSnapshot> {
+  async getDiffSnapshot(worktree: WorktreeRecord, scope: "workspace" | "uncommitted" = "workspace"): Promise<WorktreeDiffSnapshot> {
     const now = new Date().toISOString();
     if (!existsSync(worktree.path)) {
       return {
@@ -224,14 +224,17 @@ export class GitWorktreeManager {
       }
       const unborn = headCommit === "UNBORN";
 
+      // Plans and teams still need the entire isolated worktree delta.
+      // The desktop's uncommitted view always compares with the current HEAD.
       const compareBase =
-        worktree.baseCommit && worktree.baseCommit !== "UNBORN" && !worktree.isMainCheckout
+        scope === "workspace" && worktree.baseCommit && worktree.baseCommit !== "UNBORN" && !worktree.isMainCheckout
           ? worktree.baseCommit
-          : "HEAD";
+          : headCommit;
 
       // Git's default output quotes non-ASCII paths and rename pairs. NUL
       // separators keep the path used by the editor identical to the file on disk.
-      const diffArgs = ["-c", "core.quotePath=false", "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv"];
+      const diffArgs = ["--no-optional-locks", "-c", "diff.autoRefreshIndex=false", "-c", "core.quotePath=false",
+        "diff", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv"];
       const [statusOut, numstatOut, diffOut] = await Promise.all([
         runGit(worktree.path, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "-uall"]),
         unborn ? { stdout: "" } : runGit(worktree.path, [...diffArgs, "--numstat", "-z", compareBase, "--"]),
@@ -313,7 +316,7 @@ export class GitWorktreeManager {
       return {
         worktreeId: worktree.id,
         branch: worktree.branch,
-        baseCommit: worktree.baseCommit,
+        baseCommit: scope === "uncommitted" ? compareBase : worktree.baseCommit,
         headCommit,
         isClean: changedFiles.length === 0,
         changedFiles,

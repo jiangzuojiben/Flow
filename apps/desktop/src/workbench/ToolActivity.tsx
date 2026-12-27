@@ -1,4 +1,5 @@
 import { Check, CircleAlert, FileCode, GitCompare, LoaderCircle, Wrench } from "lucide-react";
+import type { ToggleEvent } from "react";
 import type { SessionToolEvent, WorktreeRecord } from "@flow/shared";
 import { openFile, showChange } from "./actions";
 import { fileLink } from "./fileLink";
@@ -12,9 +13,26 @@ const names: Record<string, string> = {
 };
 type Checkout = Pick<WorktreeRecord, "id" | "path">;
 
-function Tool({ tool, wt }: { tool: SessionToolEvent; wt?: Checkout }) {
+// Native details keep their own state while mounted. Restore it by message and
+// tool ID after a window change, even if a tool moved into the earlier group.
+export function activityState(expanded: Set<string>, messageId: string) {
+  return (name: string) => {
+    const key = JSON.stringify([messageId, name]);
+    return {
+      open: expanded.has(key),
+      onToggle(event: ToggleEvent<HTMLDetailsElement>) {
+        if (event.target !== event.currentTarget) return;
+        if (event.currentTarget.open) expanded.add(key);
+        else expanded.delete(key);
+      },
+    };
+  };
+}
+type Details = ReturnType<typeof activityState>;
+
+function Tool({ tool, wt, details }: { tool: SessionToolEvent; wt?: Checkout; details: Details }) {
   const label = names[tool.name] || tool.name;
-  return <details className="activity-detail">
+  return <details className="activity-detail" {...details("tool:" + tool.id)}>
     <summary>
       <Wrench size={13}/><span className="truncate">{label}{tool.summary && label !== tool.summary && " · " + tool.summary}</span>
       {tool.status === "running" ? <LoaderCircle size={13} className="animate-spin"/> :
@@ -35,15 +53,15 @@ function Tool({ tool, wt }: { tool: SessionToolEvent; wt?: Checkout }) {
   </details>;
 }
 
-export function ToolActivity({ tools, wt }: { tools: SessionToolEvent[]; wt?: Checkout }) {
+export function ToolActivity({ tools, wt, details }: { tools: SessionToolEvent[]; wt?: Checkout; details: Details }) {
   if (!tools.length) return null;
   const recent = tools.length > 4 ? tools.slice(-2) : tools;
   const errors = tools.slice(0, -recent.length).filter(t => t.status === "error").length;
   return <>
-    {recent.length < tools.length && <details className="activity-detail earlier-tools">
+    {recent.length < tools.length && <details className="activity-detail earlier-tools" {...details("earlier")}>
       <summary>此前的 {tools.length - recent.length} 个操作{errors > 0 && <span className="danger"> · {errors} 个失败</span>}</summary>
-      {tools.slice(0, -recent.length).map(t => <Tool key={t.id} tool={t} wt={wt}/>)}
+      {tools.slice(0, -recent.length).map(t => <Tool key={t.id} tool={t} wt={wt} details={details}/>)}
     </details>}
-    {recent.map(t => <Tool key={t.id} tool={t} wt={wt}/>)}
+    {recent.map(t => <Tool key={t.id} tool={t} wt={wt} details={details}/>)}
   </>;
 }

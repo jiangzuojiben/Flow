@@ -2,10 +2,12 @@ import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { lstat, open, readdir } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
-import type { WorkspaceFile, WorkspaceMatch, WorktreeRecord } from "@flow/shared";
+import type { WorkspaceFile, WorkspaceMatch, WorkspaceSearchOptions, WorktreeRecord } from "@flow/shared";
+import { workspacePath } from "./workspacePath.js";
+import { createWorkspaceSearch } from "./workspaceSearch.js";
 
 const exec = promisify(execFile);
 const FILE_LIMIT = 1_048_576;
@@ -14,55 +16,58 @@ const RESULT_LIMIT = 200;
 const pendingWrites = new Map<string, Promise<void>>();
 const excluded = new Set([".git", "node_modules", ".venv", ".next", ".turbo", "dist", "target", "__pycache__"]);
 
-export async function listFiles(wt: WorktreeRecord) {
+export async function listFiles(wt: WorktreeRecord, includeDirectories = false) {
   const paths: string[] = [];
-  if (wt.baseCommit !== "NONE") {
-    const { stdout } = await exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+  const directories: string[] = [];
+  const git = wt.baseCommit !== "NONE";
+  const ignored = new Set<string>();
+  if (git) {
+    const ls = (...args: string[]) => exec("git", ["ls-files", "-z", "--others", "--exclude-standard", ...args], {
       cwd: wt.path, windowsHide: true, maxBuffer: 32 * 1024 * 1024,
     });
-    const unique = new Set(stdout.split("\0").filter(Boolean));
+    // --cached alone keeps the old names of renamed, unstaged files.
+    const [{ stdout }, excludedPaths] = await Promise.all([
+      ls("-t", "--cached", "--deleted"), includeDirectories ? ls("--ignored", "--directory") : undefined,
+    ]);
+    const unique = new Set<string>();
+    for (const entry of stdout.split("\0")) {
+      if (!entry) continue;
+      if (entry.startsWith("R ")) unique.delete(entry.slice(2));
+      else unique.add(entry.slice(2));
+    }
     for (const path of unique) {
       if (paths.length > LIST_LIMIT) break;
       paths.push(path);
     }
-  } else {
+    if (excludedPaths) {
+      for (const path of excludedPaths.stdout.split("\0")) {
+        if (path.endsWith("/")) ignored.add(path.slice(0, -1));
+      }
+    }
+  }
+  // Git doesn't track empty directories. Only the explorer needs this walk.
+  if (!git || includeDirectories) {
     async function walk(dir: string) {
       const entries = await readdir(join(wt.path, dir), { withFileTypes: true });
       for (const entry of entries) {
-        if (paths.length > LIST_LIMIT) return;
-        if (entry.isSymbolicLink() || excluded.has(entry.name)) continue;
+        if (directories.length > LIST_LIMIT || !git && paths.length > LIST_LIMIT) return;
+        if (entry.isSymbolicLink() || /^\.git$/i.test(entry.name) || !git && excluded.has(entry.name)) continue;
         const path = dir ? dir + "/" + entry.name : entry.name;
-        if (entry.isDirectory()) await walk(path).catch(() => {});
-        else if (entry.isFile()) paths.push(path);
+        if (entry.isDirectory() && !ignored.has(path)) {
+          if (includeDirectories) directories.push(path);
+          await walk(path).catch(() => {});
+        } else if (!git && entry.isFile()) paths.push(path);
       }
     }
     await walk("");
   }
-  const truncated = paths.length > LIST_LIMIT;
-  return { paths: paths.slice(0, LIST_LIMIT).sort(), truncated };
+  const truncated = paths.length > LIST_LIMIT || directories.length > LIST_LIMIT;
+  return { paths: paths.slice(0, LIST_LIMIT).sort(), truncated,
+    ...(includeDirectories && { directories: directories.slice(0, LIST_LIMIT).sort() }) };
 }
 
-// Check each component before resolving paths, including every parent of a new file.
-async function filePath(root: string, path: string, maxSize: number, create = false) {
-  const parts = path.split(/[\\/]/);
-  if (isAbsolute(path) || path.includes(":") || parts.some((p) =>
-    !p || p === "." || p === ".." || /^\.git[. ]*$/i.test(p) || p.includes("\0") ||
-    (process.platform === "win32" && (/[. ]$/.test(p) || /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p))))) {
-    throw new Error("文件路径必须在当前工作区内");
-  }
-  const base = await realpath(root);
-  const leaf = create ? parts.pop() : undefined;
-  let full = base;
-  for (const part of parts) {
-    full = resolve(full, part);
-    if ((await lstat(full)).isSymbolicLink()) throw new Error("无法打开符号链接");
-  }
-  const actual = await realpath(full);
-  const inside = relative(base, actual);
-  if (inside === ".." || inside.startsWith(".." + sep) || isAbsolute(inside)) {
-    throw new Error("文件路径必须在当前工作区内");
-  }
-  if (leaf) return join(actual, leaf);
+async function filePath(root: string, path: string, maxSize: number) {
+  const actual = await workspacePath(root, path);
   const stat = await lstat(actual);
   if (!stat.isFile() || stat.nlink > 1) throw new Error("只能打开常规文件");
   if (stat.size > maxSize) throw new Error("文件过大，请用外部编辑器打开");
@@ -90,10 +95,10 @@ function version(text: string) {
   return createHash("sha256").update(text).digest("hex");
 }
 
-export async function createFile(root: string, name: string): Promise<WorkspaceFile> {
+export async function createFile(root: string, name: string, createParents = false): Promise<WorkspaceFile> {
   const path = name.trim().replaceAll("\\", "/");
   try {
-    const full = await filePath(root, path, FILE_LIMIT, true);
+    const full = await workspacePath(root, path, { createParents });
     // The exclusive create also rejects an existing symlink at the leaf.
     const handle = await open(full, "wx");
     await handle.close();
@@ -135,7 +140,7 @@ async function accessFile(full: string, path: string, maxSize: number, update?: 
     if (data.includes(0) || !isUtf8(data)) throw new Error("不支持二进制文件或非 UTF-8 编码");
     const previous = data.toString("utf8");
     if (!update) return { path, text: previous, version: version(previous) };
-    if (update.version !== version(previous)) throw new Error("文件已在其他地方改动。请先复制编辑内容，再重新加载。");
+    if (update.version !== version(previous)) throw new Error("文件已在其他地方改动，请对照磁盘版本后再保存。");
     if (typeof update.text !== "string" || Buffer.byteLength(update.text) > FILE_LIMIT || update.text.includes("\0")) {
       throw new Error("仅支持 1 MB 以内的文本文件");
     }
@@ -155,31 +160,27 @@ async function accessFile(full: string, path: string, maxSize: number, update?: 
   }
 }
 
-export async function searchFiles(wt: WorktreeRecord, query: string) {
-  const needle = query.trim().toLocaleLowerCase();
+export async function searchFiles(wt: WorktreeRecord, query: string, options: WorkspaceSearchOptions = {}, signal?: AbortSignal) {
+  const search = createWorkspaceSearch(query, options);
   const matches: WorkspaceMatch[] = [];
-  if (!needle) return { matches, truncated: false };
+  if (!query.trim()) return { matches, truncated: false };
+  signal?.throwIfAborted();
   const { paths, truncated } = await listFiles(wt);
   // Bound I/O on huge repos. Avoid following links, ignored files or binaries.
   const deadline = Date.now() + 6000;
-  for (let i = 0; i < paths.length; i += 16) {
-    if (Date.now() > deadline) return { matches, truncated: true };
-    const batch = await Promise.all(paths.slice(i, i + 16).map((path) =>
-      readOrSaveFile(wt.path, path).catch(() => null)));
-    for (const file of batch) {
-      if (!file) continue;
-      const lines = file.text.split(/\r?\n/);
-      for (let line = 0; line < lines.length; line++) {
-        const at = lines[line].toLocaleLowerCase().indexOf(needle);
-        if (at < 0) continue;
-        if (matches.length >= RESULT_LIMIT) return { matches, truncated: true };
-        matches.push({
-          path: file.path,
-          line: line + 1,
-          preview: lines[line].slice(Math.max(0, at - 70), at + 120).trim(),
-        });
-      }
+  try {
+    for (let i = 0; i < paths.length; i += 16) {
+      signal?.throwIfAborted();
+      if (Date.now() > deadline) return { matches, truncated: true };
+      const candidates = paths.slice(i, i + 16).filter(search.accepts);
+      if (!candidates.length) continue;
+      const batch = await Promise.all(candidates.map(path => readOrSaveFile(wt.path, path).catch(() => null)));
+      signal?.throwIfAborted();
+      matches.push(...await search.scan(batch, RESULT_LIMIT + 1 - matches.length, signal));
+      if (matches.length > RESULT_LIMIT) return { matches: matches.slice(0, RESULT_LIMIT), truncated: true };
     }
+    return { matches, truncated };
+  } finally {
+    await search.close();
   }
-  return { matches, truncated };
 }

@@ -1,0 +1,45 @@
+.screenshot-picker, .screenshot-region, .screenshot-panel { position: absolute; inset: 0; }
+.screenshot-picker { z-index: 1; outline: none !important; user-select: none; }
+.screenshot-region { cursor: crosshair; overflow: hidden; touch-action: none; }
+.screenshot-region:not(:has(.screenshot-box)) { background: #0002; }
+.screenshot-region .picker-hint { max-width: calc(100% - 16px); white-space: normal; }
+.screenshot-box {
+  position: absolute; pointer-events: none; outline: 1.5px solid #a4cdff;
+  box-shadow: 0 0 0 100vmax #0008, inset 0 0 0 1px #14264477;
+}
+.screenshot-panel {
+  display: flex; flex-direction: column; background: #222; overflow: auto;
+  color: #ededed; font-size: 12px;
+}
+.screenshot-panel :is(header, footer), .screenshot-tools, .screenshot-panel label {
+  display: flex; align-items: center; gap: 8px;
+}
+.screenshot-panel header { flex: none; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.screenshot-panel header strong { font-weight: 570; font-size: 13px; }
+.screenshot-panel small, .screenshot-panel > p { color: var(--muted); }
+.screenshot-stage {
+  display: flex; align-items: center; justify-content: center; min-height: 76px;
+  flex: 1; min-width: 0; padding: 16px; background: var(--canvas);
+}
+.screenshot-stage :is(canvas, img) {
+  max-width: 100%; max-height: 100%; object-fit: contain; touch-action: none;
+  box-shadow: 0 0 0 1px #ffffff20, var(--shadow); outline: none;
+}
+.screenshot-panel > :is(p, [role=alert]), .screenshot-fallback { padding: 10px 14px 0; }
+.screenshot-panel [role=alert], .screenshot-fallback p { color: #ffb39e; }
+.screenshot-panel footer { flex: none; flex-wrap: wrap; padding: 8px 12px 12px; }
+.screenshot-tools { flex-wrap: wrap; gap: 4px; }
+.screenshot-tools > button:not(.icon-btn, .screenshot-color) {
+  display: inline-flex; align-items: center; gap: 5px; border-radius: 6px; padding: 6px 9px; color: #ccc;
+}
+.screenshot-tools > button:hover { background: var(--hover); }
+.screenshot-tools > button[aria-pressed=true]:not(.screenshot-color) { color: #fff; background: #464646; }
+.screenshot-tools svg { width: 14px; height: 14px; }
+.screenshot-color { width: 15px; height: 15px; border-radius: 50%; margin-inline: 2px; box-shadow: inset 0 0 0 1px #ffffff30; }
+.screenshot-color[aria-pressed=true] { outline: 1.5px solid white; outline-offset: 2px; }
+.screenshot-panel :is(input, select, textarea) {
+  flex: 1; min-width: 0; padding: 6px 8px; background: #151515; color: #eee;
+  border: 1px solid #444; border-radius: 7px; font-size: 13px;
+}
+.screenshot-panel label { flex: 1 1 160px; min-width: 0; }
+.screenshot-fallback textarea { margin-top: 8px; width: 100%; resize: vertical; }
