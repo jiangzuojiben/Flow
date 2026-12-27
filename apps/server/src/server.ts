@@ -12,6 +12,7 @@ import type {
 } from "@flow/shared";
 import { FlowSqliteStore } from "./db/sqliteStore.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
+import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
@@ -120,7 +121,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         refreshAgain.delete(id);
         const wt = store.getWorktree(id);
         if (!wt || !store.getProject(wt.projectId)?.isGitRepo) break;
-        const diff = await worktrees.getDiffSnapshot(wt);
+        const diff = await worktrees.getDiffSnapshot(wt, "uncommitted");
         if (!closing && !refreshAgain.has(id) && store.getWorktree(id)?.branch === wt.branch)
           broadcastWs({ kind: "worktree.diff", diff });
       } while (!closing && refreshAgain.has(id));
@@ -365,6 +366,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { file } as FlowCommandResultMap[C["type"]];
       }
 
+      case "worktree.history":
+      case "worktree.historyDiff":
+      case "worktree.historyPatch": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt || !store.getProject(wt.projectId)?.isGitRepo) throw new Error("请选择 Git 工作区。");
+        const result = cmd.type === "worktree.history" ? await readHistory(wt, cmd) :
+          cmd.type === "worktree.historyDiff" ? await readHistoryDiff(wt, cmd.scope) : await readHistoryPatch(wt, cmd);
+        return result as FlowCommandResultMap[C["type"]];
+      }
       case "worktree.index":
       case "worktree.stage":
       case "worktree.commit": {
@@ -625,7 +635,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           sendJson(res, 404, { ok: false, error: "Worktree not found" });
           return;
         }
-        const diff = await worktrees.getDiffSnapshot(wt);
+        const diff = await worktrees.getDiffSnapshot(wt, url.searchParams.get("scope") === "uncommitted" ? "uncommitted" : "workspace");
         sendJson(res, 200, { ok: true, diff });
         return;
       }
