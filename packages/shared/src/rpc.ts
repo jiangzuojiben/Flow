@@ -51,6 +51,7 @@ export type CliReturnWarning =
 export type FlowCommand =
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
   | { type: "agents.refresh" }
+  | { type: "agents.discover"; worktreeId: string; providerId: AgentProviderId; sessionId?: string }
   | { type: "agents.checkUpdates"; manual: boolean }
   | { type: "agents.version"; id: AgentProviderId; surface: SessionSurfaceMode; binaryPath: string }
   | { type: "agents.respond"; id: string; optionId: string | null }
@@ -410,6 +411,19 @@ export interface MessageMatch {
   preview: string;
 }
 
+// Only insertion tokens and their public origins cross the wire. Flow actions
+// are defined by the composer and cannot be registered through discovery.
+export interface ComposerEntry {
+  kind: "command" | "skill";
+  token: string;
+  source: string;
+}
+
+export interface ComposerCatalog {
+  entries: ComposerEntry[];
+  partial: boolean;
+}
+
 export interface LocalService {
   worktreeId: string;
   terminalId: string;
@@ -426,6 +440,7 @@ export interface LocalServiceScan {
 export type FlowCommandResultMap = {
   "agents.update": { settings: AgentSettings; agents: AppStateSnapshot["installedAgents"] };
   "agents.refresh": { detected: number };
+  "agents.discover": ComposerCatalog;
   "agents.checkUpdates": { releases: AgentCliRelease[] };
   "agents.version": { version: string };
   "agents.respond": { resolved: boolean };
