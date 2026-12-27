@@ -3,45 +3,16 @@ import {
   Activity, Camera, Check, File, FilePlus, Files, FolderPlus, GitBranch,
   FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, X,
 } from "lucide-react";
-import type { WorkspaceMatch, WorktreeRecord } from "@flow/shared";
+import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, newFile, notice, openDiff, openFile, report, show, useDiffTarget } from "./actions";
 import { useDesk } from "./desk";
 import { IconButton } from "./ui";
 import { ChatTarget } from "./ChatTarget";
+import { ContentSearch } from "./ContentSearch";
 import { sectionFor } from "./patchRows";
 import { Explorer } from "./Explorer";
 import { draftReview, locationLabel, removeNote, useReviews } from "./review";
-
-function ContentSearch({ wt, refresh }: { wt: WorktreeRecord; refresh: number }) {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<WorkspaceMatch[]>([]);
-  const [state, setState] = useState("");
-  useEffect(() => {
-    setResults([]);
-    setState(query.trim() ? "正在搜索…" : "");
-    if (!query.trim()) return;
-    let stale = false;
-    const timer = setTimeout(() => {
-      flow().dispatchCommand({ type: "files.search", worktreeId: wt.id, query }).then(({ matches, truncated }) => {
-        if (stale) return;
-        setResults(matches);
-        setState(`${matches.length} 个匹配项${truncated ? " · 部分结果" : ""}`);
-      }).catch(e => { if (!stale) setState(e.message); });
-    }, 300);
-    return () => { clearTimeout(timer); stale = true; };
-  }, [wt.id, query, refresh]);
-  return <>
-    <div className="filter-input"><Search size={14}/><input autoFocus value={query} aria-label="搜索文件内容" placeholder="搜索文件内容"
-      onChange={e => setQuery(e.target.value)}/></div>
-    {state && <p className="result-count">{state}</p>}
-    <div className="inspector-scroll">{results.map(match =>
-      <button className="match-row" title={match.path} key={match.path + ":" + match.line}
-        onClick={() => openFile(wt.id, match.path, match.line)}>
-        <span className="truncate">{match.path} · {match.line}</span><code className="truncate">{match.preview}</code>
-      </button>)}</div>
-  </>;
-}
 
 function ReviewList({ wtId }: { wtId: string }) {
   const notes = useReviews(s => s.notes).filter(n => n.wtId === wtId);
@@ -167,7 +138,7 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
       <IconButton label="关闭右侧边栏" onClick={() => desk().configure({ rightOpen: false })}><X/></IconButton>
     </div>
     {panel === "files" && <Explorer wt={wt} refresh={refresh}/>}
-    {panel === "search" && <ContentSearch wt={wt} refresh={refresh}/>}
+    {panel === "search" && <ContentSearch wtId={wt.id} refresh={refresh}/>}
     {panel === "diff" && <><ReviewList wtId={wt.id}/><GitPanel wt={wt}/></>}
     {panel === "events" && <Events/>}
   </aside>;

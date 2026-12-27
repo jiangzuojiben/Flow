@@ -1,12 +1,14 @@
+import { ChangeSet, Text } from "@codemirror/state";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useDiffTarget } from "./actions";
 import { useBuffers, useDesk } from "./desk";
-import { activeEditors, recentEditors, renameFileEntry, savingFiles } from "./fileRename";
+import { activeEditors, recentEditors, renameFileEntry, savingFiles, type EditorSnapshot } from "./fileRename";
 import { absolutePath, makeTree, visibleEntries } from "./fileTree";
 import { useReviews } from "./review";
-import { emptyLayout, type Tab } from "./tabs";
+import { searchPosition, trackEdits } from "./searchPosition";
+import { emptyLayout, type FileSelection, type Tab } from "./tabs";
 
 const storage = vi.hoisted(() => {
   const data = new Map<string, string>();
@@ -22,7 +24,8 @@ const storage = vi.hoisted(() => {
 afterAll(() => vi.unstubAllGlobals());
 
 const wt = { id: "tree", path: "X:\\demo" } as WorktreeRecord;
-const file = (path: string, line?: number): Tab => ({ kind: "file", path, id: "file:" + path, line });
+const file = (path: string, line?: number, selection?: FileSelection): Tab =>
+  ({ kind: "file", path, id: "file:" + path, line, selection });
 const diff = (path: string): Tab => ({ kind: "diff", path, id: "diff:" + path });
 const draft = (path: string, text: string) => ({ path, text, version: "disk-version" });
 const dispatch = vi.fn();
@@ -85,8 +88,8 @@ describe("explorer actions", () => {
   });
 
   it("remaps split tabs, drafts, history, review locations and focus only inside the renamed directory", async () => {
-    const active = { state: { doc: "本地未保存文本" }, x: 12, y: 34 };
-    const cached = { state: { doc: "" }, x: 0, y: 8 };
+    const active = { state: { doc: "本地未保存文本" }, scroll: {} } as unknown as EditorSnapshot;
+    const cached = { state: { doc: "" }, scroll: {} } as unknown as EditorSnapshot;
     activeEditors.set("tree:file:src/a.md", () => active);
     recentEditors.set("tree:file:src/nested/b.ts", cached);
     dispatch.mockResolvedValue({ from: "src", path: "next", directory: true });
@@ -137,11 +140,42 @@ describe("explorer actions", () => {
     await expect(renameFileEntry(wt, "src", "src-old", true)).rejects.toThrow("标签页");
     useBuffers.getState().setFile("tree:file:NEXT/note", draft("NEXT/note", "另一个草稿"));
     await expect(renameFileEntry(wt, "src", "next", true)).rejects.toThrow("未保存");
-    savingFiles.add("tree:file:src/nested/b.ts");
+    savingFiles.set("tree:file:src/nested/b.ts", Promise.resolve());
     await expect(renameFileEntry(wt, "src", "target", true)).rejects.toThrow("正在保存");
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(useDesk.getState().layouts).toBe(before);
     expect(useBuffers.getState().files["tree:file:NEXT/note"].text).toBe("另一个草稿");
     expect(useBuffers.getState().files["tree:file:src/a.md"].text).toBe("本地未保存文本");
+  });
+
+  it("clears stale search jumps while keeping terminal selections and dirty search edit maps across renames", async () => {
+    const disk = draft("src/a.md", "alpha\nbeta");
+    const edited = draft("src/a.md", "prefix alpha\nbeta");
+    trackEdits(undefined, edited, ChangeSet.of({ from: 0, insert: "prefix " }, disk.text.length));
+    useBuffers.setState({ files: { "tree:file:src/a.md": edited } });
+    useDesk.setState({ layouts: {
+      tree: {
+        ...emptyLayout(), groups: [{
+          active: "file:src/a.md",
+          tabs: [
+            file("src/a.md", 2, { column: 1, length: 4, search: true }),
+            file("src/nested/b.ts", 3, { column: 5, length: 2 }),
+          ],
+        }],
+      },
+    } });
+    dispatch.mockResolvedValue({ from: "src", path: "next", directory: true });
+    await renameFileEntry(wt, "src", "next", true);
+    const tabs = useDesk.getState().layouts.tree.groups[0].tabs;
+    expect(tabs[0]).toEqual(file("next/a.md"));
+    expect(tabs[1]).toEqual(file("next/nested/b.ts", 3, { column: 5, length: 2 }));
+    const moved = useBuffers.getState().files["tree:file:next/a.md"];
+    const pos = searchPosition(
+      { path: "next/a.md", fileVersion: disk.version, line: 2, column: 1, matchLength: 4, preview: "beta" },
+      { ...disk, path: "next/a.md" },
+      Text.of(moved.text.split("\n")),
+      moved,
+    );
+    expect(pos).toMatchObject({ anchor: 13, head: 17 });
   });
 });

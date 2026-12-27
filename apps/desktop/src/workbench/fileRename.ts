@@ -1,17 +1,19 @@
 import type { EditorState } from "@codemirror/state";
+import type { EditorView } from "@codemirror/view";
 import type { FlowCommandResultMap, WorktreeRecord } from "@flow/shared";
 import { desk, flow, useDiffTarget } from "./actions";
 import { useBuffers } from "./desk";
 import { useReviews } from "./review";
+import { moveEdits } from "./searchPosition";
 import type { Layout, Tab } from "./tabs";
 
 type Rename = FlowCommandResultMap["files.rename"];
-type EditorSnapshot = { state: ReturnType<EditorState["toJSON"]>; x: number; y: number };
+export type EditorSnapshot = { state: ReturnType<EditorState["toJSON"]>; scroll: ReturnType<EditorView["scrollSnapshot"]> };
 
 // File contents, including undo history, stay in memory and out of the layout.
 export const recentEditors = new Map<string, EditorSnapshot>();
 export const activeEditors = new Map<string, () => EditorSnapshot>();
-export const savingFiles = new Set<string>();
+export const savingFiles = new Map<string, Promise<void>>();
 
 function containsPath(base: string, path: string, directory: boolean, ignoreCase: boolean) {
   const before = ignoreCase ? base.toLowerCase() : base;
@@ -27,7 +29,10 @@ export function renameLayout(layout: Layout, replace: (path: string) => string):
   const rename = (tab: Tab): Tab => {
     if (tab.kind !== "file" && tab.kind !== "diff") return tab;
     const path = replace(tab.path);
-    return path === tab.path ? tab : { ...tab, id: tab.kind + ":" + path, path };
+    if (path === tab.path) return tab;
+    const next = { ...tab, id: tab.kind + ":" + path, path };
+    return next.kind === "file" && next.selection?.search
+      ? { ...next, line: undefined, selection: undefined } : next;
   };
   const id = (key: string) => key.replace(/^(file:|diff:)(.*)$/s, (_, kind, path) => kind + replace(path));
   const groups = layout.groups.map(group => ({
@@ -74,7 +79,9 @@ export async function renameFileEntry(wt: WorktreeRecord, from: string, name: st
     if (snapshot) recentEditors.set(next, snapshot);
     recentEditors.delete(key);
     if (files[key]) {
-      files[next] = { ...files[key], path: next.slice(prefix.length) };
+      const movedFile = { ...files[key], path: next.slice(prefix.length) };
+      moveEdits(files[key], movedFile);
+      files[next] = movedFile;
       delete files[key];
     }
   }

@@ -10,6 +10,7 @@ import {
 import { Action, AgentIcon, IconButton, Popup } from "../ui";
 import { PermissionMenu } from "../AgentPermissionMenu";
 import { copyText, flow, newAgent, show } from "../actions";
+import { useNoticeEditor, useNoticeTarget } from "../notifications";
 
 export type SaveAgent = (change: AgentMutation) => Promise<boolean>;
 
@@ -20,6 +21,7 @@ function TextSetting({ label, saved = "", placeholder, save, pick, list }: {
   const [value, setValue] = useState(saved);
   const [busy, setBusy] = useState(false);
   const changed = value.trim() !== saved;
+  useNoticeEditor(changed ? label : undefined, busy);
   const commit = async (text: string) => {
     if (busy || text.trim() === saved) return;
     setBusy(true);
@@ -38,7 +40,8 @@ function TextSetting({ label, saved = "", placeholder, save, pick, list }: {
   return <div className="agent-field">
     <span>{label}</span>
     <div className="agent-input" onBlur={e => {
-      if (!e.currentTarget.contains(e.relatedTarget)) void commit(value);
+      // Focusing a notice dialog is not a request to save the active field.
+      if (!useNoticeTarget.getState().confirmation && !e.currentTarget.contains(e.relatedTarget)) void commit(value);
     }}>
       <input aria-label={label} list={list} spellCheck={false} value={value} placeholder={placeholder}
         disabled={busy} autoComplete="off" onKeyDown={key} onChange={e => setValue(e.target.value)}/>
@@ -61,6 +64,8 @@ function EnvironmentEditor({ names, save }: { names: string[]; save: (name: stri
   const [name, setName] = useState("");
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
+  const edited = editing !== undefined && (name !== editing || value !== "");
+  useNoticeEditor(edited ? "环境变量" : undefined, busy);
   const edit = (key?: string) => { setName(key ?? ""); setValue(""); setEditing(key); };
   return <div className="agent-field">
     <div className="pref-line">

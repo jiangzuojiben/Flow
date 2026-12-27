@@ -175,7 +175,7 @@ try {
   assert.equal(await row("src/first.md").count(), 0);
   await press("Control+Shift+f");
   await page.getByLabel("搜索文件内容").fill("未保存一");
-  await page.locator(".match-row").filter({ hasText: "笔记/第一份.md" }).click();
+  await page.locator(".match-row").and(page.getByRole("button", { name: /^笔记\/第一份\.md，/ })).click();
   await editor.filter({ hasText: "original 未保存一" }).waitFor();
   assert.equal(await page.getByRole("tab").filter({ hasText: "第一份.md" }).count(), 1);
   assert.equal(server.store.getSnapshot().agentSessions.length, 0);
