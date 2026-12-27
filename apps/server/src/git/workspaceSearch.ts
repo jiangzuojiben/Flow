@@ -1,5 +1,6 @@
 import { once } from "node:events";
 import { parentPort, Worker, workerData } from "node:worker_threads";
+import { workspaceSearchPattern } from "@flow/shared";
 import type { WorkspaceFile, WorkspaceMatch, WorkspaceSearchOptions } from "@flow/shared";
 
 // A wildcard can retry at the next input position. Only the most recent one
@@ -52,25 +53,6 @@ function pathGlobs(value = "") {
   });
 }
 
-function searchPattern(query: string, options: WorkspaceSearchOptions) {
-  if (typeof query !== "string" || query.length > 4096) throw new Error("搜索内容无效或过长。");
-  for (const flag of [options.caseSensitive, options.wholeWord, options.useRegex, options.includePositions]) {
-    if (flag !== undefined && typeof flag !== "boolean") throw new Error("搜索选项无效。");
-  }
-  const text = options.useRegex || options.includePositions ? query : query.trim();
-  const source = options.useRegex ? text : text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  try {
-    const flags = options.caseSensitive ? "gu" : "giu";
-    const pattern = new RegExp(source, flags);
-    if (!options.wholeWord) return pattern;
-    // Validate the original expression before wrapping all alternatives in Unicode word boundaries.
-    const word = "[\\p{L}\\p{M}\\p{N}_]";
-    return new RegExp("(?<!" + word + ")(?:" + source + ")(?!" + word + ")", flags);
-  } catch {
-    throw new Error("正则表达式无效，请检查括号、转义符或量词。");
-  }
-}
-
 type Batch = { files: (WorkspaceFile | null)[]; limit: number; positions: boolean };
 
 function scan(pattern: RegExp, { files, limit, positions }: Batch, literal = false) {
@@ -92,7 +74,7 @@ function scan(pattern: RegExp, { files, limit, positions }: Batch, literal = fal
         if (start && /[\uDC00-\uDFFF]/.test(line[start])) start--;
         const preview = line.slice(start, at + 120).replace(/[\uD800-\uDBFF]$/, "");
         matches.push(positions ? {
-          path: file.path, line: i + 1, column: at + 1, matchLength: hit[0].length,
+          path: file.path, fileVersion: file.version, line: i + 1, column: at + 1, matchLength: hit[0].length,
           preview, previewOffset: at - start,
         } : { path: file.path, line: i + 1, preview: preview.trim() });
         if (matches.length === limit) return matches;
@@ -110,7 +92,7 @@ if (parentPort && workerData?.type === "flow.search") {
 }
 
 export function createWorkspaceSearch(query: string, options: WorkspaceSearchOptions) {
-  const pattern = searchPattern(query, options);
+  const pattern = workspaceSearchPattern(query, options);
   const include = pathGlobs(options.includePattern);
   const exclude = pathGlobs(options.excludePattern);
   let worker: Worker | undefined;

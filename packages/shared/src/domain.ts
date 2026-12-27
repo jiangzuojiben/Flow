@@ -180,6 +180,8 @@ export interface WorkspaceMatch {
   path: string;
   line: number;
   preview: string;
+  /** Disk revision used to compute positional hits, including line endings. */
+  fileVersion?: string;
   /** One-based column, zero-based preview offset and length in UTF-16 code units. */
   column?: number;
   previewOffset?: number;

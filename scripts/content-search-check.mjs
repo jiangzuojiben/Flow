@@ -13,6 +13,19 @@ export async function checkContentSearch(page, shot) {
     assert.equal(await rows.count(), hits);
   };
   await page.waitForFunction(() => getSelection()?.toString() === "newValue");
+  // A fresh disk query still reports the original column. The editor must
+  // track the hit through a local edit instead of selecting the new prefix.
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.insertText("LOCAL_EDIT ");
+  await page.locator(".modified").waitFor();
+  await button("清空搜索").click();
+  await query.fill("newValue");
+  await expectCount(1, 1);
+  await rows.first().click();
+  await page.locator(".cm-content:focus").waitFor();
+  assert.equal(await page.evaluate(() => getSelection()?.toString()), "newValue");
+  await page.keyboard.press("Control+z");
+  await page.locator(".modified").waitFor({ state: "hidden" });
   await query.fill("EXPORT");
   await expectCount(4, 2);
   const group = results.getByTitle("src/index.ts", { exact: true });

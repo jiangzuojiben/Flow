@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { WorkspaceSearchOptions, WorktreeRecord } from "@flow/shared";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { searchFiles } from "./workspaceFiles.js";
+import { readOrSaveFile, searchFiles } from "./workspaceFiles.js";
 
 let root: string;
 let wt: WorktreeRecord;
@@ -35,8 +35,20 @@ describe("workspace content search", () => {
     });
     expect(await search("  ")).toEqual({ matches: [], truncated: false });
     expect((await search("a.b", { caseSensitive: true })).matches).toEqual([{
-      path: "test.md", line: 1, column: 3, matchLength: 3, preview: "  a.b A.B  ", previewOffset: 2,
+      path: "test.md", fileVersion: (await readOrSaveFile(wt.path, "test.md")).version,
+      line: 1, column: 3, matchLength: 3, preview: "  a.b A.B  ", previewOffset: 2,
     }]);
+  });
+
+  it("binds positional hits to the exact file revision, even for unchanged lines", async () => {
+    file("test.md", "first\r\nFOCUSPOINT FOCUSPOINT");
+    const { version } = await readOrSaveFile(wt.path, "test.md");
+    const { matches } = await search("(?=FOCUSPOINT)", { useRegex: true });
+    expect(matches.map(m => m.fileVersion)).toEqual([version, version]);
+    file("test.md", "first\nFOCUSPOINT FOCUSPOINT");
+    const fresh = await search("FOCUSPOINT");
+    expect(fresh.matches[0].fileVersion).not.toBe(version);
+    expect(fresh.matches[0].fileVersion).toBe((await readOrSaveFile(wt.path, "test.md")).version);
   });
 
   it("combines Unicode word boundaries, case and regex alternatives", async () => {

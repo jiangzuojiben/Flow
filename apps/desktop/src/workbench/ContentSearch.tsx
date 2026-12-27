@@ -1,7 +1,9 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { CaseSensitive, ChevronDown, ChevronRight, FileText, ListFilter, Regex, Search, WholeWord, X } from "lucide-react";
 import type { FlowCommandResultMap, WorkspaceMatch } from "@flow/shared";
-import { flow, openFile } from "./actions";
+import { flow, openFile, selected } from "./actions";
+import { useDesk } from "./desk";
+import { searchSelection } from "./searchSelection";
 import { IconButton } from "./ui";
 import "./contentSearch.css";
 
@@ -26,7 +28,9 @@ function Preview({ match }: { match: WorkspaceMatch }) {
   </>;
 }
 
-function FileMatches({ wtId, path, matches }: { wtId: string; path: string; matches: WorkspaceMatch[] }) {
+function FileMatches({ path, matches, jump }: {
+  path: string; matches: WorkspaceMatch[]; jump: (match: WorkspaceMatch, button: HTMLButtonElement) => void;
+}) {
   const [open, setOpen] = useState(true);
   const slash = path.lastIndexOf("/");
   return <div className="search-file">
@@ -42,7 +46,7 @@ function FileMatches({ wtId, path, matches }: { wtId: string; path: string; matc
       const location = "第 " + match.line + " 行" + (match.column ? "第 " + match.column + " 列" : "");
       return <button key={position} className="match-row" title={path + ":" + position + "\n" + match.preview}
         aria-label={path + "，" + location + "，" + match.preview}
-        onClick={() => openFile(wtId, path, match.line, { column: match.column ?? 1, length: match.matchLength ?? 0 })}>
+        onClick={event => jump(match, event.currentTarget)}>
         <span>{position}</span>
         <code className="truncate"><Preview match={match}/></code>
       </button>;
@@ -52,6 +56,30 @@ function FileMatches({ wtId, path, matches }: { wtId: string; path: string; matc
 
 function SearchResults({ wtId, fields }: { wtId: string; fields: typeof initial }) {
   const [result, setResult] = useState<FlowCommandResultMap["files.search"] | string>();
+  const [jumpError, setJumpError] = useState("");
+  const pending = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+  const jump = (match: WorkspaceMatch, button: HTMLButtonElement) => {
+    pending.current?.abort();
+    const controller = new AbortController();
+    pending.current = controller;
+    const { signal } = controller;
+    setJumpError("");
+    const fail = () => {
+      if (signal.aborted) return;
+      setJumpError("无法确认原匹配位置，请检查未保存的更改或重新搜索。");
+      button.focus();
+    };
+    const selection = searchSelection({ match, fields, signal, fail });
+    if (!selection) return fail();
+    openFile(wtId, match.path, match.line, selection);
+    // A pending cold open must not replay when the user returns to its tab.
+    const unsubscribe = useDesk.subscribe(() => {
+      const { wt, tab } = selected();
+      if (wt?.id !== wtId || tab?.kind !== "file" || tab.selection !== selection) controller.abort();
+    });
+    signal.addEventListener("abort", unsubscribe, { once: true });
+  };
   useEffect(() => {
     const controller = new AbortController();
     const timer = setTimeout(() => {
@@ -73,8 +101,9 @@ function SearchResults({ wtId, fields }: { wtId: string; fields: typeof initial 
     <p className="result-count" role="status">
       {result.matches.length} 个匹配项 · {groups.size} 个文件{result.truncated && " · 部分结果"}
     </p>
+    {jumpError && <p className="search-error" role="alert">{jumpError}</p>}
     <div className="inspector-scroll">{[...groups].map(([path, matches]) =>
-      <FileMatches key={path} wtId={wtId} path={path} matches={matches}/>)}</div>
+      <FileMatches key={path} path={path} matches={matches} jump={jump}/>)}</div>
   </>;
 }
 
