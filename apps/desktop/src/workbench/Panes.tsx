@@ -1,12 +1,13 @@
 import { lazy, Suspense, useLayoutEffect, useRef } from "react";
 import {
   ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, Hand, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
-  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Plus, Rows2, SquareTerminal, Trash2, Users, X,
+  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Pin, Plus, Rows2, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import { agentSurface, canLaunch, chooseAgent, type WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
 import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, useBuffers, useDesk } from "./desk";
+import { useDraftStatus } from "./promptDrafts";
 import { useActivity } from "./activity";
 import {
   closeTab, deleteChat, desk, flow, merge, newAgent, newBrowser, newChat, newFile, newTerminal, reopen, report, show, split, switchSurface, toggleExpanded,
@@ -15,8 +16,12 @@ import { activeTab, getChat, moveTab, providerNames, surfaceAction, tabName, typ
 import { AppMenu } from "./Sidebar";
 import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui";
 import { Chat } from "./Chat";
+import { Composer } from "./Composer";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { Room } from "./Room";
+import { tabColor } from "./tabAppearance";
+import { TabOptions } from "./TabOptions";
+import "./tabNavigation.css";
 
 const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m.TerminalView })));
 const Editor = lazy(() => import("./Editor").then(m => ({ default: m.Editor })));
@@ -60,6 +65,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
   wt: WorktreeRecord; group: Group; index: number; last: boolean; splitView: boolean; down: boolean;
 }) {
   const snap = useFlowStore(s => s.snapshot);
+  const switching = useFlowStore(s => s.switchingSurface);
   const prefs = useDesk(s => s.prefs);
   const closed = useDesk(s => s.layouts[wt.id]?.closed.length);
   const expanded = useDesk(s => s.layouts[wt.id]?.expanded);
@@ -75,7 +81,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
   const top = expanded || !down || index === 0;
   useLayoutEffect(() => {
     strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [group.active, expanded]);
+  }, [group.active, tab.pinned, expanded]);
   const drop = (e: React.DragEvent, before?: string) => {
     const id = e.dataTransfer.getData("application/x-flow-tab");
     if (!id) return;
@@ -97,11 +103,15 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
         const agent = getChat(t, snap);
         const bot = agent && snap.roleBots.find(b => b.id === agent.botId);
         const title = previews[t.id]?.title || tabName(t, snap);
+        const color = tabColor(t);
         const isCli = agent && "surface" in agent && agent.surface === "cli";
         const running = agent && "status" in agent && agent.status === "running";
         const pending = running && snap.agentApprovals?.some(a => a.sessionId === t.id);
         const activate = () => desk().open(wt.id, t, index);
         return <div role="tab" aria-selected={active} aria-label={title} tabIndex={active ? 0 : -1}
+          aria-description={[t.pinned && "已置顶", color?.name].filter(Boolean).join("，") || undefined}
+          data-pinned={t.pinned || undefined} data-color={color?.id}
+          style={color && { boxShadow: "inset 0 -2px " + color.value }}
           key={t.id} className="tab" draggable title={t.kind === "file" || t.kind === "diff" ? t.path : title}
           onDragStart={e => { e.dataTransfer.setData("application/x-flow-tab", t.id); e.dataTransfer.effectAllowed = "move"; }}
           onDrop={e => drop(e, t.id)}
@@ -124,6 +134,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
             activate();
             popup.current?.querySelector("button")?.click();
           }}>
+          {t.pinned && <Pin size={12} aria-label="已置顶"/>}
           {pending ? <Hand size={13} color="#edbd61" aria-label="等待审批"/> :
             running ? <LoaderCircle size={13} className="animate-spin"/> :
             t.kind === "file" ? <FileText size={13}/> :
@@ -146,10 +157,12 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
     <div className="tab-tools" ref={popup}>
       <Popup label="窗格操作" trigger={<Ellipsis/>} align="end" width={244}>
         {chat && agent?.supportsStructuredChat && agent.supportsInteractiveCli && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} shortcut="switchSurface"
-          disabled={"status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
+          disabled={switching || "status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
           {surfaceAction(chat, agent).label}
         </Action>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
+        <TabOptions wtId={wt.id} tab={tab}/>
+        <hr/>
         <Action icon={<Columns2/>} shortcut="splitRight" onClick={() => split("right")}>向右拆分</Action>
         <Action icon={<Rows2/>} shortcut="splitDown" onClick={() => split("down")}>向下拆分</Action>
         {splitView && <>
@@ -179,9 +192,17 @@ export function RightToggle() {
 
 function Surface({ wt, tab, focused }: { wt: WorktreeRecord; tab: Tab; focused: boolean }) {
   const session = useFlowStore(s => s.snapshot.agentSessions.find(chat => chat.id === tab.id));
+  const isolated = useDraftStatus(s => s.isolated.has(tab.id));
+  if (isolated) return <div role="alert" className="composer-alert">此聊天的草稿归属待核对，暂时无法发送。</div>;
   if (tab.kind === "terminal") return <TerminalView id={tab.id} focused={focused}/>;
   if (tab.kind === "file") return <Editor wt={wt} tab={tab} focused={focused}/>;
   if (tab.kind === "diff") return <DiffReview wt={wt} path={tab.path} focused={focused}/>;
+  if (tab.kind === "draft" && tab.recoveryOnly) return <div className="chat">
+    <div className="chat-empty"><h2>恢复期间的输入</h2>
+      <p>聊天归属与原稿不一致，输入已单独保留。请核对工作区，复制到正确的聊天后再发送。</p>
+    </div>
+    <Composer wt={wt} chat={tab} focused={focused}/>
+  </div>;
   if (tab.kind === "draft") return <Chat wt={wt} chat={tab} focused={focused}/>;
   if (tab.kind === "room") return <Room id={tab.id} wt={wt} focused={focused}/>;
   if (!session) return null;

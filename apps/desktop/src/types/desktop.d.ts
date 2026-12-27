@@ -1,10 +1,18 @@
 import type { ShortcutOverrides } from "../workbench/keybindings.js";
 
 export type PreviewShortcut = {
-  id: number; code: string; ctrlKey: boolean; metaKey: boolean; altKey: boolean; shiftKey: boolean;
+  id: number; type: "keydown" | "keyup"; code: string; ctrlKey: boolean; metaKey: boolean;
+  altKey: boolean; shiftKey: boolean; repeat: boolean;
 };
 
 export type OrcaProject = { name: string; path: string; available: boolean };
+
+// Only opaque routing keys cross the bridge. The main process owns the system copy.
+export type ConversationNotice = { worktreeId: string; id: string } & (
+  | { kind: "session" | "room"; failed: boolean }
+  | { kind: "approval" | "question"; sessionId: string }
+  | { kind: "gate" }
+);
 
 export type PreviewElement = {
   tag: string; left: number; top: number; width: number; height: number;
@@ -17,7 +25,11 @@ export interface FlowDesktopBridge {
   readonly electronVersion: string;
   getHostname: () => Promise<string>;
   keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
+  notify: (target: ConversationNotice, muteFocused: boolean) => Promise<boolean>;
+  onNotificationClick: (callback: (target: ConversationNotice) => void) => () => void;
+  onNotificationFailed: (callback: () => void) => () => void;
   setZoom: (factor: number) => Promise<void>;
+  getWindowZoom: () => number;
   getServerUrl: () => Promise<string>;
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;
@@ -27,6 +39,8 @@ export interface FlowDesktopBridge {
   openInExplorer: (targetPath: string) => Promise<void>;
   setPreviewShortcuts: (shortcuts: ShortcutOverrides) => void;
   onPreviewShortcut: (callback: (key: PreviewShortcut) => void) => () => void;
+  setSwitchTabHeld: (held: string | boolean) => void;
+  onSwitchTabEnd: (callback: () => void) => () => void;
 }
 
 declare global {

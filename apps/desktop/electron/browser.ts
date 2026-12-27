@@ -20,6 +20,15 @@ export function configureBrowserTabs(host: WebContents, serverUrl: string, devUr
   host.ipc.on("flow:preview-shortcuts", (event, value: unknown) => {
     if (event.sender === host && event.senderFrame === host.mainFrame) shortcuts = readShortcuts(value);
   });
+  // Focus can cross between the host and different guests during one press.
+  // Only the host renderer knows if the workbench accepted the shortcut.
+  let switchTabHeld: string | null = null;
+  host.ipc.on("flow:switch-tab-held", (event, held: unknown) => {
+    if (event.sender === host && event.senderFrame === host.mainFrame) {
+      switchTabHeld = typeof held === "string" && held ? held : held === true ? "Tab" : null;
+    }
+  });
+  host.on("did-navigate", () => { switchTabHeld = null; });
   host.ipc.handle("flow:pick-preview-element", async (event, id, x, y, detail) => {
     const guest = guests.get(id);
     if (event.senderFrame !== host.mainFrame || !guest || guest.isDestroyed()) return null;
@@ -68,14 +77,45 @@ export function configureBrowserTabs(host: WebContents, serverUrl: string, devUr
     guest.setWindowOpenHandler(() => ({ action: "deny" }));
     guest.on("will-navigate", (event, url) => { if (!allowed(url)) event.preventDefault(); });
     guest.on("will-redirect", (event, url) => { if (!allowed(url)) event.preventDefault(); });
+    let switchModifier: string | undefined;
+    let switchCode: string | undefined;
+    guest.on("blur", () => { switchModifier = undefined; switchCode = undefined; });
     guest.on("before-input-event", (event, input) => {
-      if (input.type !== "keyDown" || input.isComposing || input.modifiers.includes("altgr") || host.isDestroyed()) return;
+      if (input.isComposing || input.modifiers.includes("altgr") || host.isDestroyed()) return;
       // Never relay arbitrary web page typing, text values or terminal/editor-only keys.
       const chord = { code: input.code, ctrlKey: input.control, metaKey: input.meta, altKey: input.alt, shiftKey: input.shift };
-      const action = matchShortcut({ ...chord, key: input.key }, "browser", shortcuts);
-      if (!action || action === "removeWorkspace") return;
-      event.preventDefault();
-      if (!input.isAutoRepeat) host.send("flow:preview-shortcut", { id, ...chord });
+      const action = input.type === "keyDown" ? matchShortcut({ ...chord, key: input.key }, "browser", shortcuts) : undefined;
+      const cycle = action === "recentTab" || action === "reverseRecentTab";
+      // A focused guest owns keyup too. Only forward Escape and the matching
+      // release during a tab switch, never ordinary typing or unrelated keyups.
+      const release = !!switchModifier && input.type === "keyUp" && input.code.startsWith(switchModifier);
+      const cancel = !!switchModifier && input.type === "keyDown" && input.code === "Escape";
+      const heldCode = switchTabHeld ?? switchCode;
+      if (heldCode && input.code === heldCode) {
+        if (input.type === "keyUp" || !input.isAutoRepeat) {
+          // The guest can see keyup before the IPC acknowledging its down.
+          if (switchTabHeld || input.type === "keyUp" && switchModifier) host.send("flow:switch-tab-end");
+          switchTabHeld = null;
+          if (input.type === "keyUp") switchCode = undefined;
+        } else if (switchTabHeld && !cycle) {
+          event.preventDefault();
+          return;
+        }
+      }
+      if (!release && (input.type !== "keyDown" || input.isAutoRepeat && !cycle)) return;
+      if (!release && !cancel && (!action || action === "removeWorkspace")) return;
+      if (cycle) {
+        switchModifier = input.control ? "Control" : input.meta ? "Meta" : input.alt ? "Alt" : undefined;
+        switchCode = switchModifier ? input.code : undefined;
+      } else {
+        switchModifier = undefined;
+        switchCode = undefined;
+      }
+      // Chromium suppresses the following modifier keyup if we cancel Tab here.
+      if (!(cycle && input.code === "Tab")) event.preventDefault();
+      host.send("flow:preview-shortcut", {
+        id, type: release ? "keyup" : "keydown", ...chord, repeat: input.isAutoRepeat,
+      });
     });
   });
 }

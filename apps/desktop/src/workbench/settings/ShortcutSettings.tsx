@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Pencil, RotateCcw, Search, X } from "lucide-react";
 import { useDesk } from "../desk";
+import { useDraftStatus } from "../promptDrafts";
 import {
   editShortcut, formatKey, scopeNames, shortcutFromEvent, shortcutIds, shortcutLabel,
   shortcutListLabel, shortcuts, shortcutScopes, type ShortcutId, type ShortcutOverrides, type ShortcutScope,
@@ -15,6 +16,7 @@ const normalize = (text: string) => text.toLowerCase().replace(/[\s+]/g, "").rep
 
 export function ShortcutSettings({ openChat }: { openChat: () => void }) {
   const overrides = useDesk(s => s.prefs.shortcuts);
+  const preferencesError = useDraftStatus(s => s.preferencesError);
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [recording, setRecording] = useState<ShortcutId>();
@@ -90,7 +92,7 @@ export function ShortcutSettings({ openChat }: { openChat: () => void }) {
         <button className="secondary" onClick={() => setConfirmReset(false)}>取消</button>
         <button className="primary" onClick={() => save({})}>确认恢复</button>
       </div>}
-      {storageError && <p role="alert" className="error-text">无法写入本机偏好，修改仅在本次打开时生效。</p>}
+      {(storageError || preferencesError) && <p role="alert" className="error-text">无法写入本机偏好，修改仅在本次打开时生效。</p>}
     </div>
     {!visible.length && <p className="empty-note">{filter === "changed" && !changed ? "所有快捷键均为默认值" : "没有匹配的快捷键"}</p>}
     {shortcutScopes.map(scope => {

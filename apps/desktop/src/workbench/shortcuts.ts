@@ -1,9 +1,10 @@
 import { useEffect } from "react";
 import { closeTab, createWorktree, desk, flow, newAgent, newBrowser, newFile, newTerminal, overlayOpen, removeWorktree, reopen, report, selected, show, split, switchSurface, toggleExpanded, toggleFloating } from "./actions";
+import { useActivity } from "./activity";
 import { useDesk } from "./desk";
 import { matchShortcut, shortcutCandidate, shortcuts, type ShortcutScope } from "./keybindings";
 import { inputMethodActive, trackInputMethod } from "./inputMethod";
-import { revealWorktree, toggleProjects } from "./Sidebar";
+import { revealWorktree, scrollToWorktree, toggleProjects } from "./Sidebar";
 import { workspaceShortcuts } from "./tabs";
 
 export function shortcutBlocked(e: KeyboardEvent) {
@@ -71,21 +72,21 @@ export function useShortcuts() {
         case "toggleProjects": return claim(toggleProjects);
         case "previousWorkspace": case "nextWorkspace": {
           if (target?.closest("input, textarea, [contenteditable=true]") && !target.closest(".composer, .xterm")) return;
-          const wts = workspaceShortcuts(flow().snapshot, prefs);
+          const wts = workspaceShortcuts(flow().snapshot, prefs, useActivity.getState().unread);
           if (wt && wts.length) claim(() => {
             const at = wts.findIndex(w => w.id === wt.id);
             const up = action === "previousWorkspace";
             const next = wts[at < 0 ? (up ? wts.length - 1 : 0) : (at + (up ? -1 : 1) + wts.length) % wts.length];
             flow().selectWorktree(next.id);
-            if (prefs.leftOpen) revealWorktree(next, !!target?.closest(".wt-top"));
+            if (prefs.leftOpen) scrollToWorktree(next, !!target?.closest(".wt-top"));
           });
           return;
         }
         case "workspaceByIndex": {
-          const row = workspaceShortcuts(flow().snapshot, prefs)[Number(e.code.slice(-1)) - 1];
+          const row = workspaceShortcuts(flow().snapshot, prefs, useActivity.getState().unread)[Number(e.code.slice(-1)) - 1];
           if (row) claim(() => {
             flow().selectWorktree(row.id);
-            if (prefs.leftOpen) revealWorktree(row);
+            if (prefs.leftOpen) scrollToWorktree(row);
           });
           return;
         }
@@ -118,11 +119,10 @@ export function useShortcuts() {
           if (next) claim(() => desk().open(wt.id, next));
           return;
         }
-        case "recentTab": case "reverseRecentTab": case "previousTab": case "nextTab": return claim(() => {
+        case "previousTab": case "nextTab": return claim(() => {
           const tabs = group.tabs;
-          const offset = action === "previousTab" || action === "reverseRecentTab" ? -1 : 1;
-          const recent = action === "recentTab" && tabs.find(t => t.id === group.previous);
-          desk().open(wt.id, recent || tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length]);
+          const offset = action === "previousTab" ? -1 : 1;
+          desk().open(wt.id, tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length]);
         });
       }
     };
