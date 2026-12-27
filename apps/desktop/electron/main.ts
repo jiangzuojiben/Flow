@@ -82,7 +82,7 @@ async function ensureBackendServer(): Promise<void> {
   });
   managedServerProcess.on("error", error => console.error("[flow-desktop] backend process failed:", error));
 
-  const healthy = await waitForServerHealth(serverUrl, 12_000);
+  const healthy = await waitForServerHealth(serverUrl, 25_000);
   if (!healthy) {
     throw new Error(`Flow backend server failed to become healthy at ${serverUrl}`);
   }

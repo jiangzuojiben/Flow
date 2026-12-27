@@ -42,6 +42,7 @@ export function buildInteractive(
 ): InteractiveCliLaunchSpec {
   const { file, env, base, custom, permissions } = resolveProgram(id, params.policy, "cli", settings);
   const args = [...base, ...custom, ...modelArgs(id, params.model, params.effort)];
+  if (id === "codex" && params.fast === true) args.push("-c", "service_tier=fast");
   if (id === "codex") args.push(...permissions);
   if (params.providerSessionId) {
     const flag = resumeFlags[id];

@@ -1,20 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowRight, Bell, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
+  ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
   CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, House, Layers,
   List, MessageSquare, MessageSquarePlus, PanelLeft, Pencil, Pin, Plus, Search, Settings,
   SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
-import { useFlowStore, type NavSection } from "../store/useFlowStore";
+import { useFlowStore, useTicketScope, type NavSection } from "../store/useFlowStore";
 import { useDesk } from "./desk";
 import { shortcutLabel, shortcutTitle } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
 } from "./actions";
 import { worktreeName, type DraftTab } from "./tabs";
 import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
@@ -99,6 +99,7 @@ export function scrollToWorktree(wt: WorktreeRecord, focus = false) {
 }
 
 export function Rail() {
+  const hub = useFlowStore(s => s.snapshot.teamHub);
   const active = useFlowStore(s => s.activeNav);
   const unread = useActivity(s => s.unread.length);
   const pending = useFlowStore(s => s.snapshot.decisionGates.filter(g => g.status === "needs_you").length +
@@ -126,6 +127,9 @@ export function Rail() {
     </Popup>
     <div className="spacer"/>
     <IconButton label="显示当前项" onClick={reveal}><Crosshair/></IconButton>
+    <IconButton label="团队服务器与成员" onClick={() => show({ type: "teamHub" })}>
+      {hub.paired ? <Avatar index={hub.self?.avatarIndex} size={22}/> : <Users strokeWidth={1.7}/>}
+    </IconButton>
     <IconButton label="Flow 设置" data-open-settings onMouseDown={e => e.preventDefault()}
       onClick={() => show({ type: "settings" })}><span className="account">F</span></IconButton>
   </nav>;
@@ -210,6 +214,12 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     const ids = desk().prefs.pinned;
     desk().configure({ pinned: pinned ? ids.filter(id => id !== wt.id) : [...ids, wt.id] });
   };
+  const selectRow = () => {
+    const keep = keepFeatureNav();
+    if (flow().activeNav === "teamwork") useTicketScope.getState().setScope("project");
+    flow().selectWorktree(wt.id, false, keep);
+    return keep;
+  };
   return <div id={"wt-" + wt.id} ref={ref} className={"wt-card hover-row" + (selected ? " selected" : "")}
     onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
     <button className="wt-top" title={wt.path + "\n" + wt.branch} aria-current={selected ? "page" : undefined}
@@ -219,8 +229,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         if (event.key === "F2") { event.preventDefault(); show({ type: "editWorktree", wt }); return; }
         if (event.key === "Enter") {
           event.preventDefault();
-          flow().selectWorktree(wt.id);
-          requestAnimationFrame(focusActiveSurface);
+          if (!selectRow()) requestAnimationFrame(focusActiveSurface);
           return;
         }
         if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
@@ -230,7 +239,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
           rows.indexOf(event.currentTarget) + (event.key === "ArrowDown" ? 1 : -1);
         rows[(next + rows.length) % rows.length]?.focus();
       }}
-      onClick={() => flow().selectWorktree(wt.id)}>
+      onClick={() => { selectRow(); }}>
       <span className="truncate">{name}</span>
       {wt.isMainCheckout && <House/>}
       {pinned && <Pin/>}
@@ -256,7 +265,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
       </button>)}
       {!sessions.length && !terminals.length && !drafts.length && <GitBranch size={12}/>}
       {!wt.isMainCheckout && name !== wt.branch && <span className="truncate">{wt.branch}</span>}
-      <button className="spacer" aria-label={"选择 " + name} onClick={() => flow().selectWorktree(wt.id)}/>
+      <button className="spacer" aria-label={"选择 " + name} onClick={() => { selectRow(); }}/>
       <IconButton label="在此工作区新建聊天" className="quick-chat" onClick={() => {
         flow().selectWorktree(wt.id); newChat();
       }}><Plus/></IconButton>
@@ -295,6 +304,9 @@ function ProjectHeading({ project, expanded }: { project: ProjectRecord; expande
       </button>
       <div className="row-tools">
         <Popup className="icon-btn row-menu" label={project.name + " 的项目操作"} trigger={<Ellipsis/>} align="end">
+          <Action icon={<BookOpen/>} onClick={() => show({ type: "projectMemory", projectId: project.id })}>
+            项目共享记忆{project.memoryRules?.length ? ` (${project.memoryRules.length})` : ""}
+          </Action>
           <Action icon={<Copy/>} onClick={() => copyText(project.repoPath)}>复制路径</Action>
           {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(project.repoPath))}>打开项目文件夹</Action>}
           <Action icon={<Trash2/>} danger onClick={() => show({

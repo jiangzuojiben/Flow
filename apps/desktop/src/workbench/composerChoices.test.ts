@@ -22,7 +22,7 @@ describe("composer completion tokens", () => {
     expect(slashChoices("/WRI", full, entries).map(e => e.kind)).toEqual(["builtin", "command", "skill"]);
     expect(slashChoices("/write", ["own"], entries)).toEqual(entries.slice(0, 2));
     expect(slashChoices("/", full, []).map(e => e.token))
-      .toEqual(["/new", "/terminal", "/diff", "/files", "/plan", "/write", "/help"]);
+      .toEqual(["/new", "/terminal", "/diff", "/files", "/plan", "/write", "/split", "/help"]);
     expect(slashChoices("/plan", ["own"], [])).toEqual([]);
     expect(slashChoices("@", full, entries)).toEqual([]);
   });

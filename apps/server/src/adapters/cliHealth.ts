@@ -18,11 +18,31 @@ export async function readCodexModels(home = process.env.CODEX_HOME || join(home
   const root = config.split(/^\s*\[/m, 1)[0];
   const defaultModel = root.match(/^model\s*=\s*["']([\w.\/:-]+)["']/m)?.[1];
   const defaultEffort = root.match(/^model_reasoning_effort\s*=\s*["']([\w-]+)["']/m)?.[1];
+  const defaultServiceTier = root.match(/^service_tier\s*=\s*["']([\w-]+)["']/m)?.[1]?.toLowerCase();
+  const defaultFast = defaultServiceTier === "fast" || defaultServiceTier === "priority";
   const models: AgentModel[] = [];
   try {
     const parsed = JSON.parse(cache);
     for (const model of parsed.models) {
       if (model.visibility !== "list" || typeof model.slug !== "string") continue;
+      const hasAdditionalFast = Array.isArray(model.additional_speed_tiers) &&
+        model.additional_speed_tiers.some((tier: unknown) => typeof tier === "string" && tier.toLowerCase() === "fast");
+      const hasServiceTierFast = Array.isArray(model.service_tiers) && model.service_tiers.some((tier: unknown) => {
+        if (typeof tier === "string") {
+          const lower = tier.toLowerCase();
+          return lower === "fast" || lower === "priority";
+        }
+        if (tier && typeof tier === "object") {
+          const rec = tier as { id?: unknown; name?: unknown; slug?: unknown; tier?: unknown };
+          const id = typeof rec.id === "string" ? rec.id.toLowerCase()
+            : typeof rec.slug === "string" ? rec.slug.toLowerCase()
+            : typeof rec.tier === "string" ? rec.tier.toLowerCase() : "";
+          const name = typeof rec.name === "string" ? rec.name.toLowerCase() : "";
+          return id === "fast" || id === "priority" || name === "fast";
+        }
+        return false;
+      });
+      const supportsFast = hasAdditionalFast || hasServiceTierFast;
       models.push({
         id: model.slug,
         label: typeof model.display_name === "string" ? model.display_name : model.slug,
@@ -32,12 +52,18 @@ export async function readCodexModels(home = process.env.CODEX_HOME || join(home
           : [],
         defaultEffort: typeof model.default_reasoning_level === "string"
           ? model.default_reasoning_level : undefined,
+        ...(supportsFast ? { supportsFast: true } : {}),
       });
     }
   } catch {
     // A new CLI install can lack its model cache until its first launch.
   }
-  return { models, defaultModel, defaultEffort };
+  return {
+    models,
+    defaultModel,
+    defaultEffort,
+    ...(defaultFast ? { defaultFast: true } : {}),
+  };
 }
 
 const windows = process.platform === "win32";

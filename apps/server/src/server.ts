@@ -30,6 +30,10 @@ import { SessionForks } from "./sessions/sessionFork.js";
 import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
+import { GitTicketRepository } from "./tickets/ticketRepository.js";
+import { TicketService } from "./tickets/ticketService.js";
+import { EpicAutoRunner } from "./tickets/epicAutoRunner.js";
+import { HubClient } from "./hub/hubClient.js";
 
 export interface FlowServerOptions {
   dataDir: string;
@@ -47,6 +51,7 @@ export interface FlowServerHandle {
   plans: PlanService;
   workflows: WorkflowEngine;
   teamwork: TeamWorkEngine;
+  tickets: TicketService;
   executeCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
   close: () => Promise<void>;
 }
@@ -186,6 +191,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     onWorktreeMayHaveChanged: refreshWorktree,
   });
 
+  const tickets = new TicketService(store, new GitTicketRepository(dataDir), worktrees, sessions, adapters);
+  const epicRunner = new EpicAutoRunner(store, tickets, worktrees, sessions, adapters, {
+    onStateChanged: () => {
+      if (!closing && clients.size) {
+        broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
+      }
+    },
+    onWorktreeChanged: refreshWorktree,
+  });
+  store.setEpicAutoRunsProvider(() => epicRunner.list());
+  tickets.setAutoRunner(epicRunner);
+  const hub = new HubClient(store, tickets, () => broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() }));
+
   store.subscribe((event, snapshot) => {
     broadcastWs({ kind: "domain.event", event, snapshot });
   });
@@ -194,7 +212,13 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   // A review has no pipeline row yet while Git is preparing its checkout.
   const preparingReviews = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string) {
-    if (gitOperations.has(id) || forks.inProgress(id) || [...preparingReviews.values()].includes(id) || store.hasRunningTasks(id)) {
+    if (
+      gitOperations.has(id) ||
+      forks.inProgress(id) ||
+      [...preparingReviews.values()].includes(id) ||
+      epicRunner.isWorktreeBusy(id) ||
+      store.hasRunningTasks(id)
+    ) {
       throw new Error("这个工作区有正在进行的任务，请先等待完成或停止任务。");
     }
   }
@@ -251,6 +275,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           repoPath: info.normalizedPath,
           defaultBranch: info.defaultBranch,
           isGitRepo: info.isGitRepo,
+          ...(existing?.memoryRules?.length ? { memoryRules: existing.memoryRules } : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         };
@@ -274,7 +299,23 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         };
 
         store.upsertProjectWithMainWorktree(project, mainWorktree);
-        return { project, mainWorktree } as FlowCommandResultMap[C["type"]];
+        await tickets.reload(project.id);
+        return { project: store.getProject(project.id) ?? project, mainWorktree } as FlowCommandResultMap[C["type"]];
+      }
+
+      case "project.update": {
+        if (cmd.memoryRules !== undefined && !Array.isArray(cmd.memoryRules)) {
+          throw new Error("项目记忆规则格式无效");
+        }
+        const cleanedRules = cmd.memoryRules?.map(line => {
+          if (typeof line !== "string") throw new Error("项目记忆规则必须是文本");
+          return line.trim();
+        }).filter(Boolean);
+        const project = store.updateProject(cmd.projectId, {
+          name: cmd.name,
+          memoryRules: cleanedRules ? [...new Set(cleanedRules)] : undefined,
+        });
+        return { project } as FlowCommandResultMap[C["type"]];
       }
 
       case "project.remove": {
@@ -592,6 +633,45 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { deletedId: cmd.botId } as FlowCommandResultMap[C["type"]];
       }
 
+      case "team.hub.pair":
+        return await hub.pair(cmd) as FlowCommandResultMap[C["type"]];
+      case "team.hub.disconnect":
+        return await hub.disconnect() as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.create":
+        return await tickets.createTemp(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.update":
+        return await tickets.updateTemp(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.delete":
+        return await tickets.deleteTemp(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.spawnFormal":
+        return await tickets.spawnFormal(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.attachment.read":
+        return await tickets.readAttachment(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.split.propose":
+        return await tickets.proposeSplit(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.split.publish":
+        return await tickets.publishSplit(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.create":
+        return await tickets.createTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.claim":
+        return await tickets.claimTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.update":
+        return await tickets.updateTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.delete":
+        return await tickets.deleteTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.sync":
+        return await tickets.sync(cmd.projectId) as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.autorun": {
+        const autoRun = cmd.action === "stop"
+          ? epicRunner.stop(cmd.projectId, cmd.epicId)
+          : epicRunner.start({
+              projectId: cmd.projectId,
+              epicId: cmd.epicId,
+              baseWorktreeId: cmd.baseWorktreeId,
+            });
+        return { autoRun } as FlowCommandResultMap[C["type"]];
+      }
+
       case "team.pipeline.start": {
         const start = teamwork.startReviewPipeline(cmd);
         preparingReviews.set(start, cmd.worktreeId);
@@ -635,10 +715,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     }
   }
 
+  let ready = false;
   const httpServer = createServer(async (req, res) => {
     try {
       if (!localOrigin(req.headers.origin)) {
         sendJson(res, 403, { ok: false, error: "Flow 仅允许本地应用访问" });
+        return;
+      }
+      if (!ready) {
+        sendJson(res, 503, { ok: false, error: "Flow 正在启动" });
         return;
       }
       if (req.method === "OPTIONS") {
@@ -733,6 +818,26 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     }
   });
 
+  const host = options.host ?? "127.0.0.1";
+  const requestedPort = options.port ?? 4317;
+  try {
+    await new Promise<void>((resolveListen, rejectListen) => {
+      httpServer.once("error", rejectListen);
+      httpServer.listen(requestedPort, host, () => {
+        httpServer.off("error", rejectListen);
+        resolveListen();
+      });
+    });
+    await hub.start();
+    store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
+    ready = true;
+  } catch (err) {
+    await hub.close();
+    if (httpServer.listening) await new Promise<void>(resolve => httpServer.close(() => resolve()));
+    store.close();
+    throw err;
+  }
+
   const wss = new WebSocketServer({
     server: httpServer, path: "/ws",
     verifyClient: ({ origin }: { origin: string }) => localOrigin(origin),
@@ -792,16 +897,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     });
   });
 
-  const host = options.host ?? "127.0.0.1";
-  const requestedPort = options.port ?? 4317;
-
-  await new Promise<void>((resolveListen, rejectListen) => {
-    httpServer.once("error", rejectListen);
-    httpServer.listen(requestedPort, host, () => resolveListen());
-  });
-
   const addr = httpServer.address();
-  store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
   const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
   const listServices = createServiceScanner(() => ptys.listSessions(), actualPort);
 
@@ -815,9 +911,12 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     plans,
     workflows,
     teamwork,
+    tickets,
     executeCommand,
     close: async () => {
       closing = true;
+      await epicRunner.close();
+      await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), teamwork.disposeAll(), agents.flush()]);
       await Promise.allSettled(preparingReviews.keys());
       await Promise.allSettled(pendingDiffs.values());

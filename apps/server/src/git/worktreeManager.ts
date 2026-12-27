@@ -81,7 +81,7 @@ export class GitWorktreeManager {
       return stdout
         .split(/\r?\n/)
         .map((s) => s.trim())
-        .filter((s) => s.length > 0 && !s.endsWith("/HEAD"));
+        .filter((s) => s.length > 0 && !s.endsWith("/HEAD") && s !== "flow-tickets" && s !== "origin/flow-tickets");
     } catch {
       return [];
     }

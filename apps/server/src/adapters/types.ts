@@ -15,6 +15,7 @@ export interface AgentTurnRequest {
   providerId: AgentProviderId;
   model?: string;
   effort?: string;
+  fast?: boolean;
   cwd: string;
   prompt: string;
   images?: ChatImage[];
@@ -46,7 +47,7 @@ export interface InteractiveCliLaunchSpec {
   executable?: { file: string; args: string[]; env: NodeJS.ProcessEnv };
 }
 
-export type InteractiveParams = Pick<AgentTurnRequest, "providerSessionId" | "model" | "effort" | "policy"> & { cwd?: string };
+export type InteractiveParams = Pick<AgentTurnRequest, "providerSessionId" | "model" | "effort" | "fast" | "policy"> & { cwd?: string };
 
 export interface ForkRequest {
   source: AgentSessionRecord;

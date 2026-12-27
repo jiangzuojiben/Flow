@@ -13,7 +13,7 @@ import { DraftAttachment } from "./DraftAttachment";
 import { checkLimits, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
-  notice, report, show, switchSurface,
+  notice, report, show, splitFromChat, switchSurface,
 } from "./actions";
 import { providerNames, surfaceAction, type DraftTab } from "./tabs";
 import { Action, IconButton, Popup } from "./ui";
@@ -134,10 +134,15 @@ export function Composer({ wt, chat, focused }: Props) {
       case "/files": desk().showPanel("files", false); break;
       case "/help": show({ type: "shortcuts" }); break;
       case "/plan": change({ policy: "plan_readonly" }); break;
+      case "/split": splitFromChat(wt, chat); break;
       case "/write": change({ policy: "worktree_write" }); break;
     }
   };
   const send = async (sendNow?: SendNow) => {
+    if (!sendNow && /^\/split(?:\s|$)/i.test(text.trim())) {
+      update({ text: text.trim().replace(/^\/split\s*/i, "") });
+      return splitFromChat(wt, chat);
+    }
     if (disabled || submitting.current) return;
     const builtin = choices.find(choice => choice.kind === "builtin" && choice.token === token && token === text);
     if (builtin) return choose(builtin);

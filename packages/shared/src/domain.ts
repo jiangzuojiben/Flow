@@ -12,6 +12,7 @@ export interface AgentModel {
   label: string;
   efforts: string[];
   defaultEffort?: string;
+  supportsFast?: boolean;
 }
 
 export interface AgentCliHealth {
@@ -31,6 +32,7 @@ export interface AgentCliHealth {
   models?: AgentModel[];
   defaultModel?: string;
   defaultEffort?: string;
+  defaultFast?: boolean;
 }
 
 export interface ProjectRecord {
@@ -39,6 +41,7 @@ export interface ProjectRecord {
   repoPath: string;
   defaultBranch: string;
   isGitRepo: boolean;
+  memoryRules?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -171,6 +174,7 @@ export interface AgentSessionRecord {
   providerId: AgentProviderId;
   model?: string;
   effort?: string;
+  fast?: boolean;
   botId?: string;
   lastMessage?: string;
   /** The last inherited reply has a new local id, independent of its source. */
@@ -494,6 +498,137 @@ export interface DomainEventRecord {
   createdAt: string;
 }
 
+export type TicketPriority = "P0" | "P1" | "P2" | "P3";
+export interface TeamMemberRecord {
+  id: string;
+  name: string;
+  handle: string;
+  avatarIndex?: number;
+  online?: boolean;
+  lastSeenAt: string;
+}
+
+export interface TeamHubStatus {
+  paired: boolean;
+  connected: boolean;
+  serverUrl?: string;
+  hubName?: string;
+  self?: TeamMemberRecord;
+  members: TeamMemberRecord[];
+  lastError?: string;
+}
+
+export interface TicketAttachmentMeta {
+  id: string;
+  name: string;
+  kind: "image" | "text";
+  mime: string;
+  sizeBytes: number;
+}
+
+export type TicketAttachmentPayload = TicketAttachmentMeta & { base64?: string; text?: string };
+export type TicketAttachmentInput = Pick<TicketAttachmentPayload, "name" | "mime" | "base64" | "text">;
+
+export interface LocalTempTicketRecord {
+  id: string;
+  projectId: string;
+  title: string;
+  summary: string;
+  status: "local_fixing" | "pending_handoff" | "done";
+  priority: TicketPriority;
+  worktreeId?: string;
+  branch?: string;
+  sessionId?: string;
+  linkedFormalTicketId?: string;
+  /** Short IDs can coincide in the local Git pool and on different Hubs. */
+  linkedFormalCreatedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TicketStatus = "open" | "in_progress" | "in_review" | "done";
+export type TicketUiVerifyMode = "none" | "split_preview" | "diff_panel";
+
+export interface TicketEpicRecord {
+  id: string;
+  nextTicketNumber?: number;
+  projectId: string;
+  title: string;
+  summary: string;
+  sourceSessionId?: string;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TicketChecklistItem {
+  id: string;
+  text: string;
+  checked: boolean;
+}
+
+export interface TicketUiVerifySlot {
+  mode: TicketUiVerifyMode;
+  targetUrl?: string;
+  baselineNote?: string;
+}
+
+export interface TicketAgentSpec {
+  providerId: AgentProviderId;
+  model?: string;
+  effort?: string;
+  fast?: boolean;
+  botId?: string;
+}
+
+export interface TicketSplitDraftItem {
+  tempKey: string;
+  assignee?: string;
+  agentSpec?: TicketAgentSpec;
+  title: string;
+  priority: TicketPriority;
+  useCase: string;
+  dependsOn: string[];
+  acceptance: string[];
+  verifyCommand?: string;
+  uiVerify?: TicketUiVerifySlot;
+  targetPaths?: string[];
+}
+
+export interface TicketSplitProposal {
+  epicTitle: string;
+  epicSummary: string;
+  tickets: TicketSplitDraftItem[];
+}
+
+export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" | "acceptance"> {
+  id: string;
+  epicId: string;
+  projectId: string;
+  status: TicketStatus;
+  acceptance: TicketChecklistItem[];
+  attachments?: TicketAttachmentMeta[];
+  linkedTempRef?: { tempId: string; reporter: string; originKey?: string };
+  worktreeId?: string;
+  branch?: string;
+  sessionId?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EpicAutoRunRecord {
+  epicId: string;
+  projectId: string;
+  worktreeId?: string;
+  branch?: string;
+  status: "running" | "paused" | "completed" | "failed";
+  activeTicketId?: string;
+  activeSessionId?: string;
+  completedTicketIds: string[];
+  lastError?: string;
+  updatedAt: string;
+}
+
 export interface AppStateSnapshot {
   projects: ProjectRecord[];
   worktrees: WorktreeRecord[];
@@ -505,6 +640,11 @@ export interface AppStateSnapshot {
   roleBots: RoleBotRecord[];
   teamPipelines: TeamReviewPipelineRecord[];
   teamRooms: TeamRoomRecord[];
+  ticketEpics: TicketEpicRecord[];
+  teamTickets: TeamTicketRecord[];
+  epicAutoRuns?: EpicAutoRunRecord[];
+  teamHub: TeamHubStatus;
+  localTempTickets: LocalTempTicketRecord[];
   decisionGates: DecisionGateRecord[];
   installedAgents: AgentCliHealth[];
   agentSettings?: AgentSettings;

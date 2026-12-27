@@ -47,6 +47,7 @@ async function prepare() {
   mkdirSync(bin);
   const file = fakeProgram(bin, "test-agent");
   vi.stubEnv("TEST_INVOCATIONS", log);
+  vi.stubEnv("CODEX_HOME", join(root, "codex-home"));
   runtime = await createFlowServer({ port: 0, dataDir });
   const server = runtime;
   const cmd = server.executeCommand;

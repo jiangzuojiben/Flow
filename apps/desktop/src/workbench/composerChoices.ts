@@ -3,7 +3,7 @@ import type { AgentPermission, ComposerEntry } from "@flow/shared";
 const actions = [
   ["/new", "新建聊天"], ["/terminal", "在工作区打开终端"], ["/diff", "查看 Git 变更"],
   ["/files", "打开资源管理器"], ["/plan", "设为只读规划"], ["/write", "允许修改工作区"],
-  ["/help", "显示快捷键"],
+  ["/split", "从当前对话拆单"], ["/help", "显示快捷键"],
 ];
 
 export type ComposerChoice = ComposerEntry | { kind: "builtin" | "file"; token: string; source: string };

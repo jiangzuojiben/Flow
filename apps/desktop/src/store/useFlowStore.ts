@@ -16,6 +16,20 @@ import type {
 } from "@flow/shared";
 
 export type NavSection = "workspace" | "plans" | "workflows" | "teamwork" | "inbox";
+export type TicketScope = "project" | "all";
+
+const TICKET_SCOPE_KEY = "flow.ticketScope";
+
+export const useTicketScope = create<{
+  scope: TicketScope;
+  setScope: (scope: TicketScope) => void;
+}>((set) => ({
+  scope: typeof localStorage !== "undefined" && localStorage.getItem(TICKET_SCOPE_KEY) === "all" ? "all" : "project",
+  setScope: (scope) => {
+    try { localStorage.setItem(TICKET_SCOPE_KEY, scope); } catch { /* ignore */ }
+    set({ scope });
+  },
+}));
 
 type PtyListener = (
   event: { type: "scrollback" | "output"; data: string } | { type: "exit"; exitCode: number }
@@ -120,7 +134,7 @@ export interface FlowUiState {
 
   initialize: () => Promise<void>;
   setActiveNav: (nav: NavSection) => void;
-  selectWorktree: (worktreeId: string, navigating?: boolean) => void;
+  selectWorktree: (worktreeId: string, navigating?: boolean, keepNav?: boolean) => void;
   navigate: (direction: "back" | "forward") => void;
   clearError: () => void;
   setSessionNotice: (notice: string | null) => void;
@@ -146,6 +160,10 @@ const EMPTY_SNAPSHOT: AppStateSnapshot = {
   roleBots: [],
   teamPipelines: [],
   teamRooms: [],
+  ticketEpics: [],
+  teamTickets: [],
+  teamHub: { paired: false, connected: false, members: [] },
+  localTempTickets: [],
   decisionGates: [],
   installedAgents: [],
   recentEvents: [],
@@ -309,17 +327,18 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
 
   setActiveNav: (nav) => set({ activeNav: nav }),
 
-  selectWorktree: (worktreeId, navigating = false) => {
-    const { snapshot, selectedWorktreeId, back } = get();
+  selectWorktree: (worktreeId, navigating = false, keepNav = false) => {
+    const { snapshot, selectedWorktreeId, back, activeNav } = get();
     const wt = snapshot.worktrees.find((w) => w.id === worktreeId);
     rememberSelection(worktreeId);
     if (wt) useDesk.getState().sync(worktreeId, snapshot);
+    const nextNav = keepNav ? activeNav : "workspace";
     if (selectedWorktreeId === worktreeId) {
-      set({ activeNav: "workspace" });
+      set({ activeNav: nextNav });
       return;
     }
     set({
-      activeNav: "workspace",
+      activeNav: nextNav,
       activeDiff: null,
       ...(!navigating && selectedWorktreeId ? { back: [...back.slice(-79), selectedWorktreeId], forward: [] } : {}),
       selectedWorktreeId: worktreeId,
@@ -449,11 +468,11 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (targetSurface === "cli") {
         set({ sessionNotice: "已切换至 CLI" });
       } else if (res.preservedTerminal || res.terminalWarning?.reason === "unknown") {
-        const { providerId, policy, model, effort, botId, worktreeId } = res.session;
+        const { providerId, policy, model, effort, fast, botId, worktreeId } = res.session;
         const desk = useDesk.getState();
         const bot = get().snapshot.roleBots.find(b => b.id === botId);
         const tab = desk.createDraft(get().snapshot, bot, providerId);
-        desk.open(worktreeId, { ...tab, policy, model, effort });
+        desk.open(worktreeId, { ...tab, policy, model, effort, ...(fast !== undefined ? { fast } : {}) });
         set({ sessionNotice: res.preservedTerminal ? "无法确认可续接的记录，已保留终端并打开新聊天。" :
           "已保留终端并打开新聊天。原会话仍在 CLI 中。" });
       } else {

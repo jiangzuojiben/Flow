@@ -1,13 +1,15 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, Columns2, Copy, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
-  RefreshCw, Search, Settings, SquareTerminal, Timer, Trash2, X,
+  ArrowDown, ArrowUp, BookOpen, Columns2, Copy, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
+  RefreshCw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import type { AgentSessionRecord, ChatImage, RoleBotRecord, SessionMessageRecord, WorktreeRecord } from "@flow/shared";
-import { useFlowStore } from "../store/useFlowStore";
+import { useFlowStore, useTicketScope } from "../store/useFlowStore";
+import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/teamwork/ticketShared";
+import { setTicketStatus } from "../components/teamwork/TicketReview";
 import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
-import { copyText, deleteChat, flow, newChat, report, show, split, switchSurface, useMessageTarget } from "./actions";
+import { copyText, deleteChat, flow, newChat, notice, report, show, split, splitFromChat, switchSurface, useMessageTarget } from "./actions";
 import { type DraftTab, providerNames, surfaceAction } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
@@ -91,7 +93,9 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
     {message.content && <div className={"message-body " + message.status}>
-      {user ? message.content : <Suspense fallback={message.content}><Reply content={message.content} wt={wt}/></Suspense>}
+      {user ? message.content : <Suspense fallback={message.content}>
+        <Reply content={message.content} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
+      </Suspense>}
     </div>}
     {message.status === "streaming" && <div className="turn-status">{pending ?
       <><Hand size={14}/>{pending.questions ? "等待回答" : "等待你的审批"}</> : <><LoaderCircle className="animate-spin" size={14}/>正在处理…</>}</div>}
@@ -219,6 +223,101 @@ function PromptCacheTimer({ completed }: { completed: string }) {
   </span>;
 }
 
+function ChatTicketBar({ wt, chat }: { wt: WorktreeRecord; chat: DraftTab | AgentSessionRecord }) {
+  const draft = "kind" in chat;
+  const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === wt.projectId));
+  const linkedTicket = useFlowStore(s => {
+    const projectTickets = s.snapshot.teamTickets.filter(t => t.projectId === wt.projectId);
+    if (!draft) {
+      const bySession = projectTickets.find(t => t.sessionId === chat.id);
+      if (bySession) return bySession;
+    }
+    if (wt.isMainCheckout) return undefined;
+    return (
+      projectTickets.find(t => t.worktreeId === wt.id && t.status === "in_progress") ??
+      projectTickets.find(t => t.worktreeId === wt.id && t.status === "in_review") ??
+      projectTickets.find(t => t.worktreeId === wt.id)
+    );
+  });
+  const linkedTemp = useFlowStore(s => {
+    const projectTemps = s.snapshot.localTempTickets.filter(t => t.projectId === wt.projectId);
+    if (!draft) {
+      const bySession = projectTemps.find(t => t.sessionId === chat.id);
+      if (bySession) return bySession;
+    }
+    return !wt.isMainCheckout ? projectTemps.find(t => t.worktreeId === wt.id) : undefined;
+  });
+
+  const goBoard = () => {
+    useTicketScope.getState().setScope("project");
+    flow().selectWorktree(wt.id, false, true);
+    flow().setActiveNav("teamwork");
+  };
+
+  if (linkedTicket) {
+    const checked = linkedTicket.acceptance.filter(i => i.checked).length;
+    return <div className="chat-ticket-bar is-linked" role="status">
+      <span className="ticket-status" data-status={linkedTicket.status}>{STATUS_LABELS[linkedTicket.status]}</span>
+      <code>{linkedTicket.id}</code>
+      <span className="chat-ticket-title truncate" title={linkedTicket.title}>{linkedTicket.title}</span>
+      {linkedTicket.agentSpec && <TicketAgentBadge spec={linkedTicket.agentSpec}/>}
+      <span className="chat-ticket-checks" title="验收清单完成度">
+        {checked}/{linkedTicket.acceptance.length}
+      </span>
+      <span className="spacer"/>
+      <button type="button" className="chat-ticket-btn" onClick={goBoard}>打开单子看板</button>
+      {linkedTicket.status === "in_progress" && (
+        <button
+          type="button"
+          className="chat-ticket-btn is-accent"
+          onClick={() => report(setTicketStatus(linkedTicket, "in_review").then(() => notice(`${linkedTicket.id} 已提交验收`)))}
+        >
+          提交验收
+        </button>
+      )}
+      {linkedTicket.status === "in_review" && (
+        <button type="button" className="chat-ticket-btn is-accent" onClick={() => enterTicket(linkedTicket, wt, true)}>
+          对比验收
+        </button>
+      )}
+    </div>;
+  }
+
+  if (linkedTemp) {
+    return <div className="chat-ticket-bar is-temp" role="status">
+      <span className="ticket-status" data-status={linkedTemp.status}>本地临时单</span>
+      <code>{linkedTemp.id}</code>
+      <span className="chat-ticket-title truncate" title={linkedTemp.title}>{linkedTemp.title}</span>
+      <span className="spacer"/>
+      <button type="button" className="chat-ticket-btn" onClick={goBoard}>打开单子看板</button>
+    </div>;
+  }
+
+  if (project?.isGitRepo && wt.isMainCheckout) {
+    const memCount = project.memoryRules?.length ?? 0;
+    return <div className="chat-ticket-bar is-planning" role="status">
+      <Tickets size={12}/>
+      <span className="chat-ticket-hint truncate">
+        主分支规划对话（软约束） · 对齐方案后 AI 可直接生成拆单卡片入池
+      </span>
+      <span className="spacer"/>
+      <button
+        type="button"
+        className="chat-ticket-btn"
+        onClick={() => show({ type: "projectMemory", projectId: project.id })}
+      >
+        <BookOpen size={11}/>
+        {memCount > 0 ? `项目记忆 · ${memCount}` : "项目记忆"}
+      </button>
+      <button type="button" className="chat-ticket-btn" onClick={() => splitFromChat(wt, chat)}>
+        <Tickets size={11}/>拆单
+      </button>
+    </div>;
+  }
+
+  return null;
+}
+
 export function Chat({ wt, chat, focused }: {
   wt: WorktreeRecord; chat: DraftTab | AgentSessionRecord; focused: boolean;
 }) {
@@ -239,6 +338,7 @@ export function Chat({ wt, chat, focused }: {
     <div className="pane-actions">
       {!draft && chat.providerId === "claude" && chat.status === "idle" && chat.lastTurnCompletedAt &&
         <PromptCacheTimer completed={chat.lastTurnCompletedAt}/>}
+      <IconButton label="拆单" className="split-ticket" onClick={() => splitFromChat(wt, chat)}><Tickets/>拆单</IconButton>
       <IconButton label="新建聊天" onClick={() => newChat(chat.providerId, bot)}><MessageSquarePlus/></IconButton>
       <IconButton label="向右拆分" shortcut="splitRight" onClick={() => split("right")}><Columns2/></IconButton>
       <Popup label="聊天设置" align="end" trigger={<Settings/>} width={246}>
@@ -263,6 +363,7 @@ export function Chat({ wt, chat, focused }: {
       </div> : <ChatForks session={draft ? undefined : chat}>
         <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind} assistantName={bot?.name ?? agent}/>
       </ChatForks>}
+    <ChatTicketBar wt={wt} chat={chat}/>
     <Composer wt={wt} chat={chat} focused={focused}/>
   </div>;
 }

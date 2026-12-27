@@ -1,19 +1,26 @@
 import { randomUUID } from "node:crypto";
-import { agentPolicy, agentSurface, canLaunch, supportsEffort } from "@flow/shared";
+import { AGENT_CATALOG, agentPermissions, agentPolicy, agentSurface, canLaunch, supportsEffort } from "@flow/shared";
 import type {
   AgentProviderId,
   AgentSessionRecord,
+  AgentSettings,
   AgentStreamEvent,
+  AppStateSnapshot,
   ChatImage,
   ComposerEntry,
   FlowCommand,
   FlowCommandResultMap,
   AgentPermission,
+  LocalTempTicketRecord,
+  ProjectRecord,
   ReviewRef,
+  RoleBotRecord,
   SessionMessageRecord,
   SessionSurfaceMode,
   SessionToolEvent,
+  TeamTicketRecord,
   TerminalSessionRecord,
+  WorktreeRecord,
 } from "@flow/shared";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { allowSelected, changeQueue, hasReceipt, nextPrompt, type QueueOperation, type Selection } from "../db/promptQueue.js";
@@ -34,6 +41,127 @@ function validModel(value: string | undefined) {
   return model || undefined;
 }
 
+function buildSessionSystemPrompt(params: {
+  session: AgentSessionRecord;
+  wt: WorktreeRecord;
+  project?: ProjectRecord;
+  bot?: RoleBotRecord;
+  linkedTicket?: TeamTicketRecord;
+  linkedTemp?: LocalTempTicketRecord;
+  snapshot: AppStateSnapshot;
+}): string | undefined {
+  const { session, wt, project, bot, linkedTicket, linkedTemp, snapshot } = params;
+  const hasFlowContext = Boolean(
+    project?.isGitRepo || project?.memoryRules?.length || linkedTicket || linkedTemp
+  );
+  if (!hasFlowContext) {
+    return bot ? [bot.systemPrompt, ...bot.memoryRules].join("\n") : undefined;
+  }
+
+  const chatAgents = snapshot.installedAgents.filter(a => canLaunch(a, "chat") && a.providerId !== "mock");
+  const catalogList = chatAgents.length ? chatAgents : snapshot.installedAgents.filter(a => a.installed && a.supportsStructuredChat);
+
+  const isAcpContinuation = Boolean(session.providerSessionId && AGENT_CATALOG[session.providerId]?.acp);
+  if (isAcpContinuation) {
+    if (linkedTicket) {
+      const checked = linkedTicket.acceptance.filter(i => i.checked).length;
+      return [
+        "[Flow 当前状态提示]",
+        `当前正式单：${linkedTicket.id}（${linkedTicket.priority} · ${linkedTicket.status}）${linkedTicket.title}`,
+        `验收进度：${checked}/${linkedTicket.acceptance.length} 项${linkedTicket.verifyCommand ? ` · 验收命令：${linkedTicket.verifyCommand}` : ""}。请围绕本单范围实现与自检；发现单外问题请提示新建本地临时单；完成后提醒用户提交验收。`,
+      ].join("\n");
+    }
+    if (linkedTemp) {
+      return [
+        "[Flow 当前状态提示]",
+        `当前本地临时单：${linkedTemp.id}（${linkedTemp.status}）${linkedTemp.title}。聚焦最小本地修复或临时绕过，必要时提示关联派发团队正式单。`,
+      ].join("\n");
+    }
+    const quickProviders = catalogList.map(a =>
+      `${a.providerId}${a.defaultModel ? `(${a.defaultModel})` : ""}`
+    ).join("、");
+    return [
+      "[Flow 当前状态提示]",
+      `当前位于「${project?.name ?? wt.name}」工作区 ${wt.name}（分支 ${wt.branch}${wt.isMainCheckout ? " · 主工作区" : ""}），未绑定执行单子（软约束：除非用户明确说“不用开单/直接在这里修改”，默认先对齐方案并输出拆单提案，不直接修改业务代码）。`,
+      `如需拆单或将子单指派给其他模型（可用：${quickProviders || "默认智能体"}），请勿因当前 CLI 无对应内置 subagent 报错，直接在回复末尾输出 \`\`\`flow-tickets JSON 代码块（当用户要求 Codex 开启 speed / fast 极速模式时在 agentSpec 中加上 "fast":true），严格使用如下单行模板键名：`,
+      `{"epicTitle":"...","epicSummary":"...","tickets":[{"tempKey":"T1","title":"...","priority":"P1","agentSpec":{"providerId":"codex","model":"gpt-6.3-astra","effort":"ultra","fast":true},"useCase":"1-2句","dependsOn":[],"acceptance":["..."]}]}`,
+    ].join("\n");
+  }
+
+  const sections: string[] = [];
+  const botRuleSet = new Set<string>();
+  if (bot) {
+    for (const r of bot.memoryRules) botRuleSet.add(r.trim());
+    sections.push([bot.systemPrompt, ...bot.memoryRules].filter(Boolean).join("\n"));
+  }
+
+  const projectRules = (project?.memoryRules ?? []).map(r => r.trim()).filter(r => r && !botRuleSet.has(r));
+  if (projectRules.length && project) {
+    sections.push(
+      `[项目共享记忆规则 · ${project.name}]\n` +
+      projectRules.map(r => `- ${r}`).join("\n")
+    );
+  }
+
+  if (linkedTicket) {
+    sections.push([
+      "[Flow 单子执行上下文]",
+      `当前会话已绑定正式单：${linkedTicket.id}（优先级 ${linkedTicket.priority} · 状态 ${linkedTicket.status}）`,
+      `标题：${linkedTicket.title}`,
+      `用例：${linkedTicket.useCase}`,
+      linkedTicket.targetPaths?.length ? `涉及路径：${linkedTicket.targetPaths.join("、")}` : "",
+      "验收清单：",
+      ...linkedTicket.acceptance.map(i => `- [${i.checked ? "x" : " "}] ${i.text}`),
+      linkedTicket.verifyCommand ? `验收命令：${linkedTicket.verifyCommand}` : "",
+      linkedTicket.uiVerify?.baselineNote ? `面板对比重点：${linkedTicket.uiVerify.baselineNote}` : "",
+      "工作要求：请严格围绕本单范围实现与自检；若发现单外阻塞 Bug，请提示用户新建「本地临时单（待流转）」并行处理；完成后提醒用户点击「提交验收 / 面板对比验收」。",
+    ].filter(Boolean).join("\n"));
+  } else if (linkedTemp) {
+    sections.push([
+      "[Flow 本地临时单上下文]",
+      `当前会话已绑定本地临时单：${linkedTemp.id} · ${linkedTemp.title}（状态：${linkedTemp.status}）`,
+      `说明：${linkedTemp.summary}`,
+      "工作要求：聚焦最小本地修复或绕过，不阻塞主线开发；必要时提醒用户在单子看板将此临时单关联派发为团队正式单。",
+    ].join("\n"));
+  } else {
+    const agentCatalogLines = catalogList.map(a => {
+      const models = a.models?.length
+        ? a.models.slice(0, 8).map(m =>
+            `${m.id}${m.efforts.length ? ` [efforts: ${m.efforts.join(",")}]` : ""}${m.supportsFast ? ' [supports fast/speed mode: "fast":true]' : ""}`
+          ).join(", ")
+        : (a.defaultModel ? `${a.defaultModel}${a.defaultEffort ? ` [default effort: ${a.defaultEffort}]` : ""}` : "使用 CLI 默认模型");
+      return `- ${a.providerId} (${a.displayName}): ${models}`;
+    });
+    if (snapshot.roleBots.length) {
+      agentCatalogLines.push(
+        `- 可用角色 Bot: ${snapshot.roleBots.slice(0, 8).map(b =>
+          `${b.name} (botId: "${b.id}", providerId: "${b.providerId}"${b.model ? `, model: "${b.model}"` : ""})`
+        ).join("；")}`
+      );
+    }
+    if (snapshot.teamHub.members.length) {
+      agentCatalogLines.push(`- 团队成员 (assignee): ${snapshot.teamHub.members.map(m => m.name).join("、")}`);
+    } else if (snapshot.teamHub.self?.name) {
+      agentCatalogLines.push(`- 默认负责人 (assignee): ${snapshot.teamHub.self.name}`);
+    }
+
+    sections.push([
+      "[Flow 单子驱动工作流（软约束）]",
+      `当前位于项目「${project?.name ?? wt.name}」的工作区「${wt.name}」（分支 ${wt.branch}${wt.isMainCheckout ? " · 主工作区" : ""}），尚未绑定执行单子。`,
+      "1. 软约束原则：Flow 中研发需求默认走「先对齐方案 → 生成拆单卡片入池 → 按单拉取独立分支认领执行」流程。在未绑定单子的会话中，除非用户明确表示“不用开单 / 直接在这里修改”，否则默认先阅读代码、澄清设计边界并产出拆单方案，不要直接修改业务代码。",
+      "2. 跨模型与跨智能体指派（重要）：当用户要求把某部分工作（如 3D 建模、代码实现、专项审查）指派给其他模型或智能体（例如 GPT Astra 6.3 Ultra / Codex / Gemini / Claude）时，不要在当前 CLI 内部寻找内置 subagent，也不要因当前 CLI 没有该模型而报错阻塞！直接将该子单的 agentSpec 填为对应的 {\"providerId\":\"codex\",\"model\":\"gpt-6.3-astra\",\"effort\":\"ultra\"}（当用户要求 Codex 开启 speed / fast 极速模式时，在 agentSpec 中加上 \"fast\":true，例如 {\"providerId\":\"codex\",\"model\":\"gpt-6.3-astra\",\"effort\":\"ultra\",\"fast\":true}），通过下方的 flow-tickets 拆单代码块派发给 Flow 单子池即可。",
+      "本机可指派的执行智能体与模型名录：",
+      ...(agentCatalogLines.length ? agentCatalogLines : ["- 默认智能体"]),
+      "3. 拆单提案输出格式：当方案对齐可以拆单（或用户要求拆单/派活）时，在回复末尾输出一个 ```flow-tickets 代码块（Flow 界面会自动渲染为可视化发单卡片）：",
+      "```flow-tickets",
+      "{\"epicTitle\":\"母单短标题\",\"epicSummary\":\"一句话总目标\",\"tickets\":[{\"tempKey\":\"T1\",\"title\":\"子单标题\",\"priority\":\"P1\",\"assignee\":\"负责人(可选)\",\"agentSpec\":{\"providerId\":\"codex\",\"model\":\"gpt-6.3-astra\",\"effort\":\"ultra\",\"fast\":true},\"useCase\":\"1-2句触发与预期结果\",\"dependsOn\":[],\"acceptance\":[\"验收项1\",\"验收项2\"]}]}",
+      "```",
+    ].join("\n"));
+  }
+
+  return sections.filter(Boolean).join("\n\n") || undefined;
+}
+
 // CLI failures can echo an unrecognised option, a token or its storage path.
 // Filter the launch-time values before persisting and broadcasting diagnostics.
 function diagnostic(message: string, env: Record<string, string>) {
@@ -42,6 +170,25 @@ function diagnostic(message: string, env: Record<string, string>) {
     if (value && (value.length >= 4 || /key|token|password|secret/i.test(name))) text = text.replaceAll(value, "[已隐藏]");
   }
   return text.slice(0, 4000);
+}
+
+export function resolveIsolatedAutoPolicy(settings: AgentSettings, providerId: AgentProviderId): AgentPermission {
+  const defaultPolicy = agentPolicy(settings, providerId, "chat");
+  const choices = agentPermissions(providerId, "chat");
+  if (
+    (defaultPolicy === "auto" ||
+      defaultPolicy === "worktree_write" ||
+      defaultPolicy === "accept-edits" ||
+      defaultPolicy === "full-access") &&
+    choices.includes(defaultPolicy)
+  ) {
+    return defaultPolicy;
+  }
+  if (choices.includes("auto")) return "auto";
+  if (choices.includes("worktree_write")) return "worktree_write";
+  if (choices.includes("accept-edits")) return "accept-edits";
+  if (choices.includes(defaultPolicy)) return defaultPolicy;
+  return choices.find(p => p !== "full-access") ?? defaultPolicy;
 }
 
 export interface SessionServiceEvents {
@@ -112,6 +259,7 @@ export class AgentSessionService {
     title?: string;
     model?: string;
     effort?: string;
+    fast?: boolean;
     botId?: string;
     policy?: AgentPermission;
     confirmFullAccess?: boolean;
@@ -130,6 +278,9 @@ export class AgentSessionService {
     const model = validModel(params.model === undefined ? bot?.model ?? defaults?.model : params.model);
     const effort = supportsEffort(params.providerId) ? (params.effort ?? defaults?.effort)?.trim() || undefined : undefined;
     if (effort && !/^[\w-]{1,48}$/.test(effort)) throw new Error("无效的推理强度");
+    const fast = params.providerId === "codex"
+      ? (params.fast ?? (agent.defaultFast ? true : undefined))
+      : undefined;
     const now = new Date().toISOString();
     const surface = params.surface ?? (bot ? "chat" : agentSurface(settings.settings, agent));
     if (!["cli", "chat"].includes(surface)) throw new Error("无效的会话类型");
@@ -151,6 +302,7 @@ export class AgentSessionService {
       providerId: params.providerId,
       model,
       effort,
+      ...(fast !== undefined ? { fast } : {}),
       botId: bot?.id,
       surface,
       policy,
@@ -165,7 +317,7 @@ export class AgentSessionService {
       return { session };
     }
     const launch = adapter.buildInteractiveCliCommand({
-      providerSessionId: initialProviderSessionId, model, effort, policy, cwd: wt.path,
+      providerSessionId: initialProviderSessionId, model, effort, ...(fast !== undefined ? { fast } : {}), policy, cwd: wt.path,
     });
     const launchWarning = await this.prepareTerminal(params.providerId, launch, wt.id);
     // The first process can create a log before createSession returns. A
@@ -194,7 +346,7 @@ export class AgentSessionService {
     const current = this.store.getAgentSession(params.sessionId);
     if (!current) throw new Error("找不到这个会话");
     const patch: Partial<AgentSessionRecord> = {};
-    if (params.model !== undefined || params.policy !== undefined || params.effort !== undefined) {
+    if (params.model !== undefined || params.policy !== undefined || params.effort !== undefined || params.fast !== undefined) {
       if (current.surface === "cli" || this.activeTurns.has(current.id)) {
         throw new Error("请先结束当前回合并切回聊天，再修改模型或权限");
       }
@@ -202,6 +354,9 @@ export class AgentSessionService {
       if (params.effort !== undefined && supportsEffort(current.providerId)) {
         patch.effort = params.effort.trim() || undefined;
         if (patch.effort && !/^[\w-]{1,48}$/.test(patch.effort)) throw new Error("无效的推理强度");
+      }
+      if (params.fast !== undefined && current.providerId === "codex") {
+        patch.fast = Boolean(params.fast);
       }
       if (params.policy !== undefined) {
         if (params.policy === "full-access" && current.policy !== params.policy && params.confirmFullAccess !== true)
@@ -397,6 +552,38 @@ export class AgentSessionService {
       tool.status === "running" ? { ...tool, status } : tool);
 
     const launchEnv = this.adapters.settings.getEnv(currentSession.providerId);
+    const snapshot = this.store.getSnapshot();
+    const project = this.store.getProject(currentSession.projectId);
+    const linkedTicket =
+      snapshot.teamTickets.find(
+        t => t.projectId === currentSession.projectId && t.sessionId === currentSession.id
+      ) ??
+      (!wt.isMainCheckout
+        ? snapshot.teamTickets.find(
+            t => t.projectId === currentSession.projectId && t.worktreeId === wt.id && t.status === "in_progress"
+          ) ??
+          snapshot.teamTickets.find(
+            t => t.projectId === currentSession.projectId && t.worktreeId === wt.id
+          )
+        : undefined);
+    const linkedTemp =
+      snapshot.localTempTickets.find(
+        t => t.projectId === currentSession.projectId && t.sessionId === currentSession.id
+      ) ??
+      (!wt.isMainCheckout
+        ? snapshot.localTempTickets.find(
+            t => t.projectId === currentSession.projectId && t.worktreeId === wt.id
+          )
+        : undefined);
+    const systemPrompt = buildSessionSystemPrompt({
+      session: currentSession,
+      wt,
+      project,
+      bot,
+      linkedTicket,
+      linkedTemp,
+      snapshot,
+    });
     const revision = this.adapters.settings.settings.revision;
     const turn: RunningTurn = {
       id: assistantMessage.id, controller, settingsRevision: revision,
@@ -429,7 +616,8 @@ export class AgentSessionService {
           providerId: currentSession.providerId,
           model: currentSession.model,
           effort: currentSession.effort,
-          systemPrompt: bot ? [bot.systemPrompt, ...bot.memoryRules].join("\n") : undefined,
+          ...(currentSession.fast !== undefined ? { fast: currentSession.fast } : {}),
+          systemPrompt,
           interactiveChat: !bot,
           onInput: input => {
             if (this.activeTurns.get(sessionId) !== turn || controller.signal.aborted || turn.input === input) return;
@@ -603,6 +791,30 @@ export class AgentSessionService {
     return { userMessage, assistantMessage };
   }
 
+  isTurnRunning(sessionId: string): boolean {
+    return this.activeTurns.has(sessionId);
+  }
+
+  async waitForTurnIdle(sessionId: string, signal?: AbortSignal): Promise<AgentSessionRecord | undefined> {
+    const running = this.activeTurns.get(sessionId)?.done;
+    if (!running || signal?.aborted) {
+      return this.store.getAgentSession(sessionId);
+    }
+    if (!signal) {
+      await running;
+      return this.store.getAgentSession(sessionId);
+    }
+    await new Promise<void>(resolve => {
+      const onAbort = () => resolve();
+      signal.addEventListener("abort", onAbort, { once: true });
+      void running.finally(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve();
+      });
+    });
+    return this.store.getAgentSession(sessionId);
+  }
+
   abortTurn(sessionId: string, turnId?: string): boolean {
     const turn = this.activeTurns.get(sessionId);
     if (!turn || turnId !== undefined && turn.id !== turnId || turn.controller.signal.aborted) return false;
@@ -659,6 +871,7 @@ export class AgentSessionService {
         providerSessionId: session.providerSessionId,
         model: session.model,
         effort: session.effort,
+        ...(session.fast !== undefined ? { fast: session.fast } : {}),
         policy: session.policy,
         cwd: wt.path,
       });
@@ -828,10 +1041,10 @@ export class AgentSessionService {
         // another for its reply. Structured chat already owns these tool IDs.
         if (!turn.content.trim() && turn.toolEvents.length && turn.toolEvents.every(t => tools.has(t.id))) continue;
         let content = turn.content.trim();
-        if (turn.role === "user" && bot) {
+        if (turn.role === "user") {
           if (session.providerId === "codex") {
             content = content.replace(/^\[System Instructions\]\n[\s\S]*?\n\n\[User Request\]\n/, "");
-          } else if (session.providerId === "gemini" && context && content.startsWith(context + "\n\n")) {
+          } else if (bot && session.providerId === "gemini" && context && content.startsWith(context + "\n\n")) {
             content = content.slice(context.length + 2);
           }
         }
