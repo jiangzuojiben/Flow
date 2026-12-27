@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { defaults, type Attachment, type PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
+import { readDraftSnapshot } from "./draftCommit";
 import { draftsAtRisk, loadDrafts, restoreCopies, saveDrafts as persist, useDraftStatus } from "./promptDrafts";
 import { emptyLayout, openTab } from "./tabs";
 import { readWorkbench } from "./workbenchStorage";
@@ -119,6 +120,127 @@ test("when the text does not fit, do not substitute a new set of attachments und
   expect(useDraftStatus.getState().skipped.has("a")).toBe(true);
   expect(data).toEqual(baseline);
   expect([...disk.values()]).toEqual([one]);
+});
+
+const limit = 512 * 1024;
+const tooLong = "大".repeat(limit + 1);
+
+test("attachment opt-out strips an overflowing draft and an attachment-only owner, retaining the previous text", async () => {
+  await saveDrafts({ a: draft("旧正文", one), b: draft("", picture) }, ids, all);
+  const edits = { a: draft(tooLong, two), b: draft("", picture) };
+  await saveDrafts(edits, ids, textOnly);
+  expect(loadDrafts(textOnly)).toEqual({ a: draft("旧正文") });
+  const { snapshot, interrupted } = readDraftSnapshot();
+  expect(interrupted).toBe(false);
+  expect(snapshot.owners).toEqual({ a: { kind: "session", worktreeId: "first" } });
+  expect(snapshot.index).toBeNull();
+  expect([...data.values()].join("")).not.toMatch(/notes.txt|a.png|digest/);
+  expect(disk.size).toBe(0);
+  expect(edits.a).toEqual(draft(tooLong, two));
+  expect(useDraftStatus.getState().skipped.has("a")).toBe(true);
+  expect(draftsAtRisk()).toBe(true);
+  await saveDrafts(edits, ids, off);
+  expect([...data.keys()]).toEqual(["flow.workbench.v1"]);
+  expect(draftsAtRisk()).toBe(false);
+});
+
+test("a queued save cannot publish or put after opt-out while opening IndexedDB, even before unload", async () => {
+  const old = { a: draft("原稿", one, picture), b: draft("乙".repeat(limit - 2)) };
+  await saveDrafts(old, ids, all);
+  const original = data.get(textKey);
+  let resume!: () => void;
+  vi.mocked(stageCopies).mockImplementationOnce((files, current) => new Promise(resolve => {
+    resume = () => {
+      if (current()) for (const [id, file] of files) disk.set(id, file);
+      resolve(new Set());
+    };
+  }));
+  const pending = saveDrafts({ ...old, a: draft("原稿", one, picture, two) }, ids, all);
+  await vi.waitFor(() => expect(stageCopies).toHaveBeenCalledTimes(2));
+  const queued = saveDrafts({ ...old, a: draft("新稿", two) }, ids, all);
+  const edits = { a: draft("原稿x", one, picture, two), b: draft(old.b.text + "y") };
+  const cleanup = saveDrafts(edits, ids, textOnly);
+  // The preference and checkpoint must be durable before the first await.
+  const { snapshot, interrupted } = readDraftSnapshot();
+  expect(interrupted).toBe(false);
+  expect(JSON.parse(snapshot.workbench!).state.prefs.rememberDraftAttachments).toBe(false);
+  expect(snapshot.index).toBeNull();
+  expect(snapshot.text === original).toBe(true);
+  const committed = new Map(data);
+  resume();
+  await Promise.all([pending, queued, cleanup]);
+  expect(data).toEqual(committed);
+  expect(stageCopies).toHaveBeenCalledTimes(2);
+  expect(disk.size).toBe(0);
+  expect(useDraftStatus.getState().pending).toBe(false);
+  expect(draftsAtRisk()).toBe(true);
+});
+
+test("a failed cleanup can be retried while oversized, and re-enabling waits for a complete new draft", async () => {
+  await saveDrafts({ a: draft("原文", one) }, ids, all);
+  const edits = { a: draft(tooLong, two) };
+  vi.mocked(pruneCopies).mockRejectedValueOnce(new Error("read-only"));
+  await saveDrafts(edits, ids, textOnly);
+  expect(useDraftStatus.getState()).toMatchObject({ cleanupError: true, skipped: new Set(["a"]) });
+  expect([...disk.values()]).toEqual([one]);
+  expect(readDraftSnapshot().snapshot.index).toBeNull();
+  await saveDrafts(edits, ids, textOnly, true);
+  expect(useDraftStatus.getState()).toMatchObject({ cleanupError: false, skipped: new Set(["a"]) });
+  expect(disk.size).toBe(0);
+  await saveDrafts(edits, ids, all);
+  expect(readWorkbench(defaults)?.prefs.rememberDraftAttachments).toBe(true);
+  expect(loadDrafts(all)).toEqual({ a: draft("原文") });
+  expect(disk.size).toBe(0);
+  await saveDrafts({ a: draft("缩短", two) }, ids, all);
+  expect([...disk.values()]).toEqual([two]);
+  expect(draftsAtRisk()).toBe(false);
+});
+
+test("refuse overflow cleanup if the committed text no longer has verified ownership", async () => {
+  await saveDrafts({ a: draft("原文", one) }, ids, all);
+  const key = "flow.draft-checkpoint.v1";
+  const marker = JSON.parse(data.get(key)!);
+  marker.snapshot.owners.a.worktreeId = "second";
+  data.set(key, JSON.stringify(marker));
+  const corrupted = new Map(data);
+  await saveDrafts({ a: draft(tooLong) }, ids, textOnly);
+  expect(data).toEqual(corrupted);
+  expect([...disk.values()]).toEqual([one]);
+  expect(useDraftStatus.getState().preferencesError).toBe(true);
+});
+
+test.each(["preferences", "index", "publication"])("an interrupted %s opt-out keeps the old version until retry", async fault => {
+  const old = { a: draft("原文", one), b: draft("旧内容", picture) };
+  await saveDrafts(old, ids, all);
+  const before = readDraftSnapshot().snapshot;
+  const set = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+    if (fault === "preferences" && key === "flow.workbench.v1" ||
+        fault === "publication" && key === "flow.draft-checkpoint.v1" && !JSON.parse(value).interrupted) {
+      throw new Error("read-only");
+    }
+    data.set(key, value);
+  });
+  const remove = vi.spyOn(localStorage, "removeItem").mockImplementation(key => {
+    if (fault === "index" && key === indexKey) throw new Error("read-only");
+    data.delete(key);
+  });
+  // A prior recovery moved the original draft to a new id in memory.
+  const current = { a: draft(tooLong), recovered: old.a, b: draft("新内容") };
+  const tabs = new Set(Object.keys(current));
+  await saveDrafts(current, tabs, textOnly);
+  expect(readDraftSnapshot().snapshot).toEqual(before);
+  expect([...disk.values()]).toEqual([one, picture]);
+  expect(useDraftStatus.getState().skipped.has("a")).toBe(true);
+  expect(useDraftStatus.getState()[fault === "index" ? "indexError" : "preferencesError"]).toBe(true);
+  set.mockRestore();
+  remove.mockRestore();
+  await saveDrafts(current, tabs, textOnly, true);
+  const restored = readWorkbench(defaults)!;
+  expect(restored.prompts).toEqual({ a: draft("原文"), b: draft("旧内容") });
+  expect(restored.layouts).toEqual(JSON.parse(before.workbench!).state.layouts);
+  expect(restored.prefs.rememberDraftAttachments).toBe(false);
+  expect(disk.size).toBe(0);
+  expect(useDraftStatus.getState()).toMatchObject({ skipped: new Set(["a"]), preferencesError: false, indexError: false });
 });
 
 test("missing, malformed and oversized payloads retain their slots without exposing data to send", async () => {

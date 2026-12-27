@@ -11,6 +11,7 @@ type Records = Record<Part, string | null>;
 type Owner = { worktreeId: string; kind: Tab["kind"] };
 export type Owners = Record<string, Owner>;
 export type DraftSnapshot = Records & { owners?: Owners };
+type CommittedDrafts = Records & { owners: Owners };
 
 export class DraftWriteError extends Error {
   constructor(readonly part: Part) { super("草稿保存失败"); }
@@ -79,9 +80,10 @@ function encode(snapshot: DraftSnapshot, interrupted: boolean) {
   return JSON.stringify({ version: 1, interrupted, snapshot });
 }
 
-export function prepareDraftCommit(next: Records & { owners: Owners }) {
+export function prepareDraftCommit(update: CommittedDrafts | ((previous: DraftSnapshot) => CommittedDrafts)) {
   const previousMarker = localStorage.getItem(checkpoint);
   const { snapshot: previous, interrupted } = readCheckpoint(previousMarker);
+  const next = typeof update === "function" ? update(previous) : update;
   const withDrafts = !!(next.text || next.index);
   // Plain layout changes without any drafts remain a single-key write.
   const protect = interrupted || !!(previous.text || previous.index || withDrafts);
@@ -92,7 +94,7 @@ export function prepareDraftCommit(next: Records & { owners: Owners }) {
     if (localStorage.getItem(keys[part]) !== next[part]) write(keys[part], next[part], part);
   }
   return {
-    previous, interrupted,
+    previous, interrupted, index: next.index,
     publish() {
       verify(next, readRecords());
       if (localStorage.getItem(checkpoint) !== expected) throw new DraftWriteError("workbench");
@@ -100,7 +102,8 @@ export function prepareDraftCommit(next: Records & { owners: Owners }) {
     },
     ownsFiles() {
       try {
-        return localStorage.getItem(checkpoint) === committed && localStorage.getItem(keys.index) === next.index;
+        verify(next, readRecords());
+        return localStorage.getItem(checkpoint) === committed;
       } catch { return false; }
     },
   };

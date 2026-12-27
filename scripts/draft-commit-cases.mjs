@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { statfsSync } from "node:fs";
 import { tmpdir } from "node:os";
+import { checkDraftOptOut } from "./draft-opt-out-cases.mjs";
 
 // Installed in the temporary renderer before any application code. Inspect
 // the actual serialized command, without ever dispatching a chat or queue item.
@@ -51,11 +52,12 @@ async function reserveSpace(page, remaining) {
   }, remaining);
 }
 
-export async function checkCommittedDrafts({ launch, closed, projects, png, composer, button, project, toggle,
-  stored, settle, canLeave, copies, restored, queue, initialQueue }) {
+export async function checkCommittedDrafts(fixtures) {
+  const { launch, closed, projects, png, composer, button, project, toggle,
+    stored, settle, canLeave, copies, restored, queue, initialQueue } = fixtures;
   let app, page, profile = "versions";
-  const open = async (fault = "") => {
-    ({ app, page } = await launch(fault, profile));
+  const open = async (fault = "", name = profile) => {
+    ({ app, page } = await launch(fault, name));
     await app.evaluate(({ dialog }) => {
       globalThis.answers = [];
       dialog.showMessageBoxSync = (_win, options) => {
@@ -63,12 +65,13 @@ export async function checkCommittedDrafts({ launch, closed, projects, png, comp
         return globalThis.answers.shift() ?? 1;
       };
     });
+    return page;
   };
   const attach = files => page.getByLabel("选择附件", { exact: true }).setInputFiles(files);
   const note = (name, text) => ({ name, mimeType: "text/plain", buffer: Buffer.from(text) });
   const image = (name = "b.png") => ({ name, mimeType: "image/png", buffer: png });
   const names = () => page.locator(".attachment span").allTextContents();
-  const cancel = async () => {
+  const cancel = async (expected = "新正文") => {
     const buttons = await app.evaluate(({ BrowserWindow }) => new Promise(resolve => {
       const win = BrowserWindow.getAllWindows()[0];
       globalThis.answers.push(0);
@@ -76,7 +79,7 @@ export async function checkCommittedDrafts({ launch, closed, projects, png, comp
       win.close();
     }));
     assert.deepEqual(buttons, ["取消", "放弃更改"]);
-    assert.equal(await composer().inputValue(), "新正文");
+    assert.equal(await composer().inputValue(), expected);
   };
   const close = async (abrupt = false) => {
     const quit = app.waitForEvent("close");
@@ -278,4 +281,5 @@ export async function checkCommittedDrafts({ launch, closed, projects, png, comp
     { [projects[0].session]: { worktreeId: projects[0].id, kind: "session" } });
   assert.deepEqual(queue(), initialQueue);
   console.log("Draft versions, native quota, Cancel/Discard, intercepted payloads, ownership and legacy import passed");
+  await checkDraftOptOut({ ...fixtures, open, cancel, close });
 }

@@ -62,7 +62,10 @@ test("a crash after staging and a superseded publication cannot expose a partial
 });
 
 test.each([workbench, text, index, checkpoint])("unexpected change to %s cannot be mixed into a committed version", key => {
+  const active = prepareDraftCommit(previous);
+  active.publish();
   data.set(key, "{}");
+  expect(active.ownsFiles()).toBe(false);
   expect(() => readDraftSnapshot()).toThrow();
 });
 

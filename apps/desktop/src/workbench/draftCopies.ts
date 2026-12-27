@@ -35,11 +35,13 @@ export async function readCopies(keys: string[]) {
 
 // Staging is append-only. An interrupted save must leave the last committed
 // files readable, even if one of the new puts is refused at transaction commit.
-export async function stageCopies(current: Map<string, Attachment>) {
+export async function stageCopies(current: Map<string, Attachment>, canWrite: () => boolean) {
   const db = await open();
   try {
     const failed = new Set<Attachment>();
     for (const [key, file] of current) {
+      // Consent can be withdrawn while opening the DB or committing a put.
+      if (!canWrite()) break;
       try { await transact(db, "readwrite", files => files.put(file, key)); }
       catch { failed.add(file); }
     }
@@ -48,8 +50,8 @@ export async function stageCopies(current: Map<string, Attachment>) {
 }
 
 export async function pruneCopies(keep: Set<string>, ownsIndex: () => boolean) {
-  if (typeof indexedDB === "undefined" ||
-      indexedDB.databases && !(await indexedDB.databases()).some(db => db.name === database)) return;
+  if (typeof indexedDB === "undefined") throw new Error("无法访问本机草稿附件");
+  if (indexedDB.databases && !(await indexedDB.databases()).some(db => db.name === database)) return;
   const db = await open();
   try {
     await transact(db, "readwrite", files => {
@@ -58,7 +60,9 @@ export async function pruneCopies(keep: Set<string>, ownsIndex: () => boolean) {
         // Opening the database is asynchronous. A newer index may already
         // reference a file this older cleanup was going to delete.
         if (!ownsIndex()) { files.transaction.abort(); return; }
-        for (const key of keys.result) if (typeof key !== "string" || !keep.has(key)) files.delete(key);
+        try {
+          for (const key of keys.result) if (typeof key !== "string" || !keep.has(key)) files.delete(key);
+        } catch { files.transaction.abort(); }
       };
       return keys;
     });

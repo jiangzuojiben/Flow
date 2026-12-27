@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { checkLimits } from "./attachments";
 import type { Attachment, PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
-import { DraftWriteError, ownersOf, prepareDraftCommit, readDraftSnapshot, type DraftSnapshot } from "./draftCommit";
+import { DraftWriteError, ownersOf, prepareDraftCommit, readDraftSnapshot, sameOwners, type DraftSnapshot } from "./draftCommit";
 import type { Workbench } from "./workbenchStorage";
 
 type Prompts = Record<string, PromptDraft>;
@@ -132,6 +132,31 @@ function additive(previous: DraftSnapshot, text: string | null, index: Record<st
     Array.isArray(slots) && slots.every((slot, i) => slot.key === index[id]?.[i]?.key));
 }
 
+// The text budget applies to all tabs together. If it is exceeded, change
+// only consent in the previous complete version. Never pair old text with
+// a new layout, a subset of edits or newly selected files.
+function retainVersion(previous: DraftSnapshot, keepFiles: boolean, workbench: string) {
+  if (!previous.text && !previous.index) return { workbench, text: null, index: null, owners: {} };
+  if (!previous.workbench || !previous.owners) throw new Error("无法核验草稿归属");
+  const saved = JSON.parse(previous.workbench);
+  const { prefs, layouts } = saved.state as Workbench;
+  const texts = read(previous.text);
+  const files = read(previous.index);
+  const textIds = new Set(texts.map(([id]) => id));
+  const allIds = new Set([...textIds, ...files.map(([id]) => id)]);
+  if (saved.version !== 0 || prefs.rememberDrafts !== true ||
+      (files.length > 0 && prefs.rememberDraftAttachments !== true) ||
+      files.some(([, list]) => !Array.isArray(list) || !list.length ||
+        list.some(slot => typeof slot?.key !== "string" || !slot.key)) ||
+      texts.some(([, value]) => typeof value !== "string" || !value) ||
+      !sameOwners(ownersOf(layouts, allIds), previous.owners)) throw new Error("无法核验草稿版本");
+  prefs.rememberDraftAttachments = keepFiles;
+  return {
+    workbench: JSON.stringify(saved), text: previous.text, index: keepFiles ? previous.index : null,
+    owners: keepFiles ? previous.owners : ownersOf(layouts, textIds),
+  };
+}
+
 let lastAttempt: string | undefined;
 let sequence = 0;
 let writes = Promise.resolve();
@@ -150,16 +175,11 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
     remaining -= text.length;
     texts.push([id, text]);
   }
-  // Never commit just the attachments of a draft whose text did not fit.
-  if (skipped.size) {
-    lastAttempt = undefined;
-    useDraftStatus.setState({ skipped });
-    return writes;
-  }
-  const text = texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null;
+  const overflow = skipped.size > 0;
+  const text = !overflow && texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null;
   const files = new Map<string, Attachment>();
   const index: Record<string, Slot[]> = Object.create(null);
-  if (prefs.rememberDraftAttachments) {
+  if (!overflow && prefs.rememberDraftAttachments) {
     for (const [id, prompt] of recent.sort(([a], [b]) => a.localeCompare(b))) {
       if (!prompt.attachments.length) continue;
       index[id] = prompt.attachments.map(file => {
@@ -176,7 +196,7 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
 
   const workbench = JSON.stringify({ state: { prefs, layouts }, version: 0 });
   const order = Object.entries(index).map(([id, list]) => [id, list.map(slot => slot.key)]);
-  const signature = JSON.stringify([workbench, text, order]);
+  const signature = JSON.stringify([workbench, text, order, [...skipped]]);
   if (!retry && signature === lastAttempt) return writes;
   lastAttempt = signature;
   const turn = ++sequence;
@@ -185,9 +205,9 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
   const execute = async () => {
     if (!current()) return;
     let published = false;
+    let removingFiles = false;
     let failed = new Set<Attachment>();
     try {
-      const owners = ownersOf(layouts, new Set([...texts.map(([id]) => id), ...Object.keys(index)]));
       for (const file of files.values()) {
         const slot = slots.get(file)!;
         if (!file.unavailable && !slot.digest) {
@@ -195,14 +215,20 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
           if (!current()) return;
         }
       }
-      const serialized = files.size ? JSON.stringify(index) : null;
-      const commit = prepareDraftCommit({ workbench, text, index: serialized, owners });
+      const commit = prepareDraftCommit(previous => {
+        removingFiles = !prefs.rememberDraftAttachments && previous.index !== null;
+        if (overflow) return retainVersion(previous, prefs.rememberDraftAttachments, workbench);
+        return {
+          workbench, text, index: files.size ? JSON.stringify(index) : null,
+          owners: ownersOf(layouts, new Set([...texts.map(([id]) => id), ...Object.keys(index)])),
+        };
+      });
       const oldKeys = new Set(read(commit.previous.index).flatMap(([, list]) =>
         Array.isArray(list) ? list.map(slot => slot.key) : []));
       const fresh = new Map([...files].filter(([key, file]) =>
         !file.unavailable && (!oldKeys.has(key) || status.failed.has(file))));
       if (fresh.size) {
-        failed = await stageCopies(fresh).catch(() => new Set(fresh.values()));
+        failed = await stageCopies(fresh, current).catch(() => new Set(fresh.values()));
         if (!current()) return;
       }
       // An append can record missing slots without replacing any prior data.
@@ -213,9 +239,10 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
         // Closing or a newer edit can interrupt a sweep after publication.
         // Resume it on the next successful commit, including a cold restore.
         needsSweep = (needsSweep ?? commit.previous.workbench !== null) ||
-          commit.previous.index !== serialized || retry || commit.interrupted;
+          commit.previous.index !== commit.index || retry || commit.interrupted;
         if (!failed.size && needsSweep) {
-          await pruneCopies(new Set(files.keys()), () => current() && commit.ownsFiles());
+          const keep = commit.index === commit.previous.index ? oldKeys : new Set(files.keys());
+          await pruneCopies(keep, () => current() && commit.ownsFiles());
           if (current()) needsSweep = false;
         }
       }
@@ -225,14 +252,15 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
     } catch (error) {
       const part = error instanceof DraftWriteError ? error.part : "workbench";
       if (current()) useDraftStatus.setState({
-        pending: false, cleanupError: published, failed,
+        pending: false, cleanupError: published || removingFiles, failed,
         textError: !published && part === "text", indexError: !published && part === "index",
         preferencesError: !published && part === "workbench",
       });
     }
   };
-  // Complete synchronous text-only saves during beforeunload. Serialize any
-  // in-flight file work so a superseded operation can never publish or prune.
-  writes = status.pending ? writes.then(execute) : execute();
+  // Publish revocations synchronously, even if a previous open is stalled
+  // and the user closes immediately. Already-issued file transactions finish
+  // before the cleanup transaction on the same object store.
+  writes = status.pending && prefs.rememberDraftAttachments && !overflow ? writes.then(execute) : execute();
   return writes;
 }
