@@ -6,12 +6,14 @@ import type { Tab } from "./tabs";
 import { copyText, notice } from "./actions";
 import { ChatTarget, appendContext } from "./ChatTarget";
 import { IconButton } from "./ui";
+import { useNoticeEditor } from "./notifications";
 
 export function ElementPicker({ wtId, guest, close }: {
   wtId: string; guest: () => WebviewTag | undefined; close: () => void;
 }) {
   const [hit, setHit] = useState<PreviewElement | null>();
   const [comment, setComment] = useState("");
+  useNoticeEditor(comment ? "元素修改说明" : undefined, false, close);
   const cover = useRef<HTMLDivElement>(null);
   const request = useRef(0);
   const pending = useRef(false);

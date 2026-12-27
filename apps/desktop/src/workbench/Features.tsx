@@ -1,9 +1,11 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ArrowLeft, Bell, Check, CircleSlash, LoaderCircle, Users } from "lucide-react";
 import type { DecisionGateRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { flow, openChat, openRoom, report } from "./actions";
 import { markRead, useActivity } from "./activity";
+import { openNotice, useNoticeTarget } from "./notifications";
+import { useDecisionDraft } from "./pendingDrafts";
 import { AppMenu, navigation } from "./Sidebar";
 import { AgentIcon, Avatar, IconButton, relativeTime } from "./ui";
 
@@ -12,7 +14,18 @@ const Workflows = lazy(() => import("../components/workflow/WorkflowStudio").the
 const Team = lazy(() => import("../components/teamwork/TeamWorkHub").then(m => ({ default: m.TeamWorkHub })));
 
 function Decision({ gate }: { gate: DecisionGateRecord }) {
-  const [note, setNote] = useState("");
+  const card = useRef<HTMLElement>(null);
+  const target = useNoticeTarget(s => s.target?.kind === "gate" && s.target.id === gate.id ? s.target : undefined);
+  useEffect(() => {
+    if (!target) return;
+    const frame = requestAnimationFrame(() => {
+      card.current?.focus({ preventScroll: true });
+      card.current?.scrollIntoView({ block: "center" });
+      useNoticeTarget.setState({ target: undefined });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [target]);
+  const [note, setNote] = useDecisionDraft(gate);
   const [busy, setBusy] = useState(false);
   const run = useFlowStore(s => gate.sourceType === "workflow"
     ? s.snapshot.workflowRuns.find(r => r.id === gate.sourceId) : undefined);
@@ -23,7 +36,7 @@ function Decision({ gate }: { gate: DecisionGateRecord }) {
       await flow().dispatchCommand({ type: "gate.resolve", gateId: gate.id, optionId, note: note.trim() || undefined });
     } finally { setBusy(false); }
   };
-  return <article className="decision">
+  return <article className="decision" ref={card} tabIndex={-1}>
     <span className="row">
       <small>{gate.sourceType}{run?.workflowVersion && ` · v${run.workflowVersion}`}　{relativeTime(gate.createdAt)}</small>
       <span className="spacer"/>{gate.status === "needs_you" ? <Bell size={14}/> :
@@ -52,6 +65,8 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
   const pending = gates.filter(g => g.status === "needs_you");
   const count = pending.length + (snap.agentApprovals?.length ?? 0);
   const [filter, setFilter] = useState(count || !unread.length ? "pending" : "unread");
+  const gateTarget = useNoticeTarget(s => s.target?.kind === "gate" ? s.target : undefined);
+  useEffect(() => { if (gateTarget) setFilter("pending"); }, [gateTarget]);
   const approvals = filter === "unread" ? [] : snap.agentApprovals ?? [];
   const shown = filter === "pending" ? pending : filter === "all" ? gates : [];
   const chats = [...snap.agentSessions, ...snap.teamRooms].filter(s =>
@@ -69,7 +84,9 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
       const chat = snap.agentSessions.find(s => s.id === request.sessionId);
       if (!chat) return null;
       const project = snap.projects.find(p => p.id === chat.projectId);
-      return <button key={request.id} className="activity-row" onClick={() => openChat(chat.worktreeId, chat.id)}>
+      return <button key={request.id} className="activity-row" onClick={() => openNotice({
+        kind: request.questions ? "question" : "approval", id: request.id, sessionId: chat.id, worktreeId: chat.worktreeId,
+      })}>
         <AgentIcon id={chat.providerId} size={20}/>
         <span className="activity-caption">
           <strong className="truncate">{request.title}</strong>

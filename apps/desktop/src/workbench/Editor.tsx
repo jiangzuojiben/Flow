@@ -8,12 +8,14 @@ import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
-import { copyText, flow, notice, report, show } from "./actions";
+import { copyText, flow, notice, report, selected, show } from "./actions";
 import { useBuffers, useDesk } from "./desk";
 import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
 import Reply from "./Reply";
 import { contextText } from "./review";
+import { searchRequests } from "./searchSelection";
+import { searchPosition, trackEdits, verifyLine } from "./searchPosition";
 import { EditorFile, editorFile, readError, type DiskStatus } from "./editorFile";
 import { diskReplacement, fileHistory, historyFields } from "./editorHistory";
 import { ExternalFileChange } from "./ExternalFileChange";
@@ -157,7 +159,10 @@ export function Editor({ wt, tab, focused }: {
           ]),
           EditorView.updateListener.of(update => {
             if (update.docChanged && !update.transactions.some(t => t.annotation(Transaction.remote))) {
+              const previous = useBuffers.getState().files[key];
               session.current?.edit(update.state.doc.toString());
+              const next = useBuffers.getState().files[key];
+              if (next) trackEdits(previous, next, update.changes);
             }
           }),
       ];
@@ -199,7 +204,7 @@ export function Editor({ wt, tab, focused }: {
   useEffect(() => {
     // Resolving a conflict removes its focused button. Keep Ctrl+S available
     // without stealing focus from another pane or an open dialog.
-    if (status.busy === false && focused && !preview && document.activeElement === document.body) {
+    if (status.busy === false && focused && !preview && !tab.selection?.search && document.activeElement === document.body) {
       view.current?.focus();
     }
   }, [status.busy, focused, preview]);
@@ -221,22 +226,60 @@ export function Editor({ wt, tab, focused }: {
   }, [wrap]);
   useEffect(() => {
     const editor = view.current;
-    if (!loaded || !editor || !tab.line) return;
+    if (!tab.line) return;
+    const clear = () => useDesk.getState().update(wt.id, l => ({ ...l, groups: l.groups.map(group => ({
+      ...group, tabs: group.tabs.map(t => t.kind === "file" && t.id === tab.id && t.selection === tab.selection
+        ? { ...t, line: undefined, selection: undefined } : t),
+    })) }));
+    if (!loaded || !editor) {
+      if (error && tab.selection?.search) {
+        searchRequests.get(tab.selection)?.fail();
+        clear();
+      }
+      return;
+    }
     if (preview) { setPreview(false); return; }
+    const apply = (anchor: number, head: number) => {
+      editor.dispatch({ selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
+      if (focused) editor.focus();
+    };
+    if (tab.selection?.search) {
+      const request = searchRequests.get(tab.selection);
+      if (!focused || !request || request.signal.aborted) return clear();
+      const pending = new AbortController();
+      const signal = AbortSignal.any([pending.signal, request.signal]);
+      const current = () => {
+        const active = selected();
+        return !signal.aborted && view.current === editor && active.wt?.id === wt.id &&
+          active.tab?.kind === "file" && active.tab.selection === tab.selection;
+      };
+      const locate = async () => {
+        // A tab (including a cached one) may predate the search or an external edit.
+        const { file } = await flow().dispatchCommand({ type: "files.read", worktreeId: wt.id, path: tab.path }, signal);
+        if (!current()) return;
+        const doc = editor.state.doc;
+        const position = searchPosition(request.match, file, doc, useBuffers.getState().files[key]);
+        const valid = position && await verifyLine(request.fields, position, signal);
+        if (!current()) return;
+        if (!position || !valid || session.current?.version !== file.version || editor.state.doc !== doc) return request.fail();
+        apply(position.anchor, position.head);
+      };
+      void locate().catch(() => { if (current()) request.fail(); })
+        .finally(() => { if (!pending.signal.aborted) clear(); });
+      return () => pending.abort();
+    }
     const line = editor.state.doc.line(Math.max(1, Math.min(tab.line, editor.state.doc.lines)));
     const anchor = Math.min(line.to, line.from + Math.max(0, (tab.selection?.column ?? 1) - 1));
     const head = Math.min(line.to, anchor + Math.max(0, tab.selection?.length ?? 0));
-    editor.dispatch({ selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
-    if (focused) editor.focus();
-    // A search result requests a single jump, not a permanent cursor position.
-    useDesk.getState().update(wt.id, l => ({ ...l, groups: l.groups.map(group => ({
-      ...group, tabs: group.tabs.map(t => t.id === tab.id ? { ...tab, line: undefined, selection: undefined } : t),
-    })) }));
-  }, [tab.line, tab.selection, loaded, preview, focused]);
+    apply(anchor, head);
+    clear();
+  }, [tab.line, tab.selection, loaded, error, preview, focused]);
   useEffect(() => {
     const editor = view.current;
     if (!focused || !loaded || !editor) return;
-    if (!preview) editor.focus();
+    // Restored editor state may contain an unrelated selection. A search
+    // only acquires focus after its specific interval has been verified.
+    if (!preview && !tab.selection?.search) editor.focus();
     const find = () => { setPreview(false); openSearchPanel(editor); };
     const handle = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
