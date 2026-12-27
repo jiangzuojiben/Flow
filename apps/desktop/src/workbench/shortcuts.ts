@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { closeTab, createWorktree, desk, flow, newAgent, newBrowser, newFile, newTerminal, overlayOpen, removeWorktree, reopen, report, selected, show, split, switchSurface, toggleExpanded, toggleFloating } from "./actions";
+import { closeTab, createWorktree, desk, flow, newAgent, newBrowser, newFile, newTerminal, overlayOpen, removeWorktree, reopen, report, selected, show, split, switchPane, switchSurface, toggleExpanded, toggleFloating } from "./actions";
 import { useActivity } from "./activity";
 import { useDesk } from "./desk";
 import { matchShortcut, shortcutCandidate, shortcuts, type ShortcutScope } from "./keybindings";
@@ -110,9 +110,9 @@ export function useShortcuts() {
         case "splitDown": return claim(() => split("down"));
         case "reopen": return claim(reopen);
         case "switchSurface": return claim(() => report(switchSurface(wt.id, tab)));
-        case "expandPane": if (layout?.groups.length === 2) claim(toggleExpanded); return;
+        case "expandPane": if (layout && layout.groups.length > 1) claim(toggleExpanded); return;
         case "switchPane":
-          if (layout?.groups.length === 2) claim(() => desk().update(wt.id, l => ({ ...l, focused: 1 - l.focused })));
+          if (layout && layout.groups.length > 1) claim(() => switchPane(e.code === "BracketLeft" ? -1 : 1));
           return;
         case "tabByIndex": {
           const next = group.tabs[Number(e.code.slice(-1)) - 1];

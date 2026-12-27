@@ -174,6 +174,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     },
   });
   const sessions = new AgentSessionService(store, ptys, adapters, dataDir, {
+    onTurnChanged: publishAgents,
     onStreamEvent: (sessionId, messageId, event) => {
       broadcastWs({ kind: "session.stream", sessionId, messageId, event });
     },
@@ -491,7 +492,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "session.abort": {
-        return { aborted: sessions.abortTurn(cmd.sessionId) } as FlowCommandResultMap[C["type"]];
+        return { aborted: sessions.abortTurn(cmd.sessionId, cmd.turnId) } as FlowCommandResultMap[C["type"]];
       }
 
       case "session.switchSurface": {

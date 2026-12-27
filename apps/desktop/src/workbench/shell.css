@@ -24,11 +24,22 @@
 }
 .left { flex: none; }
 .panes { border-radius: 7px 0 6px 6px; box-shadow: 0 0 0 1px var(--line); background: var(--canvas); overflow: hidden; }
-.panes.vertical { flex-direction: column; }
+.pane-host { flex-direction: column; }
+.pane-title-space { flex: none; padding: 0 140px 0 12px; color: var(--muted); font-size: 12px; line-height: 36px; }
+.pane-viewport { flex: 1; min-height: 0; overflow: auto; }
+.pane-canvas { position: relative; display: flex; height: 100%; }
+.pane-seam { position: absolute; z-index: 4; background: var(--border); }
+.pane-drop { position: absolute; inset: 0; z-index: 5; }
+.pane-drop[data-target]::before {
+  content: ""; position: absolute; inset: 3px; border-radius: 6px;
+  background: light-dark(#2065b71f, #5ca4ec26); border: 1px solid var(--focus); pointer-events: none;
+}
+.pane-drop[data-target=right]::before { left: 50%; }
+.pane-drop[data-target=down]::before { top: 50%; }
+.pane-host:has(.pane-drop) .tab-bar { -webkit-app-region: no-drag; }
 .pane, .editor-pane, .terminal-pane { flex: 1; }
 .pane { container-type: inline-size; background: var(--canvas); }
-.pane:not(:last-child) { border-right: 1px solid var(--line); }
-.vertical .pane:not(:last-child) { border-right: 0; border-bottom: 1px solid var(--line); }
+.pane-canvas .pane { overflow: hidden; }
 .surface { position: relative; overflow: hidden; }
 .title-drag { -webkit-app-region: drag; }
 button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-app-region: no-drag; }
@@ -205,8 +216,8 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .win32 .native-inset, .linux .native-inset {
   padding-right: max(140px, calc(100vw - env(titlebar-area-width, 100vw) + 10px));
 }
-.with-inspector .panes .native-inset { padding-right: 6px; }
-.darwin .side-header, .darwin.hide-sidebar .tab-bar:first-child { padding-left: 76px; }
+.with-inspector .panes .native-inset, .pane-title-space + .pane-viewport .native-inset { padding-right: 6px; }
+.darwin .side-header, .darwin.hide-sidebar .pane:first-child .tab-bar { padding-left: 76px; }
 .status-bar {
   flex: none;
   height: 24px;

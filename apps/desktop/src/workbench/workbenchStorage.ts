@@ -5,7 +5,7 @@ import { ownersOf, readDraftSnapshot, sameOwners } from "./draftCommit";
 import { draftTargets } from "./draftOwnership";
 import { readShortcuts } from "./keybindings";
 import { loadDrafts, useDraftStatus } from "./promptDrafts";
-import { getChat, openTab, type DraftTab, type Layout, type Tab } from "./tabs";
+import { getChat, openTab, restoreLayout, type DraftTab, type Layout, type Tab } from "./tabs";
 import { readWorkspaceView, type WorkspaceView } from "./workspaceList";
 
 export type Workbench = { prefs: Preferences; layouts: Record<string, Layout> };
@@ -91,16 +91,17 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
       ids.add(tab.id);
     }
     const owners = ownersOf(layouts, new Set(Object.keys(prompts)));
+    const restore = () => Object.fromEntries(Object.entries(layouts).map(([id, layout]) => [id, restoreLayout(layout)]));
     if (snapshot.owners) {
       if (!sameOwners(owners, snapshot.owners)) throw new Error("草稿工作区不匹配");
     } else if (Object.values(owners).some(owner => owner.kind === "draft") ||
         Object.values(prompts).some(prompt => prompt.attachments.length)) {
-      if (reviewLegacy) return { prefs, layouts, prompts, legacy: JSON.stringify(snapshot) };
+      if (reviewLegacy) return { prefs, layouts: restore(), prompts, legacy: JSON.stringify(snapshot) };
       useDraftStatus.setState({ readError: true, legacy: true });
       return;
     }
     if (interrupted) useDraftStatus.setState({ recovered: true });
-    return { prefs, layouts, prompts };
+    return { prefs, layouts: restore(), prompts };
   } catch {
     useDraftStatus.setState({ readError: true, legacy: false });
   }

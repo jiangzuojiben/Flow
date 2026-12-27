@@ -14,7 +14,7 @@ import { inputMethodActive } from "./inputMethod";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
 } from "./actions";
 import { worktreeName, type DraftTab } from "./tabs";
 import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
@@ -197,11 +197,6 @@ function BotRow({ bot }: { bot: RoleBotRecord }) {
       </button>;
     })}
   </div>;
-}
-
-function focusActiveSurface() {
-  const fields = document.querySelectorAll<HTMLElement>('.pane.focused :is(.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"])');
-  Array.from(fields).find(field => field.getClientRects().length)?.focus();
 }
 
 function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: boolean }) {

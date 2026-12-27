@@ -3,9 +3,9 @@ import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
 } from "lucide-react";
-import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
+import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type SendNow, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk, blankPrompt, updatePrompt, type Attachment } from "./desk";
+import { useBuffers, useDesk, blankPrompt, queueRequest, reserveQueueRequest, updatePrompt, type Attachment } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
@@ -23,6 +23,7 @@ import { ContextUsage } from "./ContextUsage";
 import { AgentPrompt } from "./AgentPrompt";
 import { useNoticeTarget } from "./notifications";
 import { PromptQueue } from "./PromptQueue";
+import { SendNowButton } from "./SendNowButton";
 import { useReviews } from "./review";
 import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
@@ -33,6 +34,7 @@ import { useComposerCatalog } from "./useComposerCatalog";
 import { matchingFiles, useFiles } from "./useFiles";
 
 type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean };
+const retryHint = "未收到发送结果，草稿已保留。直接重试会核对同一条消息。";
 
 export function Composer({ wt, chat, focused }: Props) {
   const snapshot = useFlowStore(s => s.snapshot);
@@ -40,6 +42,7 @@ export function Composer({ wt, chat, focused }: Props) {
   const prompt = useBuffers(s => s.prompts[chat.id] ?? blankPrompt);
   const sendWithMod = useDesk(s => s.prefs.sendWithMod);
   const [sending, setSending] = useState(false);
+  const submitting = useRef(false);
   const [reading, setReading] = useState(0);
   const [index, setIndex] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -134,11 +137,12 @@ export function Composer({ wt, chat, focused }: Props) {
       case "/write": change({ policy: "worktree_write" }); break;
     }
   };
-  const send = async () => {
-    if (disabled) return;
+  const send = async (sendNow?: SendNow) => {
+    if (disabled || submitting.current) return;
     const builtin = choices.find(choice => choice.kind === "builtin" && choice.token === token && token === text);
     if (builtin) return choose(builtin);
     input.current?.focus({ preventScroll: true });
+    submitting.current = true;
     setSending(true);
     let id = chat.id;
     try {
@@ -148,23 +152,41 @@ export function Composer({ wt, chat, focused }: Props) {
       const content = [formatReply(body, prompt.quote), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) id = await materialize(wt.id, chat, "chat");
-      if (draft && useBuffers.getState().prompts[id] !== prompt) {
+      if (useBuffers.getState().prompts[id] !== prompt) {
+        if (sendNow?.kind === "interrupt") throw new Error("草稿已更新，请检查后再发送。");
         notice("草稿已更新，请检查后再发送。");
         return;
       }
-      useBuffers.getState().setPrompt(id, blankPrompt);
-      if (queued) await flow().dispatchCommand({
-        type: "session.queue", sessionId: id, operation: { action: "add", prompt: content, images, reviewRefs },
-      });
-      else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images, reviewRefs });
-      setCursor(0);
+      const previous = queueRequest(prompt);
+      if (queued || previous) {
+        const requestId = previous ?? reserveQueueRequest(prompt);
+        const result = await flow().dispatchCommand({
+          type: "session.queue", sessionId: id, operation: {
+            action: "add", requestId, prompt: content, images, reviewRefs,
+            sendNow: sendNow ?? (queued ? undefined : { kind: "send" }),
+          },
+        });
+        if (previous && flow().lastError === retryHint) flow().clearError();
+        if (result.deliveryError) fail(result.deliveryError);
+        if (result.duplicate) notice("这条消息已提交，请查看聊天记录或待发队列。");
+      } else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images, reviewRefs });
+      if (useBuffers.getState().prompts[id] === prompt) {
+        useBuffers.getState().setPrompt(id, blankPrompt);
+        setCursor(0);
+      }
     } catch (error) {
-      const current = useBuffers.getState().prompts[id];
-      if (!current) useBuffers.getState().setPrompt(id, prompt);
-      fail(error);
+      const failure = queueRequest(prompt) && (error instanceof TypeError || error instanceof SyntaxError)
+        ? new Error(retryHint) : error;
+      if (sendNow?.kind === "interrupt") throw failure;
+      fail(failure);
     } finally {
+      submitting.current = false;
       setSending(false);
     }
+  };
+  const stop = () => {
+    if (running && connected)
+      report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id, turnId: chat.turn?.id }));
   };
   const keyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (composing || inputMethodActive(e.nativeEvent)) return;
@@ -185,13 +207,14 @@ export function Composer({ wt, chat, focused }: Props) {
     if (catalog.loading && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
+      if (e.repeat) return;
       if (!isolated && !draft && chat.queue?.paused && !hasContent && !prompt.pasteMissing && (e.ctrlKey || e.metaKey)) {
         report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
         return;
       }
       void send();
     }
-    if (e.key === "Escape" && running) report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id }));
+    if (e.key === "Escape" && !e.repeat) stop();
   };
 
   const attachments = prompt.attachments.length > 0 && <div className="attachment-list">{prompt.attachments.map((file, i) =>
@@ -209,7 +232,7 @@ export function Composer({ wt, chat, focused }: Props) {
   </div>;
   return <div className="composer-wrap">
     {approval && <AgentPrompt key={approval.id} request={approval}/>}
-    {!draft && <PromptQueue session={chat}/>}
+    {!draft && <PromptQueue session={chat} connected={connected} canSend={!unavailable && !unsupportedPolicy} allowImages={allowImages}/>}
     <DraftWarning id={chat.id}/>
     {incomplete && <div className="composer-alert" role="status">
       {prompt.attachments.some(a => a.unavailable === "missing") ? "草稿附件缺失，请补回或移除后再发送。" : "正在恢复草稿附件…"}
@@ -266,8 +289,10 @@ export function Composer({ wt, chat, focused }: Props) {
           input.current?.focus();
           notice(window.flowDesktop?.platform === "win32" ? "按 Win + H 开始系统听写" : "使用系统听写快捷键开始语音输入");
         }}><Mic/></IconButton>
+        {!draft && queued && hasContent && <SendNowButton session={chat} disabled={!!disabled} send={send}/>}
         {running && !hasContent
-          ? <IconButton className="send-button" label="停止 (Esc)" onClick={() => report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id }))}>
+          ? <IconButton className="send-button" label="停止 (Esc)" disabled={!connected}
+              onClick={event => { if (event.detail <= 1) stop(); }}>
               <Square size={12} fill="currentColor"/>
             </IconButton>
           : <IconButton className="send-button" label={queued ? "加入待发队列" : "发送"}
