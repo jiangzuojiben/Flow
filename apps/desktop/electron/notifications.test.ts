@@ -18,7 +18,7 @@ const target = { kind: "question", id: "request", worktreeId: "work", sessionId:
 function setup() {
   vi.clearAllMocks();
   const win = Object.assign(new EventEmitter(), {
-    webContents: { mainFrame: {}, send: vi.fn(), isDestroyed: () => false },
+    webContents: { mainFrame: {}, send: vi.fn(), isDestroyed: vi.fn(() => false) },
     restore: vi.fn(), show: vi.fn(), focus: vi.fn(), isDestroyed: vi.fn(() => false),
     isMinimized: vi.fn(() => false), isFocused: vi.fn(() => true),
   });
@@ -70,6 +70,43 @@ describe("native notification IPC", () => {
     expect(ipc.show.mock.lastCall![0].close).toHaveBeenCalledOnce();
     ipc.show.mock.lastCall![0].emit("click");
     expect(win.focus).not.toHaveBeenCalled();
+    expect(win.webContents.send).not.toHaveBeenCalled();
+  });
+
+  test("reports native failures without diagnostics and keeps delivering later notices", () => {
+    const { send, event, win } = setup();
+    expect(send(event, target, false)).toBe(true);
+    const failed = ipc.show.mock.lastCall![0];
+    failed.emit("failed", {}, "private OS diagnostic");
+    failed.emit("failed");
+    failed.emit("click");
+    expect(win.webContents.send).toHaveBeenCalledExactlyOnceWith("flow:notification-failed");
+    expect(win.focus).not.toHaveBeenCalled();
+    expect(send(event, target, false)).toBe(true);
+    const next = ipc.show.mock.lastCall![0];
+    next.emit("click");
+    next.emit("failed");
+    expect(win.webContents.send.mock.calls).toEqual([
+      ["flow:notification-failed"], ["flow:notification-click", target],
+    ]);
+  });
+
+  test("does not report normal closes, late failures or a synchronous exception twice", () => {
+    const { send, event, win } = setup();
+    ipc.show.mockImplementationOnce(() => { throw new Error("private"); });
+    expect(send(event, target, false)).toBe(false);
+    ipc.show.mock.lastCall![0].emit("failed");
+    expect(send(event, target, false)).toBe(true);
+    const closed = ipc.show.mock.lastCall![0];
+    closed.emit("close");
+    closed.emit("failed");
+    expect(send(event, target, false)).toBe(true);
+    win.webContents.isDestroyed.mockReturnValueOnce(true);
+    ipc.show.mock.lastCall![0].emit("failed");
+    expect(send(event, target, false)).toBe(true);
+    const pending = ipc.show.mock.lastCall![0];
+    win.emit("closed");
+    pending.emit("failed");
     expect(win.webContents.send).not.toHaveBeenCalled();
   });
 });

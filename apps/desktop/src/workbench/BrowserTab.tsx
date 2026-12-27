@@ -5,6 +5,7 @@ import type { WebviewTag } from "electron";
 import { IconButton } from "./ui";
 import { desk, flow } from "./actions";
 import { ElementPicker } from "./ElementPicker";
+import { useNoticeEditor } from "./notifications";
 
 type Preview = { title?: string; url?: string };
 // URLs (including potential query tokens) stay out of saved workbench layouts.
@@ -31,7 +32,12 @@ export function BrowserTab({ wtId, id, active, focused }: {
 }) {
   const current = usePreviews(s => s[id]);
   const [initial, setInitial] = useState(() => current?.url ?? "");
-  const [value, setValue] = useState(initial);
+  const [committed, setCommitted] = useState(initial);
+  // Keep unsubmitted input local, even if the page updates its title or URL
+  // while a notification confirmation has focus.
+  const [draft, setDraft] = useState<string>();
+  const value = draft ?? committed;
+  useNoticeEditor(draft !== undefined ? "浏览器地址" : undefined, false, () => setDraft(undefined), wtId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [canBack, setBack] = useState(false);
@@ -49,7 +55,8 @@ export function BrowserTab({ wtId, id, active, focused }: {
   const go = () => {
     try {
       const url = address(value);
-      setValue(url);
+      setCommitted(url);
+      setDraft(undefined);
       setError("");
       if (!initial) setInitial(url);
       else if (guest()) {
@@ -103,7 +110,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
       if (!ready.current) return;
       const url = view.getURL();
       if (!/^https?:\/\//i.test(url)) return;
-      if (document.activeElement !== field.current) setValue(url);
+      if (document.activeElement !== field.current) setCommitted(url);
       setBack(view.canGoBack());
       setForward(view.canGoForward());
       remember(id, { url, title: view.getTitle() || new URL(url).host });
@@ -149,8 +156,11 @@ export function BrowserTab({ wtId, id, active, focused }: {
         {busy ? <X/> : <RotateCw/>}
       </IconButton>
       <input ref={field} placeholder="输入网址或 localhost 地址" aria-label="网址" value={value} spellCheck={false}
-        disabled={!supported} onFocus={e => e.currentTarget.select()} onChange={e => setValue(e.target.value)}
-        onKeyDown={e => { if (e.key === "Escape") { setValue(current?.url || ""); e.currentTarget.blur(); } }}/>
+        disabled={!supported} onFocus={e => e.currentTarget.select()}
+        onChange={e => setDraft(e.target.value === committed ? undefined : e.target.value)}
+        onKeyDown={e => {
+          if (e.key === "Escape") { setDraft(undefined); setCommitted(current?.url || ""); e.currentTarget.blur(); }
+        }}/>
       {window.flowDesktop?.pickPreviewElement && <IconButton label="选择页面元素" disabled={busy || !!error || !current?.url}
         aria-pressed={picking} onClick={() => { if (find) stopFind(); setPicking(!picking); }}>
         <SquareDashedMousePointer/>

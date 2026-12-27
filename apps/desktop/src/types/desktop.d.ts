@@ -24,6 +24,7 @@ export interface FlowDesktopBridge {
   keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
   notify: (target: ConversationNotice, muteFocused: boolean) => Promise<boolean>;
   onNotificationClick: (callback: (target: ConversationNotice) => void) => () => void;
+  onNotificationFailed: (callback: () => void) => () => void;
   setZoom: (factor: number) => Promise<void>;
   getServerUrl: () => Promise<string>;
   pickDirectory: () => Promise<string | null>;

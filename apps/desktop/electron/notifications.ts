@@ -28,8 +28,9 @@ export function registerNotifications(win: BrowserWindow) {
   const active = new Set<Notification>();
   win.once("closed", () => {
     ipcMain.removeHandler("flow:notify");
-    for (const notification of active) notification.close();
+    const remaining = [...active];
     active.clear();
+    for (const notification of remaining) notification.close();
   });
   ipcMain.handle("flow:notify", (event, value: unknown, muteFocused: unknown) => {
     if (win.isDestroyed() || event.sender !== win.webContents ||
@@ -43,11 +44,14 @@ export function registerNotifications(win: BrowserWindow) {
       body: target.kind === "gate" ? "点击查看待决事项" : "点击返回原会话",
     });
     const release = () => active.delete(notification);
-    notification.once("failed", release);
+    notification.once("failed", () => {
+      if (!release() || win.isDestroyed() || win.webContents.isDestroyed()) return;
+      // Native diagnostics may contain private data. Signal failure only.
+      win.webContents.send("flow:notification-failed");
+    });
     notification.once("close", release);
     notification.once("click", () => {
-      release();
-      if (win.isDestroyed() || win.webContents.isDestroyed()) return;
+      if (!release() || win.isDestroyed() || win.webContents.isDestroyed()) return;
       if (win.isMinimized()) win.restore();
       win.show();
       win.focus();

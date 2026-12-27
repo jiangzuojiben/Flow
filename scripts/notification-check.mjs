@@ -1,5 +1,5 @@
-// Run after npm run build. Only the OS banner and native window activation
-// are intercepted. The renderer, preload, IPC, WebSocket and SQLite are real.
+// Run after npm run build. Intercept native banners and window activation,
+// using offline agents with the real renderer, preload, IPC, WebSocket and SQLite.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:net";
@@ -11,6 +11,7 @@ import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
 import { checkNotificationEdits } from "./fixtures/notification-edits.mjs";
+import { checkNotificationModals } from "./fixtures/notification-modals.mjs";
 
 const root = mkdtempSync(join(tmpdir(), "flow-notifications-"));
 process.env.CODEX_HOME = join(root, "codex");
@@ -113,7 +114,13 @@ try {
     await win.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
     const fixture = globalThis.fixture = { alerts: [], calls: [], minimized: false };
     Notification.isSupported = () => true;
-    Notification.prototype.show = function () { fixture.alerts.push(this); };
+    Notification.prototype.show = function () {
+      if (fixture.throwNext) {
+        fixture.throwNext = false;
+        throw new Error("private diagnostic");
+      }
+      fixture.alerts.push(this);
+    };
     win.isFocused = () => true;
     win.isMinimized = () => fixture.minimized;
     for (const name of ["show", "focus", "restore"]) win[name] = () => fixture.calls.push(name);
@@ -187,6 +194,46 @@ try {
   await checkNotificationEdits({ page, server, first, session, click, titles, expectTitles, selected,
     setRequests: requests => { agentApprovals = requests; update(); },
   });
+  server.store.getSnapshot = snapshot;
+  // A native error can arrive after the IPC call already succeeded. Neither
+  // the platform diagnostic nor a second failure should reach the user.
+  const warn = page.locator(".toast").filter({ hasText: "无法发送系统通知" });
+  const deliver = async () => {
+    const before = await titles();
+    update("session.turn.completed");
+    await expectTitles([...before, "Flow · 智能体任务完成"]);
+    return before.length;
+  };
+  const emit = (index, event) => app.evaluate((_, { index, event }) =>
+    globalThis.fixture.alerts[index].emit(event, {}, "private diagnostic"), { index, event });
+  const closed = await deliver();
+  await emit(closed, "close");
+  const failed = await deliver();
+  assert.equal(await warn.count(), 0);
+  await emit(failed, "failed");
+  await warn.waitFor();
+  assert.equal(await warn.locator("span").textContent(), "无法发送系统通知，请检查系统通知设置。");
+  await button("关闭提示").click();
+  await emit(failed, "failed");
+  await emit(await deliver(), "failed");
+  await app.evaluate(() => { globalThis.fixture.throwNext = true; });
+  const beforeThrow = await titles();
+  update("session.turn.completed");
+  await click(await deliver());
+  await page.getByRole("tab", { name: session.title, selected: true }).waitFor();
+  assert.equal(await app.evaluate(() => globalThis.fixture.throwNext), false);
+  assert.equal((await titles()).length, beforeThrow.length + 1);
+  assert.equal(await warn.count(), 0);
+  console.log("Async failure feedback, normal close, error deduplication and subsequent delivery passed");
+  await checkNotificationModals({ root, page, server, first, original, destination: session, click, titles, expectTitles, selected });
+  // A fresh renderer should also warn if a synchronous error happens first.
+  await page.reload();
+  await page.locator(".workspace .status-bar[data-connected=true]").waitFor();
+  await page.getByRole("textbox", { name: "网址" }).waitFor();
+  await app.evaluate(() => { globalThis.fixture.throwNext = true; });
+  update("session.turn.completed");
+  await warn.waitFor();
+  assert.equal(await warn.locator("span").textContent(), "无法发送系统通知，请检查系统通知设置。");
   assert.deepEqual(errors, []);
   console.log("Notification settings, focus, reconnect, routing and withdrawal passed");
 } finally {

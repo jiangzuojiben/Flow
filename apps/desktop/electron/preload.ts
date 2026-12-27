@@ -13,6 +13,11 @@ const bridge: FlowDesktopBridge = {
     ipcRenderer.on("flow:notification-click", handle);
     return () => { ipcRenderer.off("flow:notification-click", handle); };
   },
+  onNotificationFailed: callback => {
+    const handle = () => callback();
+    ipcRenderer.on("flow:notification-failed", handle);
+    return () => { ipcRenderer.off("flow:notification-failed", handle); };
+  },
   setZoom: (factor) => ipcRenderer.invoke("flow:zoom", factor),
   getServerUrl: () => ipcRenderer.invoke("flow:get-server-url"),
   pickDirectory: () => ipcRenderer.invoke("flow:pick-directory"),
