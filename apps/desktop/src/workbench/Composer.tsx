@@ -3,9 +3,9 @@ import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Square, SquareTerminal,
 } from "lucide-react";
-import { agentPermissions, canLaunch, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
+import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk, blankPrompt, type Attachment } from "./desk";
+import { useBuffers, useDesk, blankPrompt, updatePrompt, type Attachment } from "./desk";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
 import { DraftAttachment } from "./DraftAttachment";
@@ -21,6 +21,7 @@ import { BranchPicker } from "./BranchPicker";
 import { AgentPrompt } from "./AgentPrompt";
 import { useNoticeTarget } from "./notifications";
 import { PromptQueue } from "./PromptQueue";
+import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
 import { matchingFiles, useFiles } from "./useFiles";
 
@@ -63,10 +64,7 @@ export function Composer({ wt, chat, focused }: Props) {
   const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
-  const update = (next: Partial<typeof prompt>) => {
-    const buffers = useBuffers.getState();
-    buffers.setPrompt(chat.id, { ...(buffers.prompts[chat.id] ?? blankPrompt), ...next });
-  };
+  const update = (next: Partial<typeof prompt>) => updatePrompt(chat.id, next);
   const change = (config: Parameters<typeof changeChat>[2]) => changeChat(wt.id, tab, config);
 
   const { fieldProps, input, insert, composing, setCursor, hide, prefix } = useComposerField(text, text => update({ text }));
@@ -137,7 +135,7 @@ export function Composer({ wt, chat, focused }: Props) {
     let id = chat.id;
     try {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
-      const content = [text.trim(), ...prompt.attachments.filter(a => !a.image)
+      const content = [formatReply(text.trim(), prompt.quote), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) id = await materialize(wt.id, chat, "chat");
       useBuffers.getState().setPrompt(id, blankPrompt);
@@ -216,6 +214,7 @@ export function Composer({ wt, chat, focused }: Props) {
         </button>)}
         {!choices.length && <div className="empty-note">{files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件"}</div>}
       </div>}
+      {prompt.quote && <QuotePreview id={chat.id} quote={prompt.quote} input={input}/>}
       {attachments}
       <textarea aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
         onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); report(attach(e.clipboardData.files)); } }}

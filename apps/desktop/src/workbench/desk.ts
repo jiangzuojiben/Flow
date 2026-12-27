@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
-import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
+import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
+import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
@@ -87,7 +88,8 @@ export const useDesk = create<DesktopState>((set, get) => ({
     for (const group of next.groups) {
       group.tabs = group.tabs.map(tab => {
         if (tab.kind !== "draft" || !tab.placeholder || tab.botId || tab.title || useBuffers.getState().prompts[tab.id]) return tab;
-        return { ...draft(snapshot.installedAgents, agentPreferences(snapshot), undefined, undefined, tab.id), placeholder: true };
+        return { ...draft(snapshot.installedAgents, agentPreferences(snapshot), undefined, undefined, tab.id),
+          ...tabAppearance(tab), placeholder: true };
       });
     }
     if (JSON.stringify(next) !== JSON.stringify(current)) get().update(wtId, () => next);
@@ -105,7 +107,7 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 
 // Keep file contents and attachment data out of persistent preferences.
 export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
-export type PromptDraft = { text: string; attachments: Attachment[] };
+export type PromptDraft = { text: string; attachments: Attachment[]; quote?: MessageQuote };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 interface Buffers {
   prompts: Record<string, PromptDraft>;
@@ -120,7 +122,7 @@ export const useBuffers = create<Buffers>((set) => ({
   setPrompt: (key, value) => set(s => {
     const prompts = { ...s.prompts };
     delete prompts[key];
-    if (value.text || value.attachments.length) prompts[key] = value;
+    if (value.text || value.attachments.length || value.quote) prompts[key] = value;
     return { prompts };
   }),
   setFile: (key, value) => set(s => {
@@ -130,6 +132,11 @@ export const useBuffers = create<Buffers>((set) => ({
     return { files };
   }),
 }));
+
+export function updatePrompt(id: string, patch: Partial<PromptDraft>) {
+  const buffers = useBuffers.getState();
+  buffers.setPrompt(id, { ...(buffers.prompts[id] ?? blankPrompt), ...patch });
+}
 
 let held: HeldDrafts = new Map();
 let targets: DraftTargets | undefined;

@@ -2,9 +2,10 @@ import { useEffect, useMemo, useState } from "react";
 import type { WorktreeRecord } from "@flow/shared";
 import { ArrowUp, AtSign, Ellipsis, LoaderCircle, Plus, Search, Square, Trash2, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { createRoom, deleteRoom, flow, report, show } from "./actions";
+import { createRoom, deleteRoom, flow, overlayOpen, report, show } from "./actions";
 import { Timeline, type DisplayMessage } from "./Chat";
-import { blankPrompt, useBuffers, useDesk } from "./desk";
+import { blankPrompt, updatePrompt, useBuffers, useDesk } from "./desk";
+import { QuotePreview } from "./SelectionReply";
 import { Action, Avatar, IconButton, Popup } from "./ui";
 import { providerNames } from "./tabs";
 import { useComposerField } from "./useComposerField";
@@ -16,13 +17,14 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const agents = useFlowStore(s => s.snapshot.roleBots);
   const messages = useFlowStore(s => s.roomMessagesByRoom[id]);
   const connected = useFlowStore(s => s.connected);
-  const text = useBuffers(s => s.prompts[id]?.text ?? "");
+  const prompt = useBuffers(s => s.prompts[id] ?? blankPrompt);
+  const { text, quote } = prompt;
   const isolated = useDraftStatus(s => s.readError);
   const { chatFont, sendWithMod } = useDesk(s => s.prefs);
   const [find, setFind] = useState(false);
   const [sending, setSending] = useState(false);
   const [rounds, setRounds] = useState(true);
-  const update = (value: string) => useBuffers.getState().setPrompt(id, { ...blankPrompt, text: value });
+  const update = (value: string) => updatePrompt(id, { text: value });
   const { fieldProps, input, composing, prefix, hide, insert } = useComposerField(text, update);
   const token = prefix.match(/(?:^|\s)(@[^@\n\s]*)$/)?.[1] ?? "";
   const [index, setIndex] = useState(0);
@@ -30,17 +32,16 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
     id: message.id, sessionId: id, createdAt: message.createdAt, source: "chat", status: "completed",
     toolEvents: [], content: message.content, role: message.senderType === "bot" ? "assistant" :
       message.senderType === "human" ? "user" : "system",
-    author: message.senderType === "bot" ? {
+    author: {
       bot: agents.find(b => b.id === message.senderBotId), name: message.senderName,
-    } : undefined,
+    },
   })), [messages, id, agents]);
 
   useEffect(() => {
     if (connected) void flow().fetchRoomMessages(id);
   }, [connected, id]);
   useEffect(() => {
-    if (!focused) return;
-    input.current?.focus();
+    if (focused && !overlayOpen()) input.current?.focus();
   }, [focused]);
   useEffect(() => { setIndex(0); }, [token]);
 
@@ -55,12 +56,17 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
     const last = messages?.length ?? 0;
     input.current?.focus({ preventScroll: true });
     setSending(true);
-    update("");
+    useBuffers.getState().setPrompt(id, blankPrompt);
     try {
-      const result = await flow().dispatchCommand({ type: "team.room.send", roomId: id, message: text, triggerRounds: rounds });
+      const result = await flow().dispatchCommand({
+        type: "team.room.send", roomId: id, message: text, triggerRounds: rounds,
+        quote: quote && { messageId: quote.messageId, text: quote.text },
+      });
       useFlowStore.setState(s => ({ roomMessagesByRoom: { ...s.roomMessagesByRoom, [id]: result.messages } }));
     } catch (err) {
-      if ((flow().roomMessagesByRoom[id]?.length ?? 0) === last && !useBuffers.getState().prompts[id]) update(text);
+      if ((flow().roomMessagesByRoom[id]?.length ?? 0) === last && !useBuffers.getState().prompts[id]) {
+        useBuffers.getState().setPrompt(id, prompt);
+      }
       throw err;
     } finally { setSending(false); }
   };
@@ -96,6 +102,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
             <Avatar bot={bot} size={19}/><span className="truncate">{bot.name}</span>
           </button>)}
         </div>}
+        {quote && <QuotePreview id={id} quote={quote} input={input}/>}
         <textarea aria-label="群聊输入框" {...fieldProps}
           placeholder={rounds ? "向群聊发送消息，可 @ 指定成员" : "发一条消息，不触发讨论"} onKeyDown={e => {
             if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;

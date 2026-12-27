@@ -62,6 +62,7 @@ export function IconButton({ label, className = "", ...props }: IconProps) {
 type PopupProps = {
   label: string;
   trigger: ReactNode;
+  context?: { x: number; y: number; target: HTMLElement; close: () => void };
   className?: string;
   align?: "start" | "end";
   above?: boolean;
@@ -70,17 +71,18 @@ type PopupProps = {
   children: ReactNode | ((close: () => void) => ReactNode);
 };
 
-export function Popup({ label, trigger, className = "icon-btn", align = "start", above, width = 220, disabled, children }: PopupProps) {
-  const [open, setOpen] = useState(false);
+export function Popup({ label, trigger, context, className = "icon-btn", align = "start", above, width = 220, disabled, children }: PopupProps) {
+  const [expanded, setOpen] = useState(false);
+  const open = !!context || expanded;
   const anchor = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
-  const close = () => setOpen(false);
+  const close = context?.close ?? (() => setOpen(false));
   useLayoutEffect(() => {
     const panel = box.current;
-    const button = anchor.current;
+    const button = context?.target ?? anchor.current;
     if (!open || !panel || !button) return;
     const position = () => {
-      const b = button.getBoundingClientRect();
+      const b = context ? new DOMRect(context.x, context.y) : button.getBoundingClientRect();
       const left = align === "start" ? b.left : b.right - panel.offsetWidth;
       const top = above || (b.bottom + panel.offsetHeight + 6 > innerHeight && b.top > innerHeight / 2)
         ? b.top - panel.offsetHeight - 5 : b.bottom + 5;
@@ -94,9 +96,10 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
     // in this popup mounted while the user decides whether to navigate.
     const inOtherDialog = (e: Event) => e.target instanceof Element &&
       e.target.closest("dialog[open]")?.contains(panel) === false;
+    const trigger = button.matches("[aria-haspopup=menu]") ? button : null;
     const outside = (e: Event) => {
       if (inOtherDialog(e)) return;
-      if (!panel.contains(e.target as Node) && !button.contains(e.target as Node)) close();
+      if (!panel.contains(e.target as Node) && !trigger?.contains(e.target as Node)) close();
     };
     const keys = (e: KeyboardEvent) => {
       if (inOtherDialog(e)) return;
@@ -128,11 +131,11 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
       document.removeEventListener("keydown", keys, true);
       window.removeEventListener("resize", position);
     };
-  }, [open, align, above]);
+  }, [open, align, above, context]);
   return <>
-    <button type="button" ref={anchor} title={label} aria-label={label} className={className}
+    {!context && <button type="button" ref={anchor} title={label} aria-label={label} className={className}
       aria-haspopup="menu" aria-expanded={open} disabled={disabled}
-      onClick={() => setOpen(v => !v)}>{trigger}</button>
+      onClick={() => setOpen(v => !v)}>{trigger}</button>}
     {open && createPortal(
       <div className="popup" role="menu" tabIndex={-1} aria-label={label} ref={box}
         style={{ width }} onClick={e => {
