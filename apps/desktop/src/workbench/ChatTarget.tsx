@@ -24,7 +24,7 @@ export function appendContext(wtId: string, context: { title: string; prompt: st
   const text = [existing?.text, context.prompt].filter(Boolean).join("\n\n");
   flow().selectWorktree(wtId);
   desk().open(wtId, tab);
-  useBuffers.getState().setPrompt(tab.id, { text, attachments });
+  useBuffers.getState().setPrompt(tab.id, { ...existing, text, attachments });
   if (innerWidth < 980) desk().configure({ rightOpen: false });
   return true;
 }
