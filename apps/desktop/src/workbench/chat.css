@@ -138,6 +138,10 @@
 .attachment-list { display: flex; flex-wrap: wrap; gap: 4px; max-height: 112px; overflow: auto; margin: 0 6px 8px; }
 .attachment-list button { font-size: 12px; display: flex; gap: 5px; align-items: center; border-radius: 6px; background: #333; padding: 3px 6px; max-width: 100%; }
 .attachment-list img { width: 42px; height: 34px; object-fit: cover; border-radius: 4px; }
+.attachment { display: flex; gap: 2px; max-width: 100%; min-width: 0; }
+.attachment button:first-child { min-width: 0; }
+.attachment strong, .attachment .repair { font-weight: 500; color: #efa76a; flex: none; }
+.attachment .repair:hover { background: var(--hover); text-decoration: underline; }
 .message-images { min-height: 92px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%; }
 .message-images button { cursor: zoom-in; }
 .message-images img { height: 92px; max-width: min(200px, 100%); object-fit: contain; border: 1px solid #454545; border-radius: 10px; }

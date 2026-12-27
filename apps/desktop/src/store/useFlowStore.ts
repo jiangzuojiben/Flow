@@ -25,6 +25,14 @@ let activeSocket: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let diffRequest = 0;
 
+// A full or read-only profile must not discard a snapshot before its drafts render.
+function rememberSelection(id: string | null) {
+  try {
+    if (id) localStorage.setItem("flow.selected", id);
+    else localStorage.removeItem("flow.selected");
+  } catch { /* The current selection is still available in memory. */ }
+}
+
 export function subscribePtyStream(terminalId: string, listener: PtyListener): () => void {
   let set = ptyListeners.get(terminalId);
   if (!set) {
@@ -194,7 +202,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
               snap.installedAgents = previous.installedAgents;
             }
             const prevWtId = get().selectedWorktreeId;
-            const preferred = prevWtId ?? localStorage.getItem("flow.selected");
+            let preferred = prevWtId;
+            try { preferred ??= localStorage.getItem("flow.selected"); } catch { /* Storage unavailable. */ }
             const exists = (id: string | null) => snap.worktrees.some(w => w.id === id);
             const nextWt = exists(preferred) ? preferred : snap.worktrees[0]?.id ?? null;
             const nextProj =
@@ -203,11 +212,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
               null;
 
             const cleanup = msg.kind === "state.snapshot" || /\.(removed|deleted)$/.test(msg.event.type);
-            if (cleanup) {
-              reconcileRemoved(snap);
-              if (nextWt) localStorage.setItem("flow.selected", nextWt);
-              else localStorage.removeItem("flow.selected");
-            }
+            reconcileRemoved(snap, cleanup);
+            if (cleanup) rememberSelection(nextWt);
             if (nextWt) useDesk.getState().sync(nextWt, snap);
             set({
               snapshot: snap,
@@ -287,7 +293,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   selectWorktree: (worktreeId, navigating = false) => {
     const { snapshot, selectedWorktreeId, back } = get();
     const wt = snapshot.worktrees.find((w) => w.id === worktreeId);
-    localStorage.setItem("flow.selected", worktreeId);
+    rememberSelection(worktreeId);
     if (wt) useDesk.getState().sync(worktreeId, snapshot);
     if (selectedWorktreeId === worktreeId) {
       set({ activeNav: "workspace" });
