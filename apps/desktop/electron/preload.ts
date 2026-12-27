@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webFrame } from "electron";
-import type { FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
+import type { ConversationNotice, FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
 
 const bridge: FlowDesktopBridge = {
   isElectron: true,
@@ -7,6 +7,17 @@ const bridge: FlowDesktopBridge = {
   electronVersion: process.versions.electron,
   getHostname: () => ipcRenderer.invoke("flow:hostname"),
   keepAwake: (enabled, display) => ipcRenderer.invoke("flow:keep-awake", enabled, display),
+  notify: (target, muteFocused) => ipcRenderer.invoke("flow:notify", target, muteFocused),
+  onNotificationClick: callback => {
+    const handle = (_event: unknown, target: ConversationNotice) => callback(target);
+    ipcRenderer.on("flow:notification-click", handle);
+    return () => { ipcRenderer.off("flow:notification-click", handle); };
+  },
+  onNotificationFailed: callback => {
+    const handle = () => callback();
+    ipcRenderer.on("flow:notification-failed", handle);
+    return () => { ipcRenderer.off("flow:notification-failed", handle); };
+  },
   setZoom: (factor) => ipcRenderer.invoke("flow:zoom", factor),
   getWindowZoom: () => webFrame.getZoomFactor(),
   getServerUrl: () => ipcRenderer.invoke("flow:get-server-url"),

@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Activity, ArrowLeft, Bot, CalendarClock, Check, ChevronRight, CircleDashed, CircleEllipsis, CircleUserRound,
+  Activity, ArrowLeft, Bell, Bot, CalendarClock, Check, ChevronRight, CircleDashed, CircleEllipsis, CircleUserRound,
   ClipboardCheck, Ellipsis, FileStack, Folder, Folders, GitBranch, Globe, House, Keyboard, LayoutGrid, LockKeyhole, MessageSquare,
   Network, Palette, PanelLeft, Search, Server, Settings2, SquareTerminal, UserRoundCog, X,
 } from "lucide-react";
@@ -12,6 +12,8 @@ import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
 import { shortcutList } from "../shortcuts";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
+import { DraftReadWarning, DraftWarning } from "../DraftWarning";
+import { useDraftStatus } from "../promptDrafts";
 import "./settings.css";
 
 const pages = [
@@ -21,7 +23,7 @@ const pages = [
   { id: "agents", title: "智能体", icon: Bot, group: "智能体", keywords: "打开方式 默认 权限 命令 参数 环境变量 聊天 终端 检测 安装 CLI 自动审批 休眠 模型" },
   { id: "providers", title: "AI 提供商账户", icon: UserRoundCog, group: "智能体", keywords: "登录 账户 环境变量" },
   { id: "bots", title: "机器人", icon: CircleEllipsis, group: "智能体", keywords: "Bots 角色 指令" },
-  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿" },
+  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿 附件" },
   { id: "teamwork", title: "编排", icon: Network, group: "智能体", keywords: "团队 协作 流水线" },
   { id: "workflows", title: "自动化", icon: CalendarClock, group: "智能体", keywords: "工作流 DAG" },
   { id: "browser", title: "浏览器", icon: Globe, group: "智能体", keywords: "网页 预览" },
@@ -30,7 +32,8 @@ const pages = [
   { id: "terminal", title: "终端", icon: SquareTerminal, group: "工作区", keywords: "终端字号 命令行 CLI" },
   { id: "git", title: "Git 与代码审查", icon: GitBranch, group: "工作区", keywords: "源代码管理 变更" },
   { id: "shortcuts", title: "键盘快捷键", icon: Keyboard, group: "应用", keywords: "快捷键 快捷方式 按键" },
-  { id: "privacy", title: "隐私与安全", icon: LockKeyhole, group: "应用", keywords: "权限 草稿 本地" },
+  { id: "notifications", title: "系统通知", icon: Bell, group: "应用", keywords: "后台 提醒 完成 需要输入 提问 审批 待决 静音 聚焦" },
+  { id: "privacy", title: "隐私与安全", icon: LockKeyhole, group: "应用", keywords: "权限 草稿 附件 本地" },
   { id: "usage", title: "使用情况", icon: Activity, group: "底部", keywords: "用量 统计" },
   { id: "projects", title: "项目设置", icon: Folders, group: "底部", keywords: "添加项目 仓库" },
   { id: "checklist", title: "入门清单", icon: CircleDashed, group: "底部", keywords: "入门" },
@@ -249,8 +252,15 @@ function Preferences({ page, go, projectId }: {
   const [host, setHost] = useState("本机");
   useEffect(() => { void window.flowDesktop?.getHostname().then(setHost).catch(() => {}); }, []);
   const installed = snap.installedAgents.filter(a => a.installed && a.providerId !== "mock");
-  const drafts = <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
-    onChange={rememberDrafts => configure({ rememberDrafts })}/>;
+  const drafts = useDraftStatus(s => s.readError) ? <DraftReadWarning/> : <>
+    <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
+      description="关闭后清除本机的草稿和附件副本，保留当前输入和待发队列。"
+      onChange={rememberDrafts => configure({ rememberDrafts, rememberDraftAttachments: false })}/>
+    {prefs.rememberDrafts && <ToggleRow title="同时保留草稿附件" value={prefs.rememberDraftAttachments}
+      description="在本机保存图片和文本附件（含代码片段）的未加密副本。关闭后清除这些副本。"
+      onChange={rememberDraftAttachments => configure({ rememberDraftAttachments })}/>}
+    <DraftWarning/>
+  </>;
   const range = (key: "zoom" | "chatFont" | "terminalFont", label: string, min: number, max: number) =>
     <label className="pref-row"><h3>{label}</h3><span>{key === "zoom" ? Math.round(prefs.zoom * 100) + "%" : prefs[key] + " px"}</span>
       <input type="range" min={min} max={max} step={key === "zoom" ? 0.1 : 1} value={prefs[key]}
@@ -301,6 +311,15 @@ function Preferences({ page, go, projectId }: {
           <option value="enter">Enter</option><option value="mod">Ctrl + Enter</option>
         </select></label>{drafts}
     </>}
+    {page === "notifications" && (window.flowDesktop?.notify ? <>
+      <ToggleRow title="任务完成" description="智能体回复或群聊讨论结束时提醒，包括执行失败。"
+        value={prefs.notifyCompletion} onChange={notifyCompletion => configure({ notifyCompletion })}/>
+      <ToggleRow title="需要输入" description="有智能体提问、工具审批或待决事项时提醒。"
+        value={prefs.notifyInput} onChange={notifyInput => configure({ notifyInput })}/>
+      <ToggleRow title="窗口聚焦时静音" description="使用 Flow 时不发送系统通知，未读标记和待决事项仍会更新。"
+        value={prefs.muteFocused} onChange={muteFocused => configure({ muteFocused })}/>
+      <div className="pref-row"><p>通知不含对话内容。点击通知可返回原会话或待决事项。请在系统设置中允许 Flow 发送通知。</p></div>
+    </> : <div className="pref-row"><p>请在 Flow 桌面版中设置系统通知。</p></div>)}
     {page === "privacy" && <>{drafts}<LinkRow name="管理智能体权限" onClick={() => go("agents")}/></>}
     {page === "runtime" && <>
       <div className="pref-row"><h3>{host}</h3>{connected ? "运行时已连接" : "正在重新连接"}</div>
