@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, GitBranch } from "lucide-react";
 import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, importProject, notice, openFile, openFileInPane, openRoom, selected, show, useOverlay, type Overlay } from "./actions";
+import { renameFileEntry } from "./fileRename";
 import { originPane } from "./tabSearch";
 import { AGENT_CATALOG, canLaunch } from "@flow/shared";
 import { providerNames, tabName, worktreeName } from "./tabs";
@@ -12,7 +13,9 @@ import { Timeline } from "./Chat";
 import { OrcaProjects } from "./OrcaProjects";
 import { GitCommit } from "./GitCommit";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
-import { shortcutList } from "./shortcuts";
+import { useDesk } from "./desk";
+import { scopeNames, shortcutIds, shortcutListLabel, shortcuts, shortcutScopes } from "./keybindings";
+import { useNoticeEditor } from "./notifications";
 
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
 const close = () => show(null);
@@ -22,8 +25,12 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [edited, setEdited] = useState(false);
+  useNoticeEditor(edited ? title : undefined, busy);
   return <Modal title={title} width={width} close={() => { if (!busy) close(); }}>
-    <form className="form-body" onSubmit={async e => {
+    <form className="form-body" onChangeCapture={() => setEdited(true)} onClickCapture={e => {
+      if ((e.target as Element).closest("button[aria-pressed]")) setEdited(true);
+    }} onSubmit={async e => {
       e.preventDefault();
       if (busy || disabled) return;
       setBusy(true);
@@ -86,31 +93,65 @@ function WorktreeForm({ project, wt, initialBase }: { project: ProjectRecord; wt
 
 function ReviewForm({ scope, edit }: { scope: CodeContext; edit?: ReviewNote }) {
   const [text, setText] = useState(edit?.text ?? "");
+  const [id] = useState(() => crypto.randomUUID());
   return <Form title={edit ? "编辑评审意见" : "添加评审意见"} accept={edit ? "保存意见" : "添加意见"}
-    disabled={!text.trim()} width={520} submit={() => addNote(scope, text, edit?.id)}>
+    disabled={!text.trim()} width={520} submit={() => addNote(scope, text, id, edit)}>
     <p className="modal-sub">{locationLabel(scope)}</p>
     {scope.excerpt && <pre className="review-code">{scope.excerpt}</pre>}
     <label>评审意见<textarea data-autofocus value={text} rows={4} maxLength={5000}
       placeholder="说明需要修改或确认的内容…" onChange={e => setText(e.target.value)}/></label>
-    <p className="modal-sub">可在右侧「源代码管理」中汇总意见，再带入聊天。</p>
+    <p className="modal-sub">{edit ? "保存不会改写已带入的草稿或待发消息。" :
+      "意见和选中原文保存在本机。可在「源代码管理」中带入聊天，发送成功后自动移除。"}</p>
   </Form>;
 }
 
-function FileForm({ wt, markdown, initialPath, origin }: Extract<Overlay, { type: "newFile" }>) {
-  const [name, setName] = useState(initialPath ?? "");
-  const path = name.trim() + (markdown && !/\.(md|markdown)$/i.test(name.trim()) ? ".md" : "");
-  return <Form title={markdown ? "新建 Markdown" : "新建文件"} accept="创建文件" disabled={!name.trim()} submit={async () => {
-    if (origin) {
-      const current = selected();
-      if (originPane(origin, current.wt, current.layout) < 0) throw new Error("原工作区或窗格已变更，请重新选择文件位置。");
-    }
-    const { file } = await flow().dispatchCommand({ type: "files.create", worktreeId: wt.id, path });
-    if (!origin) openFile(wt.id, file.path);
-    else if (!openFileInPane(origin, file.path)) notice("文件已创建，原工作区或窗格已变更。");
-  }}>
-    <p className="modal-sub">{wt.path}</p>
-    <label>文件名或相对路径<input data-autofocus required maxLength={260} value={name}
-      placeholder={markdown ? "工作笔记.md" : "src/index.ts"} onChange={e => setName(e.target.value)}/></label>
+function FileForm(props: Extract<Overlay, { type: "newFile" | "newDirectory" }>) {
+  const { wt, parent } = props;
+  const folder = props.type === "newDirectory";
+  const markdown = !folder && props.markdown;
+  const origin = folder ? undefined : props.origin;
+  const [name, setName] = useState(folder ? "" : props.initialPath ?? "");
+  const path = (parent ? parent + "/" : "") + name.trim() + (markdown && !/\.(md|markdown)$/i.test(name.trim()) ? ".md" : "");
+  return <Form title={folder ? "新建目录" : markdown ? "新建 Markdown" : "新建文件"}
+    accept={folder ? "创建目录" : "创建文件"} disabled={!name.trim()} submit={async () => {
+      if (folder) {
+        const result = await flow().dispatchCommand({ type: "files.mkdir", worktreeId: wt.id, path });
+        notice("已创建目录 " + result.path);
+      } else {
+        if (origin) {
+          const current = selected();
+          if (originPane(origin, current.wt, current.layout) < 0) throw new Error("原工作区或窗格已变更，请重新选择文件位置。");
+        }
+        const { file } = await flow().dispatchCommand({ type: "files.create", worktreeId: wt.id, path, createParents: true });
+        if (!origin) openFile(wt.id, file.path);
+        else if (!openFileInPane(origin, file.path)) notice("文件已创建，原工作区或窗格已变更。");
+      }
+    }}>
+    <p className="modal-sub"><span className="truncate" title={wt.path}>位置 · {parent || wt.path}</span></p>
+    <label>{folder ? "目录名或相对路径" : "文件名或相对路径"}<input data-autofocus required maxLength={260} value={name}
+      placeholder={folder ? "文档/指南" : markdown ? "工作笔记.md" : "src/index.ts"} onChange={e => setName(e.target.value)}/></label>
+    {/[\\/]/.test(name) && <p className="modal-sub">缺少的上级目录将一并创建。</p>}
+  </Form>;
+}
+
+function RenameEntry({ wt, path, directory }: Extract<Overlay, { type: "renameEntry" }>) {
+  const original = path.split("/").at(-1)!;
+  const [name, setName] = useState(original);
+  const initialFocus = useRef(true);
+  return <Form title={directory ? "重命名目录" : "重命名文件"} accept="重命名"
+    disabled={!name.trim() || name === original} submit={async () => {
+      const result = await renameFileEntry(wt, path, name, directory);
+      notice("已重命名为 " + result.path);
+    }}>
+    <p className="modal-sub"><span className="truncate" title={path}>{path}</span></p>
+    <label>新名称<input data-autofocus required maxLength={255} value={name}
+      onFocus={e => {
+        if (!initialFocus.current) return;
+        initialFocus.current = false;
+        const dot = name.lastIndexOf(".");
+        e.target.setSelectionRange(0, !directory && dot > 0 ? dot : name.length);
+      }} onChange={e => setName(e.target.value)}/></label>
+    {directory && <p className="modal-sub">目录内已打开的文件和未保存的更改将保留在新路径。</p>}
   </Form>;
 }
 
@@ -237,6 +278,23 @@ function SessionHistory({ id, title }: { id: string; title: string }) {
   </Modal>;
 }
 
+function ShortcutList() {
+  const prefs = useDesk(s => s.prefs);
+  return <Modal title="键盘快捷键" close={close} width={520}>
+    <div className="form-body setting-list">
+      <button className="secondary" onClick={() => show({ type: "settings", page: "shortcuts" })}>自定义快捷键</button>
+      {shortcutScopes.map(scope => <section key={scope}>
+        <h3>{scopeNames[scope]}</h3>
+        {shortcutIds.filter(id => shortcuts[id].scope === scope).map(id =>
+          <div className="agent-info" key={id}>{shortcuts[id].label}<kbd>{shortcutListLabel(id, prefs.shortcuts) || "未设置"}</kbd></div>)}
+      </section>)}
+      <h3>输入与列表导航</h3>
+      <div className="agent-info">发送消息<kbd>{prefs.sendWithMod ? "Ctrl+Enter" : "Enter"}</kbd></div>
+      <div className="agent-info">在项目列表中切换、打开或编辑<kbd>↑ ↓ / Enter / F2</kbd></div>
+    </div>
+  </Modal>;
+}
+
 export function Dialogs() {
   const overlay = useOverlay(s => s.overlay);
   if (!overlay) return null;
@@ -247,10 +305,13 @@ export function Dialogs() {
     case "room": return <RoomForm wt={overlay.wt}/>;
     case "import": return <ImportForm/>;
     case "orcaProjects": return <OrcaProjects/>;
-    case "newFile": return <FileForm {...overlay}/>;
+    case "newFile":
+    case "newDirectory": return <FileForm {...overlay}/>;
+    case "renameEntry": return <RenameEntry {...overlay}/>;
     case "commit": return <GitCommit wt={overlay.wt}/>;
     case "review": return <ReviewForm scope={overlay.scope} edit={overlay.edit}/>;
-    case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent} target={overlay.agent}/></Suspense>;
+    case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent ?? overlay.page}
+      target={overlay.agent} initialPage={overlay.page}/></Suspense>;
     case "newWorktree": return <WorktreeForm project={overlay.project} initialBase={overlay.baseRef}/>;
     case "editWorktree": {
       const project = flow().snapshot.projects.find(p => p.id === overlay.wt.projectId);
@@ -260,10 +321,6 @@ export function Dialogs() {
     case "confirm": return <Form title={overlay.title} accept={overlay.accept} submit={overlay.run} danger={!overlay.neutral}>
       <p className="confirm-copy">{overlay.message}</p>
     </Form>;
-    case "shortcuts": return <Modal title="键盘快捷键" close={close} width={490}>
-      <div className="form-body setting-list">
-        {shortcutList.map(([label, shortcut]) => <div className="agent-info" key={label}>{label}<kbd>{shortcut}</kbd></div>)}
-      </div>
-    </Modal>;
+    case "shortcuts": return <ShortcutList/>;
   }
 }

@@ -9,6 +9,8 @@ import { OpenAIIcon, ClaudeIcon } from "../assets/providerIcons";
 import { PiIcon, OmpIcon, GrokIcon, OpenCodeIcon, AiderIcon, KiloIcon, CopilotIcon, DroidIcon } from "../assets/agentGlyphs";
 import gemini from "../assets/gemini.png";
 import { useDesk } from "./desk";
+import { shortcutLabel, shortcutTitle, type ShortcutId } from "./keybindings";
+import { inputMethodActive } from "./inputMethod";
 
 const agentImages = import.meta.glob<string>("../assets/agents/*.png", {
   eager: true, import: "default", query: "?url&no-inline",
@@ -54,14 +56,16 @@ export function relativeTime(iso?: string) {
   return new Date(iso).toLocaleDateString("zh-CN", { month: "numeric", day: "numeric" });
 }
 
-type IconProps = ButtonHTMLAttributes<HTMLButtonElement> & { label: string };
-export function IconButton({ label, className = "", ...props }: IconProps) {
-  return <button type="button" className={"icon-btn " + className} title={label} aria-label={label} {...props}/>;
+type IconProps = ButtonHTMLAttributes<HTMLButtonElement> & { label: string; shortcut?: ShortcutId };
+export function IconButton({ label, shortcut, className = "", ...props }: IconProps) {
+  const title = useDesk(s => shortcut ? shortcutTitle(label, shortcut, s.prefs.shortcuts) : label);
+  return <button type="button" className={"icon-btn " + className} title={title} aria-label={title} {...props}/>;
 }
 
 type PopupProps = {
   label: string;
   trigger: ReactNode;
+  context?: { x: number; y: number; target: HTMLElement; close: () => void };
   className?: string;
   align?: "start" | "end";
   above?: boolean;
@@ -71,8 +75,9 @@ type PopupProps = {
   children: ReactNode | ((close: () => void) => ReactNode);
 };
 
-export function Popup({ label, trigger, className = "icon-btn", align = "start", above, width = 220, disabled, restoreFocus, children }: PopupProps) {
-  const [open, setOpen] = useState(false);
+export function Popup({ label, trigger, context, className = "icon-btn", align = "start", above, width = 220, disabled, restoreFocus, children }: PopupProps) {
+  const [expanded, setOpen] = useState(false);
+  const open = !!context || expanded;
   const anchor = useRef<HTMLButtonElement>(null);
   const box = useRef<HTMLDivElement>(null);
   // Remember the original control during capture, before activating a different pane can move focus.
@@ -89,13 +94,13 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
       if (field && start != null && end != null) field.setSelectionRange(start, end, direction ?? undefined);
     };
   };
-  const close = () => setOpen(false);
+  const close = context?.close ?? (() => setOpen(false));
   useLayoutEffect(() => {
     const panel = box.current;
-    const button = anchor.current;
+    const button = context?.target ?? anchor.current;
     if (!open || !panel || !button) return;
     const position = () => {
-      const b = button.getBoundingClientRect();
+      const b = context ? new DOMRect(context.x, context.y) : button.getBoundingClientRect();
       const left = align === "start" ? b.left : b.right - panel.offsetWidth;
       const top = above || (b.bottom + panel.offsetHeight + 6 > innerHeight && b.top > innerHeight / 2)
         ? b.top - panel.offsetHeight - 5 : b.bottom + 5;
@@ -105,11 +110,17 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
     position();
     const observer = new ResizeObserver(position);
     observer.observe(panel);
+    // A modal above the popup owns its focus and Escape. Leave any editor
+    // in this popup mounted while the user decides whether to navigate.
+    const inOtherDialog = (e: Event) => e.target instanceof Element &&
+      e.target.closest("dialog[open]")?.contains(panel) === false;
+    const trigger = button.matches("[aria-haspopup=menu]") ? button : null;
     const outside = (e: Event) => {
-      if (!panel.contains(e.target as Node) && !button.contains(e.target as Node)) close();
+      if (inOtherDialog(e)) return;
+      if (!panel.contains(e.target as Node) && !trigger?.contains(e.target as Node)) close();
     };
     const keys = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || e.target instanceof HTMLInputElement && e.target.dataset.composing) return;
+      if (inOtherDialog(e) || inputMethodActive(e) || e.target instanceof HTMLInputElement && e.target.dataset.composing) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -141,12 +152,12 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
       document.removeEventListener("keydown", keys, true);
       window.removeEventListener("resize", position);
     };
-  }, [open, align, above]);
+  }, [open, align, above, context]);
   return <>
-    <button type="button" ref={anchor} title={label} aria-label={label} className={className}
+    {!context && <button type="button" ref={anchor} title={label} aria-label={label} className={className}
       aria-haspopup="menu" aria-expanded={open} disabled={disabled}
       onPointerDownCapture={e => { if (!open && e.button === 0) rememberFocus(); }}
-      onClick={e => { if (!open && !e.detail) rememberFocus(); setOpen(v => !v); }}>{trigger}</button>
+      onClick={e => { if (!open && !e.detail) rememberFocus(); setOpen(v => !v); }}>{trigger}</button>}
     {open && createPortal(
       <div className="popup" role="menu" tabIndex={-1} aria-label={label} ref={box}
         style={{ width }} onClick={e => {
@@ -158,21 +169,30 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
   </>;
 }
 
-export function Action({ icon, children, hint, checked, danger, disabled, onClick }: {
-  icon?: ReactNode; children: ReactNode; hint?: string; checked?: boolean;
+export function Action({ icon, children, hint, shortcut, checked, danger, disabled, onClick }: {
+  icon?: ReactNode; children: ReactNode; hint?: string; shortcut?: ShortcutId; checked?: boolean;
   danger?: boolean; disabled?: boolean; onClick: () => unknown;
 }) {
+  const keys = useDesk(s => shortcut ? shortcutLabel(shortcut, s.prefs.shortcuts, true) : hint);
   return <button type="button" role="menuitem" data-close className={"menu-row" + (danger ? " danger" : "")}
     disabled={disabled} onClick={() => void onClick()}>
     {icon}<span className="truncate">{children}</span>
-    {hint && <kbd>{hint}</kbd>}{checked && <Check size={14}/>}
+    {keys && <kbd>{keys}</kbd>}{checked && <Check size={14}/>}
   </button>;
 }
 
-export function Modal({ title, children, close, width = 440, search = false }: {
+function isBackdrop(e: React.MouseEvent<HTMLDialogElement>) {
+  if (e.target !== e.currentTarget) return false;
+  const b = e.currentTarget.getBoundingClientRect();
+  return e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom;
+}
+
+export function Modal({ title, children, close, width = 440, search = false, backdropClose = "pointerdown" }: {
   title: string; children: ReactNode; close: () => void; width?: number; search?: boolean;
+  backdropClose?: "pointerdown" | "click";
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pressedOutside = useRef(false);
   useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -183,9 +203,19 @@ export function Modal({ title, children, close, width = 440, search = false }: {
     className={"modal" + (search ? " palette" : "")} style={{ width }}
     onCancel={e => { e.preventDefault(); close(); }}
     onPointerDown={e => {
-      if (e.target !== e.currentTarget) return;
-      const b = e.currentTarget.getBoundingClientRect();
-      if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) close();
+      pressedOutside.current = isBackdrop(e);
+      if (backdropClose === "pointerdown" && pressedOutside.current) close();
+    }}
+    onMouseDown={e => {
+      // Keep the overlay above the editor through mouseup. Otherwise the
+      // mouse press blurs the field that dialog.close() just restored.
+      if (backdropClose === "click" && pressedOutside.current) e.preventDefault();
+    }}
+    onClick={e => {
+      if (backdropClose === "click" && pressedOutside.current && isBackdrop(e)) {
+        e.stopPropagation();
+        close();
+      }
     }}>
     {!search && <div className="modal-title"><h2>{title}</h2><IconButton label="关闭" onClick={close}><X/></IconButton></div>}
     {children}

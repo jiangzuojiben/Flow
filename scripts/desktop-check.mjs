@@ -10,6 +10,9 @@ import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { MockAgentAdapter } from "../apps/server/dist/adapters/cliAdapters.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkPreviewTabSwitch, checkTabNavigation } from "./desktop-tabs-check.mjs";
+import { checkMixedTabInput } from "./desktop-tab-input.mjs";
+import { checkContentSearch } from "./content-search-check.mjs";
 
 // A real Electron renderer, private user profile, temporary repository and random
 // runtime port. All turns run against Flow's deterministic local test adapter.
@@ -221,6 +224,7 @@ try {
   assert.equal(await address.inputValue(), previewUrl + "/two");
   console.log("Checking page element selection without triggering the underlying page");
   const viewId = await page.locator("webview").evaluate(view => view.getWebContentsId());
+  await checkPreviewTabSwitch(app, page, viewId);
   const pickElement = async selector => {
     await button("选择页面元素").click();
     const cover = page.locator(".element-picker");
@@ -488,6 +492,7 @@ try {
   await page.getByPlaceholder("搜索文件内容").fill("newValue");
   await page.locator(".match-row").first().click();
   await count(tabs, 2);
+  await checkContentSearch(page, shot);
   await press("Control+Shift+g");
   await page.locator(".added").filter({ hasText: "newValue" }).first().waitFor();
   await page.getByTitle("src/index.ts", { exact: true }).and(page.locator(".change-list button")).click();
@@ -787,6 +792,7 @@ try {
   await dialog.waitFor({state: "hidden"});
   await count(page.locator(".project-title"), 2);
   assert.deepEqual(snapshot().projects.map(p => p.name).sort(), ["Flow", "项目笔记"]);
+  await checkTabNavigation(page, shot, resize);
   console.log("Checking file changes from tool results");
   await page.locator(".wt-top").filter({ hasText: "main" }).click();
   const at = snapshot().worktrees.find(w => w.branch === "main");
@@ -849,7 +855,14 @@ try {
   await page.getByTitle("移除附件 src/queue.ts:4（修改前）").waitFor();
   await page.getByTitle("移除附件 src/queue.ts:8–9（修改后）").waitFor();
   assert.equal(snapshot().agentSessions.length, 1);
-  await count(page.locator(".review-list"), 0);
+  const reviewList = page.locator(".review-list");
+  await count(button("已带入", reviewList), 2);
+  const reviewDraft = await composer.inputValue();
+  await button("带入已有聊天", reviewList).click();
+  await item("本地文件检查").click();
+  assert.equal(await composer.inputValue(), reviewDraft);
+  await count(page.locator(".attachment-list button"), 2);
+  await count(button("已带入", reviewList), 2);
   console.log("Checking selective staging and local commit in the temporary repository");
   const head = git("rev-parse", "HEAD").toString().trim();
   await button("暂存与提交").click();
@@ -870,7 +883,6 @@ try {
   assert.match(git("diff", "--name-only").toString(), /src\/index.ts/);
   await count(page.getByRole("alert"), 0);
   assert.deepEqual(errors, []);
-  console.log("Flow desktop checks passed");
 } catch (error) {
   if (page) {
     console.error((await page.locator("body").innerText({ timeout: 1000 }).catch(() => "")).slice(0, 900));
@@ -884,3 +896,5 @@ try {
   await server.close();
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
+await checkMixedTabInput();
+console.log("Flow desktop checks passed");

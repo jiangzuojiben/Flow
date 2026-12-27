@@ -1,7 +1,7 @@
 import { closeSync, existsSync, lstatSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { AgentProviderId, SessionToolEvent } from "@flow/shared";
+import { contextUsage, type AgentContextUsage, type AgentProviderId, type SessionToolEvent } from "@flow/shared";
 import { resolveCatalogTranscript } from "./catalogTranscripts.js";
 
 export interface ParsedTranscriptTurn {
@@ -17,6 +17,21 @@ export interface ResolvedTranscript {
   providerSessionId: string;
   transcriptPath: string;
   turns: ParsedTranscriptTurn[];
+  contextUsage?: AgentContextUsage;
+  createdAt?: number;
+}
+
+type CurrentTurn = { model?: string; prompt: string; startedAt: number };
+
+interface TranscriptSearch {
+  providerId: AgentProviderId;
+  cwd: string;
+  providerSessionId?: string;
+  knownTranscriptPath?: string;
+  cliStartedAt?: string;
+  currentTurn?: CurrentTurn;
+  env?: NodeJS.ProcessEnv;
+  ownsCandidate?: (id: string, createdAt: number) => boolean;
 }
 
 /**
@@ -160,10 +175,13 @@ function parseClaudeJsonl(filePath: string) {
   return { turns, cwd };
 }
 
-function parseCodexJsonl(filePath: string) {
+function parseCodexJsonl(filePath: string, currentTurn?: CurrentTurn) {
   const turns: ParsedTranscriptTurn[] = [];
   let sessionId: string | undefined;
   let cwd: string | undefined;
+  let matchesPrompt = false, matchesModel = false;
+  let usage: AgentContextUsage | undefined;
+  const fresh = (timestamp: unknown) => currentTurn && typeof timestamp === "string" && Date.parse(timestamp) >= currentTurn.startedAt;
   const lines = readFileSync(filePath, "utf8").split(/\r?\n/).filter(Boolean);
 
   lines.forEach((line, idx) => {
@@ -175,7 +193,25 @@ function parseCodexJsonl(filePath: string) {
       if (type === "session_meta" && typeof payload.id === "string") {
         sessionId = payload.id;
         if (!cwd && typeof payload.cwd === "string") cwd = payload.cwd;
+        matchesModel = matchesPrompt = false;
+        usage = undefined;
         return;
+      }
+      if (currentTurn) {
+        if (type === "turn_context") {
+          matchesModel = !!fresh(obj.timestamp) && typeof payload.model === "string" && !!payload.model.trim() &&
+            (payload.cwd === undefined || typeof payload.cwd === "string" && !!cwd && isAbsolute(payload.cwd) && !relative(cwd, payload.cwd)) &&
+            (!currentTurn.model || currentTurn.model === payload.model);
+          usage = undefined;
+        } else if (type === "compacted" || type === "event_msg" &&
+            ["task_started", "turn_started", "turn_aborted", "context_compacted"].includes(String(payload.type))) {
+          matchesModel = matchesPrompt = false;
+          usage = undefined;
+        } else if (type === "event_msg" && payload.type === "token_count" && matchesPrompt && matchesModel) {
+          const info = payload.info as { last_token_usage?: { total_tokens?: unknown }; model_context_window?: unknown } | null;
+          const last = info?.last_token_usage?.total_tokens;
+          usage = fresh(obj.timestamp) && last !== 0 ? contextUsage(last, info?.model_context_window, false) : undefined;
+        }
       }
       if (type === "response_item" && payload.type === "message") {
         const role = payload.role === "user" ? "user" : payload.role === "assistant" ? "assistant" : null;
@@ -196,6 +232,10 @@ function parseCodexJsonl(filePath: string) {
           text = text.trim().replace(/^<proposed_plan>\s*([\s\S]*?)\s*<\/proposed_plan>$/, "$1");
         }
         if (!text.trim()) return;
+        if (role === "user" && currentTurn) {
+          matchesPrompt = text.trim() === currentTurn.prompt.trim() && !!fresh(obj.timestamp);
+          usage = undefined;
+        }
         turns.push({
           externalId: String(payload.id || `codex-${idx}`),
           role,
@@ -208,7 +248,7 @@ function parseCodexJsonl(filePath: string) {
       // Ignore malformed line
     }
   });
-  return { sessionId, turns, cwd };
+  return { sessionId, turns, cwd, usage };
 }
 
 function parseMockJsonl(filePath: string): ParsedTranscriptTurn[] {
@@ -287,14 +327,18 @@ function parseGeminiSessionJson(filePath: string): { sessionId?: string; turns: 
 export class TranscriptResolver {
   constructor(private readonly dataDir: string) {}
 
-  resolveAndParse(params: {
-    providerId: AgentProviderId;
-    cwd: string;
-    providerSessionId?: string;
-    knownTranscriptPath?: string;
-    cliStartedAt?: string;
-    env?: NodeJS.ProcessEnv;
-  }): ResolvedTranscript | null {
+  resolveAndParse(params: TranscriptSearch): ResolvedTranscript | null {
+    const candidate = this.findCandidate(params);
+    if (!candidate || params.providerSessionId || !params.ownsCandidate) return candidate;
+    // Provider-specific searches establish a candidate, not its owner. All
+    // formats, including cached paths without an ID, pass the same check.
+    let createdAt: number;
+    try { createdAt = statSync(candidate.transcriptPath).birthtimeMs; }
+    catch { return null; }
+    return params.ownsCandidate(candidate.providerSessionId, createdAt) ? { ...candidate, createdAt } : null;
+  }
+
+  private findCandidate(params: TranscriptSearch): ResolvedTranscript | null {
     if (!params.providerSessionId && !params.knownTranscriptPath && !params.cliStartedAt) return null;
     if (["mock", "claude", "codex", "gemini"].includes(params.providerId) && params.providerSessionId &&
         !/^[a-zA-Z0-9][\w.-]{0,200}$/.test(params.providerSessionId)) return null;
@@ -379,7 +423,7 @@ export class TranscriptResolver {
         }
       }
       if (!nativeLog(sessionsRoot, filePath, ".jsonl")) return null;
-      const parsed = parseCodexJsonl(filePath);
+      const parsed = parseCodexJsonl(filePath, params.currentTurn);
       if (parsed.cwd && !sameDirectory(parsed.cwd, params.cwd)) return null;
       if (params.providerSessionId && parsed.sessionId && params.providerSessionId !== parsed.sessionId) return null;
       const fallbackUuid = basename(filePath, ".jsonl").match(
@@ -390,6 +434,7 @@ export class TranscriptResolver {
         providerSessionId: sid,
         transcriptPath: filePath,
         turns: parsed.turns,
+        contextUsage: parsed.cwd && parsed.sessionId && parsed.sessionId === params.providerSessionId ? parsed.usage : undefined,
       };
     }
 
