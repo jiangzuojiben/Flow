@@ -2,6 +2,7 @@ import type {
   AgentProviderId,
   AgentStreamEvent,
   ChatImage,
+  ComposerEntry,
   AgentPermission,
 } from "@flow/shared";
 
@@ -16,6 +17,8 @@ export interface AgentTurnRequest {
   systemPrompt?: string;
   /** A user can respond to interactive questions in this turn. */
   interactiveChat?: boolean;
+  /** Only supplied for an existing Flow chat, never for background tasks. */
+  onCatalog?: (providerSessionId: string, entries: ComposerEntry[]) => void;
   policy: AgentPermission;
   providerSessionId?: string;
 }

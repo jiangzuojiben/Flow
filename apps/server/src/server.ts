@@ -205,6 +205,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return await agents.update(cmd.change, cmd.confirmFullAccess) as FlowCommandResultMap[C["type"]];
       case "agents.refresh":
         return await agents.refresh() as FlowCommandResultMap[C["type"]];
+      case "agents.discover":
+        return await sessions.discover(cmd) as FlowCommandResultMap[C["type"]];
       case "agents.checkUpdates":
         return await agents.checkUpdates(cmd.manual === true) as FlowCommandResultMap[C["type"]];
       case "agents.version":

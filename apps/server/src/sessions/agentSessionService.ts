@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
-import { agentPolicy, agentSurface, supportsEffort, supportsImages } from "@flow/shared";
+import { agentPolicy, agentSurface, canLaunch, supportsEffort, supportsImages } from "@flow/shared";
 import type {
   AgentProviderId,
   AgentSessionRecord,
   AgentStreamEvent,
   ChatImage,
+  ComposerEntry,
   FlowCommand,
   AgentPermission,
   SessionMessageRecord,
@@ -16,6 +17,7 @@ import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { changeQueue, nextPrompt, type QueueOperation } from "../db/promptQueue.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
+import { discoverComposerCatalog } from "../adapters/composerCatalog.js";
 import { quoteArg } from "../adapters/agentLaunch.js";
 import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import { TranscriptResolver } from "./transcriptResolver.js";
@@ -45,6 +47,9 @@ export interface SessionServiceEvents {
 
 export class AgentSessionService {
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly catalogs = new Map<string, {
+    providerSessionId: string; revision: number; branch: string; entries: ComposerEntry[];
+  }>();
   private readonly pending = new Set<Promise<void>>();
   private stopping = false;
   private readonly transcriptResolver: TranscriptResolver;
@@ -57,6 +62,23 @@ export class AgentSessionService {
     private readonly events: SessionServiceEvents
   ) {
     this.transcriptResolver = new TranscriptResolver(dataDir);
+  }
+
+  async discover({ worktreeId, providerId, sessionId }: Extract<FlowCommand, { type: "agents.discover" }>) {
+    const wt = this.store.getWorktree(worktreeId);
+    if (!wt) throw new Error("找不到这个工作区");
+    const settings = this.adapters.settings;
+    if (!canLaunch(settings.getAgent(providerId), "chat")) throw new Error("这个智能体当前不可用");
+    let entries: ComposerEntry[] = [];
+    if (sessionId !== undefined) {
+      const chat = this.store.getAgentSession(sessionId);
+      if (chat?.worktreeId !== worktreeId || chat.providerId !== providerId || chat.surface !== "chat")
+        throw new Error("会话与所选工作区或智能体不符");
+      const cached = this.catalogs.get(sessionId);
+      if (cached && cached.providerSessionId === chat.providerSessionId &&
+          cached.revision === settings.settings.revision && cached.branch === wt.branch) entries = cached.entries;
+    }
+    return discoverComposerCatalog(wt.path, providerId, entries);
   }
 
   private async prepareTerminal(providerId: AgentProviderId, launch: InteractiveCliLaunchSpec, worktreeId: string) {
@@ -293,6 +315,7 @@ export class AgentSessionService {
       tool.status === "running" ? { ...tool, status } : tool);
 
     const launchEnv = this.adapters.settings.getEnv(currentSession.providerId);
+    const revision = this.adapters.settings.settings.revision;
     // Execute turn asynchronously so HTTP returns immediately while WS streams live deltas
     const done = adapter
       .runTurn(
@@ -303,6 +326,14 @@ export class AgentSessionService {
           effort: currentSession.effort,
           systemPrompt: bot ? [bot.systemPrompt, ...bot.memoryRules].join("\n") : undefined,
           interactiveChat: !bot,
+          onCatalog: (providerSessionId, entries) => {
+            if (controller.signal.aborted || this.adapters.settings.settings.revision !== revision) return;
+            // Keep transient metadata scoped to this session and out of SQLite and snapshots.
+            this.catalogs.delete(sessionId);
+            if (this.catalogs.size >= 64) this.catalogs.delete(this.catalogs.keys().next().value!);
+            this.catalogs.set(sessionId, { providerSessionId, revision, branch: wt.branch,
+              entries: entries.filter(e => diagnostic(e.token, launchEnv) === e.token) });
+          },
           cwd: wt.path,
           prompt,
           images,
@@ -645,6 +676,7 @@ export class AgentSessionService {
       this.ptys.closeSession(session.activeTerminalId);
     }
     this.store.deleteAgentSession(sessionId);
+    this.catalogs.delete(sessionId);
   }
 
   async disposeAll(): Promise<void> {
