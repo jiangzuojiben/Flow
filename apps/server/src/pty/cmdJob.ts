@@ -35,6 +35,39 @@ function accounting(api: ReturnType<typeof jobApi>, job: number | bigint) {
   return { total: stats.readUInt32LE(36), active: stats.readUInt32LE(40) };
 }
 
+function observation(api: ReturnType<typeof jobApi>, job: number | bigint) {
+  return {
+    empty() {
+      try {
+        const stats = accounting(api, job);
+        return !!stats?.total && stats.active === 0 && members(api, job, 1)?.length === 0;
+      } catch { return false; }
+    },
+    members(ended: boolean) {
+      const active = members(api, job, 256);
+      if (!active) return;
+      const stats = accounting(api, job);
+      // An empty job which the shim never joined proves nothing on exit.
+      // The variable-length member list and active count must also agree.
+      if (!stats || stats.active !== active.length || ended && !stats.total) return;
+      return active;
+    },
+    release: () => api.close(job),
+  };
+}
+
+export type CmdJob = ReturnType<typeof observation>;
+
+// Acquire query access while the original owner still holds the job. After
+// the last handle is closed its name can disappear with members still alive.
+export function observeCmdJob(id: string) {
+  try {
+    const api = windows ??= jobApi();
+    const handle = api.open(0x0004, 0, name(id)); // JOB_OBJECT_QUERY
+    if (handle) return observation(api, handle);
+  } catch { return undefined; }
+}
+
 // Hold an observation handle outside the shim. Its detached writers can
 // outlive both cmd.exe and the last client attached to the pseudoconsole.
 export function createCmdJob(id: string) {
@@ -46,15 +79,7 @@ export function createCmdJob(id: string) {
       api.close(job);
       return;
     }
-    return {
-      members(ended: boolean) {
-        const active = members(api, job, 256);
-        // An empty job that the shim never joined proves nothing on exit.
-        if (ended && active?.length === 0 && !accounting(api, job)?.total) return;
-        return active;
-      },
-      release: () => api.close(job),
-    };
+    return observation(api, job);
   } catch { return undefined; }
 }
 

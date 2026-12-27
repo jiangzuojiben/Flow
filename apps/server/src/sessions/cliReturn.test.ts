@@ -1,6 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { once } from "node:events";
+import { Worker } from "node:worker_threads";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 import { CliWorkTracker } from "../pty/cliWork.js";
@@ -244,6 +247,136 @@ describe("CLI return admission", () => {
     expect(stop).not.toHaveBeenCalled();
   });
 
+  it("does not race another alias after the original CLI hands off to structured chat", async () => {
+    const { session: alias } = await server.executeCommand({
+      type: "session.create", worktreeId, providerId: "mock", surface: "chat",
+    });
+    await back();
+    server.store.updateAgentSession(alias.id, { providerSessionId: current().providerSessionId!.toUpperCase() });
+    await server.sessions.sendMessage(sessionId, "writing");
+    try {
+      const attempts = [
+        server.sessions.sendMessage(alias.id, "blocked"),
+        server.sessions.manageQueue(alias.id, { action: "add", prompt: "blocked" }),
+        server.sessions.manageQueue(alias.id, { action: "resume" }),
+        server.sessions.switchSurface(alias.id, "cli"),
+      ];
+      await Promise.all(attempts.map(p => expect(p).rejects.toThrow(/避免重复写入/)));
+      expect(server.sessions.listMessages(alias.id)).toEqual([]);
+      expect(pty.onExit).toHaveBeenCalledTimes(1);
+    } finally {
+      server.sessions.abortTurn(sessionId);
+      server.sessions.abortTurn(alias.id);
+    }
+  });
+
+  it.runIf(windows)("keeps the native writer exclusive when a late runtime resets the displayed turn status", async () => {
+    await back();
+    const { session: alias } = await server.sessions.createSession({ worktreeId, providerId: "mock", surface: "chat" });
+    const other = server.store.updateAgentSession(alias.id, { providerSessionId: current().providerSessionId!.toUpperCase() });
+    await server.sessions.sendMessage(sessionId, "still writing");
+    const peer = new CliWriters(server.store);
+    try {
+      await server.sessions.manageQueue(sessionId, { action: "add", prompt: "local follow-up" });
+      server.store.recoverInterruptedWork(() => {});
+      expect(current().status).toBe("idle");
+      expect(peer.blocked(current())).toBe(true);
+      expect(peer.blocked(other)).toBe(true);
+      await expect(server.sessions.sendMessage(alias.id, "blocked")).rejects.toThrow(/避免重复写入/);
+      await expect(server.sessions.manageQueue(alias.id, { action: "resume" })).rejects.toThrow(/避免重复写入/);
+      await expect(server.sessions.switchSurface(alias.id, "cli")).rejects.toThrow(/避免重复写入/);
+      expect(server.sessions.listMessages(alias.id)).toEqual([]);
+      expect(pty.onExit).toHaveBeenCalledTimes(1);
+    } finally {
+      server.sessions.abortTurn(sessionId);
+      server.sessions.abortTurn(alias.id);
+    }
+    await vi.waitFor(() => expect(peer.blocked(other)).toBe(false));
+    expect(peer.blocked(current())).toBe(false);
+  });
+
+  it("obtains the shared writer lock before launching a replacement CLI", async () => {
+    await back();
+    const prior = server.ptys.listSessions();
+    expect(prior.some(t => t.linkedAgentSessionId === sessionId)).toBe(false);
+    const peer = new DatabaseSync(server.store.db.location()!);
+    try {
+      peer.exec("BEGIN IMMEDIATE");
+      await expect(server.sessions.switchSurface(sessionId, "cli")).rejects.toThrow(/避免重复写入/);
+      expect(pty.onExit).toHaveBeenCalledTimes(1); // The original PTY only.
+      expect(server.ptys.listSessions()).toEqual(prior);
+      expect(current().surface).toBe("chat");
+      peer.exec("ROLLBACK");
+      expect((await server.sessions.switchSurface(sessionId, "cli")).terminal).toBeDefined();
+      expect(pty.onExit).toHaveBeenCalledTimes(2);
+    } finally { peer.close(); }
+  });
+
+  it.runIf(windows)("serializes the first retry with an observer publishing the end of a job", async () => {
+    pty.onExit.mock.calls[0][0]({ exitCode: 0 });
+    server.ptys.closeSession(terminalId);
+    server.store.db.prepare("UPDATE cli_launches SET tracked = 1, ended_at = NULL WHERE terminal_id = ?").run(terminalId);
+    // Hold the real write lock in another connection until the retry starts.
+    const gate = new Int32Array(new SharedArrayBuffer(8));
+    const peer = new Worker(`
+      const { workerData: { database, terminalId, gate }, parentPort } = require("node:worker_threads");
+      const db = new (require("node:sqlite").DatabaseSync)(database);
+      db.exec("BEGIN IMMEDIATE");
+      db.prepare("UPDATE cli_launches SET ended_at = ? WHERE terminal_id = ?").run(Date.now(), terminalId);
+      parentPort.postMessage("publishing");
+      Atomics.wait(gate, 0, 0, 5000);
+      Atomics.wait(gate, 1, 0, 60);
+      db.exec("COMMIT");
+      db.close();
+    `, { eval: true, workerData: { database: server.store.db.location(), terminalId, gate } });
+    const exited = once(peer, "exit");
+    try {
+      await once(peer, "message");
+      Atomics.store(gate, 0, 1);
+      Atomics.notify(gate, 0);
+      expect((await back()).session.surface).toBe("chat");
+      expect(pty.onExit).toHaveBeenCalledTimes(1);
+      expect(stop).not.toHaveBeenCalled();
+    } finally {
+      expect(await exited).toEqual([0]);
+    }
+  });
+
+  it("cannot leave an unrecorded initial CLI running while a peer is attributing a transcript", async () => {
+    const prior = server.ptys.listSessions();
+    const peer = new DatabaseSync(server.store.db.location()!);
+    const launch = () => server.sessions.createSession({ worktreeId, providerId: "mock", surface: "cli" });
+    try {
+      peer.exec("BEGIN IMMEDIATE");
+      await expect(back()).rejects.toThrow(/避免重复写入/);
+      expect(current().surface).toBe("cli");
+      await expect(launch()).rejects.toThrow(/避免重复写入/);
+      expect(pty.onExit).toHaveBeenCalledTimes(1);
+      expect(server.ptys.listSessions()).toEqual(prior);
+      peer.exec("ROLLBACK");
+      const next = await launch();
+      expect(pty.onExit).toHaveBeenCalledTimes(2);
+      expect(peer.prepare("SELECT session_id FROM cli_launches WHERE terminal_id = ?")
+        .get(next.terminal!.id)?.session_id).toBe(next.session.id);
+    } finally { peer.close(); }
+  });
+
+  it("does not publish a partial import if saving the session identity fails", async () => {
+    const before = current();
+    const path = join(root, "mock-transcripts", before.providerSessionId + ".jsonl");
+    writeFileSync(path, JSON.stringify({ role: "user", content: "private turn" }) + "\n");
+    const fail = vi.spyOn(server.store, "updateAgentSession").mockImplementationOnce(() => {
+      throw new Error("failed to bind");
+    });
+    try {
+      expect(() => server.sessions.syncTranscriptFromDisk(sessionId)).toThrow("failed to bind");
+      expect(server.sessions.listMessages(sessionId)).toEqual([]);
+      expect(current()).toEqual(before);
+    } finally { fail.mockRestore(); }
+    expect(server.sessions.syncTranscriptFromDisk(sessionId).importedCount).toBe(1);
+    expect(server.sessions.syncTranscriptFromDisk(sessionId).importedCount).toBe(0);
+  });
+
   it("does not confuse a reused node PID with the original process or mutate a cancelled session", async () => {
     tree.mockReturnValue([shell, task]);
     const before = current();
@@ -293,7 +426,7 @@ describe("CLI return admission", () => {
     tree.mockReturnValue([shell, task]);
     const { terminalWarning } = await back();
     for (const data of ["\x1b[O", "\x1b[I"]) {
-      server.ptys.write(terminalId, data);
+      server.ptys.reportFocus(terminalId, data === "\x1b[I");
       expect(pty.write).toHaveBeenLastCalledWith(data);
     }
     expect((await back(terminalWarning!.token)).session.surface).toBe("chat");
@@ -301,7 +434,24 @@ describe("CLI return admission", () => {
     await expect(back(terminalWarning!.token)).rejects.toThrow(/状态已变更/);
   });
 
-  it.each(["x", "\r", "\x03", "\x1b[Ix", "\x1b[O\r"])("rejects real input %j after a warning", async data => {
+  it("revokes only the dismissed terminal confirmation and rejects its first use", async () => {
+    tree.mockReturnValue([shell, task]);
+    const cancel = (token: string, terminal = terminalId, session = sessionId) =>
+      server.executeCommand({ type: "session.cancelTerminalClose", sessionId: session, terminalId: terminal, token });
+    const first = (await back()).terminalWarning!.token!;
+    expect(await cancel(first, "another")).toEqual({ cancelled: false });
+    expect(await cancel(first, terminalId, "another")).toEqual({ cancelled: false });
+    expect(await cancel(first)).toEqual({ cancelled: true });
+    expect(await cancel(first)).toEqual({ cancelled: false });
+    await expect(back(first)).rejects.toThrow(/确认/);
+    expect(stop).not.toHaveBeenCalled();
+    const next = (await back()).terminalWarning!.token!;
+    expect(await cancel(first)).toEqual({ cancelled: false });
+    expect((await back(next)).session.surface).toBe("chat");
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["x", "\r", "\x03", "\x1b[I", "\x1b[O", "\x1b[Ix", "\x1b[O\r", "\x1b[?1;2c", "\x1b[?1;2c\r"])("rejects real input %j after a warning", async data => {
     tree.mockReturnValue([shell, task]);
     const { terminalWarning } = await back();
     server.ptys.write(terminalId, data);

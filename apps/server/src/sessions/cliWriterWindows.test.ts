@@ -19,7 +19,7 @@ const waitFor = async (test: () => boolean, message: string) => {
 // A detached provider can continue writing after the actual ConPTY exit
 // event. Prove exclusive ownership from its records, not the tab or pipe.
 it.runIf(process.platform === "win32").each([
-  "partial", "cancel", "sync", "unseen", "exe", "lost query", "restored query", "clean",
+  "partial", "cancel", "sync", "unseen", "exe", "lost query", "restored query", "empty query", "clean",
 ])(
   "does not overlap native CLI writers after launcher exit (%s)", async mode => {
     const root = mkdtempSync(join(tmpdir(), "flow-writer-"));
@@ -106,6 +106,7 @@ it.runIf(process.platform === "win32").each([
           return { ...job, members(ended) {
             if (!ended || !unreadable) return job.members(ended);
             if (mode === "restored query") throw new Error("Temporary query failure");
+            if (mode === "empty query") return []; // Conflict with the job's real active count.
             return undefined;
           } };
         });
@@ -165,7 +166,11 @@ it.runIf(process.platform === "win32").each([
         await sync();
         expect((await sync()).importedCount).toBe(0);
         expect(server.sessions.listMessages(sessionId)).toHaveLength(1);
-        if (mode === "restored query") {
+        if (mode === "empty query") {
+          await server.executeCommand({ type: "terminal.close", terminalId: terminal.id });
+          await denied();
+        }
+        if (mode === "restored query" || mode === "empty query") {
           unreadable = false;
           await denied(); // An identified live writer still blocks reuse.
         }

@@ -196,6 +196,12 @@ export type FlowCommand =
       confirmTerminalClose?: string;
     }
   | {
+      type: "session.cancelTerminalClose";
+      sessionId: string;
+      terminalId: string;
+      token: string;
+    }
+  | {
       type: "session.syncTranscript";
       sessionId: string;
     }
@@ -393,6 +399,7 @@ export type FlowCommandResultMap = {
     terminalWarning?: CliReturnWarning;
     detachedTerminal?: boolean;
   };
+  "session.cancelTerminalClose": { cancelled: boolean };
   "session.syncTranscript": {
     session: AgentSessionRecord;
     importedCount: number;
@@ -434,6 +441,7 @@ export type WsClientMessage =
   | { kind: "pty.attach"; terminalId: string; cols?: number; rows?: number }
   | { kind: "pty.detach"; terminalId: string }
   | { kind: "pty.input"; terminalId: string; data: string }
+  | { kind: "pty.focus"; terminalId: string; focused: boolean }
   | { kind: "pty.resize"; terminalId: string; cols: number; rows: number };
 
 // WebSocket Server -> Client Messages

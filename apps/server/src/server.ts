@@ -82,6 +82,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   const worktreesDir = join(dataDir, "worktrees");
 
   const store = new FlowSqliteStore(dbPath);
+  // On Windows the detached CLI observer can be committing an exit on
+  // its own connection. Let SQLite serialize a short overlap with the UI.
+  // A longer conflict still fails before we can start another writer.
+  if (process.platform === "win32") store.db.exec("PRAGMA busy_timeout = 250");
   const worktrees = new GitWorktreeManager(worktreesDir);
 
   const clients = new Set<WebSocket>();
@@ -440,6 +444,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         )) as FlowCommandResultMap[C["type"]];
       }
 
+      case "session.cancelTerminalClose": {
+        return { cancelled: ptys.cancelChatReturn(cmd.sessionId, cmd.terminalId, cmd.token) } as FlowCommandResultMap[C["type"]];
+      }
+
       case "session.syncTranscript": {
         return sessions.syncTranscriptFromDisk(cmd.sessionId) as FlowCommandResultMap[C["type"]];
       }
@@ -692,6 +700,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           case "pty.input":
             ptys.write(msg.terminalId, msg.data);
             break;
+          case "pty.focus":
+            if (typeof msg.focused === "boolean") ptys.reportFocus(msg.terminalId, msg.focused);
+            break;
           case "pty.resize":
             ptys.resize(msg.terminalId, msg.cols, msg.rows);
             break;
@@ -737,7 +748,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), teamwork.disposeAll(), agents.flush()]);
       await Promise.allSettled(preparingReviews.keys());
       await Promise.allSettled(pendingDiffs.values());
-      ptys.disposeAll();
+      await ptys.disposeAll();
       for (const ws of clients) {
         ws.close();
       }

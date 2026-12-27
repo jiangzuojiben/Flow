@@ -19,6 +19,16 @@ export interface ResolvedTranscript {
   turns: ParsedTranscriptTurn[];
 }
 
+interface TranscriptSearch {
+  providerId: AgentProviderId;
+  cwd: string;
+  providerSessionId?: string;
+  knownTranscriptPath?: string;
+  cliStartedAt?: string;
+  env?: NodeJS.ProcessEnv;
+  ownsCandidate?: (id: string, createdAt: number) => boolean;
+}
+
 /**
  * Mirrors Claude Code's Windows/POSIX project folder encoding observed in ~/.claude/projects:
  * e.g. `D:\Dev\FlowSandbox` -> `D--Dev-FlowSandbox`
@@ -287,14 +297,18 @@ function parseGeminiSessionJson(filePath: string): { sessionId?: string; turns: 
 export class TranscriptResolver {
   constructor(private readonly dataDir: string) {}
 
-  resolveAndParse(params: {
-    providerId: AgentProviderId;
-    cwd: string;
-    providerSessionId?: string;
-    knownTranscriptPath?: string;
-    cliStartedAt?: string;
-    env?: NodeJS.ProcessEnv;
-  }): ResolvedTranscript | null {
+  resolveAndParse(params: TranscriptSearch): ResolvedTranscript | null {
+    const candidate = this.findCandidate(params);
+    if (!candidate || params.providerSessionId || !params.ownsCandidate) return candidate;
+    // Provider-specific searches establish a candidate, not its owner. All
+    // formats, including cached paths without an ID, pass the same check.
+    let createdAt: number;
+    try { createdAt = statSync(candidate.transcriptPath).birthtimeMs; }
+    catch { return null; }
+    return params.ownsCandidate(candidate.providerSessionId, createdAt) ? candidate : null;
+  }
+
+  private findCandidate(params: TranscriptSearch): ResolvedTranscript | null {
     if (!params.providerSessionId && !params.knownTranscriptPath && !params.cliStartedAt) return null;
     if (["mock", "claude", "codex", "gemini"].includes(params.providerId) && params.providerSessionId &&
         !/^[a-zA-Z0-9][\w.-]{0,200}$/.test(params.providerSessionId)) return null;

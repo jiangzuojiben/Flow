@@ -51,6 +51,12 @@ describe("return to chat from the terminal", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     show(null);
     await pending;
+    if (reason === "other") {
+      expect(dispatch).toHaveBeenCalledTimes(2);
+      expect(dispatch).toHaveBeenLastCalledWith({
+        type: "session.cancelTerminalClose", sessionId: session.id, terminalId: "terminal", token: "once",
+      });
+    }
     expect(messages).not.toHaveBeenCalled();
     expect(open).not.toHaveBeenCalled();
     expect(useFlowStore.getState().switchingSurface).toBe(false);
@@ -78,7 +84,7 @@ describe("return to chat from the terminal", () => {
       return;
     }
     expect(open).not.toHaveBeenCalled();
-    expect(dispatch).toHaveBeenCalledTimes(3);
+    expect(dispatch).toHaveBeenCalledTimes(4);
     expect(dispatch).toHaveBeenLastCalledWith({
       type: "session.switchSurface", sessionId: session.id, targetSurface: "chat", sourceTerminalId: "terminal",
       confirmTerminalClose: "once",
@@ -93,6 +99,7 @@ describe("return to chat from the terminal", () => {
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(open).toHaveBeenCalledTimes(1);
     expect(open.mock.calls[0][1]).toMatchObject({ kind: "draft", policy: session.policy });
+    expect(useFlowStore.getState().sessionNotice).toContain("无法确认可续接的记录，已保留终端并打开新聊天");
     expect(messages).not.toHaveBeenCalled();
     expect(useOverlay.getState().overlay).toBeNull();
   });

@@ -28,9 +28,18 @@ export async function checkCliReturn({ server, sessionId, page, button, until, c
   line("ping");
   await until(() => history().includes("task-alive"), "Cancellation interrupted the replacement job");
   const reports = [];
+  const rawFocus = [];
+  // Inspect the actual PTY boundary. Typed focus reports must reach the
+  // program without sharing the ordinary key/paste input path.
+  const proc = server.ptys.sessions.get(id).ptyProcess;
+  const send = proc.write;
   const write = server.ptys.write;
+  proc.write = function (data) {
+    if (data === "\x1b[I" || data === "\x1b[O") reports.push(data);
+    return send.call(this, data);
+  };
   server.ptys.write = function (target, data) {
-    if (target === id && (data === "\x1b[I" || data === "\x1b[O")) reports.push(data);
+    if (target === id && (data === "\x1b[I" || data === "\x1b[O")) rawFocus.push(data);
     return write.call(this, target, data);
   };
   try {
@@ -39,7 +48,9 @@ export async function checkCliReturn({ server, sessionId, page, button, until, c
     await button("关闭终端并返回聊天", warning).click();
     await composer.waitFor();
     assert.ok(reports.length, "Focused xterm did not report focus changes");
+    assert.deepEqual(rawFocus, [], "xterm sent focus as ordinary input");
   } finally {
+    proc.write = send;
     server.ptys.write = write;
   }
   assert.equal(session().surface, "chat");

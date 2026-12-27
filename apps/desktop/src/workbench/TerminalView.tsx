@@ -6,6 +6,7 @@ import { ArrowDown, ArrowUp, Columns2, Maximize2, MessageSquare, Minimize2, Minu
 import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowStore";
 import { closeTab, desk, dockFloating, fail, flow, report, split, switchSurface, toggleFloating } from "./actions";
 import { surfaceAction } from "./tabs";
+import { observeTerminalInput, replayTerminalHistory } from "./terminalHistory";
 import { useDesk } from "./desk";
 import { IconButton, ResizeHandle } from "./ui";
 
@@ -62,13 +63,15 @@ export function TerminalView({ id, sessionId, focused, floating }: {
       }
       return true;
     });
-    const onData = terminal.onData(data => sendWsFrame({ kind: "pty.input", terminalId: id, data }));
+    const onData = observeTerminalInput(terminal,
+      data => sendWsFrame({ kind: "pty.input", terminalId: id, data }),
+      focused => sendWsFrame({ kind: "pty.focus", terminalId: id, focused }));
     let ready = false;
     const unsubscribe = subscribePtyStream(id, event => {
       if (event.type === "scrollback") {
         ready = true;
         terminal.reset();
-        terminal.write(event.data);
+        replayTerminalHistory(terminal, event.data);
       } else if (event.type === "output" && ready) terminal.write(event.data);
     });
     const resize = () => {

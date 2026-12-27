@@ -394,7 +394,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       let res = await get().dispatchCommand(command);
       if (res.terminalWarning) {
         const { reason, token } = res.terminalWarning;
-        if (!await confirmClose?.(reason)) return;
+        if (!await confirmClose?.(reason)) {
+          const terminalId = sourceTerminalId ?? res.session.activeTerminalId;
+          if (reason === "other" && terminalId) {
+            await get().dispatchCommand({ type: "session.cancelTerminalClose", sessionId, terminalId, token });
+          }
+          return;
+        }
         if (reason === "other") {
           res = await get().dispatchCommand({ ...command, confirmTerminalClose: token });
           if (res.terminalWarning) throw new Error("终端任务已变更，请重新返回聊天。");
@@ -408,7 +414,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         const bot = get().snapshot.roleBots.find(b => b.id === botId);
         const tab = desk.createDraft(get().snapshot, bot, providerId);
         desk.open(worktreeId, { ...tab, policy, model, effort });
-        set({ sessionNotice: res.preservedTerminal ? "未找到可续接的记录，已保留终端并打开新聊天。" :
+        set({ sessionNotice: res.preservedTerminal ? "无法确认可续接的记录，已保留终端并打开新聊天。" :
           "已保留终端并打开新聊天。原会话仍在 CLI 中。" });
       } else {
         await get().fetchSessionMessages(sessionId);
