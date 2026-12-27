@@ -1,4 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { fontStack } from "./appearance";
+import { useDesk } from "./desk";
 
 // Restore the caret as part of the same commit that inserts a completion.
 // Waiting for the next animation frame loses keystrokes in background windows.
@@ -8,13 +10,15 @@ export function useComposerField(text: string, update: (text: string) => void) {
   const [composing, setComposing] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [hideHints, setHideHints] = useState(false);
+  const fontSize = useDesk(s => s.prefs.chatFont);
+  const fontFamily = fontStack(useDesk(s => s.prefs.chatFontFamily || s.prefs.uiFontFamily));
 
   useLayoutEffect(() => {
     const field = input.current;
     if (!field) return;
     field.style.height = "0";
     field.style.height = field.scrollHeight + "px";
-  }, [text]);
+  }, [text, fontFamily, fontSize]);
   useLayoutEffect(() => {
     const field = input.current;
     if (!field || caret.current === null) return;
@@ -34,7 +38,7 @@ export function useComposerField(text: string, update: (text: string) => void) {
     update(text.slice(0, start) + prefix + value + text.slice(end));
   };
   const fieldProps = {
-    ref: input, rows: 1, value: text, spellCheck: false,
+    ref: input, rows: 1, value: text, spellCheck: false, style: { fontFamily, fontSize },
     onCompositionStart: () => setComposing(true),
     onCompositionEnd: () => setComposing(false),
     onSelect: (e: React.SyntheticEvent<HTMLTextAreaElement>) => setCursor(e.currentTarget.selectionStart),

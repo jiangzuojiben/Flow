@@ -6,17 +6,18 @@ import {
 } from "lucide-react";
 import { AGENT_CATALOG, agentNames, type AgentProviderId } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
-import { addProject, desk, flow, newBrowser, newTerminal, report, show, useOverlay } from "../actions";
+import { addProject, desk, flow, newBrowser, newTerminal, report, show } from "../actions";
 import { useDesk, defaults } from "../desk";
 import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
 import { shortcutList } from "../shortcuts";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
+import { AppearancePage, FontRow, SizeRow } from "./AppearancePage";
 import "./settings.css";
 
 const pages = [
   { id: "general", title: "通用", icon: House, group: "", keywords: "本机 运行时 布局 项目" },
-  { id: "appearance", title: "外观", icon: Palette, group: "", keywords: "窗口 缩放 字号 字体 导航栏 自动换行" },
+  { id: "appearance", title: "外观", icon: Palette, group: "", keywords: "主题 浅色 深色 跟随系统 明暗 窗口 缩放 字号 字体 界面字体 聊天字体 代码字体 终端字体 编辑器字号 导航栏 自动换行" },
   { id: "plugins", title: "插件", icon: LayoutGrid, group: "", keywords: "扩展 本机集成 ACP 适配器 接口" },
   { id: "agents", title: "智能体", icon: Bot, group: "智能体", keywords: "打开方式 默认 权限 命令 参数 环境变量 聊天 终端 检测 安装 CLI 自动审批 休眠 模型" },
   { id: "providers", title: "AI 提供商账户", icon: UserRoundCog, group: "智能体", keywords: "登录 账户 环境变量" },
@@ -110,16 +111,7 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
     { text: "打开智能体会话", done: !!snap.agentSessions.length, go: close },
   ];
   useLayoutEffect(() => {
-    const before = document.activeElement;
     root.current?.focus({ preventScroll: true });
-    void window.flowDesktop?.setSettingsChrome?.(true);
-    return () => {
-      void window.flowDesktop?.setSettingsChrome?.(false);
-      requestAnimationFrame(() => {
-        if (before instanceof HTMLElement && before.isConnected && !useOverlay.getState().overlay)
-          before.focus({ preventScroll: true });
-      });
-    };
   }, []);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -222,7 +214,7 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
         <section className="settings-scroll" ref={scroller}>
           <div className="pref-content">
             <header className="pref-intro"><h1>{title}</h1>{page === "agents" && <p>管理智能体、默认项与命令</p>}</header>
-            {page === "agents" ? <AgentsPage focus={focus}/> : page === "checklist" ?
+            {page === "agents" ? <AgentsPage focus={focus}/> : page === "appearance" ? <AppearancePage/> : page === "checklist" ?
               <div className="pref-card">{checklist.map(row => <LinkRow key={row.text}
                 icon={row.done ? <Check/> : <ClipboardCheck/>} name={row.text} onClick={row.go}/>)}</div>
               : <Preferences page={page} projectId={projectId} go={go}/>}
@@ -251,10 +243,6 @@ function Preferences({ page, go, projectId }: {
   const installed = snap.installedAgents.filter(a => a.installed && a.providerId !== "mock");
   const drafts = <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
     onChange={rememberDrafts => configure({ rememberDrafts })}/>;
-  const range = (key: "zoom" | "chatFont" | "terminalFont", label: string, min: number, max: number) =>
-    <label className="pref-row"><h3>{label}</h3><span>{key === "zoom" ? Math.round(prefs.zoom * 100) + "%" : prefs[key] + " px"}</span>
-      <input type="range" min={min} max={max} step={key === "zoom" ? 0.1 : 1} value={prefs[key]}
-        onChange={e => configure({ [key]: Number(e.target.value) })}/></label>;
   const openPanel = (panel: "events" | "diff") => leave(() => {
     flow().setActiveNav("workspace"); desk().showPanel(panel, false);
   });
@@ -274,10 +262,6 @@ function Preferences({ page, go, projectId }: {
         terminalFont: defaults.terminalFont, chatFont: defaults.chatFont, floatingHeight: defaults.floatingHeight,
       })}/>
     </>}
-    {page === "appearance" && <>
-      <ToggleRow title="显示导航栏" value={prefs.rail} onChange={rail => configure({ rail })}/>
-      {range("zoom", "窗口缩放", 0.8, 1.5)}
-    </>}
     {page === "plugins" && <>
       <div className="pref-row"><p>本机智能体集成可在聊天或终端中使用。选择一项可查看命令、管理权限或停用它。</p></div>
       {installed.map(a => {
@@ -290,10 +274,10 @@ function Preferences({ page, go, projectId }: {
       <LinkRow name="查看所有可安装的智能体" icon={<LayoutGrid/>} onClick={() => go("agents",
         snap.installedAgents.find(a => !a.installed)?.providerId)}/>
     </>}
-    {(page === "appearance" || page === "workspace") && <ToggleRow title="编辑器自动换行"
+    {page === "workspace" && <ToggleRow title="编辑器自动换行"
       value={prefs.wrapLines} onChange={wrapLines => configure({ wrapLines })}/>}
-    {(page === "chat" || page === "appearance") && range("chatFont", "聊天字号", 12, 20)}
-    {(page === "terminal" || page === "appearance") && range("terminalFont", "终端字号", 10, 22)}
+    {page === "chat" && <><FontRow field="chatFontFamily"/><SizeRow field="chatFont"/></>}
+    {page === "terminal" && <><FontRow field="terminalFontFamily"/><SizeRow field="terminalFont"/></>}
     {page === "terminal" && <LinkRow name="新建终端" onClick={() => leave(() => report(newTerminal()))}/>}
     {page === "chat" && <>
       <label className="pref-row"><h3>发送快捷键</h3>

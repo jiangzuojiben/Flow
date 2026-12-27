@@ -124,7 +124,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
             activate();
             popup.current?.querySelector("button")?.click();
           }}>
-          {pending ? <Hand size={13} color="#edbd61" aria-label="等待审批"/> :
+          {pending ? <Hand size={13} color="var(--warning)" aria-label="等待审批"/> :
             running ? <LoaderCircle size={13} className="animate-spin"/> :
             t.kind === "file" ? <FileText size={13}/> :
             t.kind === "diff" ? <FileDiff size={13}/> :

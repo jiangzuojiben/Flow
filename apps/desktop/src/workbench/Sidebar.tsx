@@ -120,7 +120,8 @@ export function Rail() {
     </Popup>
     <div className="spacer"/>
     <IconButton label="显示当前项" onClick={reveal}><Crosshair/></IconButton>
-    <IconButton label="Flow 设置" onClick={() => show({ type: "settings" })}><span className="account">F</span></IconButton>
+    <IconButton label="Flow 设置" data-open-settings onMouseDown={e => e.preventDefault()}
+      onClick={() => show({ type: "settings" })}><span className="account">F</span></IconButton>
   </nav>;
 }
 

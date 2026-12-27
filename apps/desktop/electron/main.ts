@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { resolve, join } from "node:path";
 import { configureBrowserTabs } from "./browser.js";
 import { listLocalOrcaProjects } from "./orca.js";
+import { palettes } from "../src/workbench/appearance.js";
 
 let mainWindow: BrowserWindow | null = null;
 let managedServerProcess: ChildProcess | null = null;
@@ -135,8 +136,13 @@ function registerIpcHandlers(): void {
     return result.canceled ? null : result.filePaths[0] ?? null;
   });
 
-  ipcMain.handle("flow:settings-chrome", (_event, open: boolean) => {
-    if (process.platform !== "darwin") mainWindow?.setTitleBarOverlay({ color: open ? "#2a2a2a" : "#151515" });
+  ipcMain.handle("flow:settings-chrome", (event, frame: boolean, scheme: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) return;
+    const colors = scheme === "light" ? palettes.light : palettes.dark;
+    mainWindow.setBackgroundColor(colors.frame);
+    if (process.platform !== "darwin") mainWindow.setTitleBarOverlay({
+      color: frame === true ? colors.frame : colors.canvas, symbolColor: colors.text,
+    });
   });
 
   ipcMain.handle("flow:open-in-explorer", async (_event, targetPath: string) => {
@@ -175,8 +181,8 @@ async function createMainWindow(): Promise<void> {
     icon,
     titleBarStyle: process.platform === "darwin" ? "hiddenInset" : "hidden",
     titleBarOverlay: process.platform === "darwin" ? false :
-      { color: "#151515", symbolColor: "#f0f0f0", height: 35 },
-    backgroundColor: "#2a2a2a",
+      { color: palettes.dark.canvas, symbolColor: palettes.dark.text, height: 35 },
+    backgroundColor: palettes.dark.frame,
     autoHideMenuBar: true,
     webPreferences: {
       preload: preloadPath,

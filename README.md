@@ -24,6 +24,12 @@ npm run dev
 5. 在 Bot 的菜单里可修改模型、权限、角色提示及记忆规则。内置角色初始使用本地模拟器，可分别改为真实 CLI。群聊支持指定成员、只发消息、停止讨论，并可将讨论结果汇总为总结、计划或待决事项。
 6. 打开文件，选中代码后按 `Ctrl+Shift+A` 添加评审意见。在「源代码管理」中点「带入新聊天」可检查包含路径、行号和代码片段的草稿，再决定是否发送。
 
+### 主题与字体
+
+按 `Ctrl+,` 打开「设置 → 外观」。默认使用深色，可切换为浅色或跟随系统。聊天、代码块、编辑器、差异对照和终端会一起换色，原有终端继续运行。
+
+界面、聊天、代码和终端可分别选择本机字体。「自定义字体」接受一个字体名称，缺失时自动回退。聊天默认跟随界面，编辑器、代码块和差异对照共用代码字体。聊天、编辑器和终端可分别调整字号。「恢复默认字体与字号」保留主题和窗口缩放。
+
 ### 配置本机智能体
 
 Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持聊天的 26 个智能体包括 Claude、Codex、Gemini、Pi 及 22 个支持 ACP 的程序，例如 Antigravity、GitHub Copilot、DeepSeek Harness 和 Kimi。能否聊天、选择模型、审批工具或恢复会话，取决于本机安装的版本和账户。其余智能体可通过原生终端启动。
@@ -121,6 +127,7 @@ npm run test:startup
 node scripts/start-check.mjs --dev
 npm run test:desktop
 npm run test:agents
+node scripts/appearance-check.mjs
 ```
 
 桌面检查会创建临时 Git 仓库、本地网页、独立端口和 Electron 配置目录，在真实窗口中通过 Playwright 驱动操作。聊天测试使用本地 Mock，CLI 适配器测试使用离线进程。截图保存在 `output/playwright/`。

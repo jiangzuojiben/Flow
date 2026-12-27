@@ -4,9 +4,10 @@ import { persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { keepWorkflowDrafts } from "./workflowDrafts";
+import { restoreAppearance, type Appearance } from "./appearance";
 
 export type Panel = "files" | "search" | "diff" | "events";
-type Preferences = {
+type Preferences = Appearance & {
   leftOpen: boolean;
   leftWidth: number;
   rightWidth: number;
@@ -19,8 +20,6 @@ type Preferences = {
   preferred: AgentProviderId;
   policy: PermissionPolicy;
   zoom: number;
-  chatFont: number;
-  terminalFont: number;
   wrapLines: boolean;
   floatingHeight: number;
   sendWithMod: boolean;
@@ -36,7 +35,8 @@ type Preferences = {
 export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], avatars: {}, preferred: "codex", policy: "worktree_write",
-  zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
+  ...restoreAppearance(),
+  zoom: 1, sendWithMod: false, rail: true, rememberDrafts: true,
   wrapLines: false, floatingHeight: 350,
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
 };
@@ -90,7 +90,8 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
   partialize: ({ prefs, layouts }) => ({ prefs, layouts }),
   merge: (saved, current) => {
     const old = saved as Partial<DesktopState> | undefined;
-    return { ...current, layouts: old?.layouts ?? {}, prefs: { ...defaults, ...old?.prefs } };
+    const prefs = { ...defaults, ...old?.prefs, ...restoreAppearance(old?.prefs) };
+    return { ...current, layouts: old?.layouts ?? {}, prefs };
   },
 }));
 

@@ -14,6 +14,8 @@ import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import { useReviews } from "./review";
+import { useWorkbenchAppearance } from "./useAppearance";
+import { useSettingsFocus } from "./settings/useSettingsFocus";
 
 const FloatingTerminal = lazy(() => import("./TerminalView").then(m => ({ default: m.FloatingTerminal })));
 
@@ -79,6 +81,8 @@ export function Workspace() {
   const rightWidth = Math.min(prefs.rightWidth, Math.max(276, width - (prefs.leftOpen && !compact ? leftWidth : 0) - 360));
   useShortcuts();
   useConversationActivity();
+  useSettingsFocus(settingsOpen);
+  useWorkbenchAppearance(settingsOpen || Boolean(right && !compact));
 
   useEffect(() => {
     if (!watchChanges || !selected) return;

@@ -1,18 +1,18 @@
 .change-actions { display: flex; flex-wrap: wrap; padding: 1px 6px 5px; gap: 2px; }
 .change-actions .file-row { width: auto; padding: 4px 7px; }
-.commit-trigger { flex: none; display: flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 6px; background: #ffffff0d; color: #dcdcdc; font: 12px/1.4 var(--font-sans); }
-.commit-trigger:hover { background: #ffffff1b; }
+.commit-trigger { flex: none; display: flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 6px; background: var(--hover); color: var(--body); font: 12px/1.4 var(--font-sans); }
+.commit-trigger:hover { background: var(--pressed); }
 .commit-body { padding-top: 10px; gap: 11px; }
 .commit-body .modal-sub strong { max-width: 38%; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.index-view { background: #1b1b1b; display: grid; grid-template-columns: 34% 1fr; height: min(405px, 42vh); border-radius: 8px; border: 1px solid var(--line); overflow: hidden; }
+.index-view { background: var(--surface); display: grid; grid-template-columns: 34% 1fr; height: min(405px, 42vh); border-radius: 8px; border: 1px solid var(--line); overflow: hidden; }
 .index-files, .index-diff { min-width: 0; min-height: 0; font-size: 12px; }
 .index-files { overflow-y: auto; border-right: 1px solid var(--line); padding: 0 5px 6px; }
-.index-view h3 { padding: 10px 8px 6px; font-size: 11.5px; color: #aaa; font-weight: 560; }
-.index-files > small { margin: 7px; font-size: 11px; color: #888; }
+.index-view h3 { padding: 10px 8px 6px; font-size: 11.5px; color: var(--muted); font-weight: 560; }
+.index-files > small { margin: 7px; font-size: 11px; color: var(--subtle); }
 .index-row { display: flex; gap: 6px; align-items: center; padding: 2px 3px 2px 8px; border-radius: 5px; }
 .index-row:hover { background: var(--hover); }
 .index-row span { flex: 1; }
-.index-row small { color: #d5bb94; }
+.index-row small { color: var(--warning); }
 .index-row svg { width: 14px; }
 .index-diff { display: flex; flex-direction: column; }
 .index-diff h3 { padding-left: 13px; border-bottom: 1px solid var(--line); }
@@ -34,43 +34,44 @@
 .patch-view .editor-header small { font: 11px var(--font-mono); white-space: nowrap; }
 .patch-scroll { flex: 1; overflow: auto; outline: none; user-select: text; padding: 0 0 2em; }
 .patch-headings, .parallel .patch-line { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.patch-headings span, .patch-hint { padding: 6px 14px; font-size: 11px; color: #959595; }
+.patch-headings span, .patch-hint { padding: 6px 14px; font-size: 11px; color: var(--subtle); }
 .patch-hint { border-top: 1px solid var(--line); }
 .patch-headings span + span, .patch-cell + .patch-cell { border-left: 1px solid var(--line); }
 .patch-header {
-  padding: 6px 12px; white-space: pre-wrap; background: #1d2630; color: #98b8dd;
+  padding: 6px 12px; white-space: pre-wrap; background: var(--diff-header-bg); color: var(--diff-header);
   font: 12px/1.5 var(--font-mono); overflow-wrap: anywhere;
 }
 .patch-cell {
   min-width: 0; display: grid; grid-template-columns: auto 1.6em minmax(0, 1fr);
-  font: 12.5px/1.75 var(--font-mono); color: #d1d1d1; align-content: start;
+  font: 12.5px/1.75 var(--font-mono); color: var(--secondary); align-content: start;
 }
 .patch-cell code { white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; padding-right: 8px; }
-.patch-cell.filler { background: #ffffff03; }
-.patch-cell.added { background: #23372a; color: #b5e8c0; }
-.patch-cell.removed { background: #402625; color: #f6bdb8; }
-.patch-cell[data-mark=true] { background: #213959; }
-.patch-cell:has(.patch-gutter:focus-visible) { outline: 1px solid #7ea8e4; outline-offset: -1px; }
+.patch-cell.filler { background: var(--hover); }
+.patch-cell.added { background: var(--diff-add-bg); color: var(--diff-add); }
+.patch-cell.removed { background: var(--diff-remove-bg); color: var(--diff-remove); }
+.patch-cell[data-mark=true] { background: var(--selection); color: var(--selection-text); }
+.patch-cell[data-mark=true] .patch-gutter { color: inherit; }
+.patch-cell:has(.patch-gutter:focus-visible) { outline: 1px solid var(--focus); outline-offset: -1px; }
 .patch-sign { text-align: center; opacity: .72; user-select: none; }
 .patch-gutter {
   display: flex; align-items: flex-start; gap: 4px; justify-content: flex-end;
   width: auto; font-size: 11px; line-height: 22px; padding: 0 3px;
-  font-variant-numeric: tabular-nums; color: #909090; background: #0001;
+  font-variant-numeric: tabular-nums; color: var(--subtle); background: #0001;
   user-select: none; outline: none;
 }
 .patch-gutter span { min-width: 4ch; text-align: right; }
-.patch-gutter svg { opacity: 0; background: #6999e6; color: #111; border-radius: 3px; margin-top: 4px; }
+.patch-gutter svg { opacity: 0; background: var(--accent); color: var(--canvas); border-radius: 3px; margin-top: 4px; }
 .patch-cell:hover > .patch-gutter svg, .patch-gutter:focus-visible svg { opacity: 1; }
-.patch-gutter:hover { background: #ffffff0a; color: #e6e6e6; }
+.patch-gutter:hover { background: var(--hover); color: var(--text); }
 .patch-comment {
   grid-column: 1 / -1; display: flex; align-items: flex-start; gap: 7px; text-align: left;
-  color: #e5e5e5; background: #292929; border-radius: 8px; border: 1px solid #474747;
+  color: var(--text); background: var(--field); border-radius: 8px; border: 1px solid var(--border);
   padding: 10px 12px; margin: 6px 10px; font: 13px/1.55 var(--font-sans);
   white-space: pre-wrap; overflow-wrap: anywhere; user-select: none;
 }
-.patch-comment:hover { border-color: #727272; }
-.patch-comment svg { margin-top: 3px; color: #a5c2ee; flex-shrink: 0; }
-.patch-stale { background: #29241b; padding: 9px 12px; font-size: 12px; color: #d2bd91; }
+.patch-comment:hover { border-color: var(--border-strong); }
+.patch-comment svg { margin-top: 3px; color: var(--link); flex-shrink: 0; }
+.patch-stale { background: var(--warning-bg); padding: 9px 12px; font-size: 12px; color: var(--warning); }
 .patch-scroll > button { margin: 14px; }
 @container (width < 450px) {
   .patch-view .editor-header small, .patch-hint { display: none; }

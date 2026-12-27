@@ -7,6 +7,9 @@ import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowS
 import { closeTab, desk, dockFloating, fail, flow, report, split, switchSurface, toggleFloating } from "./actions";
 import { surfaceAction } from "./tabs";
 import { useDesk } from "./desk";
+import { fontStack } from "./appearance";
+import { terminalThemes } from "./terminalThemes";
+import { useColorScheme } from "./useAppearance";
 import { IconButton, ResizeHandle } from "./ui";
 
 export function TerminalView({ id, sessionId, focused, floating }: {
@@ -14,6 +17,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
 }) {
   const host = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<(() => void) | null>(null);
   const search = useRef<SearchAddon | null>(null);
   const [find, setFind] = useState(false);
   const [value, setValue] = useState("");
@@ -22,18 +26,14 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === sessionId));
   const agent = useFlowStore(s => s.snapshot.installedAgents.find(a => a.providerId === session?.providerId));
   const fontSize = useDesk(s => s.prefs.terminalFont);
+  const fontFamily = fontStack(useDesk(s => s.prefs.terminalFontFamily), true);
+  const scheme = useColorScheme();
   const running = record?.status === "running";
   useEffect(() => {
     if (!id || !host.current || !connected || !record) return;
     const terminal = new Terminal({
-      fontFamily: '"Cascadia Mono", Consolas, monospace', fontSize, lineHeight: 1.25,
-      cursorBlink: true, scrollback: 10_000,
-      theme: {
-        background: "#151515", foreground: "#e7e7e7", cursor: "#eeeeee",
-        selectionBackground: "#484848", black: "#242424", red: "#fe777b",
-        green: "#75d69c", yellow: "#e9c46a", blue: "#78adf3", magenta: "#c3a2fc",
-        cyan: "#6dd9d4", white: "#eeeeee",
-      },
+      fontFamily, fontSize, lineHeight: 1.25, minimumContrastRatio: 4.5,
+      cursorBlink: true, scrollback: 10_000, theme: terminalThemes[scheme],
     });
     const fit = new FitAddon();
     const addon = new SearchAddon();
@@ -72,9 +72,13 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     });
     const resize = () => {
       if (!host.current?.clientWidth) return;
+      const { cols, rows } = terminal;
       fit.fit();
-      if (ready) sendWsFrame({ kind: "pty.resize", terminalId: id, cols: terminal.cols, rows: terminal.rows });
+      if (ready && (cols !== terminal.cols || rows !== terminal.rows)) {
+        sendWsFrame({ kind: "pty.resize", terminalId: id, cols: terminal.cols, rows: terminal.rows });
+      }
     };
+    fitRef.current = resize;
     const observer = new ResizeObserver(resize);
     observer.observe(host.current);
     const firstFrame = requestAnimationFrame(() => {
@@ -88,10 +92,30 @@ export function TerminalView({ id, sessionId, focused, floating }: {
       unsubscribe();
       onData.dispose();
       search.current = null;
+      fitRef.current = null;
       termRef.current = null;
       terminal.dispose();
     };
-  }, [id, connected, fontSize, Boolean(record)]);
+  }, [id, connected, Boolean(record)]);
+  // Appearance changes must not reattach the PTY or reset the scrollback.
+  useEffect(() => {
+    if (termRef.current) termRef.current.options.theme = terminalThemes[scheme];
+  }, [scheme]);
+  useEffect(() => {
+    const term = termRef.current;
+    if (!term || (term.options.fontFamily === fontFamily && term.options.fontSize === fontSize)) return;
+    // A resize normally keeps the bottom row fixed. Anchor the first visible
+    // line through reflow only when the user is reading older output.
+    const { viewportY, baseY, cursorY } = term.buffer.active;
+    const first = viewportY < baseY ? term.registerMarker(viewportY - baseY - cursorY) : undefined;
+    term.options.fontFamily = fontFamily;
+    term.options.fontSize = fontSize;
+    fitRef.current?.();
+    if (first && !first.isDisposed) {
+      term.scrollToLine(first.line);
+      first.dispose();
+    }
+  }, [fontFamily, fontSize]);
   useEffect(() => {
     if (!focused) return;
     termRef.current?.focus();
@@ -140,7 +164,7 @@ export function FloatingTerminal({ wtId, id, name }: { wtId: string; id: string;
   useEffect(() => {
     const outside = (event: PointerEvent) => {
       const target = event.target as Element;
-      if (target.closest(".floating-terminal, .floating-toggle, .popup, dialog")) return;
+      if (target.closest(".floating-terminal, .floating-toggle, .popup, dialog, .settings-window, [data-open-settings]")) return;
       if (desk().layouts[wtId]?.floating?.visible) report(toggleFloating());
     };
     document.addEventListener("pointerdown", outside, true);
