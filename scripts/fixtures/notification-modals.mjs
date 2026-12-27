@@ -330,6 +330,104 @@ export async function checkNotificationModals({ root, page, server, first, origi
     assert.ok(!JSON.stringify(snapshot()).includes(value));
     await address.press("Escape");
   }
+
+  // Coexistence with UX-04 ExternalFileChange: keep its pointerdown backdrop
+  // dismissal intact, prevent NoticeConfirmation backdrop clicks/Escape from
+  // bleeding through or losing unsaved file edits, and dismiss the diff modal
+  // when a validated notification jump completes (including across split panes).
+  const coexistPath = "coexist.md";
+  const coexistFile = join(first.path, coexistPath);
+  writeFileSync(coexistFile, "磁盘初始\n中间行\n结尾行\n");
+  const coexistUrl = "https://example.invalid/coexist-" + randomUUID();
+  await address.fill(coexistUrl);
+  await page.keyboard.press("Control+p");
+  await page.getByLabel("搜索内容").fill(coexistPath);
+  await page.getByRole("option").filter({ hasText: coexistPath }).first().click();
+  const codeEditor = page.locator(".editor-content .cm-content");
+  await codeEditor.waitFor();
+  await codeEditor.click();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.insertText("本地未保存修改\n中间行\n结尾行\n");
+  const dirtyTab = page.locator(".modified");
+  await dirtyTab.waitFor();
+  writeFileSync(coexistFile, "磁盘外部修改\n中间行\n磁盘结尾\n");
+  const banner = page.locator(".external-change");
+  await banner.waitFor();
+  await banner.getByRole("button", { name: "对照差异", exact: true }).click();
+  const compare = dialog("对照外部更改");
+  await compare.waitFor();
+  const backdropOf = (locator, point) => locator.evaluate((el, p) => {
+    const b = el.getBoundingClientRect();
+    const [x, y] = p || [Math.max(4, b.left - 30), b.top + b.height / 2];
+    if (document.elementFromPoint(x, y) !== el || !el.matches(":modal") ||
+      (x >= b.left && x <= b.right && y >= b.top && y <= b.bottom)) throw new Error("Not on modal backdrop");
+    return [x, y];
+  }, point);
+  const outsideCompare = await backdropOf(compare);
+  await page.mouse.move(...outsideCompare);
+  await page.mouse.down();
+  try { await compare.waitFor({ state: "hidden" }); }
+  finally { await page.mouse.up(); }
+  await banner.getByRole("button", { name: "对照差异", exact: true }).click();
+  await compare.waitFor();
+  const keepBtn = compare.getByRole("button", { name: "保留本地编辑", exact: true });
+  const reloadBtn = compare.getByRole("button", { name: "放弃编辑并重载", exact: true });
+  const reloadPoint = await reloadBtn.evaluate(el => {
+    const b = el.getBoundingClientRect();
+    return [b.left + b.width / 2, b.top + b.height / 2];
+  });
+  for (const mode of ["backdrop-over-reload", "backdrop-outside-compare", "escape"]) {
+    await keepBtn.focus();
+    assert.ok(await keepBtn.evaluate(el => el === document.activeElement));
+    await (await completed(destination))();
+    await guard.filter({ hasText: "浏览器地址" }).waitFor();
+    assert.equal(await page.locator(":modal").count(), 2);
+    if (mode === "escape") await page.keyboard.press("Escape");
+    else if (mode === "backdrop-over-reload") await page.mouse.click(...await backdropOf(guard, reloadPoint));
+    else await page.mouse.click(...await backdropOf(guard, outsideCompare));
+    await guard.waitFor({ state: "hidden" });
+    assert.equal(await page.locator(":modal").count(), 1);
+    assert.ok(await compare.isVisible());
+    assert.ok(await keepBtn.evaluate(el => el === document.activeElement));
+    await compare.getByLabel("本地编辑").filter({ hasText: "本地未保存修改" }).waitFor();
+    assert.equal(await dirtyTab.count(), 1);
+  }
+  await (await completed(destination))();
+  await guard.filter({ hasText: "浏览器地址" }).waitFor();
+  await leave.click();
+  await tab(destination).waitFor();
+  assert.equal(await page.locator(":modal").count(), 0);
+  await select(first);
+  await codeEditor.getByText("本地未保存修改").waitFor();
+  await dirtyTab.waitFor();
+  await banner.waitFor();
+  await (await completed(other))();
+  await tab(other).waitFor();
+  await page.keyboard.press("Control+Shift+d");
+  await page.locator(".pane").nth(1).waitFor();
+  await page.locator(".pane").nth(0).getByRole("tab", { name: coexistPath }).click();
+  await page.locator(".pane").nth(0).getByRole("button", { name: "窗格操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "移至另一个窗格" }).click();
+  await page.locator(".pane").nth(1).getByRole("tab", { name: coexistPath, selected: true }).waitFor();
+  await page.locator(".pane").nth(0).getByRole("tab", { name: other.title, selected: true }).waitFor();
+  await banner.getByRole("button", { name: "对照差异", exact: true }).click();
+  await compare.waitFor();
+  assert.equal(await page.locator(":modal").count(), 1);
+  await (await completed(other))();
+  await compare.waitFor({ state: "hidden" });
+  assert.equal(await page.locator(":modal").count(), 0);
+  await page.locator(".pane.focused").getByRole("tab", { name: other.title, selected: true }).waitFor();
+  await codeEditor.getByText("本地未保存修改").waitFor();
+  await dirtyTab.waitFor();
+  await banner.getByRole("button", { name: "从磁盘重载", exact: true }).click();
+  await dialog("重新加载文件？").getByRole("button", { name: "重新加载", exact: true }).click();
+  await dirtyTab.waitFor({ state: "hidden" });
+  await page.locator(".pane").nth(1).getByRole("button", { name: "窗格操作", exact: true }).click();
+  await page.getByRole("menuitem", { name: "合并窗格" }).click();
+  await page.getByRole("tab", { name: "浏览器", exact: true }).click();
+  await address.waitFor();
+  assert.equal(exposed, false);
+  console.log("ExternalFileChange and NoticeConfirmation coexistence passed");
   assertState();
   signal("finish");
   await until(() => current().status === "idle");
