@@ -160,6 +160,18 @@
   overflow-y: auto;
   max-height: min(32vh, 265px);
 }
+.slash-list { max-height: min(40vh, 360px); }
+.slash-list .menu-title { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.slash-list .menu-title span { font-weight: 400; }
+.slash-list .menu-row > small.truncate { flex: initial; max-width: 42%; }
+.slash-list .menu-row .choice-origin {
+  margin-left: 0;
+  padding: 2px 5px;
+  background: #ffffff0d;
+  color: #ccc;
+  border-radius: 4px;
+  white-space: nowrap;
+}
 .provider-switch, .effort-list { display: flex; gap: 3px; padding: 2px; }
 .provider-switch { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .provider-switch button { overflow-wrap: anywhere; text-wrap: balance; }

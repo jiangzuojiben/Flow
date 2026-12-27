@@ -10,6 +10,7 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { askQuestions } from "./agentQuestions.js";
 import { CatalogAdapter } from "./acpAdapter.js";
+import { reportedCatalog } from "./composerCatalog.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
 import { ClaudeContext } from "./contextUsage.js";
@@ -257,7 +258,10 @@ export class ClaudeCliAdapter implements AgentAdapter {
         }
 
         const type = String(obj.type || "");
-        if (type === "stream_event") {
+        if (type === "system" && (obj.subtype === "init" || obj.subtype === "commands_changed") &&
+            sid && (!req.providerSessionId || req.providerSessionId === sid) && Array.isArray(obj.slash_commands)) {
+          req.onCatalog?.(sid, reportedCatalog(this.providerId, obj.slash_commands, obj.skills));
+        } else if (type === "stream_event") {
           const ev = (obj.event ?? {}) as Record<string, unknown>;
           const evType = String(ev.type || "");
           if (evType === "content_block_delta") {
