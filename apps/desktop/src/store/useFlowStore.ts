@@ -3,6 +3,7 @@ import { reconcileRemoved, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
   AppStateSnapshot,
+  CliReturnWarning,
   FlowCommand,
   FlowCommandResultMap,
   SessionMessageRecord,
@@ -23,6 +24,14 @@ const ptyListeners = new Map<string, Set<PtyListener>>();
 let activeSocket: WebSocket | null = null;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let diffRequest = 0;
+
+// A full or read-only profile must not discard a snapshot before its drafts render.
+function rememberSelection(id: string | null) {
+  try {
+    if (id) localStorage.setItem("flow.selected", id);
+    else localStorage.removeItem("flow.selected");
+  } catch { /* The current selection is still available in memory. */ }
+}
 
 export function subscribePtyStream(terminalId: string, listener: PtyListener): () => void {
   let set = ptyListeners.get(terminalId);
@@ -101,6 +110,7 @@ export interface FlowUiState {
   switchingSurface: boolean;
   sessionNotice: string | null;
   lastError: string | null;
+  surfaceError: { sessionId: string; cause: unknown } | null;
 
   initialize: () => Promise<void>;
   setActiveNav: (nav: NavSection) => void;
@@ -112,7 +122,8 @@ export interface FlowUiState {
   dispatchCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
   fetchSessionMessages: (sessionId: string) => Promise<void>;
   fetchRoomMessages: (roomId: string) => Promise<void>;
-  switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode) => Promise<void>;
+  switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode,
+    confirmClose?: (reason: CliReturnWarning["reason"]) => Promise<boolean>) => Promise<void>;
   syncSessionTranscript: (sessionId: string) => Promise<void>;
   refreshDiff: (worktreeId?: string) => Promise<void>;
   fetchBranches: (projectId: string) => Promise<string[]>;
@@ -151,6 +162,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   switchingSurface: false,
   sessionNotice: null,
   lastError: null,
+  surfaceError: null,
 
   initialize: async () => {
     let resolvedUrl = "http://127.0.0.1:4317";
@@ -190,7 +202,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
               snap.installedAgents = previous.installedAgents;
             }
             const prevWtId = get().selectedWorktreeId;
-            const preferred = prevWtId ?? localStorage.getItem("flow.selected");
+            let preferred = prevWtId;
+            try { preferred ??= localStorage.getItem("flow.selected"); } catch { /* Storage unavailable. */ }
             const exists = (id: string | null) => snap.worktrees.some(w => w.id === id);
             const nextWt = exists(preferred) ? preferred : snap.worktrees[0]?.id ?? null;
             const nextProj =
@@ -199,11 +212,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
               null;
 
             const cleanup = msg.kind === "state.snapshot" || /\.(removed|deleted)$/.test(msg.event.type);
-            if (cleanup) {
-              reconcileRemoved(snap);
-              if (nextWt) localStorage.setItem("flow.selected", nextWt);
-              else localStorage.removeItem("flow.selected");
-            }
+            reconcileRemoved(snap, cleanup);
+            if (cleanup) rememberSelection(nextWt);
             if (nextWt) useDesk.getState().sync(nextWt, snap);
             set({
               snapshot: snap,
@@ -283,7 +293,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   selectWorktree: (worktreeId, navigating = false) => {
     const { snapshot, selectedWorktreeId, back } = get();
     const wt = snapshot.worktrees.find((w) => w.id === worktreeId);
-    localStorage.setItem("flow.selected", worktreeId);
+    rememberSelection(worktreeId);
     if (wt) useDesk.getState().sync(worktreeId, snapshot);
     if (selectedWorktreeId === worktreeId) {
       set({ activeNav: "workspace" });
@@ -310,7 +320,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     get().selectWorktree(id, true);
   },
 
-  clearError: () => set({ lastError: null }),
+  clearError: () => set({ lastError: null, surfaceError: null }),
   setSessionNotice: (notice) => set({ sessionNotice: notice }),
 
   dispatchCommand: async <C extends FlowCommand>(
@@ -321,10 +331,11 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
+      signal: cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined,
     }).catch(error => {
       const message = "无法连接本地运行时，请稍后重试。";
       if (cmd.type.startsWith("worktree.history")) throw new Error(message);
-      if (cmd.type !== "files.search") set({ lastError: message });
+      if (cmd.type !== "files.search" && cmd.type !== "files.check") set({ lastError: message, surfaceError: null });
       throw error;
     });
     const payload = (await res.json()) as {
@@ -334,7 +345,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     };
     if (!res.ok || !payload.ok || payload.result === undefined) {
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
-      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history")) set({ lastError: errMsg });
+      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history")) set({ lastError: errMsg, surfaceError: null });
       throw new Error(errMsg);
     }
     return payload.result;
@@ -380,33 +391,53 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     }
   },
 
-  switchSessionSurface: async (sessionId, targetSurface) => {
+  switchSessionSurface: async (sessionId, targetSurface, confirmClose) => {
     if (get().switchingSurface) return;
+    const previous = get().surfaceError;
     set({ switchingSurface: true, sessionNotice: null });
     try {
-      const res = await get().dispatchCommand({
-        type: "session.switchSurface",
-        sessionId,
-        targetSurface,
-      });
+      const sourceTerminalId = targetSurface === "chat"
+        ? get().snapshot.agentSessions.find(s => s.id === sessionId)?.activeTerminalId
+        : undefined;
+      const command = { type: "session.switchSurface", sessionId, targetSurface, sourceTerminalId } as const;
+      let res = await get().dispatchCommand(command);
+      if (res.terminalWarning) {
+        const { reason, token } = res.terminalWarning;
+        if (!await confirmClose?.(reason)) {
+          const terminalId = sourceTerminalId ?? res.session.activeTerminalId;
+          if (reason === "other" && terminalId) {
+            await get().dispatchCommand({ type: "session.cancelTerminalClose", sessionId, terminalId, token });
+          }
+          return;
+        }
+        if (reason === "other") {
+          res = await get().dispatchCommand({ ...command, confirmTerminalClose: token });
+          if (res.terminalWarning) throw new Error("终端任务已变更，请重新返回聊天。");
+        }
+      }
       if (targetSurface === "cli") {
         set({ sessionNotice: "已切换至 CLI" });
-      } else if (res.preservedTerminal) {
+      } else if (res.preservedTerminal || res.terminalWarning?.reason === "unknown") {
         const { providerId, policy, model, effort, botId, worktreeId } = res.session;
         const desk = useDesk.getState();
         const bot = get().snapshot.roleBots.find(b => b.id === botId);
         const tab = desk.createDraft(get().snapshot, bot, providerId);
         desk.open(worktreeId, { ...tab, policy, model, effort });
-        set({ sessionNotice: "未找到可续接的记录，已保留终端并打开新聊天。" });
+        set({ sessionNotice: res.preservedTerminal ? "无法确认可续接的记录，已保留终端并打开新聊天。" :
+          "已保留终端并打开新聊天。原会话仍在 CLI 中。" });
       } else {
         await get().fetchSessionMessages(sessionId);
-        set({
-          sessionNotice:
-            res.importedCount > 0
-              ? `已从 CLI 同步 ${res.importedCount} 条消息`
-              : "已返回聊天",
-        });
+        const notice = res.importedCount > 0 ? `已从 CLI 同步 ${res.importedCount} 条消息` : "已返回聊天";
+        set({ sessionNotice: res.detachedTerminal ? notice + "。原智能体已退出，终端已保留。" : notice });
       }
+      // Only a completed retry of this session supersedes its own error.
+      if (previous?.sessionId === sessionId && get().surfaceError === previous &&
+          get().lastError === (previous.cause instanceof Error ? previous.cause.message : String(previous.cause))) {
+        get().clearError();
+      }
+    } catch (cause) {
+      set({ lastError: cause instanceof Error ? cause.message : String(cause), surfaceError: { sessionId, cause } });
+      throw cause;
     } finally {
       set({ switchingSurface: false });
     }
