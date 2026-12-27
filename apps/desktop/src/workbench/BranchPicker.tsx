@@ -4,6 +4,7 @@ import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { assertSaved, createWorktree, flow, notice, show } from "./actions";
 import { Action, Popup } from "./ui";
+import { inputMethodActive } from "./inputMethod";
 
 function BranchList({ wt }: { wt: WorktreeRecord }) {
   const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === wt.projectId));
@@ -42,7 +43,7 @@ function BranchList({ wt }: { wt: WorktreeRecord }) {
       <Search size={13}/><input data-focus aria-label="搜索分支" placeholder="搜索本地分支" value={query}
         onChange={e => setQuery(e.target.value)}
         onKeyDown={e => {
-          if (e.nativeEvent.isComposing) return;
+          if (inputMethodActive(e.nativeEvent)) return;
           if (e.key === "ArrowDown" || (e.key === "Enter" && matches?.length === 1)) {
             const first = e.currentTarget.closest(".popup")?.querySelector<HTMLButtonElement>(".branch-list button");
             if (e.key === "Enter") first?.click();
@@ -62,7 +63,7 @@ function BranchList({ wt }: { wt: WorktreeRecord }) {
       {!matches?.length && <p className="menu-note">{error || (branches ? "没有匹配的分支" : "正在读取…")}</p>}
     </div>
     <hr/>
-    <Action icon={<Plus/>} hint="Ctrl N" onClick={() => createWorktree(project)}>新建工作区</Action>
+    <Action icon={<Plus/>} shortcut="newWorkspace" onClick={() => createWorktree(project)}>新建工作区</Action>
   </>;
 }
 

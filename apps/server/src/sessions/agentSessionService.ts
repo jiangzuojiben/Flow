@@ -1,25 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { agentPolicy, agentSurface, supportsEffort, supportsImages } from "@flow/shared";
+import { agentPolicy, agentSurface, canLaunch, supportsEffort } from "@flow/shared";
 import type {
   AgentProviderId,
   AgentSessionRecord,
   AgentStreamEvent,
   ChatImage,
+  ComposerEntry,
   FlowCommand,
+  FlowCommandResultMap,
   AgentPermission,
+  ReviewRef,
   SessionMessageRecord,
   SessionSurfaceMode,
   SessionToolEvent,
   TerminalSessionRecord,
 } from "@flow/shared";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
-import { changeQueue, nextPrompt, type QueueOperation } from "../db/promptQueue.js";
+import { allowSelected, changeQueue, hasReceipt, nextPrompt, type QueueOperation, type Selection } from "../db/promptQueue.js";
+import { finishReviews, linkReviews } from "../db/reviewNotes.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
+import { discoverComposerCatalog } from "../adapters/composerCatalog.js";
 import { quoteArg } from "../adapters/agentLaunch.js";
 import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import { TranscriptResolver } from "./transcriptResolver.js";
-import { validateImages } from "./chatImages.js";
+import {
+  liveTurn, prepareImmediate, steerPrompt, userInput, validatePrompt, type ImmediateOperation, type RunningTurn,
+} from "./followUp.js";
 
 function validModel(value: string | undefined) {
   const model = value?.trim();
@@ -38,14 +45,19 @@ function diagnostic(message: string, env: Record<string, string>) {
 }
 
 export interface SessionServiceEvents {
+  onTurnChanged: () => void;
   onStreamEvent: (sessionId: string, messageId: string, event: AgentStreamEvent) => void;
   onMessagesUpdated: (sessionId: string, messages: SessionMessageRecord[]) => void;
   onWorktreeMayHaveChanged: (worktreeId: string) => void;
 }
 
 export class AgentSessionService {
-  private readonly activeControllers = new Map<string, AbortController>();
-  private readonly pending = new Set<Promise<void>>();
+  private readonly activeTurns = new Map<string, RunningTurn>();
+  private readonly catalogs = new Map<string, {
+    providerSessionId: string; revision: number; branch: string; entries: ComposerEntry[];
+  }>();
+  private readonly returning = new Map<string, Promise<unknown>>();
+  private readonly pending = new Set<Promise<unknown>>();
   private stopping = false;
   private readonly transcriptResolver: TranscriptResolver;
 
@@ -57,6 +69,24 @@ export class AgentSessionService {
     private readonly events: SessionServiceEvents
   ) {
     this.transcriptResolver = new TranscriptResolver(dataDir);
+    store.setLiveTurnProvider(id => liveTurn(adapters, id, this.activeTurns.get(id)));
+  }
+
+  async discover({ worktreeId, providerId, sessionId }: Extract<FlowCommand, { type: "agents.discover" }>) {
+    const wt = this.store.getWorktree(worktreeId);
+    if (!wt) throw new Error("找不到这个工作区");
+    const settings = this.adapters.settings;
+    if (!canLaunch(settings.getAgent(providerId), "chat")) throw new Error("这个智能体当前不可用");
+    let entries: ComposerEntry[] = [];
+    if (sessionId !== undefined) {
+      const chat = this.store.getAgentSession(sessionId);
+      if (chat?.worktreeId !== worktreeId || chat.providerId !== providerId || chat.surface !== "chat")
+        throw new Error("会话与所选工作区或智能体不符");
+      const cached = this.catalogs.get(sessionId);
+      if (cached && cached.providerSessionId === chat.providerSessionId &&
+          cached.revision === settings.settings.revision && cached.branch === wt.branch) entries = cached.entries;
+    }
+    return discoverComposerCatalog(wt.path, providerId, entries);
   }
 
   private async prepareTerminal(providerId: AgentProviderId, launch: InteractiveCliLaunchSpec, worktreeId: string) {
@@ -113,31 +143,6 @@ export class AgentSessionService {
     const initialProviderSessionId =
       params.providerId === "mock" ? `mock-${randomUUID().slice(0, 12)}` : undefined;
 
-    let terminal: TerminalSessionRecord | undefined;
-    let cliStartedAt: string | undefined;
-
-    if (surface === "cli") {
-      const launch = adapter.buildInteractiveCliCommand({
-        providerSessionId: initialProviderSessionId,
-        model,
-        effort,
-        policy,
-        cwd: wt.path,
-      });
-      const launchWarning = await this.prepareTerminal(params.providerId, launch, wt.id);
-      if (this.stopping || !this.store.getWorktree(wt.id)) throw new Error("工作区已关闭");
-      cliStartedAt = new Date().toISOString();
-      terminal = this.ptys.createSession({
-        worktreeId: wt.id,
-        cwd: wt.path,
-        title: `${params.providerId.toUpperCase()} CLI`,
-        command: launch.command,
-        executable: launch.executable,
-        launchWarning,
-        linkedAgentSessionId: sessionId,
-      });
-    }
-
     const session: AgentSessionRecord = {
       id: sessionId,
       projectId: wt.projectId,
@@ -150,15 +155,39 @@ export class AgentSessionService {
       surface,
       policy,
       providerSessionId: initialProviderSessionId,
-      activeTerminalId: terminal?.id,
-      cliStartedAt,
       status: "idle",
       createdAt: now,
       updatedAt: now,
     };
 
-    this.store.insertAgentSession(session);
-    return { session, terminal };
+    if (surface !== "cli") {
+      this.store.insertAgentSession(session);
+      return { session };
+    }
+    const launch = adapter.buildInteractiveCliCommand({
+      providerSessionId: initialProviderSessionId, model, effort, policy, cwd: wt.path,
+    });
+    const launchWarning = await this.prepareTerminal(params.providerId, launch, wt.id);
+    // The first process can create a log before createSession returns. A
+    // different runtime must not attribute that log without seeing this row.
+    return this.writerTransaction(() => {
+      if (this.stopping || !this.store.getWorktree(wt.id)) throw new Error("工作区已关闭");
+      session.cliStartedAt = new Date().toISOString();
+      const terminal = this.ptys.createSession({
+        worktreeId: wt.id,
+        cwd: wt.path,
+        title: `${params.providerId.toUpperCase()} CLI`,
+        command: launch.command,
+        executable: launch.executable,
+        launchWarning,
+        linkedAgentSessionId: sessionId,
+        agentProviderId: params.providerId,
+      });
+      session.activeTerminalId = terminal.id;
+      this.store.insertAgentSession(session);
+      this.ptys.registerCli(session);
+      return { session, terminal };
+    });
   }
 
   updateSession(params: Extract<FlowCommand, { type: "session.update" }>): AgentSessionRecord {
@@ -166,7 +195,7 @@ export class AgentSessionService {
     if (!current) throw new Error("找不到这个会话");
     const patch: Partial<AgentSessionRecord> = {};
     if (params.model !== undefined || params.policy !== undefined || params.effort !== undefined) {
-      if (current.surface === "cli" || this.activeControllers.has(current.id)) {
+      if (current.surface === "cli" || this.activeTurns.has(current.id)) {
         throw new Error("请先结束当前回合并切回聊天，再修改模型或权限");
       }
       if (params.model !== undefined) patch.model = validModel(params.model);
@@ -189,28 +218,118 @@ export class AgentSessionService {
     return this.store.listSessionMessages(sessionId);
   }
 
+  private assertNoChatWriter(session: AgentSessionRecord) {
+    if (!session.providerSessionId) return;
+    // A restored alias can race the first structured turn after a CLI
+    // handoff. Keep the native ID exclusive until that turn really settles.
+    if (this.store.db.prepare(`SELECT 1 FROM agent_sessions WHERE status = 'running' AND id <> ?
+      AND provider_id = ? AND provider_session_id = ? COLLATE NOCASE LIMIT 1`)
+      .get(session.id, session.providerId, session.providerSessionId)) {
+      throw new Error("另一个聊天正在写入这个原生会话。为避免重复写入，请等待该回合结束或另开独立聊天。");
+    }
+  }
+
+  private writerAccess<T>(work: () => T) {
+    try {
+      return work();
+    } catch (error) {
+      if (error instanceof Error && "errcode" in error && error.errcode === 5) {
+        throw new Error("会话正在更新。为避免重复写入，请稍后重试。");
+      }
+      throw error;
+    }
+  }
+
+  private writerTransaction<T>(work: () => T, refresh?: AgentSessionRecord) {
+    return this.writerAccess(() => {
+      // Opening or releasing job handles must not be part of a rollback.
+      if (refresh) this.ptys.assertCanResume(refresh);
+      return this.store.runInTx(work);
+    });
+  }
+
+  private admitWriter(session: AgentSessionRecord): void;
+  private admitWriter<T>(session: AgentSessionRecord, start: () => T): T;
+  private admitWriter<T>(session: AgentSessionRecord, start?: () => T) {
+    // Two runtimes can restore the same database. Take BEGIN IMMEDIATE
+    // before spawning: a failed UPDATE after spawning is already too late.
+    return this.writerTransaction(() => {
+      if (!start) return this.assertNoChatWriter(session);
+      const current = this.store.getAgentSession(session.id);
+      if (!current || current.status === "running" || current.updatedAt !== session.updatedAt ||
+          current.providerSessionId !== session.providerSessionId || current.activeTerminalId !== session.activeTerminalId ||
+          current.surface !== session.surface || current.policy !== session.policy) {
+        throw new Error("会话状态已变更，请稍后重试");
+      }
+      this.ptys.assertNoWriter(current);
+      this.assertNoChatWriter(current);
+      return start();
+    }, session);
+  }
+
   async manageQueue(sessionId: string, operation: QueueOperation) {
     const session = this.store.getAgentSession(sessionId);
-    if (this.stopping || !session || session.surface !== "chat") throw new Error("请先打开对应的聊天。");
-    const running = this.activeControllers.get(sessionId);
+    if (this.stopping || !session || session.surface !== "chat" || session.activeTerminalId) throw new Error("请先打开对应的聊天。");
+    const running = this.activeTurns.get(sessionId);
     if (operation.action === "add") {
-      const images = operation.images ?? [];
-      validateImages(images);
-      if (images.length && !supportsImages(session.providerId, this.adapters.settings.getAgent(session.providerId)))
-        throw new Error("当前智能体不支持图片附件。");
-      if (!operation.prompt.trim() && !images.length) throw new Error("消息不能为空。");
+      if (operation.requestId !== undefined && hasReceipt(this.store.db, sessionId, operation.requestId)) return { duplicate: true };
+      this.admitWriter(session);
+      validatePrompt(this.adapters, session, operation.prompt, operation.images ?? []);
+    } else if (operation.action === "resume" || operation.action === "sendNow") {
+      this.admitWriter(session);
     }
-    if (operation.action === "resume" && running?.signal.aborted) throw new Error("正在停止，请稍后重试。");
-    const result = changeQueue(this.store, sessionId, operation, !!running && !running.signal.aborted);
+    if (running?.sendingId && operation.action !== "pause" && operation.action !== "add")
+      throw new Error("正在发送待发消息，请稍后重试。");
+    if (operation.action === "sendNow" || operation.action === "add" && operation.sendNow !== undefined) {
+      const delivery = this.sendNow(session, operation, running);
+      this.pending.add(delivery);
+      try { return await delivery; } finally { this.pending.delete(delivery); }
+    }
+    if (operation.action === "resume" && running?.controller.signal.aborted) throw new Error("正在停止，请稍后重试。");
+    const result = changeQueue(this.store, sessionId, operation, !!running && !running.controller.signal.aborted);
     if (operation.action === "resume" && !running) await this.startNext(sessionId);
-    return result;
+    return { prompt: result.prompt };
+  }
+
+  private async sendNow(session: AgentSessionRecord, operation: ImmediateOperation, turn?: RunningTurn) {
+    const item = prepareImmediate(this.store, this.adapters, session, operation, turn);
+    const sessionId = session.id;
+    try {
+      if (operation.sendNow?.kind === "steer") {
+        if (!turn || typeof turn.input !== "function") throw new Error("当前回合不再接受补充指令。");
+        turn.steering = steerPrompt(this.store, sessionId, turn, turn.input, item);
+        const result = await turn.steering;
+        if (!result.deliveryError) this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
+        return result;
+      }
+      if (turn) {
+        if (operation.sendNow?.kind !== "interrupt" || turn.input !== "interrupt" || turn.controller.signal.aborted)
+          throw new Error("当前回合已变更。");
+        turn.controller.abort();
+        await turn.done;
+        const current = this.store.getAgentSession(sessionId);
+        if (!current || current.surface !== "chat" || current.status !== "idle" || current.activeTerminalId ||
+            current.policy !== session.policy || turn.settingsRevision !== this.adapters.settings.settings.revision)
+          throw new Error("会话或智能体设置已变更。");
+      }
+      await this.sendMessage(sessionId, item.prompt, item.images, item, item.reviewRefs);
+      return {};
+    } catch {
+      changeQueue(this.store, sessionId, { action: "pause" }, false);
+      return { deliveryError: "无法立即发送，消息已保留。请检查会话和智能体设置后重试。" };
+    } finally {
+      if (turn) {
+        turn.sendingId = undefined;
+        this.events.onTurnChanged();
+      }
+    }
   }
 
   private async startNext(sessionId: string) {
-    if (this.stopping || this.activeControllers.has(sessionId)) return;
+    if (this.stopping || this.activeTurns.has(sessionId)) return;
     try {
       const item = nextPrompt(this.store.db, sessionId);
-      if (item) await this.sendMessage(sessionId, item.prompt, item.images, item.id);
+      if (item) await this.sendMessage(sessionId, item.prompt, item.images, item.id, item.reviewRefs);
     } catch (error) {
       changeQueue(this.store, sessionId, { action: "pause" }, false);
       throw error;
@@ -221,49 +340,40 @@ export class AgentSessionService {
     sessionId: string,
     prompt: string,
     images: ChatImage[] = [],
-    queuedId?: string
+    queued?: string | Selection,
+    reviewRefs?: ReviewRef[]
   ): Promise<{ userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord }> {
     const session = this.store.getAgentSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
     }
     if (this.stopping) throw new Error("服务正在退出。");
-    if (queuedId && session.surface !== "chat") throw new Error("请先切回聊天。");
-    if (this.activeControllers.has(sessionId)) {
+    const queuedId = typeof queued === "string" ? queued : queued?.id;
+    if ((queuedId || reviewRefs?.length) && (session.surface !== "chat" || session.activeTerminalId)) throw new Error("请先切回聊天。");
+    if (this.activeTurns.has(sessionId)) {
       throw new Error("A turn is already running in this session. Wait or abort it first.");
     }
-    validateImages(images);
-    const agent = this.adapters.settings.assertAvailable(session.providerId, "chat", session.policy);
-    if (images.length && !supportsImages(session.providerId, agent)) throw new Error("当前智能体不支持图片附件。");
-    if (!prompt.trim() && images.length) prompt = "请查看附图。";
-    if (!prompt.trim()) throw new Error("消息不能为空");
+    prompt = validatePrompt(this.adapters, session, prompt, images);
     if (session.surface === "cli") {
       // Automatically adopt CLI transcript and switch to chat before executing structured turn
       const switched = await this.switchSurface(sessionId, "chat");
-      if (switched.preservedTerminal) throw new Error("未找到可续接的会话，终端已保留。请新建聊天后发送。");
+      if (switched.terminalWarning?.reason === "unknown")
+        throw new Error("无法确认终端任务状态，已保留终端。请在“返回聊天”中另开新聊天。");
+      if (switched.terminalWarning) throw new Error("请先在终端中选择“返回聊天”，确认是否停止终端任务。");
+      if (switched.preservedTerminal) throw new Error("无法确认可续接的记录，终端已保留。请新建聊天后发送。");
     }
 
-    const currentSession = this.store.getAgentSession(sessionId)!;
+    const currentSession = this.store.getAgentSession(sessionId);
+    if (!currentSession || currentSession.surface !== "chat" || this.stopping) throw new Error("请先切回聊天。");
     const bot = currentSession.botId ? this.store.getRoleBot(currentSession.botId) : undefined;
     if (currentSession.botId && !bot) throw new Error("这个 Bot 已被移除，请新建聊天");
-    if (this.activeControllers.has(sessionId)) throw new Error("请等待本轮结束。");
+    if (this.activeTurns.has(sessionId)) throw new Error("请等待本轮结束。");
     const wt = this.store.getWorktree(currentSession.worktreeId);
     if (!wt) {
       throw new Error(`Worktree not found: ${currentSession.worktreeId}`);
     }
 
-    const now = new Date().toISOString();
-    const userMessage: SessionMessageRecord = {
-      id: randomUUID(),
-      sessionId,
-      role: "user",
-      source: "chat",
-      content: prompt,
-      imageCount: images.length || undefined,
-      toolEvents: [],
-      status: "completed",
-      createdAt: now,
-    };
+    const userMessage = userInput(sessionId, prompt, images);
 
     const assistantMessage: SessionMessageRecord = {
       id: randomUUID(),
@@ -277,22 +387,40 @@ export class AgentSessionService {
       createdAt: new Date(Date.now() + 1).toISOString(),
     };
 
-    this.store.insertSessionMessage(userMessage, images, queuedId);
-    this.store.insertSessionMessage(assistantMessage);
-    this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined });
-    this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
-
     const controller = new AbortController();
-    this.activeControllers.set(sessionId, controller);
-
     const adapter = this.adapters.get(currentSession.providerId);
     let accText = "";
     let accThinking = "";
+    let reportedContext = false;
     const toolMap = new Map<string, SessionToolEvent>();
     const finishTools = (status: "done" | "error") => Array.from(toolMap.values(), tool =>
       tool.status === "running" ? { ...tool, status } : tool);
 
     const launchEnv = this.adapters.settings.getEnv(currentSession.providerId);
+    const revision = this.adapters.settings.settings.revision;
+    const turn: RunningTurn = {
+      id: assistantMessage.id, controller, settingsRevision: revision,
+      partial: () => ({ content: accText, thinking: accThinking, toolEvents: [...toolMap.values()] }),
+    };
+    this.activeTurns.set(sessionId, turn);
+    let lease: { releaseWriter?: () => void; endClaim: () => void };
+    try {
+      lease = this.admitWriter(currentSession, () => {
+        if (typeof queued === "object") allowSelected(this.store.db, sessionId, queued);
+        this.store.insertSessionMessage(userMessage, images, queuedId);
+        this.store.insertSessionMessage(assistantMessage);
+        linkReviews(this.store.db, sessionId, prompt, reviewRefs, { replyId: assistantMessage.id });
+        this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined, contextUsage: undefined });
+        return {
+          releaseWriter: this.ptys.protectTurn(currentSession, assistantMessage.id),
+          endClaim: this.ptys.beginTurn(currentSession, assistantMessage.id),
+        };
+      });
+    } catch (error) {
+      this.activeTurns.delete(sessionId);
+      throw error;
+    }
+    this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
     // Execute turn asynchronously so HTTP returns immediately while WS streams live deltas
     const done = adapter
       .runTurn(
@@ -303,6 +431,19 @@ export class AgentSessionService {
           effort: currentSession.effort,
           systemPrompt: bot ? [bot.systemPrompt, ...bot.memoryRules].join("\n") : undefined,
           interactiveChat: !bot,
+          onInput: input => {
+            if (this.activeTurns.get(sessionId) !== turn || controller.signal.aborted || turn.input === input) return;
+            turn.input = input;
+            this.events.onTurnChanged();
+          },
+          onCatalog: (providerSessionId, entries) => {
+            if (controller.signal.aborted || this.adapters.settings.settings.revision !== revision) return;
+            // Keep transient metadata scoped to this session and out of SQLite and snapshots.
+            this.catalogs.delete(sessionId);
+            if (this.catalogs.size >= 64) this.catalogs.delete(this.catalogs.keys().next().value!);
+            this.catalogs.set(sessionId, { providerSessionId, revision, branch: wt.branch,
+              entries: entries.filter(e => diagnostic(e.token, launchEnv) === e.token) });
+          },
           cwd: wt.path,
           prompt,
           images,
@@ -310,13 +451,35 @@ export class AgentSessionService {
           providerSessionId: currentSession.providerSessionId,
         },
         (ev) => {
-          if (controller.signal.aborted) return;
           if (ev.type === "session_init") {
-            this.store.updateAgentSession(sessionId, {
-              providerSessionId: ev.providerSessionId,
-              transcriptPath: ev.transcriptPath ?? currentSession.transcriptPath,
-            });
-          } else if (ev.type === "turn_error") {
+            try {
+              this.store.runInTx(() => {
+                this.ptys.bindTurn(assistantMessage.id, currentSession, ev.providerSessionId);
+                if (!controller.signal.aborted && this.activeTurns.get(sessionId) === turn && this.store.getAgentSession(sessionId)) {
+                  this.store.updateAgentSession(sessionId, {
+                    providerSessionId: ev.providerSessionId,
+                    transcriptPath: ev.transcriptPath ?? currentSession.transcriptPath,
+                  });
+                }
+              });
+            } catch {
+              this.ptys.deferTurnBind(assistantMessage.id, currentSession, ev.providerSessionId);
+            }
+          }
+          if (controller.signal.aborted || this.activeTurns.get(sessionId) !== turn) return;
+          if (ev.type === "context_usage") {
+            const active = this.store.getAgentSession(sessionId);
+            if (active?.status !== "running" || active.surface !== "chat" || active.model !== currentSession.model ||
+                active.providerId !== currentSession.providerId || !ev.providerSessionId || active.providerSessionId !== ev.providerSessionId) return;
+            reportedContext = true;
+            // Project once into the session snapshot, including for clients reconnecting mid-turn.
+            const prior = active.contextUsage;
+            const { usage } = ev;
+            if (prior?.usedTokens !== usage?.usedTokens || prior?.windowTokens !== usage?.windowTokens ||
+                prior?.estimated !== usage?.estimated) this.store.updateAgentSession(sessionId, { contextUsage: usage });
+            return;
+          }
+          if (ev.type === "turn_error") {
             ev.message = diagnostic(ev.message, launchEnv);
           } else if (ev.type === "text_delta") {
             accText += ev.text;
@@ -338,43 +501,64 @@ export class AgentSessionService {
         },
         controller.signal
       )
+      .finally(() => {
+        turn.input = undefined;
+        return turn.steering;
+      })
       .then((res) => {
+        const boundNativeId = res.providerSessionId ?? currentSession.providerSessionId;
+        if (boundNativeId) {
+          try {
+            this.store.runInTx(() => this.ptys.bindTurn(assistantMessage.id, currentSession, boundNativeId));
+          } catch {
+            this.ptys.deferTurnBind(assistantMessage.id, currentSession, boundNativeId);
+          }
+        }
         if (controller.signal.aborted) throw new Error("回合已停止");
-        this.store.updateSessionMessage(assistantMessage.id, {
-          content: res.outputText || accText,
-          externalId: res.providerTurnId,
-          thinking: res.thinkingText || accThinking || undefined,
-          toolEvents: finishTools("done"),
-          status: "completed",
+        if (!this.store.getAgentSession(sessionId)) return;
+        // Codex exec only streams billing totals. Reuse the already validated
+        // transcript read, never a different session or an earlier prompt.
+        const resolved = res.transcriptPath ? null : this.transcriptResolver.resolveAndParse({
+          providerId: currentSession.providerId,
+          cwd: wt.path,
+          providerSessionId: boundNativeId,
+          env: launchEnv,
+          currentTurn: currentSession.providerId === "codex" && !reportedContext
+            ? { model: currentSession.model, prompt, startedAt: Date.parse(userMessage.createdAt) } : undefined,
         });
 
-        // Resolve transcript path immediately after first real turn if not set
-        const resolvedTranscript =
-          res.transcriptPath ||
-          this.transcriptResolver.resolveAndParse({
-            providerId: currentSession.providerId,
-            cwd: wt.path,
-            providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
-            env: launchEnv,
-          })?.transcriptPath;
-
-        this.store.updateAgentSession(
-          sessionId,
-          {
-            providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
-            transcriptPath: resolvedTranscript ?? currentSession.transcriptPath,
-            lastTurnCompletedAt: new Date().toISOString(),
-            status: "idle",
-            lastError: undefined,
-          },
-          "session.turn.completed"
-        );
+        const completed = this.store.runInTx(() => {
+          if (!this.store.getAgentSession(sessionId)) return false;
+          this.store.updateSessionMessage(assistantMessage.id, {
+            content: res.outputText || accText,
+            externalId: res.providerTurnId,
+            thinking: res.thinkingText || accThinking || undefined,
+            toolEvents: finishTools("done"),
+            status: "completed",
+          });
+          finishReviews(this.store.db, assistantMessage.id);
+          this.store.updateAgentSession(
+            sessionId,
+            {
+              providerSessionId: boundNativeId,
+              transcriptPath: res.transcriptPath || resolved?.transcriptPath || currentSession.transcriptPath,
+              ...(resolved?.contextUsage ? { contextUsage: resolved.contextUsage } : {}),
+              lastTurnCompletedAt: new Date().toISOString(),
+              status: "idle",
+              lastError: undefined,
+            },
+            "session.turn.completed"
+          );
+          return true;
+        });
+        if (!completed) return;
         this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
         if (currentSession.policy !== "plan_readonly") {
           this.events.onWorktreeMayHaveChanged(wt.id);
         }
       })
       .catch((err) => {
+        if (!this.store.getAgentSession(sessionId)) return;
         const isAborted = controller.signal.aborted;
         changeQueue(this.store, sessionId, { action: "pause" }, false);
         const errMsg = diagnostic(err instanceof Error ? err.message : String(err), launchEnv);
@@ -390,6 +574,7 @@ export class AgentSessionService {
             status: isAborted ? "idle" : "error",
             lastError: isAborted ? undefined : errMsg,
             lastTurnCompletedAt: undefined,
+            contextUsage: undefined,
           },
           isAborted ? "session.turn.aborted" : "session.turn.failed"
         );
@@ -400,23 +585,29 @@ export class AgentSessionService {
         this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
       })
       .finally(() => {
-        this.activeControllers.delete(sessionId);
+        lease.releaseWriter?.();
+        lease.endClaim();
+        this.activeTurns.delete(sessionId);
         this.pending.delete(done);
-        if (!this.stopping && !controller.signal.aborted) {
+        if (!this.stopping && !controller.signal.aborted && this.store.getAgentSession(sessionId)) {
           void this.startNext(sessionId).catch(error => {
-            this.store.updateAgentSession(sessionId, { status: "error", lastError: String(error) }, "session.queue.paused");
+            if (this.store.getAgentSession(sessionId)) {
+              this.store.updateAgentSession(sessionId, { status: "error", lastError: String(error) }, "session.queue.paused");
+            }
           });
         }
       });
+    turn.done = done;
     this.pending.add(done);
 
     return { userMessage, assistantMessage };
   }
 
-  abortTurn(sessionId: string): boolean {
-    const controller = this.activeControllers.get(sessionId);
-    if (!controller) return false;
-    controller.abort();
+  abortTurn(sessionId: string, turnId?: string): boolean {
+    const turn = this.activeTurns.get(sessionId);
+    if (!turn || turnId !== undefined && turn.id !== turnId || turn.controller.signal.aborted) return false;
+    turn.controller.abort();
+    this.events.onTurnChanged();
     return true;
   }
 
@@ -427,14 +618,9 @@ export class AgentSessionService {
    */
   async switchSurface(
     sessionId: string,
-    targetSurface: SessionSurfaceMode
-  ): Promise<{
-    session: AgentSessionRecord;
-    terminal?: TerminalSessionRecord;
-    importedCount: number;
-    resumeCommand?: string;
-    preservedTerminal?: boolean;
-  }> {
+    targetSurface: SessionSurfaceMode,
+    options?: Pick<Extract<FlowCommand, { type: "session.switchSurface" }>, "sourceTerminalId" | "confirmTerminalClose">
+  ): Promise<FlowCommandResultMap["session.switchSurface"]> {
     const session = this.store.getAgentSession(sessionId);
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
@@ -445,9 +631,14 @@ export class AgentSessionService {
     }
 
     if (targetSurface !== "cli" && targetSurface !== "chat") throw new Error("无效的会话类型");
+    if (this.returning.has(sessionId)) throw new Error("正在返回聊天，请稍后重试。");
+    if (options?.sourceTerminalId !== undefined && options.sourceTerminalId !== session.activeTerminalId ||
+        options?.confirmTerminalClose !== undefined && (targetSurface !== "chat" || session.surface !== "cli")) {
+      throw new Error("会话状态已变更，请重新打开会话。");
+    }
     this.adapters.settings.assertAvailable(session.providerId, targetSurface, session.policy);
     if (targetSurface === "cli") {
-      if (this.activeControllers.has(sessionId)) {
+      if (this.activeTurns.has(sessionId)) {
         throw new Error(
           "Cannot switch to CLI while a structured Chat turn is actively writing. Wait or click Stop first."
         );
@@ -459,6 +650,9 @@ export class AgentSessionService {
             .listSessions()
             .find((t) => t.id === session.activeTerminalId && t.status === "running")
         : undefined;
+      if (existingTerminal && (existingTerminal.linkedAgentSessionId !== session.id ||
+          existingTerminal.worktreeId !== session.worktreeId)) throw new Error("终端与当前会话不匹配，已保留终端。");
+      if (!existingTerminal) this.admitWriter(session);
 
       const adapter = this.adapters.get(session.providerId);
       const launch = adapter.buildInteractiveCliCommand({
@@ -471,13 +665,14 @@ export class AgentSessionService {
 
       const launchWarning = existingTerminal ? undefined : await this.prepareTerminal(session.providerId, launch, wt.id);
       const current = this.store.getAgentSession(sessionId);
-      if (this.stopping || this.activeControllers.has(sessionId) || !current || current.updatedAt !== session.updatedAt ||
+      if (this.stopping || this.activeTurns.has(sessionId) || !current || current.updatedAt !== session.updatedAt ||
+          current.providerSessionId !== session.providerSessionId || current.policy !== session.policy ||
           current.surface !== session.surface || current.activeTerminalId !== session.activeTerminalId) {
         throw new Error("会话状态已变更，请稍后重试");
       }
-      const terminal =
-        existingTerminal ??
-        this.ptys.createSession({
+      const attach = () => {
+        const cliStartedAt = existingTerminal ? current.cliStartedAt : new Date().toISOString();
+        const terminal = existingTerminal ?? this.ptys.createSession({
           worktreeId: wt.id,
           cwd: wt.path,
           title: `${session.providerId.toUpperCase()} CLI · ${session.providerSessionId ? session.providerSessionId.slice(0, 8) : "live"}`,
@@ -485,37 +680,51 @@ export class AgentSessionService {
           executable: launch.executable,
           launchWarning,
           linkedAgentSessionId: session.id,
+          agentProviderId: session.providerId,
         });
 
-      const updated = this.store.updateAgentSession(
-        sessionId,
-        {
-          surface: "cli",
-          activeTerminalId: terminal.id,
-          cliStartedAt: new Date().toISOString(),
-        },
-        "session.surface.switched"
-      );
+        const updated = this.store.updateAgentSession(
+          sessionId,
+          { surface: "cli", activeTerminalId: terminal.id, cliStartedAt },
+          "session.surface.switched"
+        );
+        if (!existingTerminal) this.ptys.registerCli(updated);
 
-      return {
-        session: updated,
-        terminal,
-        importedCount: 0,
-        resumeCommand: launch.command,
+        return { session: updated, terminal, importedCount: 0, resumeCommand: launch.command };
       };
+      return existingTerminal ? attach() : this.admitWriter(current, attach);
     }
 
-    // Target surface: "chat" -> adopt transcript turns from CLI first, then retire interactive PTY
-    const syncRes = this.syncTranscriptFromDisk(sessionId);
-    if (session.surface === "cli" && !syncRes.session.providerSessionId) {
+    if (session.surface === "chat") return { session, importedCount: 0 };
+    const resolved = this.resolveTranscript(session, wt.path);
+    const providerSessionId = resolved?.providerSessionId ?? session.providerSessionId;
+    if (!providerSessionId) {
       // Don't kill a terminal if the provider hasn't written its conversation
       // yet, or if two concurrent native sessions share the same directory.
       return { session, importedCount: 0, preservedTerminal: true };
     }
 
-    if (session.activeTerminalId) {
-      this.ptys.closeSession(session.activeTerminalId);
+    const decision = this.writerAccess(() =>
+      this.ptys.prepareChatReturn({ ...session, providerSessionId }, options?.confirmTerminalClose));
+    if ("warning" in decision) return { session, importedCount: 0, terminalWarning: decision.warning };
+    const syncRes = this.adoptTranscript(session, resolved);
+    if (!syncRes.session.providerSessionId) return { session: syncRes.session, importedCount: 0, preservedTerminal: true };
+    // Windows can keep a PTY alive after the original launcher exits.
+    // Do not start a second switch or a structured turn while it drains.
+    const closing = decision.finish();
+    this.returning.set(sessionId, closing);
+    let terminal;
+    try {
+      terminal = await closing;
+    } finally {
+      this.returning.delete(sessionId);
     }
+    const current = this.store.getAgentSession(sessionId);
+    if (this.stopping || !current || current.surface !== "cli" || current.activeTerminalId !== session.activeTerminalId ||
+        current.providerSessionId !== syncRes.session.providerSessionId || current.policy !== session.policy) {
+      throw new Error("会话状态已变更，请重新打开会话。");
+    }
+    this.adapters.settings.assertAvailable(current.providerId, "chat", current.policy);
 
     const updated = this.store.updateAgentSession(
       sessionId,
@@ -535,6 +744,7 @@ export class AgentSessionService {
     return {
       session: updated,
       importedCount: syncRes.importedCount,
+      ...terminal,
     };
   }
 
@@ -552,15 +762,46 @@ export class AgentSessionService {
       throw new Error(`Worktree not found: ${session.worktreeId}`);
     }
 
-    const resolved = this.transcriptResolver.resolveAndParse({
+    const result = this.adoptTranscript(session, this.resolveTranscript(session, wt.path));
+    if (session.surface === "cli") this.ptys.observeCli(result.session);
+    return result;
+  }
+
+  private resolveTranscript(session: AgentSessionRecord, cwd: string) {
+    return this.transcriptResolver.resolveAndParse({
       providerId: session.providerId,
-      cwd: wt.path,
+      cwd,
       providerSessionId: session.providerSessionId,
       knownTranscriptPath: session.transcriptPath,
       cliStartedAt: session.cliStartedAt,
+      // Synchronize with initial launches. A WAL reader alone could miss a
+      // competing CLI which has already created its file but not committed.
+      ownsCandidate: (id, birth) => this.writerTransaction(() => this.ptys.ownsTranscript(session, id, birth)),
       env: this.adapters.settings.getEnv(session.providerId),
     });
+  }
 
+  private adoptTranscript(session: AgentSessionRecord, resolved: ReturnType<TranscriptResolver["resolveAndParse"]>) {
+    if (!resolved) return this.importTurns(session, resolved);
+    const result = this.writerTransaction(() => {
+      const current = this.store.getAgentSession(session.id);
+      if (!current || current.activeTerminalId !== session.activeTerminalId || current.surface !== session.surface ||
+          current.policy !== session.policy || (current.providerSessionId !== session.providerSessionId &&
+          current.providerSessionId !== resolved.providerSessionId)) throw new Error("会话状态已变更，请稍后重试");
+      if (!current.providerSessionId && resolved.createdAt !== undefined &&
+          !this.ptys.ownsTranscript(current, resolved.providerSessionId, resolved.createdAt)) {
+        return { session: current, importedCount: 0, messages: this.store.listSessionMessages(current.id) };
+      }
+      const imported = this.importTurns(current, resolved);
+      this.ptys.bindCli(imported.session);
+      return imported;
+    });
+    if (result.importedCount) this.events.onMessagesUpdated(session.id, result.messages);
+    return result;
+  }
+
+  private importTurns(session: AgentSessionRecord, resolved: ReturnType<TranscriptResolver["resolveAndParse"]>) {
+    const sessionId = session.id;
     let importedCount = 0;
     let updatedSession = session;
 
@@ -626,6 +867,7 @@ export class AgentSessionService {
           {
             providerSessionId: resolved.providerSessionId,
             transcriptPath: resolved.transcriptPath,
+            ...(importedCount ? { contextUsage: undefined } : {}),
           },
           importedCount > 0 ? "session.transcript.adopted" : undefined
         );
@@ -633,27 +875,31 @@ export class AgentSessionService {
     }
 
     const messages = this.store.listSessionMessages(sessionId);
-    if (importedCount > 0) {
-      this.events.onMessagesUpdated(sessionId, messages);
-    }
     return { session: updatedSession, importedCount, messages };
   }
 
   deleteSession(sessionId: string): void {
-    if (this.activeControllers.has(sessionId)) throw new Error("请先停止运行，再删除会话");
+    if (this.returning.has(sessionId)) throw new Error("正在返回聊天，请稍后重试。");
+    if (this.activeTurns.has(sessionId)) throw new Error("请先停止运行，再删除会话");
     const session = this.store.getAgentSession(sessionId);
     if (session?.activeTerminalId) {
       this.ptys.closeSession(session.activeTerminalId);
     }
     this.store.deleteAgentSession(sessionId);
+    this.catalogs.delete(sessionId);
   }
 
   async disposeAll(): Promise<void> {
     this.stopping = true;
-    for (const controller of this.activeControllers.values()) {
-      controller.abort();
+    for (const turn of this.activeTurns.values()) {
+      turn.controller.abort();
     }
-    await Promise.allSettled([...this.pending]);
-    this.activeControllers.clear();
+    await Promise.allSettled([...this.pending, ...this.returning.values()]);
+    for (const terminal of this.ptys.listSessions()) {
+      if (!terminal.linkedAgentSessionId) continue;
+      const session = this.store.getAgentSession(terminal.linkedAgentSessionId);
+      if (session?.activeTerminalId === terminal.id) this.ptys.observeCli(session);
+    }
+    this.activeTurns.clear();
   }
 }

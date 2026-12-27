@@ -66,6 +66,8 @@
 .pref-overrides .secondary { font-size: 12px; padding: 4px 8px; height: auto; max-width: 46%; }
 .pref-row h3, .pref-permissions h3 { font-size: 14px; line-height: 20px; font-weight: 570; }
 .pref-row > h3, .pref-row > div:first-child, .pref-link-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.pref-row.terminal-shell-pref > div:first-child { flex-basis: 180px; }
+.terminal-shell-pref .shell-program { user-select: text; }
 .pref-row .pref-link-name small { display: block; color: var(--pref-muted); font-size: 12px; margin-top: 3px; }
 .pref-row.clickable { font-size: 14px; }
 .pref-row.clickable > svg:last-child { color: #aaa; }

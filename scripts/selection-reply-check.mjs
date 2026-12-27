@@ -1,0 +1,136 @@
+// Run after npm run build. Only the temporary Flow Mock session can send a turn.
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { _electron as electron } from "playwright-core";
+import electronPath from "electron";
+import { createFlowServer } from "../apps/server/dist/server.js";
+import { bindTestPort } from "./test-port.mjs";
+
+const root = mkdtempSync(join(tmpdir(), "flow-selection-"));
+const project = join(root, "project");
+mkdirSync(project);
+const reservation = createServer();
+const port = await bindTestPort(reservation);
+await new Promise(resolve => reservation.close(resolve));
+const server = await createFlowServer({ port, dataDir: join(root, "runtime") });
+let app;
+try {
+  const run = server.executeCommand;
+  const { mainWorktree, project: repo } = await run({ type: "project.import", repoPath: project });
+  const { session } = await run({
+    type: "session.create", worktreeId: mainWorktree.id, providerId: "mock", policy: "plan_readonly", title: "选区测试",
+  });
+  const send = server.sessions.sendMessage.bind(server.sessions);
+  server.sessions.sendMessage = (id, ...args) => {
+    assert.equal(id, session.id);
+    assert.equal(server.store.getAgentSession(id)?.providerId, "mock");
+    return send(id, ...args);
+  };
+  const createdAt = new Date().toISOString();
+  server.store.insertSessionMessage({
+    id: "answer", sessionId: session.id, role: "assistant", status: "completed", source: "chat", toolEvents: [],
+    content: "前文 **只选这段** 后文", createdAt,
+  });
+  const { room } = await run({
+    type: "team.room.create", projectId: repo.id, worktreeId: mainWorktree.id, name: "选区群聊", topic: "评审",
+    moderatorBotId: "bot-coordinator", memberBotIds: ["bot-reviewer", "bot-qa"], deliverableKind: "report",
+  });
+  server.store.insertTeamRoomMessage({
+    id: "room-answer", roomId: room.id, round: 1, senderType: "bot", senderBotId: "bot-reviewer",
+    senderName: "当时的名字", content: "请 **先让 @qa 检查** 再继续", mentionedBotIds: [], createdAt,
+  });
+  const env = { ...process.env, FLOW_E2E: "1", FLOW_SERVER_URL: "http://127.0.0.1:" + port };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.FLOW_RENDERER_URL;
+  delete env.FLOW_SMOKE_TEST;
+  app = await electron.launch({
+    executablePath: electronPath, env, timeout: 20000,
+    args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(root, "profile"),
+      "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"],
+  });
+  const page = await app.firstWindow();
+  page.setDefaultTimeout(8500);
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  const button = name => page.getByRole("button", { name, exact: true });
+  const select = async (message, text) => {
+    const part = page.locator(`[data-message="${message}"] .message-body strong`);
+    await part.scrollIntoViewIfNeeded();
+    const { x, y, width, height } = await part.boundingBox();
+    await page.mouse.move(x + 1, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + width - 1, y + height / 2, { steps: 3 });
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => getSelection().toString()), text);
+    await button("引用回复").click();
+    await page.locator(".quote-preview").getByText(text, { exact: true }).waitFor();
+  };
+  const inputs = page.getByLabel("聊天输入框", { exact: true });
+  const input = inputs.first();
+  const preview = page.locator(".quote-preview");
+  await input.fill("已有草稿");
+  await page.getByLabel("选择附件").setInputFiles({ name: "memo.txt", mimeType: "text/plain", buffer: Buffer.from("memo") });
+  const attachment = page.getByTitle("移除附件 memo.txt");
+  await attachment.waitFor();
+  await input.press("Control+Shift+d");
+  const right = inputs.nth(1);
+  await right.fill("另一个窗格");
+  await select("answer", "只选这段");
+  assert.equal(await right.inputValue(), "另一个窗格");
+  assert.equal(await preview.locator("strong").innerText(), "引用 Flow Mock");
+  assert.equal(await input.inputValue(), "已有草稿");
+  assert(await input.evaluate(el => el === document.activeElement));
+  await page.keyboard.insertText("继续写");
+  await button("取消引用").click();
+  assert.equal(await input.inputValue(), "已有草稿继续写");
+  assert(await attachment.isVisible());
+  assert.equal(await preview.count(), 0);
+  await right.press("Control+w");
+  await right.waitFor({ state: "hidden" });
+  await select("answer", "只选这段");
+  await input.press("Enter");
+  const sent = page.locator(".from-user .message-body");
+  assert.equal(await sent.innerText(), "> 引用 Flow Mock\n> 只选这段\n\n已有草稿继续写\n\n附件 memo.txt\nmemo");
+  assert.equal(await preview.count(), 0);
+  await button("发送").waitFor();
+  await sent.selectText();
+  await button("引用回复").waitFor();
+  await sent.evaluate(el => {
+    const start = document.querySelector('[data-message="answer"] strong');
+    getSelection().setBaseAndExtent(start, 0, el, el.childNodes.length);
+  });
+  await button("引用回复").waitFor({ state: "hidden" });
+  await input.click();
+  await run({ type: "session.queue", sessionId: session.id, operation: { action: "add", prompt: "暂停队列" } });
+  await button("继续发送").waitFor();
+  await select("answer", "只选这段");
+  await input.fill("下一轮");
+  await button("加入待发队列").click();
+  await page.locator(".queued-row").filter({ hasText: "下一轮" }).waitFor();
+  assert.equal(server.store.getSnapshot().agentSessions[0].queue.items.at(-1).preview, "> 引用 Flow Mock\n> 只选这段\n\n下一轮");
+  assert.equal(await preview.count(), 0);
+  await page.locator(".bot-main").filter({ hasText: "选区群聊" }).click();
+  await button("讨论模式").click();
+  await page.getByRole("menuitem", { name: "仅发消息" }).click();
+  const roomInput = page.getByLabel("群聊输入框", { exact: true });
+  await roomInput.fill("先看这里");
+  await select("room-answer", "先让 @qa 检查");
+  assert.equal(await preview.locator("strong").innerText(), "引用 当时的名字");
+  await button("取消引用").click();
+  assert.equal(await roomInput.inputValue(), "先看这里");
+  await select("room-answer", "先让 @qa 检查");
+  await roomInput.fill("@reviewer 请确认");
+  await button("发送到群聊").click();
+  assert.equal(await sent.innerText(), "> 引用 当时的名字\n> 先让 @qa 检查\n\n@reviewer 请确认");
+  assert.deepEqual(server.store.listTeamRoomMessages(room.id).at(-1).mentionedBotIds, ["bot-reviewer"]);
+  assert.equal(await preview.count(), 0);
+  assert.deepEqual(errors, []);
+  console.log("Selection reply checks passed");
+} finally {
+  await app?.close();
+  await server.close();
+  rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 150 });
+}

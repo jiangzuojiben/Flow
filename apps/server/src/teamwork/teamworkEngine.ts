@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { formatReply, type FlowCommand } from "@flow/shared";
 import type {
   AgentProviderId,
   BotRoleType,
@@ -16,6 +17,8 @@ import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { runCommand } from "../workflow/runCommand.js";
+
+type RoomSend = Omit<Extract<FlowCommand, { type: "team.room.send" }>, "type">;
 
 export interface TeamWorkEvents {
   onRoomMessagesUpdated: (roomId: string, messages: TeamRoomMessageRecord[]) => void;
@@ -633,11 +636,7 @@ export class TeamWorkEngine {
     } : { status: "converged" }, "team.room.decision");
   }
 
-  async sendRoomMessage(params: {
-    roomId: string;
-    message: string;
-    triggerRounds?: boolean;
-  }): Promise<{ room: TeamRoomRecord; messages: TeamRoomMessageRecord[] }> {
+  async sendRoomMessage(params: RoomSend): Promise<{ room: TeamRoomRecord; messages: TeamRoomMessageRecord[] }> {
     if (!params.message.trim()) throw new Error("消息不能为空。");
     if (this.discussions.has(params.roomId)) throw new Error("此群聊正在讨论中。");
     const controller = new AbortController();
@@ -665,7 +664,7 @@ export class TeamWorkEngine {
     } finally { this.discussions.delete(params.roomId); }
   }
 
-  private async discuss(params: { roomId: string; message: string; triggerRounds?: boolean }, signal: AbortSignal) {
+  private async discuss(params: RoomSend, signal: AbortSignal) {
     const room = this.store.getTeamRoom(params.roomId);
     if (!room) throw new Error(`Team room not found: ${params.roomId}`);
     const wt = this.store.getWorktree(room.worktreeId);
@@ -677,6 +676,16 @@ export class TeamWorkEngine {
     const moderator = this.store.getRoleBot(room.moderatorBotId);
     if (!moderator) throw new Error("群聊主持人不存在。");
     if (room.status === "escalated_gate" && params.triggerRounds !== false) throw new Error("请先处理群聊的待决事项。");
+    // Attribute the selection to the stored speaker. Only the new message can mention members.
+    let content = params.message.trim();
+    if (params.quote) {
+      const { messageId, text } = params.quote;
+      const source = this.store.listTeamRoomMessages(room.id).find(m => m.id === messageId);
+      if (!source || source.senderType === "system" || typeof text !== "string" || !text.trim()) {
+        throw new Error("引用的群聊消息无效，请重新选择。");
+      }
+      content = formatReply(content, { messageId, text, author: source.senderName });
+    }
     if (room.status === "converged" && params.triggerRounds !== false) {
       Object.assign(room, this.store.updateTeamRoom(room.id, {
         status: "idle", currentRound: 0, deliverablePlanId: undefined, deliverableGateId: undefined,
@@ -701,7 +710,7 @@ export class TeamWorkEngine {
       senderType: "human",
       senderName: "Human Lead",
       mentionedBotIds: mentioned.map((m) => m.id),
-      content: params.message.trim(),
+      content,
       createdAt: new Date().toISOString(),
     };
     this.store.insertTeamRoomMessage(humanMsg);

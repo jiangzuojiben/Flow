@@ -10,9 +10,11 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { askQuestions } from "./agentQuestions.js";
 import { CatalogAdapter } from "./acpAdapter.js";
+import { reportedCatalog } from "./composerCatalog.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
 import { forkCodex } from "./codexFork.js";
+import { ClaudeContext } from "./contextUsage.js";
 import { record, stringValue, type ObjectValue } from "./agentRpc.js";
 import { AGENT_IDS } from "@flow/shared";
 import { withImagePaths } from "../sessions/chatImages.js";
@@ -44,6 +46,7 @@ interface SpawnJsonlOptions {
   stdinText: string;
   env: NodeJS.ProcessEnv;
   signal: AbortSignal;
+  onInput?: AgentTurnRequest["onInput"];
   onJsonLine: (obj: Record<string, unknown>) => void;
   onRawLine?: (line: string) => void;
   onControl?: (request: ObjectValue, signal: AbortSignal) => Promise<ObjectValue>;
@@ -76,6 +79,7 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
     const receive = (line: string) => {
       let frame: ObjectValue;
       try { frame = record(JSON.parse(line)); } catch { opts.onRawLine?.(line); return; }
+      if (frame.type === "result" || frame.type === "turn.completed" || frame.type === "turn.failed") opts.onInput?.();
       if (opts.onControl) {
         const id = stringValue(frame.request_id);
         if (frame.type === "control_cancel_request") {
@@ -106,19 +110,23 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
       opts.onJsonLine(frame);
     };
 
+    let forceStop: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => {
       release();
+      // The replacement must not start until this writer has actually exited.
+      if (child.exitCode !== null || child.signalCode !== null) return;
       killProcessTree(child.pid);
-      if (!settled) {
-        settled = true;
-        rejectPromise(new Error("Turn aborted by user"));
-      }
+      if (process.platform !== "win32") forceStop = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) killProcessTree(child.pid, "SIGKILL");
+      }, 1500);
     };
     opts.signal.addEventListener("abort", onAbort, { once: true });
+    child.once("spawn", () => { if (!opts.signal.aborted) opts.onInput?.("interrupt"); });
+    child.once("exit", () => opts.onInput?.());
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
-      if (settled) return;
+      if (settled || opts.signal.aborted) return;
       stdoutBuf += chunk;
       let idx = stdoutBuf.indexOf("\n");
       while (idx !== -1) {
@@ -147,8 +155,14 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
     });
 
     child.on("close", (code) => {
+      clearTimeout(forceStop);
       opts.signal.removeEventListener("abort", onAbort);
       if (settled) return;
+      if (opts.signal.aborted) {
+        settled = true;
+        rejectPromise(new Error("Turn aborted by user"));
+        return;
+      }
       if (stdoutBuf.trim()) receive(stdoutBuf.trim());
       release();
       if (!settled) {
@@ -208,6 +222,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
     let outputText = "";
     let thinkingText = "";
     let sawPartialText = false;
+    const context = new ClaudeContext();
     let failure = "";
 
     const { exitCode, stderr } = await runJsonlProcess({
@@ -242,16 +257,24 @@ export class ClaudeCliAdapter implements AgentAdapter {
         }, lifetime);
         return choice === "allow" ? { behavior: "allow", updatedInput: input } : { behavior: "deny", message: "用户拒绝了此次操作" };
       } : undefined,
-      signal,
+      signal, onInput: req.onInput,
       onJsonLine: (obj) => {
         const sid = typeof obj.session_id === "string" ? obj.session_id : undefined;
-        if (sid && sid !== capturedSessionId) {
+        if (sid && capturedSessionId && sid !== capturedSessionId) return;
+        if (sid && !capturedSessionId && obj.parent_tool_use_id == null && !obj.isSidechain && !obj.isReplay) {
           capturedSessionId = sid;
           onEvent({ type: "session_init", providerSessionId: sid });
         }
+        if (sid && sid === capturedSessionId) {
+          const usage = context.observe(obj);
+          if (usage) onEvent({ type: "context_usage", providerSessionId: sid, usage });
+        }
 
         const type = String(obj.type || "");
-        if (type === "stream_event") {
+        if (type === "system" && (obj.subtype === "init" || obj.subtype === "commands_changed") &&
+            sid && (!req.providerSessionId || req.providerSessionId === sid) && Array.isArray(obj.slash_commands)) {
+          req.onCatalog?.(sid, reportedCatalog(this.providerId, obj.slash_commands, obj.skills));
+        } else if (type === "stream_event") {
           const ev = (obj.event ?? {}) as Record<string, unknown>;
           const evType = String(ev.type || "");
           if (evType === "content_block_delta") {
@@ -390,16 +413,18 @@ export class CodexCliAdapter implements AgentAdapter {
       args,
       cwd: req.cwd,
       stdinText: fullPrompt,
-      signal,
+      signal, onInput: req.onInput,
       onJsonLine: (obj) => {
         if (wrongThread) return;
         const type = String(obj.type || "");
         if (type === "thread.started" && typeof obj.thread_id === "string") {
+          if (!obj.thread_id) return;
           // A resumed fork must never rebind itself to the parent or a new thread.
           if (req.providerSessionId && obj.thread_id !== req.providerSessionId) {
             wrongThread = true;
             return;
           }
+          if (capturedSessionId && obj.thread_id !== capturedSessionId) return;
           capturedSessionId = obj.thread_id;
           onEvent({ type: "session_init", providerSessionId: obj.thread_id });
         } else if (type === "item.started" || type === "item.updated" || type === "item.completed") {
@@ -508,7 +533,7 @@ export class GeminiCliAdapter implements AgentAdapter {
       args,
       cwd: req.cwd,
       stdinText: fullPrompt,
-      signal,
+      signal, onInput: req.onInput,
       onJsonLine: (obj) => {
         const sid =
           typeof obj.session_id === "string"
@@ -655,6 +680,7 @@ rl.on("line", (line) => {
     const providerSessionId = req.providerSessionId || `mock-${randomUUID().slice(0, 12)}`;
     const transcriptPath = this.getTranscriptPath(providerSessionId);
 
+    req.onInput?.("interrupt");
     onEvent({ type: "session_init", providerSessionId, transcriptPath });
 
     const wait = (ms: number) =>
@@ -1031,7 +1057,7 @@ rl.on("line", (line) => {
 export class AgentAdapterRegistry {
   private readonly adapters: Map<AgentProviderId, AgentAdapter>;
 
-  constructor(dataDir: string, readonly settings: AgentSettingsService, approvals: AgentApprovals) {
+  constructor(dataDir: string, readonly settings: AgentSettingsService, readonly approvals: AgentApprovals) {
     const list: AgentAdapter[] = [
       new ClaudeCliAdapter(settings, approvals),
       new CodexCliAdapter(settings, approvals),

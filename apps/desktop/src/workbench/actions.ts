@@ -1,19 +1,22 @@
 import { create } from "zustand";
-import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, type AgentMutation } from "@flow/shared";
-import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
+import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, TerminalShellError } from "@flow/shared";
+import type { AgentMutation, AgentProviderId, CliReturnWarning, ProjectRecord, RoleBotRecord, TeamRoomRecord, TerminalShellId, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
 import {
-  activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, surfaceAction, tabName, worktreeName,
-  type ChatConfig, type Direction, type DraftTab, type Tab,
+  activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, replaceTab, splitTab, surfaceAction, tabName, worktreeName,
+  type ChatConfig, type Direction, type DraftTab, type FileSelection, type Layout, type Tab,
 } from "./tabs";
+import { cyclePane, expandPane } from "./paneLayout";
 
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" }
-  | { type: "settings"; agent?: AgentProviderId }
+  | { type: "settings"; agent?: AgentProviderId; page?: "terminal" | "shortcuts" }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
-  | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean }
+  | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string }
+  | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }
+  | { type: "renameEntry"; wt: WorktreeRecord; path: string; directory: boolean }
   | { type: "commit"; wt: WorktreeRecord }
   | { type: "review"; scope: CodeContext; edit?: ReviewNote }
   | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
@@ -29,11 +32,18 @@ export const useMessageTarget = create<{ target?: {
 } }>(() => ({}));
 export const useDiffTarget = create<{ target?: { wtId: string; path: string } }>(() => ({}));
 export const show = (overlay: Overlay | null) => useOverlay.setState({ overlay });
+// Activating a tab by right-click also opens its menu. An autofocus from the
+// newly mounted surface would dismiss it before a tab action could be chosen.
+export const overlayOpen = () => !!(useOverlay.getState().overlay || document.querySelector(".popup, dialog[open]"));
 export const flow = useFlowStore.getState;
 export const desk = useDesk.getState;
 
 export function fail(error: unknown) {
-  useFlowStore.setState({ lastError: error instanceof Error ? error.message : String(error) });
+  const lastError = error instanceof TerminalShellError ? error : error instanceof Error ? error.message : String(error);
+  useFlowStore.setState(state => ({
+    lastError,
+    surfaceError: state.surfaceError?.cause === error ? state.surfaceError : null,
+  }));
 }
 export function report(action: Promise<unknown>) {
   void action.catch(fail);
@@ -88,9 +98,9 @@ export function removeWorktree(wt: WorktreeRecord) {
   });
 }
 
-export function openFile(wtId: string, path: string, line?: number) {
+export function openFile(wtId: string, path: string, line?: number, selection?: FileSelection) {
   flow().selectWorktree(wtId);
-  desk().open(wtId, { kind: "file", id: "file:" + path, path, line });
+  desk().open(wtId, { kind: "file", id: "file:" + path, path, line, selection });
 }
 
 export function openDiff(wtId: string, path: string) {
@@ -205,14 +215,23 @@ export function botChat(bot: RoleBotRecord) {
   desk().open(wt.id, pending);
 }
 
+function createOrdinaryTerminal(worktreeId: string, shell = desk().prefs.terminalShell, title?: string) {
+  if (flow().lastError instanceof TerminalShellError) flow().clearError();
+  const windows = !window.flowDesktop || window.flowDesktop.platform === "win32";
+  return flow().dispatchCommand({
+    type: "terminal.create", worktreeId, shell: windows ? shell : undefined, title: title ?? (windows ? undefined : "终端"),
+  });
+}
+
 export function split(direction: Direction) {
   const { wt, tab, layout } = selected();
   if (!wt || !layout || !tab) return;
   const config = getChat(tab, flow().snapshot);
   if (tab.kind === "terminal" || config && "surface" in config && config.surface === "cli") {
-    report(flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "终端" })
+    const paneId = layout.groups[layout.focused].paneId;
+    report(createOrdinaryTerminal(wt.id)
       .then(({ terminal }) => desk().update(wt.id, current =>
-        splitTab(current, { kind: "terminal", id: terminal.id }, direction))));
+        splitTab(current, { kind: "terminal", id: terminal.id }, direction, paneId))));
     return;
   }
   if (tab.kind === "browser") {
@@ -225,13 +244,34 @@ export function split(direction: Direction) {
   });
   desk().update(wt.id, current => splitTab(current, next, direction));
 }
+export function focusActiveSurface() {
+  const pane = document.querySelector(".pane.focused");
+  const fields = pane?.querySelectorAll<HTMLElement>('.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"]');
+  const field = Array.from(fields ?? []).find(field => field.getClientRects().length);
+  (field ?? pane?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]'))?.focus();
+}
+
+function updatePanes(change: (layout: Layout) => Layout) {
+  const { wt } = selected();
+  if (!wt) return;
+  desk().update(wt.id, change);
+  // A menu item or the restore button disappears on activation. Restore the
+  // surface after the popup has closed, without stealing focus from a dialog.
+  requestAnimationFrame(() => {
+    if (flow().selectedWorktreeId !== wt.id || document.querySelector("dialog[open], .popup, .floating-terminal")) return;
+    const active = document.activeElement;
+    if (active === document.body || active?.closest(".pane:not(.focused)")) focusActiveSurface();
+  });
+}
+
 export function toggleExpanded() {
-  const { wt, layout } = selected();
-  if (wt && layout?.groups.length === 2) desk().update(wt.id, l => ({ ...l, expanded: !l.expanded }));
+  updatePanes(expandPane);
+}
+export function switchPane(step: -1 | 1) {
+  updatePanes(l => cyclePane(l, step));
 }
 export function merge() {
-  const { wt } = selected();
-  if (wt) desk().update(wt.id, mergeGroups);
+  updatePanes(mergeGroups);
 }
 
 const startingFloating = new Set<string>();
@@ -246,7 +286,7 @@ export async function toggleFloating() {
   }
   startingFloating.add(wt.id);
   try {
-    const { terminal } = await flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "浮动终端" });
+    const { terminal } = await createOrdinaryTerminal(wt.id, undefined, "浮动终端");
     desk().update(wt.id, l => ({
       ...removeTab(l, terminal.id, false), floating: { id: terminal.id, visible: true },
     }));
@@ -261,7 +301,16 @@ export function dockFloating() {
   desk().update(wt.id, l => openTab({ ...l, floating: undefined }, { kind: "terminal", id, title: "终端" }));
 }
 
-export async function newTerminal(providerId?: AgentProviderId, group?: number) {
+export async function restartTerminal(wtId: string, tab: Extract<Tab, { kind: "terminal" }>) {
+  if (!tab.detached || flow().snapshot.terminals.some(t => t.id === tab.id)) return;
+  const { terminal } = await createOrdinaryTerminal(wtId);
+  desk().update(wtId, l => {
+    const next = { ...tab, id: terminal.id, detached: undefined };
+    return l.groups.some(g => g.tabs.some(t => t.id === tab.id)) ? replaceTab(l, tab.id, next) : openTab(l, next);
+  });
+}
+
+export async function newTerminal(providerId?: AgentProviderId, group?: number, shell?: TerminalShellId) {
   if (providerId && savingAgents) await savingAgents;
   const { wt } = selected();
   if (!wt) return addProject();
@@ -273,7 +322,7 @@ export async function newTerminal(providerId?: AgentProviderId, group?: number) 
     });
     desk().open(wt.id, { kind: "session", id: session.id }, group);
   } else {
-    const { terminal } = await flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "终端" });
+    const { terminal } = await createOrdinaryTerminal(wt.id, shell);
     desk().open(wt.id, { kind: "terminal", id: terminal.id }, group);
   }
 }
@@ -305,7 +354,31 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
   }
 }
 
+function confirmCliReturn(reason: CliReturnWarning["reason"]) {
+  return new Promise<boolean>(resolve => {
+    if (useOverlay.getState().overlay) return resolve(false);
+    const dialog: Overlay = reason === "unknown" ? {
+      type: "confirm", title: "无法确认终端任务状态", neutral: true,
+      message: "原任务可能仍在写入。关闭终端可能会终止任务和子进程，导致未保存的进度丢失。为避免重复写入，新聊天不会带入原对话。取消后会保留终端并停留在 CLI。",
+      accept: "保留终端并新建聊天", run: () => resolve(true),
+    } : {
+      type: "confirm", title: "终端中有其他任务正在运行",
+      message: "返回聊天将关闭当前终端，可能会同时终止其中的任务和子进程，未保存的进度可能丢失。取消后会保留终端并停留在 CLI。",
+      accept: "关闭终端并返回聊天", run: () => resolve(true),
+    };
+    show(dialog);
+    // Escape, the backdrop and the close button all dismiss the overlay.
+    const unsubscribe = useOverlay.subscribe(({ overlay }) => {
+      if (overlay !== dialog) {
+        unsubscribe();
+        resolve(false);
+      }
+    });
+  });
+}
+
 export async function switchSurface(wtId: string, tab: Tab) {
+  if (flow().switchingSurface) return;
   if (savingAgents) await savingAgents;
   const snap = flow().snapshot;
   const chat = getChat(tab, snap);
@@ -340,7 +413,7 @@ export async function switchSurface(wtId: string, tab: Tab) {
   if (tab.kind === "draft") {
     await materialize(wtId, tab, "cli");
   } else if (tab.kind === "session") {
-    await flow().switchSessionSurface(tab.id, target);
+    await flow().switchSessionSurface(tab.id, target, confirmCliReturn);
   }
 }
 
@@ -357,17 +430,22 @@ export function changeChat(wtId: string, tab: Tab, config: Partial<ChatConfig>) 
   }
 }
 
+function untouchedPlaceholder(tab: Tab) {
+  return tab.kind === "draft" && tab.placeholder && !tab.title && !tab.pinned && !tab.color &&
+    !useBuffers.getState().prompts[tab.id];
+}
+
 export function closeTab(wtId: string, tab: Tab) {
   const buffers = useBuffers.getState();
   const fileKey = wtId + ":" + tab.id;
   const hide = () => {
     desk().update(wtId, l => {
-      const temporary = tab.kind === "draft" && tab.placeholder && !buffers.prompts[tab.id] && !tab.title;
-      const next = removeTab(l, tab.id, !temporary);
+      const next = removeTab(l, tab.id, !untouchedPlaceholder(tab));
       return next.groups.length ? next : openTab(next, { ...desk().createDraft(flow().snapshot), placeholder: true });
     });
   };
   if (tab.kind === "terminal") {
+    if (tab.detached) return hide();
     const close = async () => {
       await flow().dispatchCommand({ type: "terminal.close", terminalId: tab.id });
       hide();
@@ -408,7 +486,6 @@ export function reopen() {
   if (!wt || !tab) return;
   desk().update(wt.id, current => {
     const active = activeTab(current.groups[current.focused]);
-    const temporary = active.kind === "draft" && active.placeholder && !active.title && !useBuffers.getState().prompts[active.id];
-    return openTab(temporary ? removeTab(current, active.id, false) : current, tab);
+    return openTab(untouchedPlaceholder(active) ? removeTab(current, active.id, false) : current, tab);
   });
 }
