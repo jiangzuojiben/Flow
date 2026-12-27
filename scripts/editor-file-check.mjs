@@ -7,6 +7,7 @@ import { _electron as electron } from "playwright-core";
 import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkEditorHistory } from "./editor-history-check.mjs";
 
 // Run after npm run build. Only a temporary project, private profile and Flow Mock are used.
 const dir = mkdtempSync(join(tmpdir(), "flow-editor-check-"));
@@ -194,6 +195,7 @@ try {
   await press("Control+s");
   await dirty.waitFor(hidden);
   assert.equal(read(), "保留这份编辑");
+  await checkEditorHistory({ page, project, worktreeId: mainWorktree.id, chat, editor, banner, modal, button, press });
   assert.deepEqual(errors, []);
   console.log("Flow external file checks passed");
 } finally {

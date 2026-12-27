@@ -22,10 +22,12 @@ export function editorFile(file: WorkspaceFile) {
   return { ...file, text: file.text.replace(/\r\n?/g, "\n") };
 }
 
+const permissionDenied = /EACCES|EPERM|EROFS/;
+
 export function readError(error: unknown) {
   const message = error instanceof Error ? error.message : "";
   if (/ENOENT|ENOTDIR/.test(message)) return "文件已删除或移动。恢复文件后可重试。";
-  if (/EACCES|EPERM/.test(message)) return "没有权限读取此文件。";
+  if (permissionDenied.test(message)) return "没有权限读取此文件。";
   return /[\u4e00-\u9fff]/.test(message) ? message : "无法读取磁盘文件，请稍后重试。";
 }
 
@@ -81,6 +83,7 @@ export class EditorFile {
       const result = await this.host.check(this.disk?.version ?? "");
       if (id !== this.request || (this.closed && action !== "save") || (poll && this.host.composing?.())) return;
       if (poll && !result && !this.status.error) return;
+      const previous = this.disk;
       if (result) this.disk = editorFile(result);
       const disk = this.disk!;
       const draft = this.host.draft();
@@ -91,8 +94,10 @@ export class EditorFile {
         // tab switch happened while checking. Newer edits stay in the draft.
         await this.write(before);
       } else if (!draft || discard || draft.text === disk.text) {
+        // A confirmed discard starts a new undo history even when the disk
+        // now matches the draft. A no-op check or ordinary save must not.
+        if (!this.closed && (discard || (!draft && previous?.text !== disk.text))) this.host.replace(disk.text);
         if (draft) this.host.setDraft();
-        if (!this.closed && draft?.text !== disk.text) this.host.replace(disk.text);
       } else if (action === "keep" && disk.version === reviewedVersion) {
         this.host.setDraft({ ...draft, version: disk.version });
       }
@@ -120,7 +125,11 @@ export class EditorFile {
       // The agent may have written between our check and the server's
       // compare-and-write. Never retry a rejected write against a new version.
       const latest = await this.host.check(draft.version);
-      if (!latest) throw new Error("未能保存文件。" + readError(error));
+      if (!latest) {
+        const reason = error instanceof Error && permissionDenied.test(error.message)
+          ? "文件为只读或没有写入权限。" : readError(error);
+        throw new Error("未能保存文件。" + reason);
+      }
       this.disk = editorFile(latest);
       if (this.host.draft()?.text === this.disk.text) this.host.setDraft();
     } finally {

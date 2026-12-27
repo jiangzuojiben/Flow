@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
-import { defaultKeymap, history, historyField, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { Compartment, EditorSelection, EditorState, MapMode, Transaction, type Extension } from "@codemirror/state";
 import { diff } from "@codemirror/merge";
 import { bracketMatching, foldGutter, indentOnInput } from "@codemirror/language";
@@ -15,6 +15,7 @@ import { IconButton } from "./ui";
 import Reply from "./Reply";
 import { contextText } from "./review";
 import { EditorFile, editorFile, readError, type DiskStatus } from "./editorFile";
+import { diskReplacement, fileHistory, historyFields } from "./editorHistory";
 import { ExternalFileChange } from "./ExternalFileChange";
 
 const wrapping = new Compartment();
@@ -47,14 +48,12 @@ const theme = EditorView.theme({
 
 // Keep undo/selection local to the open tab. Serialized state avoids retaining
 // destroyed views, event listeners and React closures. Never write it to disk.
-const historyFields = { history: historyField };
 const recent = new Map<string, { state: ReturnType<EditorState["toJSON"]>; scroll: ReturnType<EditorView["scrollSnapshot"]> }>();
 const saves = new Map<string, Promise<void>>();
 
 function replaceText(editor: EditorView, text: string, scroll = editor.scrollSnapshot()) {
   const { state } = editor;
   const previous = state.doc.toString();
-  if (previous === text) return;
   const changes = state.changes(diff(previous, text, { scanLimit: 500, timeout: 100 }).map(c => ({
     from: c.fromA, to: c.toA, insert: text.slice(c.fromB, c.toB),
   })));
@@ -78,10 +77,7 @@ function replaceText(editor: EditorView, text: string, scroll = editor.scrollSna
     return EditorSelection.range(deleted(range.anchor) ? fallback(range.anchor) : mapped.anchor,
       deleted(range.head) ? fallback(range.head) : mapped.head);
   }), state.selection.mainIndex);
-  editor.dispatch({
-    changes, selection, effects: scroll.map(scrollChanges),
-    annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
-  });
+  editor.dispatch({ changes, selection, effects: scroll.map(scrollChanges) }, diskReplacement());
 }
 
 function isOpen(key: string) {
@@ -152,7 +148,7 @@ export function Editor({ wt, tab, focused }: {
       const cached = recent.get(key);
       recent.delete(key);
       const extensions: Extension[] = [
-          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), history(),
+          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), fileHistory,
           indentOnInput(), bracketMatching(), foldGutter(), syntax, theme, oneDark,
           wrapping.of(useDesk.getState().prefs.wrapLines ? EditorView.lineWrapping : []),
           keymap.of([
@@ -165,10 +161,12 @@ export function Editor({ wt, tab, focused }: {
             }
           }),
       ];
-      const state = cached ? EditorState.fromJSON(cached.state, { extensions }, historyFields) :
-        EditorState.create({ doc, extensions });
+      const restoreHistory = cached?.state.doc === doc;
+      const state = cached
+        ? EditorState.fromJSON(cached.state, { extensions }, restoreHistory ? historyFields : undefined)
+        : EditorState.create({ doc, extensions });
       const editor = new EditorView({ parent: host.current, state, scrollTo: cached?.scroll });
-      if (cached && cached.state.doc !== doc) replaceText(editor, doc, cached.scroll);
+      if (cached && !restoreHistory) replaceText(editor, doc, cached.scroll);
       view.current = editor;
       session.current = new EditorFile({
         draft, setDraft: value => useBuffers.getState().setFile(key, value),
@@ -263,6 +261,8 @@ export function Editor({ wt, tab, focused }: {
   const refresh = () => {
     const current = session.current;
     if (!current) return setReload(i => i + 1);
+    // The native confirmation dialog returns focus to its opener on close.
+    if (!preview) view.current?.focus();
     if (!dirty) return void current.run("poll");
     show({
       type: "confirm", title: "重新加载文件？", message: "将放弃当前文件中未保存的更改。", accept: "重新加载",

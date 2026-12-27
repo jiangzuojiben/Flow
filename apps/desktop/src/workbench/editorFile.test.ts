@@ -149,4 +149,46 @@ describe("external file changes", () => {
     expect(editorFile(file("a", "a\rb\r\n")).text).toBe("a\nb\n");
     expect(readError(new Error("EPERM private path"))).not.toContain("private path");
   });
+
+  it("resets history on confirmed discard even when the disk catches up to the draft", async () => {
+    const { session, draft, check, replace } = setup();
+    session.edit("local\n");
+    check.mockResolvedValueOnce(file("B", "local\r\n"));
+    await session.run("reload");
+    expect(draft()).toBeUndefined();
+    expect(replace).toHaveBeenCalledExactlyOnceWith("local\n");
+  });
+
+  it("reports a denied write without replacing the draft or disclosing a local path", async () => {
+    const { session, save, draft, replace, status } = setup();
+    session.edit("mine");
+    save.mockRejectedValueOnce(new Error("EPERM private path"));
+    await session.run("save");
+    expect(status().error).toBe("未能保存文件。文件为只读或没有写入权限。");
+    expect(draft()).toEqual(file("A", "mine"));
+    expect(replace).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps history through save, unchanged text, read failures and canceled or stale reloads", async () => {
+    const { session, draft, check, replace, status } = setup();
+    session.edit("first\n");
+    await session.run("save");
+    check.mockResolvedValueOnce(file("B", "first\r\n"));
+    await session.run("poll");
+    session.edit("second");
+    check.mockRejectedValueOnce(new Error("EACCES"));
+    await session.run("reload");
+    expect(status().error).toContain("权限");
+    check.mockResolvedValueOnce(file("C"));
+    await session.run("compare");
+    session.dismiss();
+    await session.run("keep", "C");
+    check.mockResolvedValueOnce(file("D"));
+    await session.run("reload", "C");
+    expect(draft()).toEqual(file("C", "second"));
+    expect(replace).not.toHaveBeenCalled();
+    await session.run("reload", "D");
+    expect(replace).toHaveBeenCalledExactlyOnceWith("D");
+  });
 });
