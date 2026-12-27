@@ -11,6 +11,7 @@ import { surfaceAction } from "./tabs";
 import { observeTerminalInput, replayTerminalHistory } from "./terminalHistory";
 import { useDesk } from "./desk";
 import { IconButton, ResizeHandle } from "./ui";
+import { TerminalQuickCommands } from "./TerminalQuickCommands";
 
 export function TerminalView({ id, sessionId, focused, floating }: {
   id?: string; sessionId?: string; focused: boolean; floating?: boolean;
@@ -19,6 +20,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const termRef = useRef<Terminal | null>(null);
   const search = useRef<SearchAddon | null>(null);
   const [find, setFind] = useState(false);
+  const [attached, setAttached] = useState<string>();
   const [value, setValue] = useState("");
   const connected = useFlowStore(s => s.connected);
   const switching = useFlowStore(s => s.switchingSurface);
@@ -93,9 +95,11 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     const unsubscribe = subscribePtyStream(id, event => {
       if (event.type === "scrollback") {
         ready = true;
+        setAttached(id);
         terminal.reset();
         replayTerminalHistory(terminal, event.data);
       } else if (event.type === "output" && ready) terminal.write(event.data);
+      else if (event.type === "exit") setAttached(undefined);
     });
     const resize = () => {
       if (!host.current?.clientWidth) return;
@@ -114,6 +118,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
       observer.disconnect();
       unsubscribe();
       onData.dispose();
+      setAttached(undefined);
       request++;
       unregisterLinks();
       search.current = null;
@@ -138,6 +143,8 @@ export function TerminalView({ id, sessionId, focused, floating }: {
         report(switchSurface(session.worktreeId, { kind: "session", id: session.id }))}>
         <MessageSquare size={13}/>{surfaceAction(session, agent).label}
       </button>}
+      {id && !sessionId && !record?.linkedAgentSessionId && connected && running && attached === id &&
+        <TerminalQuickCommands key={id} id={id} floating={!!floating} focus={() => termRef.current?.focus()}/>}
       <IconButton label="查找 (Ctrl+F)" onClick={() => setFind(true)}><Search/></IconButton>
       {!floating && <IconButton label="向右拆分" onClick={() => split("right")}><Columns2/></IconButton>}
     </div>

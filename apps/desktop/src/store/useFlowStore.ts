@@ -49,10 +49,12 @@ export function subscribePtyStream(terminalId: string, listener: PtyListener): (
   };
 }
 
-export function sendWsFrame(frame: WsClientMessage): void {
+export function sendWsFrame(frame: WsClientMessage): boolean {
   if (activeSocket && activeSocket.readyState === WebSocket.OPEN) {
     activeSocket.send(JSON.stringify(frame));
+    return true;
   }
+  return false;
 }
 
 function applyStreamEvent(
@@ -122,7 +124,7 @@ export interface FlowUiState {
   clearError: () => void;
   setSessionNotice: (notice: string | null) => void;
 
-  dispatchCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
+  dispatchCommand: <C extends FlowCommand>(cmd: C, signal?: AbortSignal) => Promise<FlowCommandResultMap[C["type"]]>;
   fetchSessionMessages: (sessionId: string) => Promise<void>;
   fetchRoomMessages: (roomId: string) => Promise<void>;
   switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode,
@@ -333,16 +335,20 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   setSessionNotice: (notice) => set({ sessionNotice: notice }),
 
   dispatchCommand: async <C extends FlowCommand>(
-    cmd: C
+    cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> => {
     const { serverUrl } = get();
+    const timeout = cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined;
+    const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
     const res = await fetch(`${serverUrl}/api/command`, {
       method: "POST",
+      signal: requestSignal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
-      signal: cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined,
     }).catch(error => {
-      if (cmd.type !== "files.search" && cmd.type !== "files.check") set({ lastError: "无法连接本地运行时，请稍后重试。", surfaceError: null });
+      if (cmd.type !== "files.search" && cmd.type !== "files.check" && !signal?.aborted) {
+        set({ lastError: "无法连接本地运行时，请稍后重试。", surfaceError: null });
+      }
       throw error;
     });
     const payload = (await res.json()) as {

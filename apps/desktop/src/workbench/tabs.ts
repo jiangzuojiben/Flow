@@ -21,7 +21,7 @@ export type ChatConfig = {
 export type DraftTab = ChatConfig & {
   id: string; kind: "draft"; title?: string; placeholder?: boolean; confirmFullAccess?: boolean; recoveryOnly?: boolean;
 };
-export type FileSelection = { column: number; length: number };
+export type FileSelection = { column: number; length: number; search?: true };
 export type Tab = TabAppearance & (DraftTab
   | { id: string; kind: "browser" }
   | { id: string; kind: "room" }
