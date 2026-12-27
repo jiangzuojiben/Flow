@@ -90,10 +90,16 @@ export function Popup({ label, trigger, className = "icon-btn", align = "start",
     position();
     const observer = new ResizeObserver(position);
     observer.observe(panel);
+    // A modal above the popup owns its focus and Escape. Leave any editor
+    // in this popup mounted while the user decides whether to navigate.
+    const inOtherDialog = (e: Event) => e.target instanceof Element &&
+      e.target.closest("dialog[open]")?.contains(panel) === false;
     const outside = (e: Event) => {
+      if (inOtherDialog(e)) return;
       if (!panel.contains(e.target as Node) && !button.contains(e.target as Node)) close();
     };
     const keys = (e: KeyboardEvent) => {
+      if (inOtherDialog(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkNoticeSafety } from "./notification-safety.mjs";
 
 export async function checkNotificationEdits({ page, server, first, session, click, titles, expectTitles, selected, setRequests }) {
   const { session: other } = await server.executeCommand({
@@ -225,4 +226,7 @@ export async function checkNotificationEdits({ page, server, first, session, cli
   await button("允许一次").waitFor();
   assert.deepEqual(sent, []);
   console.log("Bot editor, deferred clicks, withdrawal, duplicate clicks and no implicit writes passed");
+  setRequests([]);
+  await page.locator(".agent-approval").waitFor({ state: "hidden" });
+  await checkNoticeSafety({ page, server, session, other, alert, completed, jump, setRequests, selected, offline, reconnect });
 }

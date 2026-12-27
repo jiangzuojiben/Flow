@@ -31,9 +31,11 @@ try {
   const { session } = await command({
     type: "session.create", worktreeId: original.id, providerId: "mock", surface: "chat", title: "后台会话",
   });
-  const { installedAgents, agentSettings } = server.store.getSnapshot();
+  const snapshot = server.store.getSnapshot.bind(server.store);
   let agentApprovals = [];
-  server.store.setAgentStateProvider(() => ({ installedAgents, agentSettings, agentApprovals }));
+  // Fake only the live agent requests. Agent setting saves and the snapshots
+  // they publish must come from the isolated runtime.
+  server.store.getSnapshot = () => ({ ...snapshot(), agentApprovals });
   const update = type => server.store.updateAgentSession(session.id, {}, type);
   const env = { ...process.env, FLOW_E2E: "1", FLOW_SERVER_URL: "http://127.0.0.1:" + port };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -66,6 +68,9 @@ try {
   const selected = () => page.evaluate(() => localStorage.getItem("flow.selected"));
   await page.locator(".workspace .status-bar[data-connected=true]").waitFor();
   await page.waitForFunction(id => localStorage.getItem("flow.selected") === id, first.id);
+  await app.evaluate(async ({ BrowserWindow }) => {
+    await BrowserWindow.getAllWindows()[0].webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
+  });
   await settings();
   assert.equal(await toggle("窗口聚焦时静音").isChecked(), true);
   assert.equal(await toggle("任务完成").isChecked(), false);
@@ -82,6 +87,10 @@ try {
   });
 
   await page.addInitScript(() => {
+    window.repeatKeys = [];
+    window.addEventListener("keydown", e => {
+      if (e.repeat && (e.key === "Enter" || e.key === "Escape")) window.repeatKeys.push(e.key);
+    }, true);
     window.WebSocket = class extends WebSocket {
       constructor(...args) {
         super(...args);
@@ -89,7 +98,7 @@ try {
         // Let the edit tests hold the real reconnect snapshot until the user
         // has changed forms. No timers or production-only test switches.
         this.addEventListener("message", event => {
-          if (!window.heldFrames) return;
+          if (!window.heldFrames || this !== window.socket) return;
           event.stopImmediatePropagation();
           window.heldFrames.push(event.data);
         });
