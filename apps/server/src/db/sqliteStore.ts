@@ -543,7 +543,10 @@ export class FlowSqliteStore {
   }
 
   removeProject(projectId: string): void {
-    this.appendEvent("project.removed", projectId, { projectId }, () => {
+    // After the cascade a reconnecting client cannot otherwise distinguish
+    // these worktrees from ones temporarily absent from its snapshot.
+    const worktreeIds = this.listWorktreesForProject(projectId).map(w => w.id);
+    this.appendEvent("project.removed", projectId, { projectId, worktreeIds }, () => {
       this.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
     });
   }
