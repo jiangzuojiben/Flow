@@ -7,6 +7,7 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { record, records, startAgentRpc, stringValue, type AgentRpc, type ObjectValue } from "./agentRpc.js";
 import { geminiAcpFlag } from "./cliProbe.js";
+import { reportedCatalog } from "./composerCatalog.js";
 import { setTimeout as pause } from "node:timers/promises";
 
 type ConfigValues = Partial<Record<AgentPermission, string>>;
@@ -173,15 +174,26 @@ export class CatalogAdapter implements AgentAdapter {
       env.OPENCODE_ENABLE_QUESTION_TOOL = "false";
     }
     let outputText = "", thinkingText = "", sessionId = req.providerSessionId;
+    let provisional: { id: string; entries: ReturnType<typeof reportedCatalog> } | undefined;
     let accepting = false, replayedAt = 0;
     let compacting = false, activeModel = req.model;
     const tools = new Map<string, SessionToolEvent>();
     const rpc = startAgentRpc({ file, cwd: req.cwd, env, args: [...base, ...custom, ...permissions] }, {
       notify: (method, params) => {
         // session/load can replay the entire transcript before resolving.
-        if (method !== "session/update" || params.sessionId !== sessionId) return;
-        if (!accepting) { replayedAt = Date.now(); return; }
+        if (method !== "session/update" || typeof params.sessionId !== "string") return;
         const update = record(params.update);
+        // Some agents publish commands before session/new returns the ID.
+        // Keep just one bounded list and verify its owner before using it.
+        if (req.onCatalog && update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+          if (sessionId && params.sessionId !== sessionId) return;
+          const entries = reportedCatalog(this.providerId, update.availableCommands);
+          if (!sessionId) provisional = { id: params.sessionId, entries };
+          else req.onCatalog(sessionId, entries);
+          return;
+        }
+        if (params.sessionId !== sessionId) return;
+        if (!accepting) { replayedAt = Date.now(); return; }
         const text = stringValue(record(update.content).text);
         switch (update.sessionUpdate) {
           case "usage_update":
@@ -264,6 +276,7 @@ export class CatalogAdapter implements AgentAdapter {
       if (sessionId && open.sessionId && open.sessionId !== sessionId) throw new Error("智能体返回的会话与请求不符");
       sessionId = stringValue(open.sessionId) || sessionId;
       if (!sessionId) throw new Error("智能体未返回会话 ID，请检查登录状态");
+      if (provisional?.id === sessionId) req.onCatalog?.(sessionId, provisional.entries);
       const initial = readCatalog(open);
       this.settings.observeModels(this.providerId, revision, initial);
       const configured = await configureSession(rpc, open, sessionId, req);
