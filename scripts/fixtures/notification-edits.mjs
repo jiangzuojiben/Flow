@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { checkNoticeSafety } from "./notification-safety.mjs";
+import { checkNoticeCancellation } from "./notification-cancel.mjs";
 
 export async function checkNotificationEdits({ page, server, first, session, click, titles, expectTitles, selected, setRequests }) {
   const { session: other } = await server.executeCommand({
@@ -229,4 +230,5 @@ export async function checkNotificationEdits({ page, server, first, session, cli
   setRequests([]);
   await page.locator(".agent-approval").waitFor({ state: "hidden" });
   await checkNoticeSafety({ page, server, session, other, alert, completed, jump, setRequests, selected, offline, reconnect });
+  await checkNoticeCancellation({ page, server, session, other, alert, completed, setRequests, selected, offline, reconnect });
 }

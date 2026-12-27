@@ -155,10 +155,18 @@ export function Action({ icon, children, hint, checked, danger, disabled, onClic
   </button>;
 }
 
-export function Modal({ title, children, close, width = 440, search = false }: {
+function isBackdrop(e: React.MouseEvent<HTMLDialogElement>) {
+  if (e.target !== e.currentTarget) return false;
+  const b = e.currentTarget.getBoundingClientRect();
+  return e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom;
+}
+
+export function Modal({ title, children, close, width = 440, search = false, backdropClose = "pointerdown" }: {
   title: string; children: ReactNode; close: () => void; width?: number; search?: boolean;
+  backdropClose?: "pointerdown" | "click";
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pressedOutside = useRef(false);
   useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -169,9 +177,19 @@ export function Modal({ title, children, close, width = 440, search = false }: {
     className={"modal" + (search ? " palette" : "")} style={{ width }}
     onCancel={e => { e.preventDefault(); close(); }}
     onPointerDown={e => {
-      if (e.target !== e.currentTarget) return;
-      const b = e.currentTarget.getBoundingClientRect();
-      if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) close();
+      pressedOutside.current = isBackdrop(e);
+      if (backdropClose === "pointerdown" && pressedOutside.current) close();
+    }}
+    onMouseDown={e => {
+      // Keep the overlay above the editor through mouseup. Otherwise the
+      // mouse press blurs the field that dialog.close() just restored.
+      if (backdropClose === "click" && pressedOutside.current) e.preventDefault();
+    }}
+    onClick={e => {
+      if (backdropClose === "click" && pressedOutside.current && isBackdrop(e)) {
+        e.stopPropagation();
+        close();
+      }
     }}>
     {!search && <div className="modal-title"><h2>{title}</h2><IconButton label="关闭" onClick={close}><X/></IconButton></div>}
     {children}

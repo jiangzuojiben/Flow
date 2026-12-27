@@ -39,7 +39,7 @@ export function NoticeConfirmation() {
   const { editors, target } = confirmation;
   const titles = editors.map(e => "「" + e.title + "」").join("、");
   const cancel = () => useNoticeTarget.setState({ confirmation: undefined });
-  return <Modal title="前往通知？" close={cancel}>
+  return <Modal title="前往通知？" close={cancel} backdropClose="click">
     <div className="form-body">
       <p className="confirm-copy" role="status">
         {!synced ? "正在重新连接，暂时无法确认通知状态。" : !live ? expiredNotice(target)
