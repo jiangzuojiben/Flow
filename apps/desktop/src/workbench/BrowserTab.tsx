@@ -8,7 +8,8 @@ import { shortcutTitle, type ShortcutId } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { useDesk } from "./desk";
 import { ElementPicker } from "./ElementPicker";
-import { localRuntime, webPort } from "../previewAddress";
+import { localRuntime } from "../previewAddress";
+import { previewAddress } from "./browserPreview";
 import { usePreviews, verifiedAddress, type Preview } from "./previews";
 import { LocalServices } from "./LocalServices";
 import { ScreenshotPicker } from "./ScreenshotPicker";
@@ -20,16 +21,7 @@ function remember(id: string, partial: Preview) {
 }
 
 function address(value: string) {
-  const typed = value.trim();
-  const local = /^(localhost|127(?:\.\d+){3}|\[::1\]|0\.0\.0\.0)(?=[:/]|$)/i.test(typed);
-  const prefixed = /^https?:\/\//i.test(typed);
-  if (!prefixed && /^[a-z][\w+.-]*:(?!\d)/i.test(typed)) throw new Error("请输入 HTTP 或 HTTPS 地址");
-  const url = new URL(prefixed ? typed : (local ? "http://" : "https://") + typed);
-  if (url.username || url.password || !/^https?:$/.test(url.protocol)) throw new Error("不支持此地址");
-  if (webPort(url) === webPort(new URL(flow().serverUrl)) || webPort(url) === webPort(new URL(location.href))) {
-    throw new Error("不能在预览标签中打开 Flow 自身的服务。");
-  }
-  return url.href;
+  return previewAddress(value, flow().serverUrl, location.href);
 }
 
 export function openPreview(wtId: string, value: string) {

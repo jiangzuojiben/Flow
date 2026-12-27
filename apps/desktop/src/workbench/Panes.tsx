@@ -1,7 +1,7 @@
 import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, Hand, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
-  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Pin, Plus, Rows2, SquareTerminal, Trash2, Users, X,
+  MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Pin, Rows2, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import { agentSurface, canLaunch, chooseAgent, type WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
@@ -22,6 +22,7 @@ import { Action, AgentIcon, Avatar, IconButton, Popup } from "./ui";
 import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { BrowserTab, usePreviews } from "./BrowserTab";
+import { NewTabMenu } from "./NewTabMenu";
 import { Room } from "./Room";
 import { TerminalShellMenu } from "./TerminalShells";
 import { tabColor } from "./tabAppearance";
@@ -32,19 +33,19 @@ const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m
 const Editor = lazy(() => import("./Editor").then(m => ({ default: m.Editor })));
 const DiffReview = lazy(() => import("./DiffReview"));
 
-function NewTab({ index }: { index: number }) {
+function NewTab({ index, wt }: { index: number; wt: WorktreeRecord }) {
   const snap = useFlowStore(s => s.snapshot);
   const settings = agentPreferences(snap);
   const agents = snap.installedAgents.filter(a => canLaunch(a));
   const preferred = settings.preferred === "blank" ? undefined : chooseAgent(agents, settings.preferred);
-  return <Popup label="新标签页" className="icon-btn add-tab" trigger={<Plus/>} width={262}>
+  return <NewTabMenu index={index} wt={wt}>
     <Action icon={preferred ? <AgentIcon id={preferred.providerId}/> : <SquareTerminal/>}
       shortcut="newAgent" onClick={() => newAgent(undefined, index)}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat(undefined, undefined, index)}>新建聊天</Action>
     <Action icon={<SquareTerminal/>} shortcut="newTerminal" onClick={() => report(newTerminal(undefined, index))}>新建终端</Action>
     <Action icon={<Globe/>} shortcut="newBrowser" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
     <Action icon={<FileText/>} shortcut="openFile" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
-    <Action icon={<FileText/>} shortcut="newMarkdown" onClick={() => newFile(true)}>新建 Markdown</Action>
+    <Action icon={<FileText/>} shortcut="newMarkdown" onClick={() => newFile(true, index)}>新建 Markdown</Action>
     <TerminalShellMenu index={index}/>
     <hr/><div className="menu-title">智能体</div>
     {agents.map(a => {
@@ -64,7 +65,7 @@ function NewTab({ index }: { index: number }) {
     <Action icon={<Settings/>} onClick={() => show({ type: "settings" })}>管理智能体</Action>
     <hr/>
     <Action icon={<History/>} onClick={() => show({ type: "search", scope: "chats" })}>会话历史</Action>
-  </Popup>;
+  </NewTabMenu>;
 }
 
 function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
@@ -158,7 +159,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
         </div>;
       })}
     </div>
-    <NewTab index={index}/>
+    <NewTab index={index} wt={wt}/>
     <div className="spacer"/>
     {expanded && <IconButton label="还原窗格" shortcut="expandPane" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>
