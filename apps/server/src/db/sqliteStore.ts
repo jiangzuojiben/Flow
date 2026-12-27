@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { contextUsage } from "@flow/shared";
 import type {
   AgentSessionRecord,
   AppStateSnapshot,
@@ -22,6 +23,14 @@ import type {
 import { queuePreviews } from "./promptQueue.js";
 
 export type StoreListener = (event: DomainEventRecord, snapshot: AppStateSnapshot) => void;
+
+function storedContextUsage(value: unknown) {
+  if (typeof value !== "string") return;
+  try {
+    const data = JSON.parse(value);
+    return contextUsage(data.usedTokens, data.windowTokens, data.estimated);
+  } catch { return undefined; }
+}
 
 export function nativeClaimHash(providerId: string, nativeId: string): string {
   return createHash("sha256").update(`${providerId}\0${nativeId.toLowerCase()}`).digest("hex");
@@ -110,6 +119,7 @@ export class FlowSqliteStore {
         active_terminal_id TEXT,
         cli_started_at TEXT,
         last_turn_completed_at TEXT,
+        context_usage_json TEXT,
         status TEXT NOT NULL DEFAULT 'idle',
         last_error TEXT,
         created_at TEXT NOT NULL,
@@ -335,6 +345,7 @@ export class FlowSqliteStore {
     for (const alterSql of [
       "ALTER TABLE agent_sessions ADD COLUMN cli_started_at TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN last_turn_completed_at TEXT",
+      "ALTER TABLE agent_sessions ADD COLUMN context_usage_json TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN last_error TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN effort TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN bot_id TEXT",
@@ -677,13 +688,21 @@ export class FlowSqliteStore {
       ...patch,
       updatedAt: new Date().toISOString(),
     };
+    if (next.surface !== "chat" || next.model !== existing.model || next.providerId !== existing.providerId ||
+        next.providerSessionId !== existing.providerSessionId) next.contextUsage = undefined;
+    if ("contextUsage" in patch) {
+      // Persist and publish only the three fields needed by the composer.
+      const usage = next.contextUsage;
+      next.contextUsage = contextUsage(usage?.usedTokens, usage?.windowTokens, usage?.estimated);
+      patch = { ...patch, contextUsage: next.contextUsage };
+    }
     const mutate = () => {
       this.db
         .prepare(
           `UPDATE agent_sessions SET
              title = ?, provider_id = ?, model = ?, effort = ?, surface = ?, policy = ?,
              provider_session_id = ?, transcript_path = ?, active_terminal_id = ?,
-             cli_started_at = ?, last_turn_completed_at = ?, status = ?, last_error = ?, updated_at = ?
+             cli_started_at = ?, last_turn_completed_at = ?, context_usage_json = ?, status = ?, last_error = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(
@@ -698,6 +717,7 @@ export class FlowSqliteStore {
           next.activeTerminalId ?? null,
           next.cliStartedAt ?? null,
           next.lastTurnCompletedAt ?? null,
+          next.contextUsage ? JSON.stringify(next.contextUsage) : null,
           next.status,
           next.lastError ?? null,
           next.updatedAt,
@@ -1328,7 +1348,7 @@ export class FlowSqliteStore {
       this.db.exec(`
         UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
         UPDATE queued_prompts SET paused = 1;
-        UPDATE agent_sessions SET status = 'idle' WHERE status = 'running';
+        UPDATE agent_sessions SET status = 'idle', context_usage_json = NULL WHERE status = 'running';
         UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
       `);
       for (const row of this.db.prepare("SELECT id FROM team_pipelines WHERE status = 'running'").all()) {
@@ -1901,6 +1921,7 @@ export class FlowSqliteStore {
       activeTerminalId: r.active_terminal_id ? String(r.active_terminal_id) : undefined,
       cliStartedAt: r.cli_started_at ? String(r.cli_started_at) : undefined,
       lastTurnCompletedAt: r.last_turn_completed_at ? String(r.last_turn_completed_at) : undefined,
+      contextUsage: storedContextUsage(r.context_usage_json),
       status: String(r.status) as AgentSessionRecord["status"],
       lastError: r.last_error ? String(r.last_error) : undefined,
       createdAt: String(r.created_at),
