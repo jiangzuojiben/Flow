@@ -12,6 +12,7 @@ import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
 import { ToolActivity } from "./ToolActivity";
 import { checkLimits, imageSource } from "./attachments";
+import { useDismissOnNotice } from "./notifications";
 
 const Reply = lazy(() => import("./Reply"));
 
@@ -20,6 +21,7 @@ function Images({ messageId }: { messageId: string }) {
   const [images, setImages] = useState<ChatImage[]>([]);
   const [open, setOpen] = useState<ChatImage>();
   const [failed, setFailed] = useState(false);
+  useDismissOnNotice(!!open, () => setOpen(undefined));
   useEffect(() => {
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;

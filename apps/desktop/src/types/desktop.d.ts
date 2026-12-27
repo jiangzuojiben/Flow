@@ -4,6 +4,13 @@ export type PreviewShortcut = {
 
 export type OrcaProject = { name: string; path: string; available: boolean };
 
+// Only opaque routing keys cross the bridge. The main process owns the system copy.
+export type ConversationNotice = { worktreeId: string; id: string } & (
+  | { kind: "session" | "room"; failed: boolean }
+  | { kind: "approval" | "question"; sessionId: string }
+  | { kind: "gate" }
+);
+
 export type PreviewElement = {
   tag: string; left: number; top: number; width: number; height: number;
   size: string; detail?: { selector: string; html: string; styles: string; origin: string };
@@ -15,6 +22,9 @@ export interface FlowDesktopBridge {
   readonly electronVersion: string;
   getHostname: () => Promise<string>;
   keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
+  notify: (target: ConversationNotice, muteFocused: boolean) => Promise<boolean>;
+  onNotificationClick: (callback: (target: ConversationNotice) => void) => () => void;
+  onNotificationFailed: (callback: () => void) => () => void;
   setZoom: (factor: number) => Promise<void>;
   getServerUrl: () => Promise<string>;
   pickDirectory: () => Promise<string | null>;
