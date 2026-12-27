@@ -14,6 +14,11 @@ export function trackEdits(previous: WorkspaceFile | undefined, next: WorkspaceF
   }
 }
 
+export function moveEdits(previous: WorkspaceFile, next: WorkspaceFile) {
+  const prior = changes.get(previous);
+  if (prior && previous.version === next.version) changes.set(next, prior);
+}
+
 export function searchPosition(match: WorkspaceMatch, file: WorkspaceFile, doc: Text, buffer?: WorkspaceFile) {
   const { line, column, matchLength } = match;
   if (file.path !== match.path || file.version !== match.fileVersion ||

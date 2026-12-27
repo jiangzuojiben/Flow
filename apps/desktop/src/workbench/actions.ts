@@ -13,7 +13,9 @@ export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" }
   | { type: "settings"; agent?: AgentProviderId }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
-  | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean }
+  | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string }
+  | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }
+  | { type: "renameEntry"; wt: WorktreeRecord; path: string; directory: boolean }
   | { type: "commit"; wt: WorktreeRecord }
   | { type: "review"; scope: CodeContext; edit?: ReviewNote }
   | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
