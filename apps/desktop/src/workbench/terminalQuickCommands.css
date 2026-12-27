@@ -1,0 +1,26 @@
+.pane-actions .quick-command-trigger { width: auto; padding: 0 5px; gap: 4px; font-size: 11px; }
+@container (width < 230px) {
+  .pane-actions .quick-command-trigger span { display: none; }
+}
+.quick-target { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; font-weight: 530; }
+.quick-target svg { margin-top: 2px; }
+.quick-target p, .quick-target code, .quick-description small, .quick-enter span {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.quick-target p { margin-top: 2px; }
+.quick-commands textarea, .quick-commands code { font-family: var(--font-mono); }
+.quick-list { overflow-y: auto; max-height: min(46vh, 420px); border-block: 1px solid var(--line); }
+.quick-row { display: flex; gap: 10px; align-items: center; padding: 12px 0; }
+.quick-row + .quick-row { border-top: 1px solid var(--line); }
+.quick-description { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.quick-description strong { font-weight: 540; }
+.quick-description small { margin-left: 8px; font-size: 11px; }
+.quick-description code { display: block; white-space: pre-wrap; color: #bcbcbc; font-size: 12px; user-select: text; }
+.quick-row .secondary { width: 102px; padding: 5px 8px; }
+.quick-run { color: #f1c789; }
+.quick-commands label.quick-enter, .quick-commands footer .danger { display: flex; flex-direction: row; align-items: center; gap: 7px; cursor: pointer; }
+.quick-enter input { accent-color: white; }
+.quick-enter span { margin-left: auto; }
+.quick-enter:has(:checked) span { color: #f1c789; }

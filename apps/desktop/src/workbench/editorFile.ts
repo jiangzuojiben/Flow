@@ -48,6 +48,10 @@ export class EditorFile {
     this.publish({ error });
   }
 
+  get version() {
+    return this.disk?.version;
+  }
+
   private publish(next: DiskStatus) {
     if (this.closed) return;
     const draft = this.host.draft();

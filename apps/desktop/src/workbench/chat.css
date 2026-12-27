@@ -238,11 +238,12 @@
   overflow: hidden;
   overflow-wrap: anywhere;
 }
-.timeline { overflow-y: auto; width: 100%; height: 100%; scrollbar-gutter: stable both-edges; }
+.timeline { overflow-y: auto; overflow-anchor: none; width: 100%; height: 100%; scrollbar-gutter: stable both-edges; }
 .conversation { width: min(var(--content), calc(100% - 22px)); margin: auto; padding: 40px 0 12px; }
-.message { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 0 0 12px; user-select: text; }
+.message { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding-bottom: 12px; user-select: text; }
 .message.from-user { align-items: flex-end; }
 .message.found .message-body { outline: 2px solid #987546; border-radius: 8px; }
+::highlight(chat-hit) { color: #ffe2a4; background: #865625; }
 .message .message-body { line-height: 1.7; max-width: 100%; overflow-wrap: anywhere; }
 .from-user .message-body { max-width: 86%; background: #2b2b2b; border-radius: 14px; padding: 8px 14px; white-space: pre-wrap; }
 .from-agent .message-body { color: #dfdfdf; width: 100%; }
@@ -257,7 +258,7 @@
 .room-progress { min-height: 36px; font-size: 11px; color: var(--muted); padding: 2px 5px; }
 .room-icon { flex: none; width: 32px; height: 32px; justify-content: center; background: #40394e; color: #d9d3ec; border-radius: 8px; }
 .room-author { font-size: .91em; font-weight: 580; margin-bottom: 4px; }
-.room-note { color: #999; font-size: 12px; margin: 0 auto 20px; text-align: center; }
+.room-note { color: #999; font-size: 12px; padding-bottom: 20px; text-align: center; }
 .room-note.found { color: #f5bf72; }
 .member-list { flex-wrap: wrap; gap: 5px; max-height: 165px; overflow-y: auto; }
 .member-chip { padding: 5px 8px; border-radius: 8px; font-size: 12px; max-width: 100%; border: 1px solid #444; }

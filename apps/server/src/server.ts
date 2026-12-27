@@ -195,7 +195,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   }
 
   async function executeCommand<C extends FlowCommand>(
-    cmd: C
+    cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
     if (gitOperations.size) {
@@ -348,7 +348,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
         if (cmd.type === "files.list") return await listFiles(wt) as FlowCommandResultMap[C["type"]];
-        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.check") {
           // Use the same path and content checks as a full read, but don't send
           // the whole document to a polling editor when nothing changed.
@@ -656,7 +656,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
-        const result = await executeCommand(cmd);
+        const search = cmd.type === "files.search" ? new AbortController() : undefined;
+        if (search) res.once("close", () => search.abort());
+        const result = await executeCommand(cmd, search?.signal);
         sendJson(res, 200, { ok: true, result });
         return;
       }
