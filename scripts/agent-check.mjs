@@ -8,6 +8,7 @@ import { _electron as electron } from "playwright-core";
 import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkCliReturn } from "./fixtures/cliReturn.mjs";
 
 const requireFirstSetup = process.argv.includes("--require-first-setup");
 assert.ok(!requireFirstSetup || !process.argv.includes("--quick"), "--quick skips the required first setup check");
@@ -205,6 +206,7 @@ async function agentChecks(window, radio, composer) {
   await until(() => server.ptys.getScrollback(id).includes("mock-cli>"), "mock terminal did not start");
   await button("返回聊天").click();
   await composer.waitFor();
+  await checkCliReturn({ server, sessionId: snap().agentSessions.find(s => s.providerId === "mock").id, page, button, until, composer });
   await page.keyboard.press("Control+,");
   await window.waitFor();
   await window.locator(".surface-tile").first().click();
