@@ -11,7 +11,7 @@ import {
 
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" }
-  | { type: "settings"; agent?: AgentProviderId }
+  | { type: "settings"; agent?: AgentProviderId; page?: "shortcuts" }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string }
   | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }

@@ -1,3 +1,5 @@
+import type { ShortcutOverrides } from "../workbench/keybindings.js";
+
 export type PreviewShortcut = {
   id: number; type: "keydown" | "keyup"; code: string; ctrlKey: boolean; metaKey: boolean;
   altKey: boolean; shiftKey: boolean; repeat: boolean;
@@ -35,8 +37,9 @@ export interface FlowDesktopBridge {
   listOrcaProjects: () => Promise<OrcaProject[]>;
   pickPreviewElement: (id: number, x: number, y: number, detail: boolean) => Promise<PreviewElement | null>;
   openInExplorer: (targetPath: string) => Promise<void>;
+  setPreviewShortcuts: (shortcuts: ShortcutOverrides) => void;
   onPreviewShortcut: (callback: (key: PreviewShortcut) => void) => () => void;
-  setSwitchTabHeld: (held: boolean) => void;
+  setSwitchTabHeld: (held: string | boolean) => void;
   onSwitchTabEnd: (callback: () => void) => () => void;
 }
 

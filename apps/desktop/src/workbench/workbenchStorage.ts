@@ -2,6 +2,7 @@ import { agentNames, permissionLabels, type AppStateSnapshot } from "@flow/share
 import type { Preferences, PromptDraft } from "./desk";
 import { ownersOf, readDraftSnapshot, sameOwners } from "./draftCommit";
 import { draftTargets } from "./draftOwnership";
+import { readShortcuts } from "./keybindings";
 import { loadDrafts, useDraftStatus } from "./promptDrafts";
 import { getChat, openTab, type DraftTab, type Layout, type Tab } from "./tabs";
 import { readWorkspaceView, type WorkspaceView } from "./workspaceList";
@@ -71,9 +72,11 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
     if (!record(state) || !record(state.prefs) || !record(state.layouts) ||
         (raw !== null && typeof state.prefs.rememberDrafts !== "boolean")) throw new Error("工作台数据无效");
     if (state.prefs.workspaceView !== undefined && !record(state.prefs.workspaceView)) throw new Error("偏好设置无效");
+    if (state.prefs.shortcuts !== undefined && !record(state.prefs.shortcuts)) throw new Error("偏好设置无效");
     const prefs = {
       ...defaults, ...state.prefs,
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
+      shortcuts: readShortcuts(state.prefs.shortcuts),
     };
     if (!validPreferences(prefs, defaults)) throw new Error("偏好设置无效");
     const layouts = state.layouts as Workbench["layouts"];
