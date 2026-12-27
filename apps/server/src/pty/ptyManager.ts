@@ -3,14 +3,28 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import * as pty from "node-pty";
-import type { TerminalSessionRecord } from "@flow/shared";
+import type { AgentProviderId, AgentSessionRecord, CliReturnWarning, TerminalSessionRecord } from "@flow/shared";
+import { CliWorkTracker } from "./cliWork.js";
+import type { CliWriters } from "./cliWriters.js";
+import { createCmdJob } from "./cmdJob.js";
+import { pinTerminalProcesses, terminalStart, terminalTree, type TerminalProcess } from "./terminalProcesses.js";
 
 const MAX_SCROLLBACK_CHARS = 200_000;
+const EXIT_NOTICE_TIMEOUT = 2_000;
+const WRITER_UNKNOWN = "无法确认原 CLI 写入进程已全部退出。为避免重复写入，暂不能续接。可稍后重试或另开独立聊天。";
 
-interface ManagedPtyInstance {
+interface CliJobObservation {
   record: TerminalSessionRecord;
+  job?: ReturnType<typeof createCmdJob> | null; // null when creation failed
+}
+
+interface ManagedPtyInstance extends CliJobObservation {
   ptyProcess: pty.IPty;
   scrollback: string;
+  inputRevision: number;
+  onDisconnect?: () => void;
+  cli?: CliWorkTracker;
+  confirmation?: { token: string; source: string; expires: number };
 }
 
 export interface PtyEvents {
@@ -43,18 +57,24 @@ function spawnShell(shell: ReturnType<typeof resolveDefaultShell>, options: pty.
   return pty.spawn(shell.file, shell.args, options);
 }
 
+function windowsAgent(proc: pty.IPty) {
+  return (proc as pty.IPty & {
+    _agent?: { _useConpty?: boolean; _useConptyDll?: boolean; _conoutSocketWorker?: { dispose?(): void } };
+  })._agent;
+}
+
 function releaseOutputWorker(proc: pty.IPty) {
   // node-pty 1.1 on Windows leaves the conout worker alive if the shell
   // exits on its own or taskkill stops it without a final data event.
   if (process.platform !== "win32") return;
-  const windows = proc as pty.IPty & { _agent?: { _conoutSocketWorker?: { dispose?(): void } } };
-  windows._agent?._conoutSocketWorker?.dispose?.();
+  windowsAgent(proc)?._conoutSocketWorker?.dispose?.();
 }
 
 export class PtySessionManager {
   private sessions = new Map<string, ManagedPtyInstance>();
+  private detachedJobs = new Map<string, CliJobObservation>();
 
-  constructor(private readonly events: PtyEvents) {}
+  constructor(private readonly events: PtyEvents, private readonly writers: CliWriters) {}
 
   createSession(params: {
     worktreeId: string;
@@ -65,23 +85,30 @@ export class PtySessionManager {
     cols?: number;
     rows?: number;
     linkedAgentSessionId?: string;
+    agentProviderId?: AgentProviderId;
     launchWarning?: string;
   }): TerminalSessionRecord {
     const id = randomUUID();
     const cols = Math.max(20, params.cols ?? 110);
     const rows = Math.max(8, params.rows ?? 30);
     const native = params.executable;
-    // Batch shims need Windows command-line escaping. Never paste an
-    // executable or a user preference into the interactive shell's history.
+    // Establish the observation job before any Windows provider can spawn
+    // a writer. Direct executables can also launch detached children and
+    // disappear before our first snapshot. Pass arguments outside the shell.
     const shell = !native ? resolveDefaultShell() :
-      process.platform === "win32" && /\.(bat|cmd)$/i.test(native.file)
+      process.platform === "win32"
         ? { file: process.execPath, args: [
           fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "./cmdShim.ts" : "./cmdShim.js", import.meta.url)),
           native.file, ...native.args,
         ] }
         : { file: native.file, args: native.args };
 
-    const ptyProcess = spawnShell(shell, {
+    // Start the built-in Mock as the shell's first command. Sending it
+    // during PowerShell/PSReadLine initialization can drop the whole line.
+    const startMock = process.platform === "win32" && params.agentProviderId === "mock" && !native && params.command;
+    if (startMock) shell.args.push("-NoProfile", "-NoExit", "-Command", startMock);
+    const job = process.platform === "win32" && native ? createCmdJob(id) ?? null : undefined;
+    const options: pty.IBasePtyForkOptions = {
       name: "xterm-256color",
       cols,
       rows,
@@ -93,8 +120,12 @@ export class PtySessionManager {
         FLOW_WORKTREE_ID: params.worktreeId,
         FLOW_WORKTREE_PATH: params.cwd,
         FLOW_TERMINAL_ID: id,
+        ...(job && { FLOW_CLI_JOB: id }),
       },
-    });
+    };
+    let ptyProcess: pty.IPty;
+    try { ptyProcess = spawnShell(shell, options); }
+    catch (error) { job?.release(); throw error; }
 
     const record: TerminalSessionRecord = {
       id,
@@ -115,6 +146,9 @@ export class PtySessionManager {
       record,
       ptyProcess,
       scrollback: "",
+      inputRevision: 0,
+      job,
+      cli: params.agentProviderId && new CliWorkTracker(ptyProcess.pid, params.agentProviderId, native?.file, id),
     };
     this.sessions.set(id, instance);
 
@@ -123,6 +157,7 @@ export class PtySessionManager {
       if (instance.scrollback.length > MAX_SCROLLBACK_CHARS) {
         instance.scrollback = instance.scrollback.slice(-MAX_SCROLLBACK_CHARS);
       }
+      instance.cli?.observe(instance.scrollback);
       this.events.onOutput(id, data);
     });
 
@@ -131,11 +166,14 @@ export class PtySessionManager {
       if (!this.sessions.has(id)) return;
       instance.record.status = "exited";
       instance.record.exitCode = exitCode;
+      if (instance.job === undefined && instance.record.linkedAgentSessionId) this.writers.launches.end(id);
+      this.captureJob(instance);
+      instance.onDisconnect?.();
       this.events.onExit(id, exitCode);
       this.events.onLifecycleChange();
     });
 
-    if (!native && params.command?.trim()) {
+    if (!startMock && !native && params.command?.trim()) {
       const lineBreak = process.platform === "win32" ? "\r" : "\n";
       setTimeout(() => {
         if (this.sessions.has(id) && instance.record.status === "running") {
@@ -152,11 +190,121 @@ export class PtySessionManager {
     return this.sessions.get(terminalId)?.scrollback ?? "";
   }
 
+  private captureJob(terminal: CliJobObservation, ending = terminal.record.status === "exited") {
+    const { job, record } = terminal;
+    if (job === undefined || !record.linkedAgentSessionId) return true;
+    let members: number[] | undefined;
+    try {
+      members = job?.members(ending);
+      if (ending && members?.length === 0 && !job?.empty()) members = undefined;
+    } catch { /* Persist a failed native query as unknown membership. */ }
+    this.writers.rememberJob(record.linkedAgentSessionId, record.id,
+      members?.map(pid => ({ pid, started: terminalStart(pid) ?? "" })));
+    if (!members) return false;
+    if (!members.length && ending) {
+      this.writers.launches.end(record.id);
+      job?.release();
+      terminal.job = undefined;
+    }
+    return true;
+  }
+
+  private refreshDetached() {
+    // An alias can be the first session to retry after the last writer
+    // exits. It must not need the disconnected tab to be focused first.
+    for (const terminal of this.sessions.values()) {
+      if (terminal.record.status === "exited" && terminal.job?.empty()) this.captureJob(terminal);
+    }
+    const observed: string[] = [];
+    for (const [id, terminal] of this.detachedJobs) {
+      if (!this.captureJob(terminal, true)) continue;
+      if (terminal.job) observed.push(id);
+      else this.detachedJobs.delete(id);
+    }
+    return observed;
+  }
+
+  registerCli(session: AgentSessionRecord) {
+    const terminal = session.activeTerminalId && this.sessions.get(session.activeTerminalId);
+    if (!terminal || terminal.record.linkedAgentSessionId !== session.id) return;
+    this.writers.launches.begin(session, terminal.job !== undefined);
+    this.observeCli(session);
+  }
+
+  ownsTranscript(session: AgentSessionRecord, id: string, birth: number) {
+    return this.writers.launches.owns(session, id, birth);
+  }
+
+  // Share the transaction which persists the ID and imported messages,
+  // without releasing any native handles before commit.
+  bindCli(session: AgentSessionRecord) {
+    this.writers.bind(session);
+  }
+
+  protectTurn(session: AgentSessionRecord, messageId: string) {
+    return this.writers.protectTurn(session, messageId);
+  }
+
+  beginTurn(session: AgentSessionRecord, messageId: string) {
+    return this.writers.launches.beginTurn(session, messageId);
+  }
+
+  bindTurn(
+    messageId: string,
+    session: Pick<AgentSessionRecord, "id" | "worktreeId" | "providerId">,
+    nativeId: string
+  ) {
+    this.writers.launches.bindTurn(messageId, session, nativeId);
+  }
+
+  deferTurnBind(
+    messageId: string,
+    session: Pick<AgentSessionRecord, "id" | "worktreeId" | "providerId">,
+    nativeId: string
+  ) {
+    this.writers.launches.deferTurnBind(messageId, session, nativeId);
+  }
+
+  // A sync can be the only observation before a launcher exits voluntarily.
+  observeCli(session: AgentSessionRecord) {
+    this.bindCli(session);
+    if (process.platform !== "win32" || !session.activeTerminalId) return;
+    const terminal = this.sessions.get(session.activeTerminalId);
+    if (!terminal || terminal.record.linkedAgentSessionId !== session.id) return;
+    this.captureJob(terminal);
+    if (!terminal.ptyProcess.pid || !terminal.cli?.started || terminal.record.status !== "running") return;
+    const tree = terminalTree(terminal.ptyProcess.pid);
+    if (tree?.[0]?.started === terminal.cli.started) this.writers.remember(session, tree);
+  }
+
+  assertCanResume(session: AgentSessionRecord) {
+    this.refreshDetached();
+    const terminal = session.activeTerminalId && this.sessions.get(session.activeTerminalId);
+    if (terminal && !this.captureJob(terminal)) throw new Error(WRITER_UNKNOWN);
+    this.assertNoWriter(session);
+  }
+
+  // Recheck durable observations under the caller's SQLite write lock.
+  // Never release a terminal's last handle inside a rollbackable operation.
+  assertNoWriter(session: AgentSessionRecord) {
+    if (this.writers.blocked(session)) throw new Error(WRITER_UNKNOWN);
+  }
+
   write(terminalId: string, data: string): void {
     const session = this.sessions.get(terminalId);
     if (session && session.record.status === "running") {
+      session.inputRevision++;
+      session.confirmation = undefined;
+      session.cli?.input(data);
       session.ptyProcess.write(data);
     }
+  }
+
+  // This frame carries no arbitrary bytes. Identical pasted escape
+  // sequences go through write() and revoke any pending confirmation.
+  reportFocus(terminalId: string, focused: boolean) {
+    const session = this.sessions.get(terminalId);
+    if (session?.record.status === "running") session.ptyProcess.write(focused ? "\x1b[I" : "\x1b[O");
   }
 
   resize(terminalId: string, cols: number, rows: number): void {
@@ -172,9 +320,144 @@ export class PtySessionManager {
     }
   }
 
+  cancelChatReturn(sessionId: string, terminalId: string, token: string) {
+    const terminal = this.sessions.get(terminalId);
+    // A late dismissal must not revoke a newer warning, even on this PTY.
+    if (!terminal?.confirmation || terminal.record.linkedAgentSessionId !== sessionId ||
+        terminal.confirmation.token !== token) return false;
+    terminal.confirmation = undefined;
+    return true;
+  }
+
+  // A confirmation belongs only to this PTY, conversation and process tree.
+  prepareChatReturn(session: AgentSessionRecord, token?: string):
+    { warning: CliReturnWarning } | { finish: () => Promise<{ detachedTerminal?: boolean }> } {
+    this.refreshDetached();
+    const terminal = session.activeTerminalId && this.sessions.get(session.activeTerminalId);
+    if (!terminal) {
+      // The runtime restarted or the terminal was already closed. There is
+      // no managed process to stop, and a stored PID must never be targeted.
+      if (token !== undefined) throw new Error("终端已变更，请重新返回聊天。");
+      if (this.writers.blocked(session)) return { warning: { reason: "unknown" } };
+      return { finish: async () => ({}) };
+    }
+    const { record, cli, confirmation } = terminal;
+    if (record.worktreeId !== session.worktreeId || record.linkedAgentSessionId !== session.id ||
+        cli && cli.provider !== session.providerId) {
+      throw new Error("终端与当前会话不匹配，已保留终端。");
+    }
+    terminal.confirmation = undefined;
+    // Only node-pty's bundled ConPTY backend releases the pseudoconsole
+    // and waits for all attached clients to disconnect, not just the shell.
+    const agent = windowsAgent(terminal.ptyProcess);
+    const canObserveExit = process.platform !== "win32" || agent?._useConpty && agent._useConptyDll;
+    const inspect = () => {
+      if (!canObserveExit) return { verdict: "unknown" as const };
+      if (record.status === "exited") return { verdict: "exited" as const, tree: [] };
+      return cli?.inspect() ?? { verdict: "unknown" as const };
+    };
+    const work = inspect();
+    const current = work.verdict === "unknown" ? [] : work.tree;
+    if (work.verdict === "unknown") this.observeCli(session);
+    this.writers.remember(session, current);
+    if (!this.captureJob(terminal) || this.writers.blocked(session, current)) {
+      if (token !== undefined) throw new Error("终端任务已变更或确认已过期，已保留终端。");
+      return { warning: { reason: "unknown" } };
+    }
+    const sourceOf = (probe: typeof work) =>
+      JSON.stringify([session.providerSessionId, session.policy, terminal.inputRevision, probe]);
+    const source = sourceOf(work);
+    let expires: number | undefined;
+    if (token !== undefined) {
+      if (work.verdict !== "other" || !confirmation || confirmation.token !== token || confirmation.source !== source ||
+          confirmation.expires <= Date.now()) throw new Error("终端任务已变更或确认已过期，已保留终端。请重新返回聊天。");
+      expires = confirmation.expires;
+    } else if (work.verdict === "unknown") {
+      // The same shell can host a completely different task. Without a full
+      // process identity there is no safe close token, even for the PTY handle.
+      return { warning: { reason: "unknown" } };
+    } else if (work.verdict === "other") {
+      const token = randomUUID();
+      terminal.confirmation = { token, source, expires: Date.now() + 60_000 };
+      return { warning: { reason: work.verdict, token } };
+    }
+    const recheck = () => {
+      if (this.sessions.get(record.id) !== terminal || sourceOf(inspect()) !== source ||
+          expires !== undefined && expires <= Date.now()) {
+        throw new Error("终端任务已变更或确认已过期，已保留终端。请重新返回聊天。");
+      }
+    };
+    // Import may fail or take time. Recheck after a successful import, right
+    // before closing, without yielding to another command between them.
+    const finish = async () => {
+      if (work.verdict === "exited") {
+        recheck();
+        // Preserve scrollback and any idle shell as an ordinary terminal tab.
+        this.writers.retire(record.id);
+        record.linkedAgentSessionId = undefined;
+        terminal.cli = undefined;
+        this.events.onLifecycleChange();
+        return { detachedTerminal: true };
+      }
+      if (process.platform === "win32") {
+        await this.closeVerifiedTerminal(terminal, session, work.tree, recheck);
+      } else {
+        recheck();
+        this.closeSession(record.id);
+      }
+      return {};
+    };
+    return { finish };
+  }
+
+  private async closeVerifiedTerminal(terminal: ManagedPtyInstance, session: AgentSessionRecord,
+    tree: TerminalProcess[], recheck: () => void) {
+    const { record } = terminal;
+    const pinned = pinTerminalProcesses(tree);
+    if (!pinned) {
+      terminal.cli = undefined;
+      throw new Error("无法核实终端进程，已保留终端。可再次选择“返回聊天”另开聊天。");
+    }
+    try {
+      recheck();
+      if (!pinned.running()) throw new Error("终端任务已变更，已保留终端。请重新返回聊天。");
+      // Never rediscover targets from a PID after authorization. A launcher
+      // can exit while another client continues using the same ConPTY.
+      const stopped = pinned.stop(recheck);
+      // On refusal the new task may be running under the original shell.
+      // Record it before retiring the launch identity, without stopping it.
+      if (!stopped) this.observeCli(session);
+      record.pid = undefined;
+      terminal.cli = undefined;
+      if (!stopped) {
+        throw new Error("终端任务已变更或无法安全结束，已保留终端。请检查任务或另开独立聊天。");
+      }
+      const disconnected = await new Promise<boolean>(resolve => {
+        if (record.status === "exited") return resolve(true);
+        const timer = setTimeout(() => resolve(false), EXIT_NOTICE_TIMEOUT);
+        terminal.onDisconnect = () => { clearTimeout(timer); resolve(true); };
+      });
+      // Closing the PTY or disposing its output worker here would also
+      // disconnect an unapproved successor. A timeout never grants consent.
+      // A closed pipe alone cannot authorize a later retry if an approved
+      // process is still alive and may still be writing the conversation.
+      if (!disconnected || !pinned.exited() || this.sessions.get(record.id) !== terminal ||
+          !this.captureJob(terminal) || terminal.job !== undefined || this.writers.blocked(session, tree)) {
+        throw new Error("无法确认终端中的任务已全部退出，已保留终端。请检查任务或另开聊天。");
+      }
+      this.writers.retire(record.id);
+      this.sessions.delete(record.id);
+      this.events.onLifecycleChange();
+    } finally {
+      terminal.onDisconnect = undefined;
+      pinned.release();
+    }
+  }
+
   closeSession(terminalId: string): void {
     const session = this.sessions.get(terminalId);
     if (!session) return;
+    this.captureJob(session);
     if (session.record.status === "running") {
       try {
         if (process.platform === "win32" && session.record.pid) {
@@ -194,6 +477,9 @@ export class PtySessionManager {
       }
     }
     releaseOutputWorker(session.ptyProcess);
+    // Closing an exited tab must not drop the only observation handle.
+    this.captureJob(session, true);
+    if (session.job) this.detachedJobs.set(terminalId, { record: session.record, job: session.job });
     this.sessions.delete(terminalId);
     this.events.onLifecycleChange();
   }
@@ -210,9 +496,17 @@ export class PtySessionManager {
     return Array.from(this.sessions.values()).map((s) => ({ ...s.record }));
   }
 
-  disposeAll(): void {
+  async disposeAll() {
     for (const id of Array.from(this.sessions.keys())) {
       this.closeSession(id);
+    }
+    const observed = this.refreshDetached();
+    if (this.detachedJobs.size) {
+      try { await this.writers.launches.handoff(observed); }
+      finally {
+        for (const { job } of this.detachedJobs.values()) job?.release();
+        this.detachedJobs.clear();
+      }
     }
   }
 }

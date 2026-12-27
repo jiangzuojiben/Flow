@@ -33,7 +33,7 @@ async function startTerminal(server, worktreeId, project, root) {
     write(id, data);
   };
   const echo = () => server.ptys.getScrollback(term.id);
-  await until(() => echo().includes("READY-" + term.pid), "Raw PTY did not start");
+  await until(() => echo().includes("READY-" + term.id), "Raw PTY did not start");
   const raw = () => ({ pid: term.pid, writes: writes.map(hex), stdin: hex(received()), echo: echo() });
 
   // Only strip complete replies to recorded terminal requests that also

@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk } from "./desk";
+import { flushDrafts, useBuffers, useDesk } from "./desk";
+import { DraftReadWarning } from "./DraftWarning";
 import { addProject, desk, flow, report, show, useOverlay } from "./actions";
 import { IconButton, ResizeHandle } from "./ui";
 import { AppMenu, Rail, Sidebar, SideHeader } from "./Sidebar";
@@ -13,6 +14,8 @@ import { Panes } from "./Panes";
 import { RecentTabSwitcher } from "./RecentTabSwitcher";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
+import { useDesktopNotifications } from "./notifications";
+import { NoticeConfirmation } from "./NoticeConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import { useReviews } from "./review";
 
@@ -80,6 +83,7 @@ export function Workspace() {
   const rightWidth = Math.min(prefs.rightWidth, Math.max(276, width - (prefs.leftOpen && !compact ? leftWidth : 0) - 360));
   useShortcuts();
   useConversationActivity();
+  useDesktopNotifications();
 
   useEffect(() => {
     if (!watchChanges || !selected) return;
@@ -106,7 +110,7 @@ export function Workspace() {
     const resize = () => setWidth(innerWidth);
     const preventDrop = (e: DragEvent) => { if (e.dataTransfer?.types.includes("Files")) e.preventDefault(); };
     const checkUnsaved = (e: BeforeUnloadEvent) => {
-      if (Object.keys(useBuffers.getState().files).length || Object.keys(useWorkflowDrafts.getState().drafts).length) {
+      if (flushDrafts() || Object.keys(useBuffers.getState().files).length || Object.keys(useWorkflowDrafts.getState().drafts).length) {
         e.preventDefault();
         e.returnValue = true;
       }
@@ -156,9 +160,11 @@ export function Workspace() {
     {wt && floating?.visible && <Suspense fallback={null}>
       <FloatingTerminal wtId={wt.id} name={wt.name} id={floating.id} key={floating.id}/>
     </Suspense>}
+    {!settingsOpen && <DraftReadWarning/>}
     <StatusBar/>
     <Toast/>
     <Dialogs/>
+    <NoticeConfirmation/>
   </div>;
 }
 

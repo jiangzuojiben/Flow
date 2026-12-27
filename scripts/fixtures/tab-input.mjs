@@ -9,4 +9,4 @@ process.stdin.on("data", data => {
   for (const byte of data) console.log("ACK-" + byte.toString(16).padStart(2, "0"));
 });
 process.stdin.resume();
-console.log("READY-" + process.pid);
+console.log("READY-" + process.env.FLOW_TERMINAL_ID);

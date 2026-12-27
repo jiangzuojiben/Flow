@@ -5,6 +5,7 @@ import { useFlowStore } from "../store/useFlowStore";
 import { desk, selected, useOverlay } from "./actions";
 import { usePreviews } from "./BrowserTab";
 import { useBuffers, useDesk } from "./desk";
+import { useNoticeTarget } from "./notifications";
 import { shortcutBlocked } from "./shortcuts";
 import { tabColor } from "./tabAppearance";
 import { getChat, recentTabs, tabName, type Group, type Tab } from "./tabs";
@@ -22,7 +23,9 @@ export function RecentTabSwitcher({ wtId }: { wtId?: string }) {
     return layout?.groups[layout.focused];
   });
   const [preview, setPreview] = useState<Preview>();
-  const blocked = useOverlay(s => !!s.overlay);
+  const overlayBlocked = useOverlay(s => !!s.overlay);
+  const noticeBlocked = useNoticeTarget(s => !!s.confirmation);
+  const blocked = overlayBlocked || noticeBlocked;
   // A physical press outlives its preview, including the listener replacement
   // when the new pane, editor or terminal gets focus. A fresh down also ends
   // the previous press if another window received the missing Tab keyup.
