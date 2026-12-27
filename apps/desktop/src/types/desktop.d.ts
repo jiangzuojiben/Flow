@@ -27,6 +27,7 @@ export interface FlowDesktopBridge {
   onNotificationClick: (callback: (target: ConversationNotice) => void) => () => void;
   onNotificationFailed: (callback: () => void) => () => void;
   setZoom: (factor: number) => Promise<void>;
+  getWindowZoom: () => number;
   getServerUrl: () => Promise<string>;
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;

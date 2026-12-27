@@ -190,6 +190,7 @@ export type FlowCommand =
       type: "terminal.close";
       terminalId: string;
     }
+  | { type: "services.list"; fresh?: boolean }
   | {
       type: "session.create";
       worktreeId: string;
@@ -409,6 +410,19 @@ export interface MessageMatch {
   preview: string;
 }
 
+export interface LocalService {
+  worktreeId: string;
+  terminalId: string;
+  pid: number;
+  host: "127.0.0.1" | "[::1]";
+  port: number;
+}
+
+export interface LocalServiceScan {
+  services: LocalService[];
+  unassignedPorts: number;
+}
+
 export type FlowCommandResultMap = {
   "agents.update": { settings: AgentSettings; agents: AppStateSnapshot["installedAgents"] };
   "agents.refresh": { detected: number };
@@ -440,6 +454,7 @@ export type FlowCommandResultMap = {
   "worktree.checkpoint": { checkpointRef: string; commitSha: string };
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
+  "services.list": LocalServiceScan;
   "session.create": { session: AgentSessionRecord; terminal?: TerminalSessionRecord };
   "session.update": { session: AgentSessionRecord };
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
