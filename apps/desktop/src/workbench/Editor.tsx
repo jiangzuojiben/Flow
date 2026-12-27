@@ -9,6 +9,8 @@ import { oneDark } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { copyText, flow, notice, overlayOpen, report, selected, show } from "./actions";
+import { matchShortcut } from "./keybindings";
+import { shortcutBlocked } from "./shortcuts";
 import { useBuffers, useDesk } from "./desk";
 import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
@@ -151,8 +153,7 @@ export function Editor({ wt, tab, focused }: {
           indentOnInput(), bracketMatching(), foldGutter(), syntax, theme, oneDark,
           wrapping.of(useDesk.getState().prefs.wrapLines ? EditorView.lineWrapping : []),
           keymap.of([
-            { key: "Mod-s", run: () => { report(save()); return true; } },
-            ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab,
+            ...defaultKeymap, ...historyKeymap, ...searchKeymap.filter(binding => binding.run !== openSearchPanel), indentWithTab,
           ]),
           EditorView.updateListener.of(update => {
             if (update.docChanged && !update.transactions.some(t => t.annotation(Transaction.remote))) {
@@ -282,17 +283,17 @@ export function Editor({ wt, tab, focused }: {
     if (!preview && !overlayOpen() && !tab.selection?.search) editor.focus();
     const find = () => { setPreview(false); openSearchPanel(editor); };
     const handle = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
-        document.querySelector("dialog[open], .popup") || !(event.target as Element)?.closest?.(".editor-pane") && !preview) return;
-      const { code, altKey, shiftKey } = event;
-      const mod = event.ctrlKey || event.metaKey;
+      const target = event.target instanceof Element ? event.target : undefined;
+      if (!target?.closest(".editor-pane") && !(preview && target === document.body)) return;
+      const action = matchShortcut(event, "editor", useDesk.getState().prefs.shortcuts);
+      if (!action || shortcutBlocked(event)) return;
       let run: (() => void) | undefined;
-      if (mod && shiftKey && code === "KeyV" && markdown) run = () => setPreview(v => !v);
-      if (mod && !shiftKey && !altKey && code === "KeyS") run = () => report(save());
-      if (mod && !shiftKey && !altKey && code === "KeyH") run = find;
-      if (!mod && altKey && code === "KeyZ") run = toggleWrap;
-      if (!preview && mod && altKey && code === "KeyC") run = () => copyText(contextText(context()));
-      if (!preview && mod && shiftKey && code === "KeyA") run = review;
+      if (action === "preview" && markdown) run = () => setPreview(v => !v);
+      if (action === "save") run = () => report(save());
+      if (action === "replace") run = find;
+      if (action === "wrap") run = toggleWrap;
+      if (!preview && action === "copyContext") run = () => copyText(contextText(context()));
+      if (!preview && action === "review") run = review;
       if (!run) return;
       event.preventDefault();
       event.stopPropagation();
@@ -320,15 +321,15 @@ export function Editor({ wt, tab, focused }: {
     <div className="editor-header">
       <span className="truncate">{tab.path}</span>
       <div className="spacer"/>
-      {markdown && <IconButton label={preview ? "返回编辑 (Ctrl+Shift+V)" : "预览 Markdown (Ctrl+Shift+V)"}
+      {markdown && <IconButton label={preview ? "返回编辑" : "预览 Markdown"} shortcut="preview"
         disabled={!loaded} aria-pressed={preview} onClick={() => setPreview(v => !v)}>{preview ? <CodeXml/> : <Eye/>}</IconButton>}
       {!preview && <>
-        <IconButton label="添加评审意见 (Ctrl+Shift+A)" disabled={!loaded} onClick={review}><MessageSquarePlus/></IconButton>
-        <IconButton label="自动换行 (Alt+Z)" aria-pressed={wrap} onClick={toggleWrap}><WrapText/></IconButton>
+        <IconButton label="添加评审意见" shortcut="review" disabled={!loaded} onClick={review}><MessageSquarePlus/></IconButton>
+        <IconButton label="自动换行" shortcut="wrap" aria-pressed={wrap} onClick={toggleWrap}><WrapText/></IconButton>
       </>}
       <IconButton label="复制相对路径" onClick={() => copyText(tab.path)}><Copy/></IconButton>
       <IconButton label="重新加载文件" disabled={status.busy} onClick={refresh}><RefreshCw/></IconButton>
-      <IconButton label="保存文件 (Ctrl+S)" disabled={!dirty || status.busy} onClick={() => report(save())}><Save/></IconButton>
+      <IconButton label="保存文件" shortcut="save" disabled={!dirty || status.busy} onClick={() => report(save())}><Save/></IconButton>
     </div>
     {error && <div className="empty-note">{error}</div>}
     {loaded && session.current && <ExternalFileChange status={status} session={session.current}

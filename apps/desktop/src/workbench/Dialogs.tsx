@@ -12,7 +12,8 @@ import { Timeline } from "./Chat";
 import { OrcaProjects } from "./OrcaProjects";
 import { GitCommit } from "./GitCommit";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
-import { shortcutList } from "./shortcuts";
+import { useDesk } from "./desk";
+import { scopeNames, shortcutIds, shortcutListLabel, shortcuts, shortcutScopes } from "./keybindings";
 import { useNoticeEditor } from "./notifications";
 
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
@@ -270,6 +271,23 @@ function SessionHistory({ id, title }: { id: string; title: string }) {
   </Modal>;
 }
 
+function ShortcutList() {
+  const prefs = useDesk(s => s.prefs);
+  return <Modal title="键盘快捷键" close={close} width={520}>
+    <div className="form-body setting-list">
+      <button className="secondary" onClick={() => show({ type: "settings", page: "shortcuts" })}>自定义快捷键</button>
+      {shortcutScopes.map(scope => <section key={scope}>
+        <h3>{scopeNames[scope]}</h3>
+        {shortcutIds.filter(id => shortcuts[id].scope === scope).map(id =>
+          <div className="agent-info" key={id}>{shortcuts[id].label}<kbd>{shortcutListLabel(id, prefs.shortcuts) || "未设置"}</kbd></div>)}
+      </section>)}
+      <h3>输入与列表导航</h3>
+      <div className="agent-info">发送消息<kbd>{prefs.sendWithMod ? "Ctrl+Enter" : "Enter"}</kbd></div>
+      <div className="agent-info">在项目列表中切换、打开或编辑<kbd>↑ ↓ / Enter / F2</kbd></div>
+    </div>
+  </Modal>;
+}
+
 export function Dialogs() {
   const overlay = useOverlay(s => s.overlay);
   if (!overlay) return null;
@@ -285,7 +303,7 @@ export function Dialogs() {
     case "renameEntry": return <RenameEntry {...overlay}/>;
     case "commit": return <GitCommit wt={overlay.wt}/>;
     case "review": return <ReviewForm scope={overlay.scope} edit={overlay.edit}/>;
-    case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent} target={overlay.agent}/></Suspense>;
+    case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent} target={overlay.agent} initialPage={overlay.page}/></Suspense>;
     case "newWorktree": return <WorktreeForm project={overlay.project} initialBase={overlay.baseRef}/>;
     case "editWorktree": {
       const project = flow().snapshot.projects.find(p => p.id === overlay.wt.projectId);
@@ -295,10 +313,6 @@ export function Dialogs() {
     case "confirm": return <Form title={overlay.title} accept={overlay.accept} submit={overlay.run} danger={!overlay.neutral}>
       <p className="confirm-copy">{overlay.message}</p>
     </Form>;
-    case "shortcuts": return <Modal title="键盘快捷键" close={close} width={490}>
-      <div className="form-body setting-list">
-        {shortcutList.map(([label, shortcut]) => <div className="agent-info" key={label}>{label}<kbd>{shortcut}</kbd></div>)}
-      </div>
-    </Modal>;
+    case "shortcuts": return <ShortcutList/>;
   }
 }

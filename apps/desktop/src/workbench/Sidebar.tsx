@@ -9,6 +9,8 @@ import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared"
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
 import { useFlowStore, type NavSection } from "../store/useFlowStore";
 import { useDesk } from "./desk";
+import { shortcutLabel, shortcutTitle } from "./keybindings";
+import { inputMethodActive } from "./inputMethod";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
@@ -38,21 +40,21 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
     </>}
     <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加项目</Action>
     {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
-    <Action icon={<GitBranch/>} hint="Ctrl N" onClick={() => createWorktree()}>新建工作区</Action>
-    <Action icon={<CircleDot/>} hint="Ctrl ⇧ U" onClick={() => newAgent()}>新建智能体</Action>
+    <Action icon={<GitBranch/>} shortcut="newWorkspace" onClick={() => createWorktree()}>新建工作区</Action>
+    <Action icon={<CircleDot/>} shortcut="newAgent" onClick={() => newAgent()}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat()}>新建聊天</Action>
-    <Action icon={<SquareTerminal/>} hint="Ctrl T" onClick={() => report(newTerminal())}>新建终端</Action>
+    <Action icon={<SquareTerminal/>} shortcut="newTerminal" onClick={() => report(newTerminal())}>新建终端</Action>
     <hr/>
-    <Action icon={<Search/>} hint="Ctrl K" onClick={() => show({ type: "search" })}>搜索所有内容</Action>
-    <Action icon={<PanelLeft/>} hint="Ctrl B" onClick={() => desk().configure({ leftOpen: !prefs.leftOpen })}>
+    <Action icon={<Search/>} shortcut="search" onClick={() => show({ type: "search" })}>搜索所有内容</Action>
+    <Action icon={<PanelLeft/>} shortcut="toggleLeft" onClick={() => desk().configure({ leftOpen: !prefs.leftOpen })}>
       {prefs.leftOpen ? "隐藏" : "显示"}侧边栏
     </Action>
     <Action icon={<Layers/>} onClick={() => desk().configure({ rail: !prefs.rail })}>
       {prefs.rail ? "隐藏" : "显示"}导航栏
     </Action>
     <hr/>
-    <Action icon={<Settings/>} hint="Ctrl ," onClick={() => show({ type: "settings" })}>设置</Action>
-    <Action hint="Ctrl /" onClick={() => show({ type: "shortcuts" })}>键盘快捷键</Action>
+    <Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
+    <Action shortcut="help" onClick={() => show({ type: "shortcuts" })}>键盘快捷键</Action>
   </Popup>;
 }
 
@@ -66,12 +68,12 @@ export function SideHeader() {
       </svg>
     </button>
     <AppMenu/>
-    <IconButton label="切换侧边栏 (Ctrl+B)" onClick={() => desk().configure({ leftOpen: false })}>
+    <IconButton label="切换侧边栏" shortcut="toggleLeft" onClick={() => desk().configure({ leftOpen: false })}>
       <SidebarToggleIcon side="left"/>
     </IconButton>
     <div className="spacer"/>
-    <IconButton label="返回 (Ctrl+Alt+←)" disabled={!back} onClick={() => flow().navigate("back")}><ArrowLeft/></IconButton>
-    <IconButton label="前进 (Ctrl+Alt+→)" disabled={!forward} onClick={() => flow().navigate("forward")}><ArrowRight/></IconButton>
+    <IconButton label="返回" shortcut="back" disabled={!back} onClick={() => flow().navigate("back")}><ArrowLeft/></IconButton>
+    <IconButton label="前进" shortcut="forward" disabled={!forward} onClick={() => flow().navigate("forward")}><ArrowRight/></IconButton>
   </div>;
 }
 
@@ -115,12 +117,12 @@ export function Rail() {
         {key === "inbox" && pending + unread > 0 && <span className="unread" aria-label={pending + " 项待处理，" + unread + " 条未读"}/>}
       </IconButton>)}
     <Popup label="更多工具" trigger={<Ellipsis/>}>
-      <Action icon={<FolderClosed/>} hint="Ctrl ⇧ E" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("files"); }}>资源管理器</Action>
-      <Action icon={<GitBranch/>} hint="Ctrl ⇧ G" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("diff"); }}>源代码管理</Action>
+      <Action icon={<FolderClosed/>} shortcut="files" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("files"); }}>资源管理器</Action>
+      <Action icon={<GitBranch/>} shortcut="sourceControl" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("diff"); }}>源代码管理</Action>
       <Action icon={<MessageSquare/>} onClick={() => show({ type: "search", scope: "chats" })}>会话历史</Action>
       <hr/>
       <Action onClick={() => desk().configure({ rail: false })}>隐藏导航栏</Action>
-      <Action onClick={() => show({ type: "shortcuts" })}>键盘快捷键</Action>
+      <Action shortcut="help" onClick={() => show({ type: "shortcuts" })}>键盘快捷键</Action>
     </Popup>
     <div className="spacer"/>
     <IconButton label="显示当前项" onClick={reveal}><Crosshair/></IconButton>
@@ -216,7 +218,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
     <button className="wt-top" title={wt.path + "\n" + wt.branch} aria-current={selected ? "page" : undefined}
       data-worktree={wt.id} onKeyDown={event => {
-        if (event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return;
+        if (event.ctrlKey || event.metaKey || event.altKey || inputMethodActive(event.nativeEvent)) return;
         if (event.key === "Escape") { event.preventDefault(); focusActiveSurface(); return; }
         if (event.key === "F2") { event.preventDefault(); show({ type: "editWorktree", wt }); return; }
         if (event.key === "Enter") {
@@ -273,7 +275,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <Action icon={<Pin/>} onClick={pin}>{pinned ? "取消置顶" : "置顶工作区"}</Action>
         <Action icon={<Copy/>} onClick={() => copyText(wt.path)}>复制路径</Action>
         {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(wt.path))}>在资源管理器中显示</Action>}
-        {!wt.isMainCheckout && <><hr/><Action danger icon={<Trash2/>} hint="Ctrl ⇧ ⌫"
+        {!wt.isMainCheckout && <><hr/><Action danger icon={<Trash2/>} shortcut="removeWorkspace"
           onClick={() => removeWorktree(wt)}>移除工作区</Action></>}
       </Popup>
     </div>
@@ -340,7 +342,8 @@ export function Sidebar() {
   const wtId = useFlowStore(s => s.selectedWorktreeId);
   const layout = useDesk(s => s.layouts[wtId ?? ""]);
   const active = layout?.groups[layout.focused]?.active;
-  const { collapsed, botsHeight, pinned, workspaceView } = useDesk(s => s.prefs);
+  const { collapsed, botsHeight, pinned, workspaceView, shortcuts } = useDesk(s => s.prefs);
+  const searchKeys = shortcutLabel("search", shortcuts, true);
   const groups = useMemo(() => workspaceGroups(snap, { collapsed, pinned, workspaceView }, unread),
     [snap, collapsed, pinned, workspaceView, unread]);
   const clear = () => revealWorktree(snap.worktrees.find(w => w.id === wtId), true, true);
@@ -358,8 +361,8 @@ export function Sidebar() {
   const rooms = snap.teamRooms.filter(room => room.worktreeId === wtId && (!query || room.name.toLowerCase().includes(query.toLowerCase())));
   const resetBots = () => desk().configure({ botsHeight: undefined });
   return <aside className="sidebar" aria-label="项目侧边栏">
-    <button className="search-button" title="搜索所有内容 (Ctrl+K)" onClick={() => show({ type: "search" })}>
-      <Search/><span>搜索</span><kbd>Ctrl K</kbd>
+    <button className="search-button" title={shortcutTitle("搜索所有内容", "search", shortcuts)} onClick={() => show({ type: "search" })}>
+      <Search/><span>搜索</span>{searchKeys && <kbd>{searchKeys}</kbd>}
     </button>
     <div className="side-sections" ref={list}>
       <section className={"bots-section" + (!botsOpen ? " folded" : "")} ref={botsRef}
@@ -416,7 +419,7 @@ export function Sidebar() {
             项目 {!projectsOpen && <ChevronRight/>}
           </button>
           {groups.length > 0 && workspaceView.groupBy !== "none" && <IconButton className="on-hover"
-            label={workspaceView.groupBy === "project" ? "折叠或展开所有项目 (Ctrl+Shift+H)" : "折叠或展开所有分组 (Ctrl+Shift+H)"} onClick={toggleProjects}>
+            label={workspaceView.groupBy === "project" ? "折叠或展开所有项目" : "折叠或展开所有分组"} shortcut="toggleProjects" onClick={toggleProjects}>
             <ChevronsDownUp/>
           </IconButton>}
           {snap.projects.length > 0 && <WorkspaceControls projects={snap.projects} view={workspaceView} clear={clear}/>}

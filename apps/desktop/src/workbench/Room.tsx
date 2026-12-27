@@ -5,6 +5,7 @@ import { useFlowStore } from "../store/useFlowStore";
 import { createRoom, deleteRoom, flow, overlayOpen, report, show } from "./actions";
 import { Timeline, type DisplayMessage } from "./Chat";
 import { blankPrompt, updatePrompt, useBuffers, useDesk } from "./desk";
+import { inputMethodActive } from "./inputMethod";
 import { QuotePreview } from "./SelectionReply";
 import { Action, Avatar, IconButton, Popup } from "./ui";
 import { providerNames } from "./tabs";
@@ -83,7 +84,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
           hint={bot.id === room.moderatorBotId ? "主持人" : providerNames[bot.providerId]} onClick={() => show({ type: "bot", bot })}>{bot.name}</Action>)}
       </Popup>
       <Popup label="群聊操作" trigger={<Ellipsis/>} align="end">
-        <Action icon={<Search/>} hint="Ctrl F" onClick={() => setFind(true)}>在群聊中查找</Action>
+        <Action icon={<Search/>} shortcut="find" onClick={() => setFind(true)}>在群聊中查找</Action>
         <Action icon={<Plus/>} onClick={createRoom}>新建群聊</Action>
         <Action icon={<Trash2/>} disabled={running} danger onClick={() => deleteRoom(room)}>删除群聊</Action>
       </Popup>
@@ -108,7 +109,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
         <ComposerInput aria-label="群聊输入框" {...fieldProps} readOnly={sending}
           clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
           placeholder={rounds ? "向群聊发送消息，可 @ 指定成员" : "发一条消息，不触发讨论"} onKeyDown={e => {
-            if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            if (composing || inputMethodActive(e.nativeEvent)) return;
             if (choices.length && !e.shiftKey) {
               if (e.key === "Escape") { e.preventDefault(); hide(); return; }
               if (["ArrowDown", "ArrowUp"].includes(e.key)) {
