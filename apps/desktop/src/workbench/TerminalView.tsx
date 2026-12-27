@@ -8,6 +8,7 @@ import { closeTab, desk, dockFloating, fail, flow, notice, openFile, report, spl
 import { openPreview } from "./BrowserTab";
 import { registerTerminalLinks } from "./terminalLinkProvider";
 import { surfaceAction } from "./tabs";
+import { observeTerminalInput, replayTerminalHistory } from "./terminalHistory";
 import { useDesk } from "./desk";
 import { IconButton, ResizeHandle } from "./ui";
 
@@ -20,6 +21,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const [find, setFind] = useState(false);
   const [value, setValue] = useState("");
   const connected = useFlowStore(s => s.connected);
+  const switching = useFlowStore(s => s.switchingSurface);
   const record = useFlowStore(s => s.snapshot.terminals.find(t => t.id === id));
   const root = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === record?.worktreeId)?.path);
   const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === sessionId));
@@ -84,13 +86,15 @@ export function TerminalView({ id, sessionId, focused, floating }: {
       }
       return true;
     });
-    const onData = terminal.onData(data => sendWsFrame({ kind: "pty.input", terminalId: id, data }));
+    const onData = observeTerminalInput(terminal,
+      data => sendWsFrame({ kind: "pty.input", terminalId: id, data }),
+      focused => sendWsFrame({ kind: "pty.focus", terminalId: id, focused }));
     let ready = false;
     const unsubscribe = subscribePtyStream(id, event => {
       if (event.type === "scrollback") {
         ready = true;
         terminal.reset();
-        terminal.write(event.data);
+        replayTerminalHistory(terminal, event.data);
       } else if (event.type === "output" && ready) terminal.write(event.data);
     });
     const resize = () => {
@@ -130,7 +134,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     <div className="pane-actions">
       {record?.launchWarning && <span className="terminal-launch-warning" role="status"
         title={record.launchWarning} aria-label={record.launchWarning}>未确认隔离</span>}
-      {session && agent?.supportsStructuredChat && <button className="back-chat" onClick={() =>
+      {session && agent?.supportsStructuredChat && <button className="back-chat" disabled={switching || !connected} onClick={() =>
         report(switchSurface(session.worktreeId, { kind: "session", id: session.id }))}>
         <MessageSquare size={13}/>{surfaceAction(session, agent).label}
       </button>}
@@ -151,7 +155,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     <div ref={host} className="terminal-body"/>
     {!connected || !running ? <div className="terminal-ended">
       {!connected ? "正在重新连接…" : "终端已退出" + (record?.exitCode !== undefined ? " · " + record.exitCode : "")}
-      {sessionId && connected && <button className="secondary" onClick={() => report(flow().switchSessionSurface(sessionId, "cli"))}>
+      {sessionId && connected && <button className="secondary" disabled={switching} onClick={() => report(flow().switchSessionSurface(sessionId, "cli"))}>
         <RefreshCw size={14}/>重新连接 CLI
       </button>}
     </div> : null}
