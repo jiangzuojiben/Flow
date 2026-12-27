@@ -153,7 +153,9 @@ try {
     '});',
   ].join("\n"));
   const create = server.ptys.createSession.bind(server.ptys);
-  server.ptys.createSession = request => create({ ...request, executable: { file: process.execPath, args: [repl] } });
+  server.ptys.createSession = request => create({
+    ...request, executable: undefined, terminalShell: { id: "powershell", file: process.execPath, args: [repl] },
+  });
   const read = server.ptys.getScrollback.bind(server.ptys);
   const fit = server.ptys.resize.bind(server.ptys);
   let attaches = 0, resizes = 0;

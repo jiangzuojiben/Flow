@@ -47,6 +47,9 @@ import type {
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, notice, report, show } from "../../workbench/actions";
+import { shortcutBlocked } from "../../workbench/shortcuts";
+import { useDesk } from "../../workbench/desk";
+import { matchShortcut, shortcutLabel } from "../../workbench/keybindings";
 import { clearWorkflow, editWorkflow, useWorkflowDrafts } from "../../workbench/workflowDrafts";
 
 interface DagNodeCardData extends Record<string, unknown> {
@@ -252,6 +255,7 @@ export function WorkflowStudio({
   decisionGates,
 }: WorkflowStudioProps) {
   const { dispatchCommand, selectWorktree, setActiveNav, snapshot } = useFlowStore();
+  const saveKey = useDesk(s => shortcutLabel("save", s.prefs.shortcuts));
 
   const projectWorkflows = useMemo(
     () => workflows.filter((w) => w.projectId === worktree.projectId),
@@ -415,8 +419,8 @@ export function WorkflowStudio({
 
   useEffect(() => {
     const save = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey ||
-        e.code !== "KeyS" || document.querySelector("dialog[open], .popup, .floating-terminal:focus-within")) return;
+      if (matchShortcut(e, "editor", desk().prefs.shortcuts) !== "save" ||
+        shortcutBlocked(e) || document.querySelector(".floating-terminal:focus-within")) return;
       e.preventDefault();
       if (!e.repeat && !activeRun) report(handleSaveActive());
     };
@@ -730,7 +734,8 @@ export function WorkflowStudio({
               </div>
             )}
             {!activeRun && edited && <div className="workflow-dirty">
-              <span>{stale ? "版本已更新。请保留需要的内容，再载入最新版本。" : "有未保存的修改，按 Ctrl+S 保存后可运行。"}</span>
+              <span>{stale ? "版本已更新。请保留需要的内容，再载入最新版本。" :
+                "有未保存的修改，" + (saveKey ? "按 " + saveKey + " " : "") + "保存后可运行。"}</span>
               <span className="spacer"/>
               <button type="button" className="secondary" disabled={saving} onClick={() => show({
                 type: "confirm", title: "放弃工作流修改？", message: "将恢复到上次保存的版本。",

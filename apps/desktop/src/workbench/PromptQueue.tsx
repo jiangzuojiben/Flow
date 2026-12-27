@@ -1,8 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Image, ListOrdered, Pause, Pencil, Play, X } from "lucide-react";
 import type { AgentSessionRecord, FlowCommand } from "@flow/shared";
 import { flow, report } from "./actions";
 import { IconButton, Modal } from "./ui";
+import { useDismissOnNotice, useNoticeEditor } from "./notifications";
 
 type Operation = Extract<FlowCommand, { type: "session.queue" }>["operation"];
 type Editor = { id: string; text: string; original: string; images: number };
@@ -12,14 +13,23 @@ export function PromptQueue({ session }: { session: AgentSessionRecord }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const queue = session.queue;
+  const generation = useRef(0);
+  useNoticeEditor(editor && (busy || editor.text !== editor.original) && queue?.items.length
+    ? "编辑待发消息" : undefined, busy);
+  useDismissOnNotice(!!queue?.items.length, () => {
+    // An edit response may arrive after the notification took focus.
+    generation.current++;
+    setEditor(undefined);
+  });
   if (!queue?.items.length) return null;
   const { paused, items } = queue;
   const perform = async (operation: Operation) => {
     if (busy) return;
+    const started = generation.current;
     setBusy(true);
     try {
       const { prompt } = await flow().dispatchCommand({ type: "session.queue", sessionId: session.id, operation });
-      if (operation.action === "edit" && prompt !== undefined) {
+      if (operation.action === "edit" && prompt !== undefined && started === generation.current) {
         setError("");
         setEditor({ id: operation.id, text: prompt, original: prompt, images: items.find(q => q.id === operation.id)?.imageCount ?? 0 });
       }

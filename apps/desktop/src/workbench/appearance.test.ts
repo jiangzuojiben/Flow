@@ -21,13 +21,16 @@ describe("workbench appearance", () => {
   });
 
   it("hydrates old v1 preferences and persists changes without replacing unknown fields or layouts", async () => {
-    const prefs = { zoom: 1.2, chatFont: 17, terminalFont: 16, policy: "plan_readonly", future: { flag: true } };
-    const layouts = { project: { groups: [{ tabs: [{ id: "pty", kind: "terminal" }], active: "pty" }], focused: 0, closed: [] } };
+    const prefs = { zoom: 1.2, chatFont: 17, terminalFont: 16, policy: "plan_readonly", rememberDrafts: true, future: { flag: true } };
+    const layouts = {
+      project: { groups: [{ tabs: [{ id: "pty", kind: "terminal" }], active: "pty" }], focused: 0, direction: "right", ratio: 0.5, closed: [] },
+    };
     const key = "flow.workbench.v1";
     const data = new Map([[key, JSON.stringify({ version: 0, state: { prefs, layouts } })]]);
     const storage = {
       getItem: (name: string) => data.get(name) ?? null,
       setItem: (name: string, value: string) => data.set(name, value),
+      removeItem: (name: string) => data.delete(name),
     };
     vi.stubGlobal("window", Object.assign(new EventTarget(), { localStorage: storage }));
     vi.stubGlobal("localStorage", storage);

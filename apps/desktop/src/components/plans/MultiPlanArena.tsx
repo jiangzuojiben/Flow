@@ -27,6 +27,9 @@ import type {
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, show } from "../../workbench/actions";
+import { useNoticeEditor } from "../../workbench/notifications";
+
+const initialPresets = ["mock-minimal", "mock-refactor"];
 
 interface CandidatePreset {
   key: string;
@@ -76,10 +79,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
   }, [installedAgents]);
 
   const [prompt, setPrompt] = useState("");
-  const [selectedPresets, setSelectedPresets] = useState<string[]>([
-    "mock-minimal",
-    "mock-refactor",
-  ]);
+  const [selectedPresets, setSelectedPresets] = useState(initialPresets);
   const [generating, setGenerating] = useState(false);
 
   const [selectedPlanIds, setSelectedPlanIds] = useState<string[]>([]);
@@ -90,6 +90,9 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
   const [exportedJson, setExportedJson] = useState<PlanDecisionsExport | null>(null);
   const [copiedExport, setCopiedExport] = useState(false);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
+  const edited = prompt || verifyCommand !== "npm test" || selectedPlanIds.length || Object.keys(noteDrafts).length ||
+    selectedPresets.length !== initialPresets.length || initialPresets.some(id => !selectedPresets.includes(id));
+  useNoticeEditor(edited ? "多方案评审" : undefined, generating || racing || !!revisingPlanId);
 
   const projectPlans = useMemo(
     () =>

@@ -31,6 +31,10 @@
 .file-row:is(:hover,[aria-pressed=true]), .match-row:hover { background: var(--hover); }
 .file-row svg { width: 13px; height: 13px; color: var(--muted); }
 .file-row span.truncate { flex: 1; }
+.tree-entry .file-row { min-height: 26px; padding-right: 30px; }
+.tree-entry .file-row:hover { background: transparent; }
+.tree-entry:has(.row-menu[aria-expanded=true]) { background: var(--hover); }
+.tree-empty { padding-block: 3px; font-size: 11px; color: var(--muted); }
 .match-row { border-radius: 6px; display: flex; flex-direction: column; align-items: stretch; width: 100%; padding: 5px 9px; text-align: left; }
 .match-row span { font-size: 12px; }
 .match-row code { font-size: 11px; color: var(--secondary); }

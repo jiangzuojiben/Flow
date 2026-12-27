@@ -1,5 +1,5 @@
-import { contextBridge, ipcRenderer } from "electron";
-import type { FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
+import { contextBridge, ipcRenderer, webFrame } from "electron";
+import type { ConversationNotice, FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
 
 const bridge: FlowDesktopBridge = {
   isElectron: true,
@@ -7,7 +7,19 @@ const bridge: FlowDesktopBridge = {
   electronVersion: process.versions.electron,
   getHostname: () => ipcRenderer.invoke("flow:hostname"),
   keepAwake: (enabled, display) => ipcRenderer.invoke("flow:keep-awake", enabled, display),
+  notify: (target, muteFocused) => ipcRenderer.invoke("flow:notify", target, muteFocused),
+  onNotificationClick: callback => {
+    const handle = (_event: unknown, target: ConversationNotice) => callback(target);
+    ipcRenderer.on("flow:notification-click", handle);
+    return () => { ipcRenderer.off("flow:notification-click", handle); };
+  },
+  onNotificationFailed: callback => {
+    const handle = () => callback();
+    ipcRenderer.on("flow:notification-failed", handle);
+    return () => { ipcRenderer.off("flow:notification-failed", handle); };
+  },
   setZoom: (factor) => ipcRenderer.invoke("flow:zoom", factor),
+  getWindowZoom: () => webFrame.getZoomFactor(),
   getServerUrl: () => ipcRenderer.invoke("flow:get-server-url"),
   pickDirectory: () => ipcRenderer.invoke("flow:pick-directory"),
   pickAgentExecutable: () => ipcRenderer.invoke("flow:pick-agent-executable"),
@@ -15,6 +27,13 @@ const bridge: FlowDesktopBridge = {
   listOrcaProjects: () => ipcRenderer.invoke("flow:list-orca-projects"),
   pickPreviewElement: (id, x, y, detail) => ipcRenderer.invoke("flow:pick-preview-element", id, x, y, detail),
   openInExplorer: (targetPath: string) => ipcRenderer.invoke("flow:open-in-explorer", targetPath),
+  setPreviewShortcuts: shortcuts => ipcRenderer.send("flow:preview-shortcuts", shortcuts),
+  setSwitchTabHeld: held => ipcRenderer.send("flow:switch-tab-held", held),
+  onSwitchTabEnd: callback => {
+    const handle = () => callback();
+    ipcRenderer.on("flow:switch-tab-end", handle);
+    return () => { ipcRenderer.off("flow:switch-tab-end", handle); };
+  },
   onPreviewShortcut: callback => {
     const handle = (_event: unknown, key: PreviewShortcut) => callback(key);
     ipcRenderer.on("flow:preview-shortcut", handle);

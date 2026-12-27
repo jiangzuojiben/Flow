@@ -1,0 +1,39 @@
+.shortcut-settings > p { color: var(--pref-muted); line-height: 1.6; }
+.shortcut-settings > p:last-child { margin-top: 16px; }
+.shortcut-settings .pref-section + .pref-section { margin-top: 24px; }
+.shortcut-tools {
+  /* Cover the 22px top padding of .settings-scroll when the controls stick. */
+  position: sticky; top: -22px; z-index: 1; background: var(--pref-bg);
+  padding: 16px 0; margin-bottom: 4px;
+}
+.shortcut-tools .shortcut-search { background: var(--pref-card); margin: 0; flex: 1; min-width: 0; }
+.shortcut-tools .secondary, .shortcut-tools .primary { padding-inline: 10px; }
+.shortcut-filters { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 12px; }
+.shortcut-filters button {
+  padding: 5px 11px; font-weight: 500; border-radius: 7px; color: var(--pref-muted); line-height: 18px;
+}
+.shortcut-filters button:hover { color: var(--strong); background: var(--hover); }
+.shortcut-filters button[aria-pressed=true] { color: var(--strong); background: var(--active); }
+.shortcut-filters small { font-size: 11px; margin-left: 6px; color: var(--muted); }
+.shortcut-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.shortcut-confirm span { flex: 1; color: var(--pref-muted); }
+.shortcut-row { scroll-margin-top: 102px; }
+.shortcut-row + .shortcut-row { border-top: 1px solid var(--line); }
+.shortcut-row .pref-row { gap: 6px; min-height: 50px; }
+.shortcut-row small { display: block; color: var(--pref-muted); font-size: 11.5px; margin-top: 3px; }
+.shortcut-record {
+  border: 1px solid transparent; display: inline-flex; align-items: center; justify-content: flex-end;
+  gap: 8px; min-width: 98px; min-height: 30px; padding: 4px 8px; border-radius: 7px; color: var(--subtle);
+}
+.shortcut-record kbd { color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+.shortcut-record:is(:hover,:focus-visible) { background: var(--hover); color: var(--strong); }
+.shortcut-record[aria-pressed=true] { color: var(--link); background: light-dark(#e3effc, #243345); border-color: var(--focus); }
+.shortcut-row .icon-btn:disabled { opacity: .26; }
+.shortcut-row .icon-btn svg { width: 14px; height: 14px; }
+.shortcut-row .pref-warning { user-select: text; }
+@container settings (max-width: 440px) {
+  .shortcut-record { min-width: 0; max-width: 48%; }
+  .shortcut-filters button { padding-inline: 7px; }
+  .shortcut-tools .pref-line { flex-wrap: wrap; gap: 6px; }
+  .shortcut-tools .shortcut-search { min-width: 136px; }
+}

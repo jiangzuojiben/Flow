@@ -81,6 +81,7 @@ svg { flex: none; }
   min-width: 0;
 }
 .form-body :is(input,textarea,select):focus, .decision textarea:focus { border-color: var(--border-strong); }
+.agent-approval:focus, .decision:focus { outline: 2px solid var(--warning); outline-offset: 2px; }
 .form-body footer { display: flex; margin-top: 2px; gap: 8px; align-items: center; justify-content: flex-end; }
 .form-body .confirm-copy, .error-text { user-select: text; white-space: pre-line; overflow-wrap: anywhere; }
 .modal-sub { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
@@ -142,6 +143,7 @@ svg { flex: none; }
 .search-foot { padding: 9px 15px; color: var(--subtle); border-top: 1px solid var(--line); font-size: 11px; }
 .toast { position: fixed; display: flex; gap: 9px; align-items: center; bottom: 35px; right: 15px; max-width: min(520px,85vw); border-radius: 10px; padding: 7px 9px 7px 13px; z-index: 80; }
 .toast span { max-height: 30vh; overflow: auto; user-select: text; white-space: pre-line; overflow-wrap: anywhere; }
+.workspace:has(.terminal-ended button) .toast { bottom: 88px; }
 .empty-note { padding: 18px; color: var(--subtle); font-size: 12px; text-align: center; overflow-wrap: anywhere; }
 .empty-note svg { display: inline-block; vertical-align: text-bottom; }
 .filter-input { margin: 4px 10px 8px; border-radius: 7px; display: flex; gap: 7px; color: var(--subtle); background: var(--hover); border: 1px solid var(--line); align-items: center; height: 30px; padding: 0 6px; flex: none; }
