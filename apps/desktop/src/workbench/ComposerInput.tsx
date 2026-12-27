@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEventHandler } from "react";
-import { clipboardText, draftTextLimit, longPaste, pastedRanges } from "./pastedText";
+import { clipboardText, draftTextLimit, longPaste, pastedRanges, shouldResetPasteEditor } from "./pastedText";
 import type { InitialPaste } from "./pasteEditor";
 import type { useComposerField } from "./useComposerField";
 import "./pastedText.css";
@@ -46,8 +46,11 @@ export function ComposerInput(props: Props) {
   // deleting the final block so undo/redo still work, up to the next send.
   useLayoutEffect(() => { latest.current = props; });
   useLayoutEffect(() => {
-    if (readOnly && !text && editing) {
-      refocus.current = document.activeElement === input.current;
+    const view = editor.current;
+    const active = document.activeElement;
+    const focused = active === input.current || (refocus.current && (!active || active === document.body));
+    if (shouldResetPasteEditor({ editing, text, pastes, readOnly, editorText: view?.state.doc.toString() })) {
+      refocus.current = focused;
       first.current = null;
       setEditing(false);
       setRemoved(false);
@@ -59,8 +62,8 @@ export function ComposerInput(props: Props) {
       return;
     }
     if (!editing) setEditing(true);
-    const view = editor.current;
     if (view && view.state.doc.toString() === text && view.state.readOnly === readOnly) return;
+    if (readOnly && !view?.state.readOnly) refocus.current = focused;
     setRemoved(false);
     editor.current = driver.createPasteView(host.current!, view, {
       text, pastes, readOnly, first: first.current, label: props["aria-label"], placeholder: props.placeholder,
@@ -76,9 +79,11 @@ export function ComposerInput(props: Props) {
       },
     });
     input.current = editor.current.contentDOM;
-    if (refocus.current || first.current) editor.current.focus();
+    if (!readOnly) {
+      if (focused || first.current) editor.current.focus();
+      refocus.current = false;
+    }
     first.current = null;
-    refocus.current = false;
   }, [driver, rich, editing, text, pastes, readOnly]);
   useLayoutEffect(() => {
     editor.current?.requestMeasure();

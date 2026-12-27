@@ -10,6 +10,20 @@ export function longPaste(text: string) {
   return text.length >= 1024 || text.split("\n", 12).length >= 12;
 }
 
+// Keep CodeMirror mounted after the user deletes the final block in-place so
+// undo/redo still work, but switch back to the native textarea on any external
+// clear (including a send/queue clear batched with setSending(false)).
+export function shouldResetPasteEditor(state: {
+  editing: boolean;
+  text: string;
+  pastes?: PasteRange[];
+  readOnly: boolean;
+  editorText?: string;
+}) {
+  return state.editing && !state.text && !state.pastes?.length &&
+    (state.readOnly || state.editorText === undefined || state.editorText !== "");
+}
+
 // A paste inside an expanded block leaves the surrounding text editable.
 // Use positions, not a search for the inserted string (which can repeat).
 export function pastedRanges(ranges: PasteRange[], { from, to, insert }: PasteEdit) {
