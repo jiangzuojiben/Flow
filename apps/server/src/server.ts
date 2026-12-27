@@ -830,6 +830,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     });
     await hub.start();
     store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
+    epicRunner.reloadFromStore();
     ready = true;
   } catch (err) {
     await hub.close();
