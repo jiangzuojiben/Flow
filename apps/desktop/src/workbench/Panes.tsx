@@ -62,6 +62,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
   wt: WorktreeRecord; group: Group; index: number; last: boolean; splitView: boolean; down: boolean;
 }) {
   const snap = useFlowStore(s => s.snapshot);
+  const switching = useFlowStore(s => s.switchingSurface);
   const prefs = useDesk(s => s.prefs);
   const closed = useDesk(s => s.layouts[wt.id]?.closed.length);
   const expanded = useDesk(s => s.layouts[wt.id]?.expanded);
@@ -148,7 +149,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
     <div className="tab-tools" ref={popup}>
       <Popup label="窗格操作" trigger={<Ellipsis/>} align="end" width={244}>
         {chat && agent?.supportsStructuredChat && agent.supportsInteractiveCli && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} hint="Ctrl ⇧ J"
-          disabled={"status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
+          disabled={switching || "status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
           {surfaceAction(chat, agent).label}
         </Action>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}

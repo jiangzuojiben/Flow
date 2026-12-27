@@ -153,6 +153,7 @@ svg { flex: none; }
 .search-foot { padding: 9px 15px; color: #999; border-top: 1px solid var(--line); font-size: 11px; }
 .toast { position: fixed; display: flex; gap: 9px; align-items: center; bottom: 35px; right: 15px; max-width: min(520px,85vw); border-radius: 10px; padding: 7px 9px 7px 13px; z-index: 80; }
 .toast span { max-height: 30vh; overflow: auto; user-select: text; white-space: pre-line; overflow-wrap: anywhere; }
+.workspace:has(.terminal-ended button) .toast { bottom: 88px; }
 .empty-note { padding: 18px; color: #999; font-size: 12px; text-align: center; overflow-wrap: anywhere; }
 .empty-note svg { display: inline-block; vertical-align: text-bottom; }
 .filter-input { margin: 4px 10px 8px; border-radius: 7px; display: flex; gap: 7px; color: #9d9d9d; background: #ffffff0d; border: 1px solid #ffffff15; align-items: center; height: 30px; padding: 0 6px; flex: none; }

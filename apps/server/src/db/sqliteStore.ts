@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -22,6 +22,10 @@ import type {
 import { queuePreviews } from "./promptQueue.js";
 
 export type StoreListener = (event: DomainEventRecord, snapshot: AppStateSnapshot) => void;
+
+export function nativeClaimHash(providerId: string, nativeId: string): string {
+  return createHash("sha256").update(`${providerId}\0${nativeId.toLowerCase()}`).digest("hex");
+}
 
 // Keep the executable definition private. Only its version belongs in live snapshots.
 const runColumns = `id, workflow_id, workflow_name, workflow_kind, project_id, worktree_id,
@@ -147,6 +151,25 @@ export class FlowSqliteStore {
         images_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_queued_prompts ON queued_prompts (session_id, position);
+
+      CREATE TABLE IF NOT EXISTS transcript_claims (
+        id TEXT PRIMARY KEY,
+        session_id TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+        worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+        provider_id TEXT NOT NULL,
+        native_hash TEXT,
+        started_at INTEGER NOT NULL,
+        bound_at INTEGER,
+        ended_at INTEGER,
+        owner_pid INTEGER,
+        owner_started TEXT
+      );
+      CREATE INDEX IF NOT EXISTS transcript_claims_scope
+        ON transcript_claims (worktree_id, provider_id, started_at);
+      CREATE INDEX IF NOT EXISTS transcript_claims_native
+        ON transcript_claims (provider_id, native_hash);
+      CREATE INDEX IF NOT EXISTS transcript_claims_open
+        ON transcript_claims (ended_at) WHERE ended_at IS NULL;
 
       CREATE TABLE IF NOT EXISTS plans (
         id TEXT PRIMARY KEY,
@@ -329,6 +352,60 @@ export class FlowSqliteStore {
         // Column already exists
       }
     }
+
+    this.backfillTranscriptClaims();
+  }
+
+  private backfillTranscriptClaims(): void {
+    const bound = this.db.prepare(`SELECT id, worktree_id, provider_id, provider_session_id
+      FROM agent_sessions WHERE provider_session_id IS NOT NULL`).all() as Array<Record<string, unknown>>;
+    for (const row of bound) {
+      this.recordNativeClaim(
+        String(row.id),
+        String(row.worktree_id),
+        String(row.provider_id),
+        String(row.provider_session_id)
+      );
+    }
+    const legacyChats = this.db.prepare(`SELECT s.id, s.worktree_id, s.provider_id, s.status, s.created_at, s.updated_at
+      FROM agent_sessions s
+      WHERE s.surface = 'chat' AND s.provider_session_id IS NULL
+        AND (s.status = 'running' OR s.last_error IS NOT NULL
+          OR EXISTS (SELECT 1 FROM session_messages m WHERE m.session_id = s.id))
+        AND NOT EXISTS (SELECT 1 FROM transcript_claims c WHERE c.session_id = s.id)`).all() as Array<Record<string, unknown>>;
+    if (!legacyChats.length) return;
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO transcript_claims
+      (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at)
+      VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`);
+    const now = Date.now();
+    for (const row of legacyChats) {
+      const started = Date.parse(String(row.created_at));
+      if (!Number.isFinite(started) || started <= 0) continue;
+      const updated = Date.parse(String(row.updated_at));
+      const ended = row.status === "running"
+        ? Math.max(started, now)
+        : Math.max(started, Number.isFinite(updated) ? updated : started);
+      insert.run(`legacy-chat/${String(row.id)}`, String(row.id), String(row.worktree_id),
+        String(row.provider_id), started, ended);
+    }
+  }
+
+  // Retain only a hash of a native conversation ID so deleting a Flow session
+  // never lets an unrelated unbound CLI claim it, without keeping paths or text.
+  recordNativeClaim(sessionId: string | null, worktreeId: string, providerId: string, nativeId: string): void {
+    if (!nativeId) return;
+    const hash = nativeClaimHash(providerId, nativeId);
+    if (sessionId && this.db.prepare(
+      "SELECT 1 FROM transcript_claims WHERE session_id = ? AND provider_id = ? AND native_hash = ? LIMIT 1"
+    ).get(sessionId, providerId, hash)) {
+      return;
+    }
+    if (!sessionId && !this.getWorktree(worktreeId)) return;
+    const id = sessionId ? `native/${sessionId}/${hash.slice(0, 24)}` : `native/detached/${randomUUID()}`;
+    this.db.prepare(`INSERT OR IGNORE INTO transcript_claims
+      (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at)
+      VALUES (?, ?, ?, ?, ?, 0, 0, 0)`)
+      .run(id, sessionId, worktreeId, providerId, hash);
   }
 
   setAgentStateProvider(provider: FlowSqliteStore["agentState"]): void {
@@ -579,6 +656,9 @@ export class FlowSqliteStore {
             session.createdAt,
             session.updatedAt
           );
+        if (session.providerSessionId) {
+          this.recordNativeClaim(session.id, session.worktreeId, session.providerId, session.providerSessionId);
+        }
       }
     );
   }
@@ -623,6 +703,9 @@ export class FlowSqliteStore {
           next.updatedAt,
           sessionId
         );
+      if (next.providerSessionId) {
+        this.recordNativeClaim(sessionId, next.worktreeId, next.providerId, next.providerSessionId);
+      }
     };
 
     if (eventType) {
@@ -651,6 +734,30 @@ export class FlowSqliteStore {
 
   deleteAgentSession(sessionId: string): void {
     this.appendEvent("session.deleted", sessionId, { sessionId }, () => {
+      const row = this.db.prepare(`SELECT worktree_id, provider_id, provider_session_id, surface, status, created_at, updated_at, last_error,
+        EXISTS (SELECT 1 FROM session_messages m WHERE m.session_id = agent_sessions.id) AS has_messages,
+        EXISTS (SELECT 1 FROM transcript_claims c WHERE c.session_id = agent_sessions.id) AS has_claim
+        FROM agent_sessions WHERE id = ?`).get(sessionId) as Record<string, unknown> | undefined;
+      if (row) {
+        const worktreeId = String(row.worktree_id);
+        const providerId = String(row.provider_id);
+        if (row.provider_session_id) {
+          this.recordNativeClaim(sessionId, worktreeId, providerId, String(row.provider_session_id));
+        } else if (!row.has_claim && row.surface === "chat" &&
+          (row.status === "running" || row.last_error || row.has_messages)) {
+          const started = Date.parse(String(row.created_at));
+          const updated = Date.parse(String(row.updated_at));
+          if (Number.isFinite(started) && started > 0) {
+            const ended = row.status === "running"
+              ? Math.max(started, Date.now())
+              : Math.max(started, Number.isFinite(updated) ? updated : started);
+            this.db.prepare(`INSERT OR IGNORE INTO transcript_claims
+              (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at)
+              VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`)
+              .run(`deleted-chat/${sessionId}`, sessionId, worktreeId, providerId, started, ended);
+          }
+        }
+      }
       this.db.prepare("DELETE FROM agent_sessions WHERE id = ?").run(sessionId);
     });
   }

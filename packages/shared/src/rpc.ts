@@ -32,6 +32,10 @@ import type {
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 
+export type CliReturnWarning =
+  | { reason: "other"; token: string }
+  | { reason: "unknown"; token?: never };
+
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
@@ -194,6 +198,14 @@ export type FlowCommand =
       type: "session.switchSurface";
       sessionId: string;
       targetSurface: SessionSurfaceMode;
+      sourceTerminalId?: string;
+      confirmTerminalClose?: string;
+    }
+  | {
+      type: "session.cancelTerminalClose";
+      sessionId: string;
+      terminalId: string;
+      token: string;
     }
   | {
       type: "session.syncTranscript";
@@ -391,7 +403,10 @@ export type FlowCommandResultMap = {
     importedCount: number;
     resumeCommand?: string;
     preservedTerminal?: boolean;
+    terminalWarning?: CliReturnWarning;
+    detachedTerminal?: boolean;
   };
+  "session.cancelTerminalClose": { cancelled: boolean };
   "session.syncTranscript": {
     session: AgentSessionRecord;
     importedCount: number;
@@ -433,6 +448,7 @@ export type WsClientMessage =
   | { kind: "pty.attach"; terminalId: string; cols?: number; rows?: number }
   | { kind: "pty.detach"; terminalId: string }
   | { kind: "pty.input"; terminalId: string; data: string }
+  | { kind: "pty.focus"; terminalId: string; focused: boolean }
   | { kind: "pty.resize"; terminalId: string; cols: number; rows: number };
 
 // WebSocket Server -> Client Messages
