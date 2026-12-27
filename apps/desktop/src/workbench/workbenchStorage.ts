@@ -19,7 +19,7 @@ function validPreferences(prefs: Preferences, defaults: Preferences) {
     (!prefs.rememberDraftAttachments || prefs.rememberDrafts) &&
     strings(prefs.collapsed) && strings(prefs.pinned) && record(prefs.avatars) && Object.values(prefs.avatars).every(Number.isFinite) &&
     Object.hasOwn(agentNames, prefs.preferred) && ["plan_readonly", "worktree_write"].includes(prefs.policy) &&
-    ["diff", "files", "search", "events"].includes(prefs.panel);
+    ["diff", "files", "search", "events", "services"].includes(prefs.panel);
 }
 
 function validTab(tab: Tab) {
@@ -117,7 +117,7 @@ export function splitLegacyAttachments(saved: Workbench & { prompts: Buffers }, 
       };
       saved.layouts[worktreeId] = openTab(openTab(saved.layouts[worktreeId], fileTab), tab);
       saved.prompts[fileTab.id] = { text: "", attachments: prompt.attachments };
-      saved.prompts[tab.id] = { text: prompt.text, attachments: [] };
+      saved.prompts[tab.id] = { ...prompt, attachments: [] };
     }
   }
 }
@@ -137,7 +137,14 @@ export function recoverEdits(saved: Workbench & { prompts: Buffers }, live: Work
       if (old && (!saved.layouts[wtId] || !tabs(saved.layouts[wtId]).some(t => t.id === tab.id && t.kind === tab.kind))) return;
       if (old && tab.kind === "room") {
         // Rooms accept only text. Keep both messages in the original room.
-        prompts[tab.id] = { ...edit, text: edit.text + "\n\n" + old.text };
+        const shift = edit.text.length + 2;
+        const pastes = [...(edit.pastes ?? []), ...(old.pastes?.map(r => ({ ...r, from: r.from + shift, to: r.to + shift })) ?? [])];
+        const pasteMissing = edit.pasteMissing || old.pasteMissing;
+        prompts[tab.id] = {
+          ...edit, text: edit.text + "\n\n" + old.text,
+          ...(pastes.length ? { pastes } : {}),
+          ...(pasteMissing ? { pasteMissing } : {}),
+        };
       } else if (old) {
         const chat = getChat(tab, snapshot);
         if (!chat) return;

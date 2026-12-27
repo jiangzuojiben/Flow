@@ -5,11 +5,12 @@ import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, typ
 import { defaultWorkspaceView, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
+import type { PasteDraft } from "./pastedText";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
 
-export type Panel = "files" | "search" | "diff" | "events";
+export type Panel = "files" | "search" | "diff" | "events" | "services";
 export type Preferences = {
   leftOpen: boolean;
   leftWidth: number;
@@ -109,7 +110,7 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 
 // Keep file contents and attachment data out of persistent preferences.
 export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
-export type PromptDraft = { text: string; attachments: Attachment[]; quote?: MessageQuote };
+export type PromptDraft = PasteDraft & { attachments: Attachment[]; quote?: MessageQuote };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 interface Buffers {
   prompts: Record<string, PromptDraft>;
@@ -124,7 +125,7 @@ export const useBuffers = create<Buffers>((set) => ({
   setPrompt: (key, value) => set(s => {
     const prompts = { ...s.prompts };
     delete prompts[key];
-    if (value.text || value.attachments.length || value.quote) prompts[key] = value;
+    if (value.text || value.attachments.length || value.quote || value.pasteMissing) prompts[key] = value;
     return { prompts };
   }),
   setFile: (key, value) => set(s => {

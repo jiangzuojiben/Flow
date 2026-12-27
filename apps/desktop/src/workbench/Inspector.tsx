@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Activity, Camera, Check, File, FilePlus, Files, FolderPlus, GitBranch,
-  FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, X,
+  FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, Server, X,
 } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
@@ -13,6 +13,7 @@ import { ContentSearch } from "./ContentSearch";
 import { GitHistory, GitScopePicker, type GitScope } from "./GitHistory";
 import { sectionFor } from "./patchRows";
 import { Explorer } from "./Explorer";
+import { LocalServices } from "./LocalServices";
 import { draftReview, locationLabel, removeNote, useReviews } from "./review";
 
 function ReviewList({ wtId }: { wtId: string }) {
@@ -117,6 +118,7 @@ const tabs = [
   { id: "search", label: "搜索", icon: Search },
   { id: "diff", label: "源代码管理", icon: GitBranch },
   { id: "events", label: "事件", icon: Activity },
+  { id: "services", label: "本地服务", icon: Server },
 ] as const;
 
 export function Inspector({ wt }: { wt: WorktreeRecord }) {
@@ -158,5 +160,6 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
       </> : <GitHistory wt={wt} scope={scope} refresh={refresh}/>}
     </>}
     {panel === "events" && <Events/>}
+    {panel === "services" && <LocalServices wtId={wt.id} refresh={refresh}/>}
   </aside>;
 }

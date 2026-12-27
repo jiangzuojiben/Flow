@@ -760,3 +760,27 @@ test("disable waits out an in-flight write, clears only draft data and surfaces 
   expect([...data.values()].join("")).not.toContain("原文");
   expect(prompts.a.attachments).toEqual([one]);
 });
+
+test("paste ranges and pasteMissing participate in whole-version commits, ownership and overflow retention", async () => {
+  const long = Array.from({ length: 14 }, (_, i) => "日志行 " + i).join("\n");
+  const pasted: PromptDraft = { text: "前" + long + "后", pastes: [{ from: 1, to: 1 + long.length }], attachments: [one] };
+  const missing: PromptDraft = { text: "", pasteMissing: true, attachments: [] };
+  await saveDrafts({ a: pasted, b: missing }, ids, all);
+  const { snapshot } = readDraftSnapshot();
+  expect(snapshot.owners).toEqual({
+    a: { kind: "session", worktreeId: "first" },
+    b: { kind: "session", worktreeId: "first" },
+  });
+  const loaded = readWorkbench(defaults)!;
+  expect((await restoreCopies(loaded.prompts))(loaded.prompts)).toEqual({ a: pasted, b: missing });
+  // Overflow retains both previous paste ranges and verified ownership without promoting new attachments.
+  await saveDrafts({ a: { text: tooLong, attachments: [picture] }, b: missing }, ids, all);
+  expect(useDraftStatus.getState().skipped).toEqual(new Set(["a"]));
+  const retained = readWorkbench(defaults)!;
+  expect((await restoreCopies(retained.prompts))(retained.prompts)).toEqual({ a: pasted, b: missing });
+  expect([...disk.values()]).toEqual([one]);
+  // Attachment opt-out while oversized still preserves previous paste ranges and strips files.
+  await saveDrafts({ a: { text: tooLong, attachments: [picture] }, b: missing }, ids, textOnly);
+  expect(disk.size).toBe(0);
+  expect(readWorkbench(defaults)?.prompts).toEqual({ a: { ...pasted, attachments: [] }, b: missing });
+});
