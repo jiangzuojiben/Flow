@@ -4,6 +4,7 @@ import { buildInteractive, resolveProgram } from "./agentLaunch.js";
 import { record, records, startAgentRpc, stringValue, type ObjectValue } from "./agentRpc.js";
 import type { AgentSettingsService } from "./agentSettings.js";
 import { requirePiLimitedTools } from "./cliProbe.js";
+import { piContext } from "./contextUsage.js";
 import type { AgentAdapter, AgentTurnRequest, InteractiveParams } from "./types.js";
 
 function modelKey(m: ObjectValue) {
@@ -49,6 +50,8 @@ export class PiAdapter implements AgentAdapter {
     }
     let outputText = "", thinkingText = "", failure = "", messageText = "";
     let accepting = false;
+    let sessionFile = "", compacting = false;
+    let activeModel: ObjectValue = {};
     const tools = new Map<string, SessionToolEvent>();
     let finish!: () => void;
     const complete = new Promise<void>(resolve => { finish = resolve; });
@@ -67,7 +70,10 @@ export class PiAdapter implements AgentAdapter {
           return;
         }
         if (!accepting) return;
-        if (type === "message_update") {
+        if (["auto_compaction_start", "auto_compaction_end", "compaction_start", "compaction_end"].includes(type)) {
+          compacting = type.endsWith("_start");
+          emit({ type: "context_usage", providerSessionId: sessionFile });
+        } else if (type === "message_update") {
           const event = record(frame.assistantMessageEvent);
           const text = stringValue(event.delta);
           if (event.type === "text_delta") append(text);
@@ -78,6 +84,7 @@ export class PiAdapter implements AgentAdapter {
         } else if (type === "message_end") {
           const msg = record(frame.message);
           if (msg.role !== "assistant") return;
+          if (!compacting) emit({ type: "context_usage", providerSessionId: sessionFile, usage: piContext(msg, activeModel) });
           if (msg.stopReason === "error" || msg.stopReason === "aborted") failure = stringValue(msg.errorMessage) || "Pi 回合已中断";
           const full = plainText(msg.content);
           if (full.startsWith(messageText)) append(full.slice(messageText.length));
@@ -101,12 +108,13 @@ export class PiAdapter implements AgentAdapter {
     }, signal, "pi");
     try {
       const state = await rpc.call("get_state", {});
-      const sessionFile = stringValue(state.sessionFile);
+      sessionFile = stringValue(state.sessionFile);
       if (!isAbsolute(sessionFile) || req.providerSessionId && relative(req.providerSessionId, sessionFile))
         throw new Error("Pi 未返回匹配的会话文件，未发送消息");
       if (!req.providerSessionId) emit({ type: "session_init", providerSessionId: sessionFile });
       const models = piModels(await rpc.call("get_available_models", {}));
-      const current = modelKey(record(state.model));
+      activeModel = record(state.model);
+      const current = modelKey(activeModel);
       this.settings.observeModels("pi", revision, {
         models, defaultModel: models.find(m => m.id === current)?.id, defaultEffort: stringValue(state.thinkingLevel) || undefined,
       });
@@ -115,6 +123,7 @@ export class PiAdapter implements AgentAdapter {
         if (slash <= 0 || slash === req.model.length - 1) throw new Error("Pi 的模型格式为 provider/model");
         const model = await rpc.call("set_model", { provider: req.model.slice(0, slash), modelId: req.model.slice(slash + 1) });
         if (modelKey(model) !== req.model) throw new Error("Pi 未切换到指定的模型");
+        activeModel = model;
       }
       if (req.effort) await rpc.call("set_thinking_level", { level: req.effort });
       accepting = true;

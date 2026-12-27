@@ -1,5 +1,5 @@
 import {
-  AGENT_CATALOG, type AgentModel, type AgentPermission, type AgentProviderId, type AgentStreamEvent, type SessionToolEvent,
+  AGENT_CATALOG, contextUsage, type AgentModel, type AgentPermission, type AgentProviderId, type AgentStreamEvent, type SessionToolEvent,
 } from "@flow/shared";
 import type { AgentAdapter, AgentTurnRequest, InteractiveParams } from "./types.js";
 import { buildInteractive, resolveProgram } from "./agentLaunch.js";
@@ -176,6 +176,7 @@ export class CatalogAdapter implements AgentAdapter {
     let outputText = "", thinkingText = "", sessionId = req.providerSessionId;
     let provisional: { id: string; entries: ReturnType<typeof reportedCatalog> } | undefined;
     let accepting = false, replayedAt = 0;
+    let compacting = false, activeModel = req.model;
     const tools = new Map<string, SessionToolEvent>();
     const rpc = startAgentRpc({ file, cwd: req.cwd, env, args: [...base, ...custom, ...permissions] }, {
       notify: (method, params) => {
@@ -195,6 +196,23 @@ export class CatalogAdapter implements AgentAdapter {
         if (!accepting) { replayedAt = Date.now(); return; }
         const text = stringValue(record(update.content).text);
         switch (update.sessionUpdate) {
+          case "usage_update":
+            if (!compacting && sessionId) emit({ type: "context_usage", providerSessionId: sessionId,
+              usage: contextUsage(update.used, update.size, true) });
+            break;
+          case "compaction_update":
+            // The summary request can report the pre-compaction window.
+            compacting = update.status === "in_progress";
+            if (sessionId) emit({ type: "context_usage", providerSessionId: sessionId });
+            break;
+          case "config_option_update": {
+            const model = records(update.configOptions).find(o => o.category === "model" || o.id === "model");
+            if (model && sessionId && activeModel !== model.currentValue) {
+              activeModel = stringValue(model.currentValue);
+              emit({ type: "context_usage", providerSessionId: sessionId });
+            }
+            break;
+          }
           case "agent_message_chunk":
             if (text) { outputText += text; emit({ type: "text_delta", text }); }
             break;
@@ -262,6 +280,7 @@ export class CatalogAdapter implements AgentAdapter {
       const initial = readCatalog(open);
       this.settings.observeModels(this.providerId, revision, initial);
       const configured = await configureSession(rpc, open, sessionId, req);
+      activeModel = req.model ?? configured.defaultModel;
       if (req.model || req.effort) {
         // Never present a per-chat model selection as the CLI default.
         this.settings.observeModels(this.providerId, revision, {
