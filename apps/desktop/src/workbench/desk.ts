@@ -1,6 +1,6 @@
 import { create } from "zustand";
-import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
-import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
+import { DEFAULT_AGENTS, type AgentSettings, type TerminalShellId } from "@flow/shared";
+import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { defaultWorkspaceView, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
@@ -28,6 +28,7 @@ export type Preferences = {
   zoom: number;
   chatFont: number;
   terminalFont: number;
+  terminalShell?: TerminalShellId;
   wrapLines: boolean;
   floatingHeight: number;
   sendWithMod: boolean;
@@ -112,7 +113,7 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 
 // Keep file contents and attachment data out of persistent preferences.
 export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
-export type PromptDraft = PasteDraft & { attachments: Attachment[]; quote?: MessageQuote };
+export type PromptDraft = PasteDraft & { attachments: Attachment[]; quote?: MessageQuote; reviewRefs?: ReviewRef[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 interface Buffers {
   prompts: Record<string, PromptDraft>;

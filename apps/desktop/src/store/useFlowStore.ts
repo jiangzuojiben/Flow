@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { TerminalShellError } from "@flow/shared";
 import { reconcileRemoved, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
@@ -114,7 +115,7 @@ export interface FlowUiState {
   diffLoading: boolean;
   switchingSurface: boolean;
   sessionNotice: string | null;
-  lastError: string | null;
+  lastError: string | TerminalShellError | null;
   surfaceError: { sessionId: string; cause: unknown } | null;
 
   initialize: () => Promise<void>;
@@ -355,7 +356,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     }).catch(error => {
       const message = "无法连接本地运行时，请稍后重试。";
       if (cmd.type.startsWith("worktree.history") && !signal?.aborted) throw new Error(message);
-      if (cmd.type !== "files.search" && cmd.type !== "files.check" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && !signal?.aborted) {
+      if (cmd.type !== "files.search" && cmd.type !== "files.check" && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && !signal?.aborted) {
         set({ lastError: message, surfaceError: null });
       }
       throw error;
@@ -364,10 +365,12 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       ok: boolean;
       result?: FlowCommandResultMap[C["type"]];
       error?: string;
+      code?: string;
     };
     if (!res.ok || !payload.ok || payload.result === undefined) {
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
-      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history") && cmd.type !== "services.list" && cmd.type !== "agents.discover") {
+      if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);
+      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history") && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover") {
         set({ lastError: errMsg, surfaceError: null });
       }
       throw new Error(errMsg);

@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
+import { TerminalShellError } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
 import { DraftReadWarning } from "./DraftWarning";
@@ -17,7 +18,7 @@ import { useConversationActivity } from "./activity";
 import { useDesktopNotifications } from "./notifications";
 import { NoticeConfirmation } from "./NoticeConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
-import { useReviews } from "./review";
+import { useReviewSync } from "./review";
 
 const FloatingTerminal = lazy(() => import("./TerminalView").then(m => ({ default: m.FloatingTerminal })));
 
@@ -61,7 +62,10 @@ function Toast() {
   }, [notice, error]);
   if (!error && !notice) return null;
   return <div className="toast" role={error ? "alert" : "status"}>
-    {error && <CircleAlert size={15} className="danger"/>}<span>{error || notice}</span>
+    {error && <CircleAlert size={15} className="danger"/>}<span>{error instanceof Error ? error.message : error || notice}</span>
+    {error instanceof TerminalShellError && <button className="secondary" onClick={() => {
+      close(); show({ type: "settings", page: "terminal" });
+    }}>修复 Shell</button>}
     <IconButton label="关闭提示" onClick={close}><X/></IconButton>
   </div>;
 }
@@ -83,6 +87,7 @@ export function Workspace() {
   const rightWidth = Math.min(prefs.rightWidth, Math.max(276, width - (prefs.leftOpen && !compact ? leftWidth : 0) - 360));
   useShortcuts();
   useConversationActivity();
+  useReviewSync(selected);
   useDesktopNotifications();
 
   useEffect(() => {
@@ -93,17 +98,6 @@ export function Workspace() {
     }, 6500);
     return () => clearInterval(timer);
   }, [watchChanges, selected]);
-  useEffect(() => {
-    const clean = () => {
-      if (!flow().ready) return;
-      const { notes } = useReviews.getState();
-      const kept = notes.filter(n => flow().snapshot.worktrees.some(w => w.id === n.wtId));
-      if (kept.length !== notes.length) useReviews.setState({ notes: kept });
-    };
-    return useFlowStore.subscribe((s, prev) => {
-      if (s.snapshot.worktrees !== prev.snapshot.worktrees) clean();
-    });
-  }, []);
 
   useEffect(() => {
     void flow().initialize();

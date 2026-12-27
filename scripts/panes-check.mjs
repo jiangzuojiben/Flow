@@ -104,7 +104,7 @@ try {
   await pane(0).locator(chat).fill(draft);
   await press("Control+t");
   await focused(0, shell);
-  await pane(0).getByRole("tab", { name: "终端" }).click({ button: "right" });
+  await pane(0).getByRole("tab", { selected: true }).click({ button: "right" });
   await page.getByRole("menuitem", { name: "移至右侧新窗格" }).click();
   await focused(1, shell);
   const terminal = server.ptys.listSessions()[0].id;

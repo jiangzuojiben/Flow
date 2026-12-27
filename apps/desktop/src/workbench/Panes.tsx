@@ -23,6 +23,7 @@ import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { Room } from "./Room";
+import { TerminalShellMenu } from "./TerminalShells";
 import { tabColor } from "./tabAppearance";
 import { TabOptions } from "./TabOptions";
 import "./tabNavigation.css";
@@ -44,6 +45,7 @@ function NewTab({ index }: { index: number }) {
     <Action icon={<Globe/>} shortcut="newBrowser" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
     <Action icon={<FileText/>} shortcut="openFile" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
     <Action icon={<FileText/>} shortcut="newMarkdown" onClick={() => newFile(true)}>新建 Markdown</Action>
+    <TerminalShellMenu index={index}/>
     <hr/><div className="menu-title">智能体</div>
     {agents.map(a => {
       const cli = agentSurface(settings, a) === "cli";
