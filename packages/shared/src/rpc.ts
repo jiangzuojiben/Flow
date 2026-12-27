@@ -33,6 +33,20 @@ import type {
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 import type { TerminalShellId, TerminalShellOption } from "./terminalShells.js";
 
+export interface WorkspaceSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  useRegex?: boolean;
+  includePattern?: string;
+  excludePattern?: string;
+  /** Return each occurrence with editor coordinates. Older callers get one preview per line. */
+  includePositions?: boolean;
+}
+
+export type CliReturnWarning =
+  | { reason: "other"; token: string }
+  | { reason: "unknown"; token?: never };
+
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
@@ -82,11 +96,11 @@ export type FlowCommand =
       type: "files.list";
       worktreeId: string;
     }
-  | {
+  | ({
       type: "files.search";
       worktreeId: string;
       query: string;
-    }
+    } & WorkspaceSearchOptions)
   | {
       type: "files.create";
       worktreeId: string;
@@ -96,6 +110,12 @@ export type FlowCommand =
       type: "files.read";
       worktreeId: string;
       path: string;
+    }
+  | {
+      type: "files.check";
+      worktreeId: string;
+      path: string;
+      version: string;
     }
   | {
       type: "files.save";
@@ -191,6 +211,14 @@ export type FlowCommand =
       type: "session.switchSurface";
       sessionId: string;
       targetSurface: SessionSurfaceMode;
+      sourceTerminalId?: string;
+      confirmTerminalClose?: string;
+    }
+  | {
+      type: "session.cancelTerminalClose";
+      sessionId: string;
+      terminalId: string;
+      token: string;
     }
   | {
       type: "session.syncTranscript";
@@ -365,6 +393,7 @@ export type FlowCommandResultMap = {
   "files.list": { paths: string[]; truncated: boolean };
   "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
   "files.read": { file: WorkspaceFile };
+  "files.check": { file: WorkspaceFile | null };
   "files.create": { file: WorkspaceFile };
   "files.save": { file: WorkspaceFile };
   "worktree.remove": { removedId: string };
@@ -388,7 +417,10 @@ export type FlowCommandResultMap = {
     importedCount: number;
     resumeCommand?: string;
     preservedTerminal?: boolean;
+    terminalWarning?: CliReturnWarning;
+    detachedTerminal?: boolean;
   };
+  "session.cancelTerminalClose": { cancelled: boolean };
   "session.syncTranscript": {
     session: AgentSessionRecord;
     importedCount: number;
@@ -430,6 +462,7 @@ export type WsClientMessage =
   | { kind: "pty.attach"; terminalId: string; cols?: number; rows?: number }
   | { kind: "pty.detach"; terminalId: string }
   | { kind: "pty.input"; terminalId: string; data: string }
+  | { kind: "pty.focus"; terminalId: string; focused: boolean }
   | { kind: "pty.resize"; terminalId: string; cols: number; rows: number };
 
 // WebSocket Server -> Client Messages

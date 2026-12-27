@@ -3,7 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { TerminalShellError, type TerminalShellOption } from "@flow/shared";
+import { FlowSqliteStore } from "../db/sqliteStore.js";
 import { createFlowServer } from "../server.js";
+import { CliWriters } from "./cliWriters.js";
 import { PtySessionManager } from "./ptyManager.js";
 import { detectTerminalShells, resolveTerminalShell } from "./terminalShells.js";
 
@@ -77,9 +79,10 @@ describe("Windows terminal shell discovery", () => {
 });
 
 describe("ordinary terminal boundaries", () => {
-  it("keeps an existing PTY and both native and command-based agent launches independent of the choice", () => {
+  it("keeps an existing PTY and both native and command-based agent launches independent of the choice", async () => {
     spawn.mockClear();
-    const manager = new PtySessionManager({ onOutput() {}, onExit() {}, onLifecycleChange() {} });
+    const store = new FlowSqliteStore(":memory:");
+    const manager = new PtySessionManager({ onOutput() {}, onExit() {}, onLifecycleChange() {} }, new CliWriters(store));
     const base = { worktreeId: "worktree", cwd: "workspace" };
     const git = { id: "git-bash" as const, file: "Git/bin/bash.exe", args: ["--login", "-i"] };
     try {
@@ -92,14 +95,20 @@ describe("ordinary terminal boundaries", () => {
         ...base, terminalShell: git, linkedAgentSessionId: "agent",
         executable: { file: "offline-agent.exe", args: ["resume"], env: { FIXTURE: "1" } },
       });
-      expect(native.shell).toBe("offline-agent.exe");
-      expect(spawn.mock.calls[2][1]).toEqual(["resume"]);
+      if (process.platform === "win32") {
+        expect(native.shell).toBe(process.execPath);
+        expect(spawn.mock.calls[2][1]).toEqual([expect.stringMatching(/cmdShim\.ts$/), "offline-agent.exe", "resume"]);
+      } else {
+        expect(native.shell).toBe("offline-agent.exe");
+        expect(spawn.mock.calls[2][1]).toEqual(["resume"]);
+      }
       expect(spawn.mock.calls[2][2].env.CHERE_INVOKING).toBeUndefined();
       const mock = manager.createSession({ ...base, terminalShell: git, linkedAgentSessionId: "mock" });
       expect(mock.shell).not.toBe(git.file);
       expect(manager.listSessions()[0]).toMatchObject({ id: first.id, shell: git.file, status: "running" });
     } finally {
-      manager.disposeAll();
+      await manager.disposeAll();
+      store.close();
       spawn.mockClear();
     }
   });

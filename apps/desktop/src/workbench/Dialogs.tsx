@@ -12,6 +12,7 @@ import { OrcaProjects } from "./OrcaProjects";
 import { GitCommit } from "./GitCommit";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
 import { shortcutList } from "./shortcuts";
+import { useNoticeEditor } from "./notifications";
 
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
 const close = () => show(null);
@@ -21,8 +22,12 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [edited, setEdited] = useState(false);
+  useNoticeEditor(edited ? title : undefined, busy);
   return <Modal title={title} width={width} close={() => { if (!busy) close(); }}>
-    <form className="form-body" onSubmit={async e => {
+    <form className="form-body" onChangeCapture={() => setEdited(true)} onClickCapture={e => {
+      if ((e.target as Element).closest("button[aria-pressed]")) setEdited(true);
+    }} onSubmit={async e => {
       e.preventDefault();
       if (busy || disabled) return;
       setBusy(true);
