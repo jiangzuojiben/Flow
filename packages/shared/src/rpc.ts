@@ -387,6 +387,7 @@ export type FlowCommand =
       type: "team.room.send";
       roomId: string;
       message: string;
+      quote?: { messageId: string; text: string };
       triggerRounds?: boolean;
     }
   | {

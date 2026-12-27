@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { create } from "zustand";
-import { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ExternalLink, Globe, RotateCw, Search, SquareDashedMousePointer, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUp, ArrowDown, ExternalLink, Globe, RotateCw, Scan, Search, SquareDashedMousePointer, X } from "lucide-react";
 import type { WebviewTag } from "electron";
 import { IconButton } from "./ui";
 import { desk, flow, overlayOpen } from "./actions";
 import { ElementPicker } from "./ElementPicker";
+import { ScreenshotPicker } from "./ScreenshotPicker";
 import { useNoticeEditor } from "./notifications";
 
 type Preview = { title?: string; url?: string };
@@ -51,7 +52,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
   const [canBack, setBack] = useState(false);
   const [canForward, setForward] = useState(false);
   const [find, setFind] = useState(false);
-  const [picking, setPicking] = useState(false);
+  const [picking, setPicking] = useState<"element" | "screenshot" | false>(false);
   const [query, setQuery] = useState("");
   const [matches, setMatches] = useState("");
   const element = useRef<HTMLWebViewElement>(null);
@@ -75,6 +76,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
     } catch (e) { setError(e instanceof TypeError ? "请输入正确的网址" : String((e as Error).message)); }
   };
   const reload = (hard = false) => {
+    setPicking(false);
     setError("");
     if (!guest()) { go(); return; }
     if (hard) guest()?.reloadIgnoringCache();
@@ -85,6 +87,10 @@ export function BrowserTab({ wtId, id, active, focused }: {
     setMatches("");
     guest()?.stopFindInPage("clearSelection");
     guest()?.focus();
+  };
+  const togglePicker = (mode: "element" | "screenshot") => {
+    if (find) stopFind();
+    setPicking(picking === mode ? false : mode);
   };
   const search = (text: string, next = false, forward = true) => {
     if (!text) {
@@ -129,6 +135,8 @@ export function BrowserTab({ wtId, id, active, focused }: {
       cleanups.push(() => view.removeEventListener(type, listener));
     };
     on("dom-ready", () => { ready.current = true; sync(); });
+    on("did-start-navigation", e => { if ((e as unknown as Electron.DidStartNavigationEvent).isMainFrame) setPicking(false); });
+    on("render-process-gone", () => { setPicking(false); setBusy(false); setError("网页进程已退出，请重新加载网页。"); });
     on("did-start-loading", () => { setBusy(true); setError(""); setPicking(false); });
     on("did-stop-loading", () => { setBusy(false); sync(); });
     on("did-navigate-in-page", () => { setPicking(false); sync(); });
@@ -159,7 +167,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
   }, [initial, id, wtId, supported]);
 
   return <div className="browser-pane" hidden={!active}>
-    <form className="browser-toolbar" onSubmit={e => { e.preventDefault(); go(); field.current?.blur(); }}>
+    <form className="browser-toolbar" onSubmit={e => { e.preventDefault(); setPicking(false); go(); field.current?.blur(); }}>
       <IconButton label="网页后退" disabled={!canBack} onClick={() => guest()?.goBack()}><ArrowLeft/></IconButton>
       <IconButton label="网页前进" disabled={!canForward} onClick={() => guest()?.goForward()}><ArrowRight/></IconButton>
       <IconButton label={busy ? "停止加载" : "重新加载网页"} disabled={!initial} onClick={() => busy ? guest()?.stop() : reload()}>
@@ -172,9 +180,11 @@ export function BrowserTab({ wtId, id, active, focused }: {
           if (e.key === "Escape") { setDraft(undefined); setCommitted(current?.url || ""); e.currentTarget.blur(); }
         }}/>
       {window.flowDesktop?.pickPreviewElement && <IconButton label="选择页面元素" disabled={busy || !!error || !current?.url}
-        aria-pressed={picking} onClick={() => { if (find) stopFind(); setPicking(!picking); }}>
+        aria-pressed={picking === "element"} onClick={() => togglePicker("element")}>
         <SquareDashedMousePointer/>
       </IconButton>}
+      {window.flowDesktop?.getWindowZoom && <IconButton label="网页截图标注" disabled={busy || !!error || !initial || !current?.url}
+        aria-pressed={picking === "screenshot"} onClick={() => togglePicker("screenshot")}><Scan/></IconButton>}
       <IconButton label="查找网页内容" disabled={!initial} onClick={() => {
         setPicking(false);
         if (find) stopFind(); else setFind(true);
@@ -196,7 +206,9 @@ export function BrowserTab({ wtId, id, active, focused }: {
     {error && <div className="page-error" role="alert">{error}</div>}
     {initial && supported ? <div className="browser-frame">
       <webview ref={element} src={initial} partition={"flow-preview-" + wtId}/>
-      {picking && <ElementPicker wtId={wtId} guest={guest} close={() => setPicking(false)}/>}
+      {picking === "element" && <ElementPicker wtId={wtId} guest={guest} close={() => setPicking(false)}/>}
+      {picking === "screenshot" && active && focused && !busy && !error && current?.url &&
+        <ScreenshotPicker wtId={wtId} id={id} url={current.url} guest={guest} close={() => setPicking(false)}/>}
     </div> :
       <div className="chat-empty">
         <div className="empty-icon"><Globe/></div>

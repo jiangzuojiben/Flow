@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from "electron";
+import { contextBridge, ipcRenderer, webFrame } from "electron";
 import type { ConversationNotice, FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
 
 const bridge: FlowDesktopBridge = {
@@ -19,6 +19,7 @@ const bridge: FlowDesktopBridge = {
     return () => { ipcRenderer.off("flow:notification-failed", handle); };
   },
   setZoom: (factor) => ipcRenderer.invoke("flow:zoom", factor),
+  getWindowZoom: () => webFrame.getZoomFactor(),
   getServerUrl: () => ipcRenderer.invoke("flow:get-server-url"),
   pickDirectory: () => ipcRenderer.invoke("flow:pick-directory"),
   pickAgentExecutable: () => ipcRenderer.invoke("flow:pick-agent-executable"),
