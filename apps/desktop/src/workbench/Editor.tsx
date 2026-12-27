@@ -14,6 +14,7 @@ import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
 import Reply from "./Reply";
 import { contextText } from "./review";
+import { activeEditors, recentEditors as recent, savingFiles as saves } from "./fileRename";
 import { searchRequests } from "./searchSelection";
 import { searchPosition, trackEdits, verifyLine } from "./searchPosition";
 import { EditorFile, editorFile, readError, type DiskStatus } from "./editorFile";
@@ -50,9 +51,6 @@ const theme = EditorView.theme({
 
 // Keep undo/selection local to the open tab. Serialized state avoids retaining
 // destroyed views, event listeners and React closures. Never write it to disk.
-const recent = new Map<string, { state: ReturnType<EditorState["toJSON"]>; scroll: ReturnType<EditorView["scrollSnapshot"]> }>();
-const saves = new Map<string, Promise<void>>();
-
 function replaceText(editor: EditorView, text: string, scroll = editor.scrollSnapshot()) {
   const { state } = editor;
   const previous = state.doc.toString();
@@ -81,7 +79,6 @@ function replaceText(editor: EditorView, text: string, scroll = editor.scrollSna
   }), state.selection.mainIndex);
   editor.dispatch({ changes, selection, effects: scroll.map(scrollChanges) }, diskReplacement());
 }
-
 function isOpen(key: string) {
   const wt = key.slice(0, key.indexOf(":"));
   return useDesk.getState().layouts[wt]?.groups.some(g => g.tabs.some(t => wt + ":" + t.id === key));
@@ -172,6 +169,10 @@ export function Editor({ wt, tab, focused }: {
         : EditorState.create({ doc, extensions });
       const editor = new EditorView({ parent: host.current, state, scrollTo: cached?.scroll });
       if (cached && !restoreHistory) replaceText(editor, doc, cached.scroll);
+      activeEditors.set(key, () => ({
+        state: editor.state.toJSON(historyFields),
+        scroll: editor.scrollSnapshot(),
+      }));
       view.current = editor;
       session.current = new EditorFile({
         draft, setDraft: value => useBuffers.getState().setFile(key, value),
@@ -190,11 +191,10 @@ export function Editor({ wt, tab, focused }: {
       session.current?.close();
       session.current = null;
       const editor = view.current;
-      if (editor && isOpen(key)) {
-        recent.set(key, {
-          state: editor.state.toJSON(historyFields),
-          scroll: editor.scrollSnapshot(),
-        });
+      const snapshot = activeEditors.get(key);
+      activeEditors.delete(key);
+      if (editor && snapshot && isOpen(key)) {
+        recent.set(key, snapshot());
         if (recent.size > 12) recent.delete(recent.keys().next().value!);
       }
       editor?.destroy();
