@@ -2,13 +2,14 @@ import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings, type TerminalShellId } from "@flow/shared";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
+import { defaultWorkspaceView, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
 
-export type Panel = "files" | "search" | "diff" | "events";
+export type Panel = "files" | "search" | "diff" | "events" | "services";
 export type Preferences = {
   leftOpen: boolean;
   leftWidth: number;
@@ -18,6 +19,7 @@ export type Preferences = {
   botsHeight?: number;
   collapsed: string[];
   pinned: string[];
+  workspaceView: WorkspaceView;
   avatars: Record<string, number>;
   preferred: AgentProviderId;
   policy: PermissionPolicy;
@@ -43,7 +45,7 @@ export type Preferences = {
 
 export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
-  collapsed: [], pinned: [], avatars: {}, preferred: "codex", policy: "worktree_write",
+  collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, avatars: {}, preferred: "codex", policy: "worktree_write",
   zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
   rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350,
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
@@ -160,11 +162,15 @@ export function reconcileRemoved(snapshot: AppStateSnapshot, cleanup = true,
   const verified = separateDrafts(all.layouts, all.prompts, targets);
   const worktrees = new Set(snapshot.worktrees.map(w => w.id));
   const bots = new Set(snapshot.roleBots.map(b => b.id));
-  const collapsible = new Set(["projects", "bots", ...bots, ...snapshot.projects.map(p => p.id)]);
+  const projects = new Set(snapshot.projects.map(p => p.id));
+  const projectIds = prefs.workspaceView.projectIds.filter(id => projects.has(id));
+  const collapsible = new Set(["projects", "bots", ...bots, ...projects, ...statusGroups.map(g => g.id)]);
   const next = Object.fromEntries(Object.entries(verified.layouts).filter(([id]) => worktrees.has(id)));
   const pinned = prefs.pinned.filter(id => worktrees.has(id));
   const collapsed = prefs.collapsed.filter(id => collapsible.has(id));
   const avatars = Object.fromEntries(Object.entries(prefs.avatars).filter(([id]) => bots.has(id)));
+  const workspaceView = projectIds.length === prefs.workspaceView.projectIds.length
+    ? prefs.workspaceView : { ...prefs.workspaceView, projectIds };
   // No subscription may publish a half-installed layout, prune a held file,
   // or expose a buffer to a session under a different worktree.
   checkingOwners = true;
@@ -172,7 +178,7 @@ export function reconcileRemoved(snapshot: AppStateSnapshot, cleanup = true,
     held = verified.held;
     useDraftStatus.setState({ isolated: new Set(held.keys()) });
     useBuffers.setState({ prompts: verified.prompts });
-    useDesk.setState({ layouts: next, prefs: { ...prefs, pinned, collapsed, avatars } });
+    useDesk.setState({ layouts: next, prefs: { ...prefs, pinned, collapsed, avatars, workspaceView } });
     for (const id of Object.keys(next)) useDesk.getState().sync(id, snapshot);
   } finally { checkingOwners = false; }
   restoreAttachments(verified.prompts);

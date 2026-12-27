@@ -61,6 +61,7 @@ test.each([
   JSON.stringify({ state: { ...state, prefs: { ...prefs, rememberDrafts: false } } }),
   JSON.stringify({ state: { ...state, prefs: { ...prefs, rememberDraftAttachments: false } } }),
   JSON.stringify({ state: { ...state, prefs: { ...prefs, rememberDraftAttachments: null } } }),
+  JSON.stringify({ state: { ...state, prefs: { ...prefs, workspaceView: null } } }),
   JSON.stringify({ state: { prefs, layouts: {} } }),
   JSON.stringify({ state: { prefs, layouts: { first: { ...layout, groups: [{}] } } } }),
   JSON.stringify({ state: { prefs, layouts: { first: layout, second: layout } } }),
@@ -82,6 +83,12 @@ test("an empty profile and legacy text in a closed tab can both start normally",
   data.set(text, JSON.stringify({ one: "旧内容" }));
   expect(readWorkbench(defaults)).toEqual({ prefs: defaults, layouts: { first: closed }, prompts: { one: draft("旧内容") } });
   expect(draftsAtRisk()).toBe(false);
+  data.set(workbench, JSON.stringify({
+    state: { prefs: { rememberDrafts: true, workspaceView: { projectIds: ["a", 1, "a"], sortBy: "recent", status: "old" } }, layouts: { first: closed } },
+  }));
+  expect(readWorkbench(defaults)?.prefs.workspaceView).toEqual({
+    ...defaults.workspaceView, projectIds: ["a"], sortBy: "recent",
+  });
 });
 
 test("a local tab requires independent ownership even when both copies of the layout have the same mapping", () => {

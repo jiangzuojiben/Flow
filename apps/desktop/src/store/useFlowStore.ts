@@ -349,7 +349,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     }).catch(error => {
       const message = "无法连接本地运行时，请稍后重试。";
       if (cmd.type.startsWith("worktree.history") && !signal?.aborted) throw new Error(message);
-      if (cmd.type !== "files.search" && cmd.type !== "files.check" && cmd.type !== "terminal.shells" && !signal?.aborted) {
+      if (cmd.type !== "files.search" && cmd.type !== "files.check" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && !signal?.aborted) {
         set({ lastError: message, surfaceError: null });
       }
       throw error;
@@ -363,7 +363,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     if (!res.ok || !payload.ok || payload.result === undefined) {
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
       if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);
-      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history") && cmd.type !== "terminal.shells") {
+      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history") && cmd.type !== "terminal.shells" && cmd.type !== "services.list") {
         set({ lastError: errMsg, surfaceError: null });
       }
       throw new Error(errMsg);
