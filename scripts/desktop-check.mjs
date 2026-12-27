@@ -10,6 +10,7 @@ import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { MockAgentAdapter } from "../apps/server/dist/adapters/cliAdapters.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkContentSearch } from "./content-search-check.mjs";
 
 // A real Electron renderer, private user profile, temporary repository and random
 // runtime port. All turns run against Flow's deterministic local test adapter.
@@ -488,6 +489,7 @@ try {
   await page.getByPlaceholder("搜索文件内容").fill("newValue");
   await page.locator(".match-row").first().click();
   await count(tabs, 2);
+  await checkContentSearch(page, shot);
   await press("Control+Shift+g");
   await page.locator(".added").filter({ hasText: "newValue" }).first().waitFor();
   await page.getByTitle("src/index.ts", { exact: true }).and(page.locator(".change-list button")).click();

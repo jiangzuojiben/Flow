@@ -13,6 +13,8 @@ import { Features } from "./Features";
 import { Panes } from "./Panes";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
+import { useDesktopNotifications } from "./notifications";
+import { NoticeConfirmation } from "./NoticeConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import { useReviewSync } from "./review";
 
@@ -81,6 +83,7 @@ export function Workspace() {
   useShortcuts();
   useConversationActivity();
   useReviewSync(selected);
+  useDesktopNotifications();
 
   useEffect(() => {
     if (!watchChanges || !selected) return;
@@ -149,6 +152,7 @@ export function Workspace() {
     <StatusBar/>
     <Toast/>
     <Dialogs/>
+    <NoticeConfirmation/>
   </div>;
 }
 

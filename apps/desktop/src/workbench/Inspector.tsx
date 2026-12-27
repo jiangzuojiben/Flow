@@ -3,12 +3,14 @@ import {
   Activity, Camera, Check, ChevronDown, ChevronRight, File, FilePlus, Files, Folder, FolderOpen, GitBranch,
   FileDiff, GitCommitHorizontal, RefreshCw, Search, X,
 } from "lucide-react";
-import type { WorkspaceMatch, WorktreeRecord } from "@flow/shared";
+import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, newFile, notice, openDiff, openFile, report, show, useDiffTarget } from "./actions";
 import { useDesk } from "./desk";
 import { IconButton } from "./ui";
 import { ReviewList } from "./ReviewList";
+import { ContentSearch } from "./ContentSearch";
+import { GitHistory, GitScopePicker, type GitScope } from "./GitHistory";
 import { sectionFor } from "./patchRows";
 import { useFiles } from "./useFiles";
 
@@ -73,37 +75,7 @@ function Explorer({ wt, refresh }: { wt: WorktreeRecord; refresh: number }) {
   </>;
 }
 
-function ContentSearch({ wt, refresh }: { wt: WorktreeRecord; refresh: number }) {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<WorkspaceMatch[]>([]);
-  const [state, setState] = useState("");
-  useEffect(() => {
-    setResults([]);
-    setState(query.trim() ? "正在搜索…" : "");
-    if (!query.trim()) return;
-    let stale = false;
-    const timer = setTimeout(() => {
-      flow().dispatchCommand({ type: "files.search", worktreeId: wt.id, query }).then(({ matches, truncated }) => {
-        if (stale) return;
-        setResults(matches);
-        setState(`${matches.length} 个匹配项${truncated ? " · 部分结果" : ""}`);
-      }).catch(e => { if (!stale) setState(e.message); });
-    }, 300);
-    return () => { clearTimeout(timer); stale = true; };
-  }, [wt.id, query, refresh]);
-  return <>
-    <div className="filter-input"><Search size={14}/><input autoFocus value={query} aria-label="搜索文件内容" placeholder="搜索文件内容"
-      onChange={e => setQuery(e.target.value)}/></div>
-    {state && <p className="result-count">{state}</p>}
-    <div className="inspector-scroll">{results.map(match =>
-      <button className="match-row" title={match.path} key={match.path + ":" + match.line}
-        onClick={() => openFile(wt.id, match.path, match.line)}>
-        <span className="truncate">{match.path} · {match.line}</span><code className="truncate">{match.preview}</code>
-      </button>)}</div>
-  </>;
-}
-
-function GitPanel({ wt }: { wt: WorktreeRecord }) {
+function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: () => void }) {
   const diff = useFlowStore(s => s.activeDiff);
   const loading = useFlowStore(s => s.diffLoading);
   const [current, setCurrent] = useState("");
@@ -124,9 +96,9 @@ function GitPanel({ wt }: { wt: WorktreeRecord }) {
   if (wt.baseCommit === "NONE") return <div className="empty-note">此文件夹未使用 Git。</div>;
   return <>
     <div className="git-summary">
-      <GitBranch size={13}/><span className="truncate" title={wt.baseCommit + " → " + diff?.headCommit}>
+      <GitBranch size={13}/><span className="truncate" title={wt.branch + " · " + (diff?.headCommit ?? "")}>
         {wt.branch} · {diff?.headCommit === "UNBORN" ? "首次提交前" :
-          (wt.isMainCheckout ? "HEAD" : wt.baseCommit.slice(0, 7)) + " → " + (diff?.headCommit.slice(0, 7) ?? "…")}
+          (diff?.headCommit.slice(0, 7) ?? "…") + " → 工作区"}
       </span>
       <button className="commit-trigger" onClick={() => show({ type: "commit", wt })}><GitCommitHorizontal size={14}/>暂存与提交</button>
       <IconButton label="创建 Git 检查点" title="创建检查点，不改变分支和暂存区" onClick={() => report(checkpoint())}><Camera/></IconButton>
@@ -161,6 +133,8 @@ function GitPanel({ wt }: { wt: WorktreeRecord }) {
       {loading && !diff ? "正在获取变更…" : !diff ? "暂时无法读取 Git 变更" :
         diff.error || (diff.headCommit === "MISSING" ? "工作区目录不存在" : diff.headCommit === "UNBORN" ? "仓库尚未提交" :
           <><Check size={15}/> 工作区没有更改</>)}
+      {diff?.isClean && !wt.isMainCheckout && diff.headCommit !== wt.baseCommit &&
+        <button className="history-more" onClick={viewBranch}>查看工作树已提交的变更</button>}
     </div>}
   </>;
 }
@@ -186,6 +160,11 @@ const tabs = [
 export function Inspector({ wt }: { wt: WorktreeRecord }) {
   const panel = useDesk(s => s.prefs.panel);
   const [refresh, setRefresh] = useState(0);
+  const [scope, setScope] = useState<GitScope>("uncommitted");
+  const target = useDiffTarget(s => s.target);
+  useEffect(() => {
+    if (target?.wtId === wt.id) setScope("uncommitted");
+  }, [target, wt.id]);
   const label = tabs.find(t => t.id === panel)!.label;
   return <aside className="inspector" aria-label="右侧边栏">
     <div className="panel-tabs title-drag native-inset">
@@ -198,14 +177,23 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
       <strong>{label}</strong>
       {panel === "files" && <IconButton label="新建文件" onClick={() => newFile()}><FilePlus/></IconButton>}
       {panel !== "events" && <IconButton label={"刷新" + label} onClick={() => {
-        if (panel === "diff") void flow().refreshDiff(wt.id);
+        if (panel === "diff" && scope === "uncommitted") void flow().refreshDiff(wt.id);
         else setRefresh(n => n + 1);
       }}><RefreshCw/></IconButton>}
       <IconButton label="关闭右侧边栏" onClick={() => desk().configure({ rightOpen: false })}><X/></IconButton>
     </div>
     {panel === "files" && <Explorer wt={wt} refresh={refresh}/>}
-    {panel === "search" && <ContentSearch wt={wt} refresh={refresh}/>}
-    {panel === "diff" && <><ReviewList wtId={wt.id}/><GitPanel wt={wt}/></>}
+    {panel === "search" && <ContentSearch wtId={wt.id} refresh={refresh}/>}
+    {panel === "diff" && <>
+      {wt.baseCommit !== "NONE" && <GitScopePicker scope={scope} select={next => {
+        if (next === "uncommitted" && scope !== next) void flow().refreshDiff(wt.id);
+        setScope(next);
+      }}/>}
+      {scope === "uncommitted" || wt.baseCommit === "NONE" ? <>
+        <ReviewList wtId={wt.id}/>
+        <WorkingChanges wt={wt} viewBranch={() => setScope("branch")}/>
+      </> : <GitHistory wt={wt} scope={scope} refresh={refresh}/>}
+    </>}
     {panel === "events" && <Events/>}
   </aside>;
 }

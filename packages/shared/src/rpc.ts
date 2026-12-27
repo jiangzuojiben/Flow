@@ -32,6 +32,17 @@ import type {
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
+import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
+
+export interface WorkspaceSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  useRegex?: boolean;
+  includePattern?: string;
+  excludePattern?: string;
+  /** Return each occurrence with editor coordinates. Older callers get one preview per line. */
+  includePositions?: boolean;
+}
 
 export type CliReturnWarning =
   | { reason: "other"; token: string }
@@ -87,11 +98,11 @@ export type FlowCommand =
       type: "files.list";
       worktreeId: string;
     }
-  | {
+  | ({
       type: "files.search";
       worktreeId: string;
       query: string;
-    }
+    } & WorkspaceSearchOptions)
   | {
       type: "files.create";
       worktreeId: string;
@@ -112,6 +123,25 @@ export type FlowCommand =
       type: "files.save";
       worktreeId: string;
       file: WorkspaceFile;
+    }
+  | {
+      type: "worktree.history";
+      worktreeId: string;
+      offset?: number;
+      headCommit?: string;
+    }
+  | {
+      type: "worktree.historyDiff";
+      worktreeId: string;
+      scope: GitComparison;
+    }
+  | {
+      type: "worktree.historyPatch";
+      worktreeId: string;
+      scope: GitComparison;
+      baseCommit: string | null;
+      headCommit: string;
+      path: string;
     }
   | {
       type: "worktree.index";
@@ -388,6 +418,9 @@ export type FlowCommandResultMap = {
   "files.create": { file: WorkspaceFile };
   "files.save": { file: WorkspaceFile };
   "worktree.remove": { removedId: string };
+  "worktree.history": GitHistoryPage;
+  "worktree.historyDiff": GitHistoryDiff;
+  "worktree.historyPatch": { patch: string; truncated: boolean };
   "worktree.index": GitIndexSnapshot;
   "worktree.stage": { path: string; staged: boolean };
   "worktree.commit": { commitSha: string; branch: string };

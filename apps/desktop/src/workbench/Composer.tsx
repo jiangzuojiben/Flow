@@ -19,6 +19,7 @@ import { Action, IconButton, Popup } from "./ui";
 import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
 import { AgentPrompt } from "./AgentPrompt";
+import { useNoticeTarget } from "./notifications";
 import { PromptQueue } from "./PromptQueue";
 import { useReviews } from "./review";
 import { reviewsForSend } from "./reviewDraft";
@@ -55,7 +56,9 @@ export function Composer({ wt, chat, focused }: Props) {
   const allowImages = recoveryOnly || supportsImages(chat.providerId, agent);
   const permissions = agentPermissions(chat.providerId, "chat");
   const unsupportedPolicy = !permissions.includes(chat.policy);
-  const approval = snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
+  const target = useNoticeTarget(s => s.target && "sessionId" in s.target && s.target.sessionId === chat.id ? s.target : undefined);
+  const approval = (target && snapshot.agentApprovals?.find(item => item.sessionId === chat.id && item.id === target.id))
+    ?? snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
   const incomplete = prompt.attachments.some(a => a.unavailable);
   const isolated = useDraftStatus(s => s.readError) || recoveryOnly;
@@ -86,6 +89,14 @@ export function Composer({ wt, chat, focused }: Props) {
   useEffect(() => {
     if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
   }, [focused, chat.id]);
+  useEffect(() => {
+    if (!focused || !target || approval?.id !== target.id) return;
+    // Focus the prompt itself, never an action that Enter could approve.
+    const frame = requestAnimationFrame(() => {
+      input.current?.closest(".composer-wrap")?.querySelector<HTMLElement>(".agent-approval")?.focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focused, target, approval?.id]);
   useEffect(() => { setIndex(0); }, [token]);
   useEffect(() => {
     suggestions.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });

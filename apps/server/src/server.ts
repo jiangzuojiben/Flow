@@ -13,6 +13,7 @@ import type {
 import { FlowSqliteStore } from "./db/sqliteStore.js";
 import { reviewNotes } from "./db/reviewNotes.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
+import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
@@ -121,7 +122,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         refreshAgain.delete(id);
         const wt = store.getWorktree(id);
         if (!wt || !store.getProject(wt.projectId)?.isGitRepo) break;
-        const diff = await worktrees.getDiffSnapshot(wt);
+        const diff = await worktrees.getDiffSnapshot(wt, "uncommitted");
         if (!closing && !refreshAgain.has(id) && store.getWorktree(id)?.branch === wt.branch)
           broadcastWs({ kind: "worktree.diff", diff });
       } while (!closing && refreshAgain.has(id));
@@ -196,7 +197,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   }
 
   async function executeCommand<C extends FlowCommand>(
-    cmd: C
+    cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
     if (gitOperations.size) {
@@ -358,7 +359,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
         if (cmd.type === "files.list") return await listFiles(wt) as FlowCommandResultMap[C["type"]];
-        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.check") {
           // Use the same path and content checks as a full read, but don't send
           // the whole document to a polling editor when nothing changed.
@@ -375,6 +376,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { file } as FlowCommandResultMap[C["type"]];
       }
 
+      case "worktree.history":
+      case "worktree.historyDiff":
+      case "worktree.historyPatch": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt || !store.getProject(wt.projectId)?.isGitRepo) throw new Error("请选择 Git 工作区。");
+        const result = cmd.type === "worktree.history" ? await readHistory(wt, cmd) :
+          cmd.type === "worktree.historyDiff" ? await readHistoryDiff(wt, cmd.scope) : await readHistoryPatch(wt, cmd);
+        return result as FlowCommandResultMap[C["type"]];
+      }
       case "worktree.index":
       case "worktree.stage":
       case "worktree.commit": {
@@ -635,7 +645,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           sendJson(res, 404, { ok: false, error: "Worktree not found" });
           return;
         }
-        const diff = await worktrees.getDiffSnapshot(wt);
+        const diff = await worktrees.getDiffSnapshot(wt, url.searchParams.get("scope") === "uncommitted" ? "uncommitted" : "workspace");
         sendJson(res, 200, { ok: true, diff });
         return;
       }
@@ -666,7 +676,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
-        const result = await executeCommand(cmd);
+        const search = cmd.type === "files.search" ? new AbortController() : undefined;
+        if (search) res.once("close", () => search.abort());
+        const result = await executeCommand(cmd, search?.signal);
         sendJson(res, 200, { ok: true, result });
         return;
       }

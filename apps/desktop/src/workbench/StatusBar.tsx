@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Activity, Coffee, GitBranch, Hand, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, report, show, toggleFloating } from "./actions";
+import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
 import { Action, AgentIcon, IconButton, Popup } from "./ui";
 import { providerNames } from "./tabs";
@@ -45,7 +45,7 @@ export function StatusBar() {
       onClick={() => flow().setActiveNav("inbox")}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
     {current && <IconButton label="浮动终端 (Ctrl+Alt+A)" className="icon-btn floating-toggle"
       aria-pressed={!!floating?.visible} onClick={() => report(toggleFloating())}><SquareTerminal/></IconButton>}
-    {diff && diff.changedFiles.length > 0 && <button className="status-item" onClick={() => showPanel("diff")} title="查看更改">
+    {diff && diff.changedFiles.length > 0 && <button className="status-item" onClick={() => showChange(diff.worktreeId, "")} title="查看更改">
       <GitBranch/>{diff.changedFiles.length}
     </button>}
     {window.flowDesktop?.keepAwake && <IconButton label={autoAwake ? "智能体运行时防止休眠" : awake ? "允许电脑休眠" : "防止电脑休眠"}
