@@ -12,7 +12,7 @@ import { useDesk } from "./desk";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
 } from "./actions";
 import { projectWorktrees, worktreeName, type DraftTab } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
@@ -190,11 +190,6 @@ function BotRow({ bot }: { bot: RoleBotRecord }) {
       </button>;
     })}
   </div>;
-}
-
-function focusActiveSurface() {
-  const fields = document.querySelectorAll<HTMLElement>('.pane.focused :is(.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"])');
-  Array.from(fields).find(field => field.getClientRects().length)?.focus();
 }
 
 function WorkspaceRow({ wt }: { wt: WorktreeRecord }) {

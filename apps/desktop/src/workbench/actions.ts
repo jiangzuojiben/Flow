@@ -5,9 +5,10 @@ import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
 import {
-  activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, surfaceAction, tabName, worktreeName,
-  type ChatConfig, type Direction, type DraftTab, type Tab,
+  activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, replaceTab, splitTab, surfaceAction, tabName, worktreeName,
+  type ChatConfig, type Direction, type DraftTab, type Layout, type Tab,
 } from "./tabs";
+import { cyclePane, expandPane } from "./paneLayout";
 
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" }
@@ -210,9 +211,10 @@ export function split(direction: Direction) {
   if (!wt || !layout || !tab) return;
   const config = getChat(tab, flow().snapshot);
   if (tab.kind === "terminal" || config && "surface" in config && config.surface === "cli") {
+    const paneId = layout.groups[layout.focused].paneId;
     report(flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "终端" })
       .then(({ terminal }) => desk().update(wt.id, current =>
-        splitTab(current, { kind: "terminal", id: terminal.id }, direction))));
+        splitTab(current, { kind: "terminal", id: terminal.id }, direction, paneId))));
     return;
   }
   if (tab.kind === "browser") {
@@ -225,13 +227,34 @@ export function split(direction: Direction) {
   });
   desk().update(wt.id, current => splitTab(current, next, direction));
 }
+export function focusActiveSurface() {
+  const pane = document.querySelector(".pane.focused");
+  const fields = pane?.querySelectorAll<HTMLElement>('.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"]');
+  const field = Array.from(fields ?? []).find(field => field.getClientRects().length);
+  (field ?? pane?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]'))?.focus();
+}
+
+function updatePanes(change: (layout: Layout) => Layout) {
+  const { wt } = selected();
+  if (!wt) return;
+  desk().update(wt.id, change);
+  // A menu item or the restore button disappears on activation. Restore the
+  // surface after the popup has closed, without stealing focus from a dialog.
+  requestAnimationFrame(() => {
+    if (flow().selectedWorktreeId !== wt.id || document.querySelector("dialog[open], .popup, .floating-terminal")) return;
+    const active = document.activeElement;
+    if (active === document.body || active?.closest(".pane:not(.focused)")) focusActiveSurface();
+  });
+}
+
 export function toggleExpanded() {
-  const { wt, layout } = selected();
-  if (wt && layout?.groups.length === 2) desk().update(wt.id, l => ({ ...l, expanded: !l.expanded }));
+  updatePanes(expandPane);
+}
+export function switchPane(step: -1 | 1) {
+  updatePanes(l => cyclePane(l, step));
 }
 export function merge() {
-  const { wt } = selected();
-  if (wt) desk().update(wt.id, mergeGroups);
+  updatePanes(mergeGroups);
 }
 
 const startingFloating = new Set<string>();
@@ -259,6 +282,15 @@ export function dockFloating() {
   const id = layout.floating.id;
   flow().setActiveNav("workspace");
   desk().update(wt.id, l => openTab({ ...l, floating: undefined }, { kind: "terminal", id, title: "终端" }));
+}
+
+export async function restartTerminal(wtId: string, tab: Extract<Tab, { kind: "terminal" }>) {
+  if (!tab.detached || flow().snapshot.terminals.some(t => t.id === tab.id)) return;
+  const { terminal } = await flow().dispatchCommand({ type: "terminal.create", worktreeId: wtId, title: "终端" });
+  desk().update(wtId, l => {
+    const next = { ...tab, id: terminal.id, detached: undefined };
+    return l.groups.some(g => g.tabs.some(t => t.id === tab.id)) ? replaceTab(l, tab.id, next) : openTab(l, next);
+  });
 }
 
 export async function newTerminal(providerId?: AgentProviderId, group?: number) {
@@ -368,6 +400,7 @@ export function closeTab(wtId: string, tab: Tab) {
     });
   };
   if (tab.kind === "terminal") {
+    if (tab.detached) return hide();
     const close = async () => {
       await flow().dispatchCommand({ type: "terminal.close", terminalId: tab.id });
       hide();

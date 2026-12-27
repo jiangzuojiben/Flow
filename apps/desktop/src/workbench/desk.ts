@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings } from "@flow/shared";
 import { persist } from "zustand/middleware";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
-import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
+import { draft, emptyLayout, openTab, reconcile, restoreLayout, type DraftTab, type Layout, type Tab } from "./tabs";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 
 export type Panel = "files" | "search" | "diff" | "events";
@@ -78,7 +78,8 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
     for (const group of next.groups) {
       group.tabs = group.tabs.map(tab => {
         if (tab.kind !== "draft" || !tab.placeholder || tab.botId || tab.title || useBuffers.getState().prompts[tab.id]) return tab;
-        return { ...draft(snapshot.installedAgents, agentPreferences(snapshot), undefined, undefined, tab.id), placeholder: true };
+        return { ...tab, ...draft(snapshot.installedAgents, agentPreferences(snapshot), undefined, undefined, tab.id),
+          confirmFullAccess: undefined, placeholder: true };
       });
     }
     if (JSON.stringify(next) !== JSON.stringify(current)) get().update(wtId, () => next);
@@ -90,7 +91,8 @@ export const useDesk = create<DesktopState>()(persist((set, get) => ({
   partialize: ({ prefs, layouts }) => ({ prefs, layouts }),
   merge: (saved, current) => {
     const old = saved as Partial<DesktopState> | undefined;
-    return { ...current, layouts: old?.layouts ?? {}, prefs: { ...defaults, ...old?.prefs } };
+    const layouts = Object.fromEntries(Object.entries(old?.layouts ?? {}).map(([id, layout]) => [id, restoreLayout(layout)]));
+    return { ...current, layouts, prefs: { ...defaults, ...old?.prefs } };
   },
 }));
 

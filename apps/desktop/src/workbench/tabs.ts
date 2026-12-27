@@ -3,7 +3,8 @@ import type {
   AgentPermission, AgentSettings, RoleBotRecord, WorktreeRecord,
 } from "@flow/shared";
 
-import { agentNames, agentPermissions, agentPolicy, chooseAgent } from "@flow/shared";
+import { agentNames, agentPermissions, agentPolicy, chooseAgent, permissionLabels } from "@flow/shared";
+import { insertPane, normalizePanes, type PaneSplit } from "./paneLayout";
 export const providerNames = agentNames;
 export const effortNames: Record<string, string> = {
   minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高", ultra: "极高", persistent: "持续",
@@ -22,13 +23,14 @@ export type Tab = DraftTab
   | { id: string; kind: "browser" }
   | { id: string; kind: "room" }
   | { id: string; kind: "session" }
-  | { id: string; kind: "terminal"; title?: string }
+  | { id: string; kind: "terminal"; title?: string; detached?: boolean }
   | { id: string; kind: "diff"; path: string }
   | { id: string; kind: "file"; path: string; line?: number };
 export type Direction = "right" | "down";
-export type Group = { tabs: Tab[]; active: string; previous?: string };
+export type Group = { paneId?: string; tabs: Tab[]; active: string; previous?: string };
 export type Layout = {
   groups: Group[];
+  tree?: PaneSplit;
   focused: number;
   expanded?: boolean;
   floating?: { id: string; visible: boolean };
@@ -106,42 +108,72 @@ function activate(group: Group, id: string): Group {
 }
 
 function makeGroup(tab: Tab): Group {
-  return { tabs: [tab], active: tab.id };
+  return { paneId: crypto.randomUUID(), tabs: [tab], active: tab.id };
 }
 
 export function emptyLayout(): Layout {
-  return { groups: [], focused: 0, direction: "right", ratio: 0.5, closed: [] };
+  return { groups: [], focused: 0, expanded: false, direction: "right", ratio: 0.5, closed: [] };
 }
 
 function normalize(layout: Layout): Layout {
-  const groups = layout.groups.filter(g => g.tabs.length).map(g => {
-    const active = g.tabs.some(t => t.id === g.active) ? g.active :
-      g.tabs.find(t => t.id === g.previous)?.id ?? g.tabs.at(-1)!.id;
-    return active === g.active ? g : { ...g, active };
+  const groups = layout.groups.map(g => {
+    if (!g.tabs.length || g.tabs.some(t => t.id === g.active)) return g;
+    return { ...g, active: g.tabs.find(t => t.id === g.previous)?.id ?? g.tabs.at(-1)!.id };
   });
-  return {
-    ...layout, groups, expanded: groups.length > 1 && !!layout.expanded,
-    focused: Math.max(0, Math.min(groups.length - 1, layout.focused)),
-  };
+  return normalizePanes({ ...layout, groups });
+}
+
+/** Recover geometry independently of tab data. A saved shell may have outlived
+ * its runtime. Keep its slot until a live snapshot can match the original id. */
+export function restoreLayout(layout: Layout): Layout {
+  const seen = new Set<string>();
+  function valid(tab: Tab) {
+    if (!tab || !tab.id || typeof tab.id !== "string" || seen.has(tab.id)) return false;
+    switch (tab.kind) {
+      case "draft":
+        if (typeof tab.providerId !== "string" || !Object.hasOwn(agentNames, tab.providerId) ||
+            typeof tab.policy !== "string" || !Object.hasOwn(permissionLabels, tab.policy)) return false;
+        break;
+      case "file": case "diff": if (typeof tab.path !== "string") return false; break;
+      case "terminal": case "room": case "session": case "browser": break;
+      default: return false;
+    }
+    seen.add(tab.id);
+    return true;
+  }
+  const groups = (Array.isArray(layout?.groups) ? layout.groups : []).map(g => ({
+    ...g, tabs: Array.isArray(g?.tabs) ? g.tabs.filter(valid).map(t =>
+      t.kind === "terminal" ? { ...t, detached: true } : t) : [],
+  }));
+  const closed = Array.isArray(layout?.closed) ? layout.closed.filter(valid) : [];
+  const floating = typeof layout?.floating?.id === "string" && typeof layout.floating.visible === "boolean"
+    ? layout.floating : undefined;
+  return normalize({ ...layout, groups, closed, floating });
 }
 
 /** Keep local order, drafts and focus independent of server updates sorted by last activity. */
 export function reconcile(layout: Layout | undefined, wtId: string, snap: AppStateSnapshot, fallback: () => DraftTab): Layout {
   const available = new Map<string, Tab>();
+  const terminalIds = new Set<string>();
   for (const s of snap.agentSessions) {
     if (s.worktreeId === wtId) available.set(s.id, { kind: "session", id: s.id });
   }
   for (const t of snap.terminals) {
+    terminalIds.add(t.id);
     if (t.worktreeId === wtId && !t.linkedAgentSessionId) available.set(t.id, { kind: "terminal", id: t.id });
   }
   const keep = (tab: Tab) => {
     if (tab.kind === "room") return snap.teamRooms.some(room => room.worktreeId === wtId && room.id === tab.id);
     if (tab.kind === "draft") return !tab.botId || snap.roleBots.some(bot => bot.id === tab.botId);
-    return tab.kind === "file" || tab.kind === "diff" || tab.kind === "browser" || available.delete(tab.id);
+    if (tab.kind === "terminal" && tab.detached && !terminalIds.has(tab.id)) return !available.has(tab.id);
+    return tab.kind === "file" || tab.kind === "diff" || tab.kind === "browser" ||
+      (available.get(tab.id)?.kind === tab.kind && available.delete(tab.id));
   };
   const current = layout ?? emptyLayout();
-  const floating = current.floating && available.delete(current.floating.id) ? current.floating : undefined;
-  const groups = current.groups.map(g => ({ ...g, tabs: g.tabs.filter(keep) }));
+  const floating = current.floating && available.get(current.floating.id)?.kind === "terminal" &&
+    available.delete(current.floating.id) ? current.floating : undefined;
+  const groups = current.groups.map(g => ({ ...g, tabs: g.tabs.filter(keep).map(t =>
+    t.kind === "terminal" && t.detached && terminalIds.has(t.id) ? { ...t, detached: undefined } : t) }));
   const closed = current.closed.filter(keep);
   const target = normalize({ ...current, groups, closed, floating });
   for (const tab of available.values()) {
@@ -170,21 +202,27 @@ export function openTab(layout: Layout, tab: Tab, groupIndex = layout.focused): 
   return { ...layout, groups, focused, closed: layout.closed.filter(t => t.id !== tab.id) };
 }
 
-export function splitTab(layout: Layout, tab: Tab, direction: Direction): Layout {
+export function splitTab(layout: Layout, tab: Tab, direction: Direction, paneId?: string): Layout {
   // The WebSocket can announce a new terminal before terminal.create returns.
-  const cleaned = removeTab(layout, tab.id, false);
+  const cleaned = normalizePanes(removeTab(layout, tab.id, false));
   if (!cleaned.groups.length) return openTab(cleaned, tab);
-  layout = { ...cleaned, expanded: false, closed: cleaned.closed.filter(t => t.id !== tab.id) };
-  if (layout.groups.length === 2) {
-    return { ...openTab(layout, tab, 1 - layout.focused), direction };
-  }
-  return { ...layout, groups: [...layout.groups, makeGroup(tab)], direction, focused: 1, ratio: 0.5 };
+  const index = paneId ? cleaned.groups.findIndex(g => g.paneId === paneId) : cleaned.focused;
+  if (index < 0) return openTab(cleaned, tab);
+  const next = insertPane(cleaned, makeGroup(tab), direction, index);
+  return { ...next, closed: next.closed.filter(t => t.id !== tab.id) };
+}
+
+export function moveToSplit(layout: Layout, id: string, to: number, direction: Direction): Layout {
+  const target = layout.groups[to];
+  const source = layout.groups.find(g => g.tabs.some(t => t.id === id));
+  if (!source || !target || (source === target && source.tabs.length === 1)) return layout;
+  return splitTab(layout, source.tabs.find(t => t.id === id)!, direction, target.paneId);
 }
 
 export function mergeGroups(layout: Layout): Layout {
   if (layout.groups.length < 2) return layout;
   const group = layout.groups[layout.focused];
-  return { ...layout, focused: 0, expanded: false, groups: [{ ...group, tabs: layout.groups.flatMap(g => g.tabs) }] };
+  return { ...layout, tree: undefined, focused: 0, expanded: false, groups: [{ ...group, tabs: layout.groups.flatMap(g => g.tabs) }] };
 }
 
 export function removeTab(layout: Layout, id: string, remember = true): Layout {
@@ -203,14 +241,22 @@ export function removeTab(layout: Layout, id: string, remember = true): Layout {
 /** The session snapshot can arrive before the create request returns. Replace the
  * draft exactly in place without introducing a duplicate or stealing focus. */
 export function replaceDraft(layout: Layout, id: string, sessionId: string): Layout {
-  const tab: Tab = { kind: "session", id: sessionId };
-  const cleaned = removeTab(layout, sessionId, false);
+  return replaceTab(layout, id, { kind: "session", id: sessionId });
+}
+
+export function replaceTab(layout: Layout, id: string, tab: Tab): Layout {
+  if (id === tab.id || (!layout.groups.some(g => g.tabs.some(t => t.id === id)) &&
+      !layout.closed.some(t => t.id === id))) return layout;
+  const cleaned = removeTab(layout, tab.id, false);
   const groups = cleaned.groups.map(g => ({
+    ...g,
     tabs: g.tabs.map(t => t.id === id ? tab : t),
-    active: g.active === id ? sessionId : g.active,
-    previous: g.previous === id ? sessionId : g.previous,
+    active: g.active === id ? tab.id : g.active,
+    previous: g.previous === id ? tab.id : g.previous,
   }));
-  return { ...cleaned, groups, closed: cleaned.closed.map(t => t.id === id ? tab : t) };
+  // The announced session may already have been closed in a different pane.
+  const closed = cleaned.closed.filter(t => t.id !== tab.id).map(t => t.id === id ? tab : t);
+  return { ...cleaned, groups, closed };
 }
 
 export function moveTab(layout: Layout, id: string, to: number, before?: string): Layout {

@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { closeTab, createWorktree, desk, flow, newBrowser, newFile, newTerminal, removeWorktree, reopen, report, selected, show, split, switchSurface, toggleExpanded, toggleFloating, useOverlay } from "./actions";
-import { newAgent } from "./actions";
+import { newAgent, switchPane } from "./actions";
 import { revealWorktree, toggleProjects } from "./Sidebar";
 import { workspaceShortcuts } from "./tabs";
 
@@ -73,10 +73,10 @@ export function useShortcuts() {
         }
         return;
       }
-      if (workspace && wt && layout?.groups.length === 2) {
+      if (workspace && wt && layout && layout.groups.length > 1) {
         if (shift && code === "Enter") return claim(toggleExpanded);
         if (!shift && (code === "BracketLeft" || code === "BracketRight")) {
-          return claim(() => desk().update(wt.id, l => ({ ...l, focused: 1 - l.focused })));
+          return claim(() => switchPane(code === "BracketLeft" ? -1 : 1));
         }
       }
       if (shift) {

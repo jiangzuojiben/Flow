@@ -1,4 +1,4 @@
-import { lazy, Suspense, useLayoutEffect, useRef } from "react";
+import { lazy, Suspense, useLayoutEffect, useRef, useState } from "react";
 import {
   ArrowRightLeft, Columns2, Ellipsis, FileDiff, FileText, Globe, Hand, History, LoaderCircle, Maximize2, Minimize2, MessageSquare,
   MessageSquarePlus, PanelLeftOpen, Settings, Pencil, Plus, Rows2, SquareTerminal, Trash2, Users, X,
@@ -9,11 +9,14 @@ import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, useBuffers, useDesk } from "./desk";
 import { useActivity } from "./activity";
 import {
-  closeTab, deleteChat, desk, flow, merge, newAgent, newBrowser, newChat, newFile, newTerminal, reopen, report, show, split, switchSurface, toggleExpanded,
+  closeTab, deleteChat, desk, flow, merge, newAgent, newBrowser, newChat, newFile, newTerminal, reopen, report, restartTerminal,
+  show, split, switchPane, switchSurface, toggleExpanded,
 } from "./actions";
-import { activeTab, getChat, moveTab, providerNames, surfaceAction, tabName, type Group, type Tab } from "./tabs";
+import { activeTab, getChat, moveTab, moveToSplit, providerNames, surfaceAction, tabName, worktreeName, type Group, type Tab } from "./tabs";
+import { PaneCanvas } from "./PaneCanvas";
+import { PaneDrop, tabDragType } from "./PaneDrop";
 import { AppMenu } from "./Sidebar";
-import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui";
+import { Action, AgentIcon, Avatar, IconButton, Popup } from "./ui";
 import { Chat } from "./Chat";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { Room } from "./Room";
@@ -56,8 +59,8 @@ function NewTab({ index }: { index: number }) {
   </Popup>;
 }
 
-function TabStrip({ wt, group, index, last, splitView, down }: {
-  wt: WorktreeRecord; group: Group; index: number; last: boolean; splitView: boolean; down: boolean;
+function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
+  wt: WorktreeRecord; groups: Group[]; index: number; top: boolean; topRight: boolean; setDrag: (id?: string) => void;
 }) {
   const snap = useFlowStore(s => s.snapshot);
   const prefs = useDesk(s => s.prefs);
@@ -68,30 +71,30 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
   const previews = usePreviews();
   const strip = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
+  const group = groups[index];
   const tab = activeTab(group);
   const chat = getChat(tab, snap);
   const cli = chat && "surface" in chat && chat.surface === "cli";
   const agent = chat && snap.installedAgents.find(a => a.providerId === chat.providerId);
-  const top = expanded || !down || index === 0;
   useLayoutEffect(() => {
     strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [group.active, expanded]);
   const drop = (e: React.DragEvent, before?: string) => {
-    const id = e.dataTransfer.getData("application/x-flow-tab");
+    const id = e.dataTransfer.getData(tabDragType);
     if (!id) return;
     e.preventDefault();
     e.stopPropagation();
+    setDrag();
     desk().update(wt.id, l => moveTab(l, id, index, before));
   };
-  return <div className={"tab-bar title-drag" + (top && (last || down) ? " native-inset" : "")}>
+  return <div className={"tab-bar" + (top ? " title-drag" : "") + (topRight ? " native-inset" : "")}
+    onDragOver={e => { if (e.dataTransfer.types.includes(tabDragType)) e.preventDefault(); }} onDrop={e => drop(e)}>
     {(index === 0 || expanded) && !prefs.leftOpen && <>
       <AppMenu/>
       <IconButton label="显示侧边栏 (Ctrl+B)" onClick={() => desk().configure({ leftOpen: true })}><PanelLeftOpen/></IconButton>
     </>}
     <div ref={strip} role="tablist" aria-label="工作区标签页" className="tab-scroll"
-      onWheel={e => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY; }}
-      onDragOver={e => { if (e.dataTransfer.types.includes("application/x-flow-tab")) e.preventDefault(); }}
-      onDrop={e => drop(e)}>
+      onWheel={e => { if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) e.currentTarget.scrollLeft += e.deltaY; }}>
       {group.tabs.map(t => {
         const active = t.id === tab.id;
         const agent = getChat(t, snap);
@@ -103,7 +106,8 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
         const activate = () => desk().open(wt.id, t, index);
         return <div role="tab" aria-selected={active} aria-label={title} tabIndex={active ? 0 : -1}
           key={t.id} className="tab" draggable title={t.kind === "file" || t.kind === "diff" ? t.path : title}
-          onDragStart={e => { e.dataTransfer.setData("application/x-flow-tab", t.id); e.dataTransfer.effectAllowed = "move"; }}
+          onDragStart={e => { e.dataTransfer.setData(tabDragType, t.id); e.dataTransfer.effectAllowed = "move"; setDrag(t.id); }}
+          onDragEnd={() => setDrag()}
           onDrop={e => drop(e, t.id)}
           onClick={activate}
           onKeyDown={e => {
@@ -141,7 +145,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
       })}
     </div>
     <NewTab index={index}/>
-    <div className="spacer" onDragOver={e => { if (e.dataTransfer.types.includes("application/x-flow-tab")) e.preventDefault(); }} onDrop={e => drop(e)}/>
+    <div className="spacer"/>
     {expanded && <IconButton label="还原窗格 (Ctrl+Shift+Enter)" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>
       <Popup label="窗格操作" trigger={<Ellipsis/>} align="end" width={244}>
@@ -152,11 +156,20 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
         <Action icon={<Columns2/>} hint="Ctrl ⇧ D" onClick={() => split("right")}>向右拆分</Action>
         <Action icon={<Rows2/>} hint="Alt ⇧ D" onClick={() => split("down")}>向下拆分</Action>
-        {splitView && <>
+        {group.tabs.length > 1 && <>
+          <Action icon={<Columns2/>} onClick={() => desk().update(wt.id, l => moveToSplit(l, tab.id, index, "right"))}>移至右侧新窗格</Action>
+          <Action icon={<Rows2/>} onClick={() => desk().update(wt.id, l => moveToSplit(l, tab.id, index, "down"))}>移至下方新窗格</Action>
+        </>}
+        {groups.length > 1 && <>
           <Action icon={expanded ? <Minimize2/> : <Maximize2/>} hint="Ctrl ⇧ Enter" onClick={toggleExpanded}>
             {expanded ? "还原窗格" : "展开窗格"}
           </Action>
-          <Action icon={<ArrowRightLeft/>} onClick={() => desk().update(wt.id, l => moveTab(l, tab.id, 1 - index))}>移至另一个窗格</Action>
+          <Action hint="Ctrl [" onClick={() => switchPane(-1)}>上一个窗格</Action>
+          <Action hint="Ctrl ]" onClick={() => switchPane(1)}>下一个窗格</Action>
+          {groups.map((other, to) => to !== index && <Action key={other.paneId} icon={<ArrowRightLeft/>}
+            onClick={() => desk().update(wt.id, l => moveTab(l, tab.id, to))}>
+            {groups.length === 2 ? "移至另一个窗格" : `移至窗格 ${to + 1} · ${tabName(activeTab(other), snap)}`}
+          </Action>)}
           <Action onClick={merge}>合并窗格</Action>
         </>}
         <hr/>
@@ -165,7 +178,7 @@ function TabStrip({ wt, group, index, last, splitView, down }: {
         {tab.kind === "session" && <Action icon={<Trash2/>} danger disabled={chat && "status" in chat && chat.status === "running"}
           onClick={() => deleteChat(tab)}>删除会话</Action>}
       </Popup>
-      {top && (last || down) && <RightToggle/>}
+      {topRight && <RightToggle/>}
     </div>
   </div>;
 }
@@ -177,8 +190,23 @@ export function RightToggle() {
   }}><SidebarToggleIcon side="right"/></IconButton>;
 }
 
+function DetachedTerminal({ wtId, tab, focused }: { wtId: string; tab: Extract<Tab, { kind: "terminal" }>; focused: boolean }) {
+  const button = useRef<HTMLButtonElement>(null);
+  const [starting, setStarting] = useState(false);
+  useLayoutEffect(() => { if (focused) button.current?.focus({ preventScroll: true }); }, [focused]);
+  return <div className="chat-empty">
+    <SquareTerminal size={24}/>
+    <p>上次的终端进程已结束。新终端将在当前工作区启动。</p>
+    <button className="secondary" ref={button} disabled={starting} onClick={() => {
+      setStarting(true);
+      report(restartTerminal(wtId, tab).finally(() => setStarting(false)));
+    }}>在此窗格新建终端</button>
+  </div>;
+}
+
 function Surface({ wt, tab, focused }: { wt: WorktreeRecord; tab: Tab; focused: boolean }) {
   const session = useFlowStore(s => s.snapshot.agentSessions.find(chat => chat.id === tab.id));
+  if (tab.kind === "terminal" && tab.detached) return <DetachedTerminal wtId={wt.id} tab={tab} focused={focused}/>;
   if (tab.kind === "terminal") return <TerminalView id={tab.id} focused={focused}/>;
   if (tab.kind === "file") return <Editor wt={wt} tab={tab} focused={focused}/>;
   if (tab.kind === "diff") return <DiffReview wt={wt} path={tab.path} focused={focused}/>;
@@ -191,33 +219,22 @@ function Surface({ wt, tab, focused }: { wt: WorktreeRecord; tab: Tab; focused: 
 
 export function Panes({ wt }: { wt: WorktreeRecord }) {
   const layout = useDesk(s => s.layouts[wt.id]);
-  const frame = useRef<HTMLDivElement>(null);
+  const [drag, setDrag] = useState<string>();
   if (!layout) return null;
-  const splitView = layout.groups.length > 1;
-  const expanded = splitView && layout.expanded;
-  const down = splitView && !expanded && layout.direction === "down";
-  const length = () => (down ? frame.current?.clientHeight : frame.current?.clientWidth) || 1;
-  const setRatio = (ratio: number) => desk().update(wt.id, l => ({ ...l, ratio: Math.max(0.24, Math.min(0.76, ratio)) }));
-  return <div ref={frame} className={"panes" + (down ? " vertical" : "")}>
-    {layout.groups.map((g, index) => {
+  return <PaneCanvas wtId={wt.id} title={worktreeName(wt)} layout={layout}>
+    {(g, index, focused, bounds) => {
       const tab = activeTab(g);
-      const focused = layout.focused === index;
-      return <section className={`pane${focused ? " focused" : ""}`} key={index} aria-label={`窗格 ${index + 1}`}
-        style={expanded ? { display: focused ? undefined : "none", border: "none" } :
-          splitView && !index ? { flex: "0 0 " + layout.ratio * 100 + "%" } : undefined}
-        onFocusCapture={() => { if (!focused) desk().update(wt.id, l => ({ ...l, focused: index })); }}
-        onPointerDownCapture={() => { if (!focused) desk().update(wt.id, l => ({ ...l, focused: index })); }}>
-        <TabStrip wt={wt} group={g} index={index} last={expanded || index === layout.groups.length - 1} splitView={splitView} down={down}/>
+      return <>
+        <TabStrip wt={wt} groups={layout.groups} index={index} top={!bounds?.top} topRight={bounds?.topRight ?? true} setDrag={setDrag}/>
         <div className="surface" role="tabpanel">
           {g.tabs.filter(t => t.kind === "browser").map(t =>
             <BrowserTab key={t.id} wtId={wt.id} id={t.id} active={tab.id === t.id} focused={focused}/>)}
           <Suspense fallback={<div className="chat-empty"><LoaderCircle size={18} className="animate-spin"/></div>}>
             {tab.kind !== "browser" && <Surface wt={wt} key={tab.id} tab={tab} focused={focused}/>}
           </Suspense>
+          {drag && <PaneDrop wtId={wt.id} id={drag} index={index} group={g} done={() => setDrag(undefined)}/>}
         </div>
-        {splitView && !expanded && index === 0 && <ResizeHandle axis={down ? "y" : "x"} label="调整窗格大小"
-          size={() => layout.ratio * length()} onSize={size => setRatio(size / length())} reset={() => setRatio(0.5)}/>}
-      </section>;
-    })}
-  </div>;
+      </>;
+    }}
+  </PaneCanvas>;
 }

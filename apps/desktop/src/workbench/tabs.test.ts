@@ -103,7 +103,10 @@ describe("workbench tabs", () => {
     const expanded = { ...before, expanded: true };
     expect(mergeGroups(expanded).expanded).toBe(false);
     expect(removeTab(expanded, "term").expanded).toBe(false);
-    expect(ids(splitTab(expanded, draft("new"), "right"))).toEqual([["draft", "new"], ["term"]]);
+    const nested = splitTab(expanded, draft("new"), "right");
+    expect(ids(nested)).toEqual([["draft"], ["term"], ["new"]]);
+    expect(nested.expanded).toBe(false);
+    expect(nested.focused).toBe(2);
   });
   test("keeps a floating terminal out of tab lists until docked and clears it on exit", () => {
     const before = { ...openTab(emptyLayout(), draft()), floating: { id: "shell", visible: false } };
