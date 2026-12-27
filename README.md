@@ -97,6 +97,7 @@ Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持�
 | 打开或隐藏左右侧栏 | `Ctrl+B`、`Ctrl+L` |
 | 文件、全文搜索、Git 变更 | `Ctrl+Shift+E / F / G` |
 | 新终端、浮动终端、聊天与 CLI 切换 | `Ctrl+T`、`Ctrl+Alt+A`、`Ctrl+Shift+J` |
+| 从终端跳到工作区文件（如 `src/main.ts:12:4`）或预览 `localhost` 链接 | 按住 `Ctrl` 单击 |
 | 向右或向下拆分 | `Ctrl+Shift+D`、`Alt+Shift+D` |
 | 切换窗格、放大或还原 | `Ctrl+[`、`Ctrl+]`、`Ctrl+Shift+Enter` |
 | 切换到最近标签、关闭、恢复 | `Ctrl+Tab`、`Ctrl+W`、`Ctrl+Shift+T` |
