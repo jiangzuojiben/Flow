@@ -113,12 +113,33 @@ interface Buffers {
 }
 
 const storageKey = "flow.prompt-text.v1";
+// Editing creates a new draft object. Only an unchanged retry reuses the ID,
+// including after a reload when the user has opted to retain draft text.
+const queueRequests = new WeakMap<PromptDraft, string>();
+const queueKey = "$queueRequests";
+export const queueRequest = (draft: PromptDraft) => queueRequests.get(draft);
+
+export function reserveQueueRequest(draft: PromptDraft) {
+  const existing = queueRequest(draft);
+  if (existing) return existing;
+  const id = crypto.randomUUID();
+  queueRequests.set(draft, id);
+  saveDrafts();
+  return id;
+}
+
 function loadDrafts(): Buffers["prompts"] {
   if (!useDesk.getState().prefs.rememberDrafts) return {};
   try {
-    const entries = Object.entries(JSON.parse(localStorage.getItem(storageKey) || "{}"));
-    return Object.fromEntries(entries.flatMap(([id, text]) =>
-      typeof text === "string" && text ? [[id, { text, attachments: [] }]] : []));
+    const saved = JSON.parse(localStorage.getItem(storageKey) || "{}");
+    return Object.fromEntries(Object.entries(saved).flatMap(([id, text]) => {
+      if (typeof text !== "string" || !text) return [];
+      const draft = { text, attachments: [] };
+      const request = saved[queueKey]?.[id];
+      if (typeof request === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(request))
+        queueRequests.set(draft, request);
+      return [[id, draft]];
+    }));
   } catch {
     return {};
   }
@@ -174,12 +195,20 @@ function saveDrafts() {
     const recent = Object.entries(useBuffers.getState().prompts).reverse();
     let remaining = 512 * 1024;
     const saved: [string, string][] = [];
-    for (const [id, { text }] of recent) {
+    const requests: Record<string, string> = {};
+    for (const [id, draft] of recent) {
+      const { text } = draft;
       if (!ids.has(id) || !text || text.length > remaining) continue;
       remaining -= text.length;
       saved.push([id, text]);
+      const request = queueRequest(draft);
+      if (request) requests[id] = request;
     }
-    localStorage.setItem(storageKey, JSON.stringify(Object.fromEntries(saved.reverse())));
+    // Write both together. Old readers still get the original strings and
+    // ignore the optional non-string metadata. No attachments are persisted.
+    const data: Record<string, unknown> = Object.fromEntries(saved.reverse());
+    if (Object.keys(requests).length) data[queueKey] = requests;
+    localStorage.setItem(storageKey, JSON.stringify(data));
   } catch {
     // The in-memory drafts remain usable in a read-only or full profile.
   }

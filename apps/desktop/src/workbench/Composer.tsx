@@ -3,9 +3,9 @@ import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Paperclip, Plus, Server, Slash, Square, SquareTerminal, X,
 } from "lucide-react";
-import { agentPermissions, canLaunch, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
+import { agentPermissions, canLaunch, permissionLabels, supportsImages, type AgentSessionRecord, type SendNow, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk, blankPrompt } from "./desk";
+import { useBuffers, useDesk, blankPrompt, queueRequest, reserveQueueRequest } from "./desk";
 import { checkLimits, imageSource, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
@@ -17,10 +17,12 @@ import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
 import { AgentPrompt } from "./AgentPrompt";
 import { PromptQueue } from "./PromptQueue";
+import { SendNowButton } from "./SendNowButton";
 import { useComposerField } from "./useComposerField";
 import { matchingFiles, useFiles } from "./useFiles";
 
 type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean };
+const retryHint = "未收到发送结果，草稿已保留。直接重试会核对同一条消息。";
 const actions = [
   ["/new", "新建聊天"], ["/terminal", "在工作区打开终端"], ["/diff", "查看 Git 变更"],
   ["/files", "打开资源管理器"], ["/plan", "设为只读规划"], ["/write", "允许修改工作区"],
@@ -33,6 +35,7 @@ export function Composer({ wt, chat, focused }: Props) {
   const prompt = useBuffers(s => s.prompts[chat.id] ?? blankPrompt);
   const sendWithMod = useDesk(s => s.prefs.sendWithMod);
   const [sending, setSending] = useState(false);
+  const submitting = useRef(false);
   const [reading, setReading] = useState(0);
   const [index, setIndex] = useState(0);
   const [dragging, setDragging] = useState(false);
@@ -110,10 +113,11 @@ export function Composer({ wt, chat, focused }: Props) {
       case "/write": change({ policy: "worktree_write" }); break;
     }
   };
-  const send = async () => {
-    if (disabled) return;
+  const send = async (sendNow?: SendNow) => {
+    if (disabled || submitting.current) return;
     if (choices.some(([cmd]) => cmd === text.trim()) && token === text.trim() && !mention) return choose(token);
     input.current?.focus({ preventScroll: true });
+    submitting.current = true;
     setSending(true);
     let id = chat.id;
     try {
@@ -121,19 +125,36 @@ export function Composer({ wt, chat, focused }: Props) {
       const content = [text.trim(), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) id = await materialize(wt.id, chat, "chat");
-      useBuffers.getState().setPrompt(id, blankPrompt);
-      if (queued) await flow().dispatchCommand({
-        type: "session.queue", sessionId: id, operation: { action: "add", prompt: content, images },
-      });
-      else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images });
-      setCursor(0);
+      if (useBuffers.getState().prompts[id] !== prompt) throw new Error("草稿已更新，请检查后再发送。");
+      const previous = queueRequest(prompt);
+      if (queued || previous) {
+        const requestId = previous ?? reserveQueueRequest(prompt);
+        const result = await flow().dispatchCommand({
+          type: "session.queue", sessionId: id, operation: {
+            action: "add", requestId, prompt: content, images, sendNow: sendNow ?? (queued ? undefined : { kind: "send" }),
+          },
+        });
+        if (previous && flow().lastError === retryHint) flow().clearError();
+        if (result.deliveryError) fail(result.deliveryError);
+        if (result.duplicate) notice("这条消息已提交，请查看聊天记录或待发队列。");
+      } else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images });
+      if (useBuffers.getState().prompts[id] === prompt) {
+        useBuffers.getState().setPrompt(id, blankPrompt);
+        setCursor(0);
+      }
     } catch (error) {
-      const current = useBuffers.getState().prompts[id];
-      if (!current) useBuffers.getState().setPrompt(id, prompt);
-      fail(error);
+      const failure = queueRequest(prompt) && (error instanceof TypeError || error instanceof SyntaxError)
+        ? new Error(retryHint) : error;
+      if (sendNow?.kind === "interrupt") throw failure;
+      fail(failure);
     } finally {
+      submitting.current = false;
       setSending(false);
     }
+  };
+  const stop = () => {
+    if (running && connected)
+      report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id, turnId: chat.turn?.id }));
   };
   const keyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -152,18 +173,19 @@ export function Composer({ wt, chat, focused }: Props) {
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
+      if (e.repeat) return;
       if (!draft && chat.queue?.paused && !hasContent && (e.ctrlKey || e.metaKey)) {
         report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
         return;
       }
       void send();
     }
-    if (e.key === "Escape" && running) report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id }));
+    if (e.key === "Escape" && !e.repeat) stop();
   };
 
   return <div className="composer-wrap">
     {approval && <AgentPrompt key={approval.id} request={approval}/>}
-    {!draft && <PromptQueue session={chat}/>}
+    {!draft && <PromptQueue session={chat} connected={connected} canSend={!unavailable && !unsupportedPolicy} allowImages={allowImages}/>}
     {unsupported && <div className="composer-alert">请切换到支持图片的智能体，或移除图片。</div>}
     {unsupportedPolicy && <div className="composer-alert">
       {providerNames[chat.providerId]} 不支持“{permissionLabels[chat.policy]}”。请更换智能体或在下方选择权限。
@@ -207,8 +229,10 @@ export function Composer({ wt, chat, focused }: Props) {
           input.current?.focus();
           notice(window.flowDesktop?.platform === "win32" ? "按 Win + H 开始系统听写" : "使用系统听写快捷键开始语音输入");
         }}><Mic/></IconButton>
+        {!draft && queued && hasContent && <SendNowButton session={chat} disabled={!!disabled} send={send}/>}
         {running && !hasContent
-          ? <IconButton className="send-button" label="停止 (Esc)" onClick={() => report(flow().dispatchCommand({ type: "session.abort", sessionId: chat.id }))}>
+          ? <IconButton className="send-button" label="停止 (Esc)" disabled={!connected}
+              onClick={event => { if (event.detail <= 1) stop(); }}>
               <Square size={12} fill="currentColor"/>
             </IconButton>
           : <IconButton className="send-button" label={queued ? "加入待发队列" : "发送"}

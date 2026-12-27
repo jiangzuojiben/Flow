@@ -13,6 +13,7 @@ import type {
   PlanRecord,
   ProjectRecord,
   RoleBotRecord,
+  SendNow,
   SessionMessageRecord,
   SessionSurfaceMode,
   TeamDeliverableKind,
@@ -167,7 +168,9 @@ export type FlowCommand =
       type: "session.queue";
       sessionId: string;
       operation:
-        | { action: "add"; prompt: string; images?: ChatImage[] }
+        | { action: "add"; prompt: string; images?: ChatImage[]; requestId?: string; sendNow?: SendNow }
+        | { action: "sendNow"; id: string; revision: number; sendNow: SendNow }
+        | { action: "requeue"; id: string; revision: number; confirmed: true }
         | { action: "pause" | "resume" }
         | { action: "up" | "down" | "remove" | "edit"; id: string }
         | { action: "save"; id: string; prompt: string; original: string };
@@ -183,6 +186,7 @@ export type FlowCommand =
   | {
       type: "session.abort";
       sessionId: string;
+      turnId?: string;
     }
   | {
       type: "session.switchSurface";
@@ -374,7 +378,7 @@ export type FlowCommandResultMap = {
   "session.create": { session: AgentSessionRecord; terminal?: TerminalSessionRecord };
   "session.update": { session: AgentSessionRecord };
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
-  "session.queue": { prompt?: string };
+  "session.queue": { prompt?: string; deliveryError?: string; duplicate?: boolean };
   "session.images": { images: ChatImage[] };
   "messages.search": { matches: MessageMatch[] };
   "session.abort": { aborted: boolean };

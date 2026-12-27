@@ -7,41 +7,84 @@ export type QueueOperation = Extract<FlowCommand, { type: "session.queue" }>["op
 
 export function queuePreviews(db: DatabaseSync) {
   const result = new Map<string, NonNullable<AgentSessionRecord["queue"]>>();
-  const rows = db.prepare(`SELECT session_id, id, paused, image_count, substr(content, 1, 180) AS preview
+  const rows = db.prepare(`SELECT session_id, id, paused, revision, unconfirmed, image_count, substr(content, 1, 180) AS preview
     FROM queued_prompts ORDER BY session_id, position`).all();
   for (const row of rows) {
     const key = String(row.session_id);
     const queue = result.get(key) ?? { paused: Boolean(row.paused), items: [] };
-    queue.items.push({ id: String(row.id), preview: String(row.preview), imageCount: Number(row.image_count) });
+    queue.items.push({
+      id: String(row.id), preview: String(row.preview), imageCount: Number(row.image_count),
+      revision: Number(row.revision), unconfirmed: Boolean(row.unconfirmed) || undefined,
+    });
     result.set(key, queue);
   }
   return result;
 }
 
-export function nextPrompt(db: DatabaseSync, sessionId: string) {
-  const row = db.prepare(`SELECT id, content, images_json FROM queued_prompts
-    WHERE session_id = ? AND paused = 0 ORDER BY position LIMIT 1`).get(sessionId);
-  return row && { id: String(row.id), prompt: String(row.content), images: JSON.parse(String(row.images_json)) as ChatImage[] };
+export function nextPrompt(db: DatabaseSync, sessionId: string, selectedId?: string) {
+  const row = db.prepare(`SELECT id, revision, content, images_json FROM queued_prompts
+    WHERE session_id = ? AND unconfirmed = 0 AND (CASE WHEN ? IS NULL THEN paused = 0 ELSE id = ? END)
+    ORDER BY position LIMIT 1`).get(sessionId, selectedId ?? null, selectedId ?? null);
+  return row && {
+    id: String(row.id), revision: Number(row.revision),
+    prompt: String(row.content), images: JSON.parse(String(row.images_json)) as ChatImage[],
+  };
 }
 
-export function changeQueue(store: FlowSqliteStore, sessionId: string, op: QueueOperation, working: boolean) {
+// The receipt outlives the item, including after a user explicitly removes it.
+// A lost HTTP response can be retried without replaying an add or an interrupt.
+export function hasReceipt(db: DatabaseSync, sessionId: string, requestId: string) {
+  if (typeof requestId !== "string" || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(requestId))
+    throw new Error("无效的消息标识。");
+  return !!db.prepare("SELECT 1 FROM queue_receipts WHERE session_id = ? AND request_id = ?").get(sessionId, requestId);
+}
+
+export type Selection = { id: string; revision: number };
+
+// Persist the claim before writing to a live transport. On a crash the item is
+// still recoverable but even an explicit queue resume cannot send it twice.
+export function claimPrompt(store: FlowSqliteStore, sessionId: string, item: Selection, steer: boolean) {
+  store.appendEvent("session.queue.changed", sessionId, { action: "sendNow" }, () => {
+    const result = store.db.prepare(`UPDATE queued_prompts SET revision = revision + 1, unconfirmed = ?
+      WHERE session_id = ? AND id = ? AND revision = ? AND unconfirmed = 0`)
+      .run(+steer, sessionId, item.id, item.revision);
+    if (!result.changes) throw new Error("待发消息已变更，请重新确认。");
+  });
+  return { id: item.id, revision: item.revision + 1 };
+}
+
+// Run only inside the transaction consuming the selected item. Its siblings
+// retain their positions and pause state even when this send overrides a pause.
+export function allowSelected(db: DatabaseSync, sessionId: string, item: Selection) {
+  const result = db.prepare(`UPDATE queued_prompts SET paused = 0, unconfirmed = 0
+    WHERE session_id = ? AND id = ? AND revision = ?`).run(sessionId, item.id, item.revision);
+  if (!result.changes) throw new Error("待发消息已变更，请重新确认。");
+}
+
+export function changeQueue(store: FlowSqliteStore, sessionId: string, op: QueueOperation, working: boolean): {
+  prompt?: string; queuedId?: string;
+} {
   const { db } = store;
-  const rows = db.prepare("SELECT id, position, paused, image_count FROM queued_prompts WHERE session_id = ? ORDER BY position").all(sessionId);
+  const rows = db.prepare("SELECT id, position, paused, unconfirmed, image_count FROM queued_prompts WHERE session_id = ? ORDER BY position").all(sessionId);
   if (op.action === "pause" && (!rows.length || rows[0].paused)) return {};
   let prompt: string | undefined;
+  let queuedId: string | undefined;
   // Only log the operation. Message text and attachments stay out of the event journal.
   store.appendEvent("session.queue.changed", sessionId, { action: op.action }, () => {
     const pause = (value: boolean) => db.prepare("UPDATE queued_prompts SET paused = ? WHERE session_id = ?").run(+value, sessionId);
     if (op.action === "add") {
       if (rows.length >= 20) throw new Error("每个会话最多保留 20 条待发消息。");
       const images = op.images ?? [];
+      queuedId = randomUUID();
+      if (op.requestId) db.prepare("INSERT INTO queue_receipts (session_id, request_id) VALUES (?, ?)").run(sessionId, op.requestId);
       db.prepare(`INSERT INTO queued_prompts (id, session_id, position, paused, image_count, content, images_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), sessionId, Number(rows.at(-1)?.position ?? 0) + 1,
+        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(queuedId, sessionId, Number(rows.at(-1)?.position ?? 0) + 1,
           Number(rows.length ? rows[0].paused : !working), images.length, op.prompt, JSON.stringify(images));
       return;
     }
     if (op.action === "pause" || op.action === "resume") {
       if (!rows.length) throw new Error("没有待发消息。");
+      if (op.action === "resume" && rows.some(row => row.unconfirmed)) throw new Error("请先核对未确认的补充指令。");
       pause(op.action === "pause");
       return;
     }
@@ -49,7 +92,16 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
     const index = rows.findIndex(row => row.id === op.id);
     if (index < 0) throw new Error("待发消息已移除或已经开始发送。");
     const row = rows[index];
+    if (row.unconfirmed && op.action !== "remove" && op.action !== "requeue") throw new Error("请先核对这条补充指令。");
     switch (op.action) {
+      case "requeue": {
+        if (op.confirmed !== true || !row.paused || !row.unconfirmed || !Number.isSafeInteger(op.revision))
+          throw new Error("请先核对这条补充指令。");
+        const result = db.prepare("UPDATE queued_prompts SET unconfirmed = 0, revision = revision + 1 WHERE id = ? AND revision = ?")
+          .run(op.id, op.revision);
+        if (!result.changes) throw new Error("待发消息已变更，请重新确认。");
+        break;
+      }
       case "edit":
         pause(true);
         prompt = String(db.prepare("SELECT content FROM queued_prompts WHERE id = ?").get(op.id)!.content);
@@ -57,7 +109,7 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
       case "save": {
         if (!row.paused) throw new Error("请先暂停队列。");
         if (!op.prompt.trim() && !row.image_count) throw new Error("消息不能为空。");
-        const updated = db.prepare("UPDATE queued_prompts SET content = ? WHERE id = ? AND content = ?")
+        const updated = db.prepare("UPDATE queued_prompts SET content = ?, revision = revision + 1 WHERE id = ? AND content = ?")
           .run(op.prompt, op.id, op.original);
         if (!updated.changes) throw new Error("消息已更新，请重新编辑。");
         break;
@@ -74,5 +126,5 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
       default: throw new Error("未知队列操作。");
     }
   });
-  return { prompt };
+  return { prompt, queuedId };
 }

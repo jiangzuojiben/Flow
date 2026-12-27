@@ -57,6 +57,21 @@
 .queued-row .truncate { flex: 1; min-width: 0; text-align: left; color: #ddd; }
 .queued-row .icon-btn { width: 20px; height: 20px; }
 .queued-row .icon-btn svg { width: 12px; height: 12px; }
+.send-now, .queue-only { flex: none; font-size: 12px; white-space: nowrap; }
+.send-now {
+  display: inline-flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 6px;
+  color: #a9ceff; line-height: 16px;
+}
+.send-now.interrupt { color: #efbc8c; }
+.send-now:hover:not(:disabled) { background: #ffffff0c; }
+.composer-tools .send-now { margin-right: 6px; background: #ffffff08; padding: 5px 8px; }
+.composer-tools .send-now:hover:not(:disabled) { background: #ffffff12; }
+.queue-only { margin-right: 8px; color: #aaa; }
+@container (max-width: 380px) {
+  .send-now span { display: none; }
+  .queued-row { gap: 3px; }
+  .queued-row .send-now { padding: 3px; }
+}
 @container (max-width: 440px) { .prompt-queue header > span { display: none; } }
 .composer {
   position: relative;
