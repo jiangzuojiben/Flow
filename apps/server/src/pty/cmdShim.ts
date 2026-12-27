@@ -1,9 +1,10 @@
 import { spawn } from "cross-spawn";
 
-// node-pty launches executables, while npm on Windows installs .cmd files.
+// Join the per-terminal observation job before starting a Windows provider.
 // Inherit ConPTY verbatim, using the same argv handling as structured chat.
 const [file, ...args] = process.argv.slice(2);
-if (process.env.FLOW_TERMINAL_ID) {
+if (process.env.FLOW_TERMINAL_ID && process.env.FLOW_CLI_JOB === process.env.FLOW_TERMINAL_ID) {
+  delete process.env.FLOW_CLI_JOB;
   const job = new URL(import.meta.url.endsWith(".ts") ? "./cmdJob.ts" : "./cmdJob.js", import.meta.url);
   (await import(job.href)).trackCmdLaunch(process.env.FLOW_TERMINAL_ID);
 }

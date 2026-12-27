@@ -9,6 +9,20 @@ export interface TerminalProcess {
   started: string;
 }
 
+export type ProcessIdentity = Pick<TerminalProcess, "pid" | "started">;
+
+// A state-change handle temporarily freezes just its process. Closing it
+// undoes our freeze, including if this runtime exits unexpectedly. Never
+// substitute an unbalanced thread suspension on older Windows versions.
+function processStates() {
+  const koffi: typeof import("koffi") = createRequire(import.meta.url)("koffi");
+  const system = koffi.load("ntdll.dll");
+  return {
+    create: system.func("int __stdcall NtCreateProcessStateChange(void *, uint32_t, void *, intptr_t, uint32_t)"),
+    change: system.func("int __stdcall NtChangeProcessState(intptr_t, intptr_t, uint32_t, void *, size_t, uint32_t)"),
+  };
+}
+
 // node-pty's Windows .process is the terminal name, even after the shell
 // starts another program. Read process identities, never arguments or titles.
 function windowsApi() {
@@ -36,6 +50,7 @@ function windowsApi() {
 }
 
 let windows: ReturnType<typeof windowsApi> | undefined;
+let states: ReturnType<typeof processStates> | undefined;
 
 function processStart(api: ReturnType<typeof windowsApi>, handle: number | bigint) {
   const times = Buffer.alloc(32);
@@ -55,6 +70,22 @@ function windowsStart(pid: number) {
   }
 }
 
+// A remembered PID is only ever queried. Access denied, a failed wait or
+// an unreadable creation time cannot establish that a writer is gone.
+export function hasExited({ pid, started }: ProcessIdentity): boolean {
+  if (process.platform !== "win32" || !Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff) return false;
+  try {
+    const api = windows ??= windowsApi();
+    const handle = api.open(0x101000, 0, pid); // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+    if (!handle) return api.error() === 87; // ERROR_INVALID_PARAMETER for an absent PID
+    try {
+      const status = api.wait(handle, 0);
+      return status === 0 || status === 258 && /^[1-9]\d{0,19}$/.test(started) &&
+        BigInt(processStart(api, handle)) > BigInt(started);
+    } finally { api.close(handle); }
+  } catch { return false; }
+}
+
 // Pin every authorized process before doing anything destructive. A handle
 // cannot retarget a new process, even if its numeric PID is reused.
 export function pinTerminalProcesses(tree: readonly TerminalProcess[]) {
@@ -67,22 +98,45 @@ export function pinTerminalProcesses(tree: readonly TerminalProcess[]) {
   const running = (handle: number | bigint) => api.wait(handle, 0) === 258; // WAIT_TIMEOUT
   try {
     for (const row of tree) {
-      // SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE
-      const handle = api.open(0x101001, 0, row.pid);
+      // Synchronize, query, set state, suspend/resume and terminate.
+      const handle = api.open(0x101a01, 0, row.pid);
       if (!handle) throw new Error("无法核实终端进程");
       handles.push(handle);
       if (processStart(api, handle) !== row.started) throw new Error("终端进程已变更");
     }
     return {
       running: () => handles.length > 0 && handles.every(running),
-      stop() {
-        // Stop launchers first so the end of A cannot normally advance a
-        // batch to B. A successor that won the race is never in this list.
-        for (const handle of handles) {
-          if (exited(handle)) continue;
-          if (!running(handle) || !api.terminate(handle, 1) && !exited(handle)) return false;
+      stop(verify?: () => void) {
+        // A Node parent can own a kill-on-close job. Even terminating only
+        // its pinned handle would kill a replacement child. Keep launchers
+        // quiescent across the membership check AND termination, including
+        // processes which were leaves at authorization but can now spawn.
+        if (!handles.length || !handles.every(running)) return false;
+        const holds: bigint[] = [];
+        try {
+          const state = states ??= processStates();
+          for (const handle of handles) {
+            const buffer = Buffer.alloc(8);
+            if (state.create(buffer, 1, null, handle, 0) !== 0) return false;
+            const hold = buffer.readBigUInt64LE();
+            if (!hold) return false;
+            holds.push(hold);
+            if (state.change(hold, handle, 0, null, 0, 0) !== 0) return false;
+          }
+          const current = terminalTree(tree[0].pid);
+          if (!current || current.length !== tree.length || current.some((p, i) =>
+            p.pid !== tree[i].pid || p.started !== tree[i].started || p.parent !== tree[i].parent)) return false;
+          verify?.();
+          if (!handles.every(running)) return false;
+          for (const handle of handles) {
+            if (!exited(handle) && (!running(handle) || !api.terminate(handle, 1) && !exited(handle))) return false;
+          }
+          return true;
+        } catch {
+          return false;
+        } finally {
+          for (const hold of holds.reverse()) api.close(hold);
         }
-        return handles.length > 0;
       },
       exited: () => handles.length > 0 && handles.every(exited),
       release,

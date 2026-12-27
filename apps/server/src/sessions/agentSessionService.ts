@@ -161,6 +161,7 @@ export class AgentSessionService {
     };
 
     this.store.insertAgentSession(session);
+    if (terminal) this.ptys.observeCli(session);
     return { session, terminal };
   }
 
@@ -195,6 +196,7 @@ export class AgentSessionService {
   async manageQueue(sessionId: string, operation: QueueOperation) {
     const session = this.store.getAgentSession(sessionId);
     if (this.stopping || !session || session.surface !== "chat") throw new Error("请先打开对应的聊天。");
+    if (operation.action === "resume" || operation.action === "add") this.ptys.assertCanResume(session);
     const running = this.activeControllers.get(sessionId);
     if (operation.action === "add") {
       const images = operation.images ?? [];
@@ -249,7 +251,9 @@ export class AgentSessionService {
       if (switched.preservedTerminal) throw new Error("未找到可续接的会话，终端已保留。请新建聊天后发送。");
     }
 
-    const currentSession = this.store.getAgentSession(sessionId)!;
+    const currentSession = this.store.getAgentSession(sessionId);
+    if (!currentSession || currentSession.surface !== "chat" || this.stopping) throw new Error("请先切回聊天。");
+    this.ptys.assertCanResume(currentSession);
     const bot = currentSession.botId ? this.store.getRoleBot(currentSession.botId) : undefined;
     if (currentSession.botId && !bot) throw new Error("这个 Bot 已被移除，请新建聊天");
     if (this.activeControllers.has(sessionId)) throw new Error("请等待本轮结束。");
@@ -464,6 +468,9 @@ export class AgentSessionService {
             .listSessions()
             .find((t) => t.id === session.activeTerminalId && t.status === "running")
         : undefined;
+      if (existingTerminal && (existingTerminal.linkedAgentSessionId !== session.id ||
+          existingTerminal.worktreeId !== session.worktreeId)) throw new Error("终端与当前会话不匹配，已保留终端。");
+      if (!existingTerminal) this.ptys.assertCanResume(session);
 
       const adapter = this.adapters.get(session.providerId);
       const launch = adapter.buildInteractiveCliCommand({
@@ -477,9 +484,11 @@ export class AgentSessionService {
       const launchWarning = existingTerminal ? undefined : await this.prepareTerminal(session.providerId, launch, wt.id);
       const current = this.store.getAgentSession(sessionId);
       if (this.stopping || this.activeControllers.has(sessionId) || !current || current.updatedAt !== session.updatedAt ||
+          current.providerSessionId !== session.providerSessionId || current.policy !== session.policy ||
           current.surface !== session.surface || current.activeTerminalId !== session.activeTerminalId) {
         throw new Error("会话状态已变更，请稍后重试");
       }
+      if (!existingTerminal) this.ptys.assertCanResume(current);
       const terminal =
         existingTerminal ??
         this.ptys.createSession({
@@ -502,6 +511,7 @@ export class AgentSessionService {
         },
         "session.surface.switched"
       );
+      if (!existingTerminal) this.ptys.observeCli(updated);
 
       return {
         session: updated,
@@ -576,7 +586,9 @@ export class AgentSessionService {
       throw new Error(`Worktree not found: ${session.worktreeId}`);
     }
 
-    return this.adoptTranscript(session, this.resolveTranscript(session, wt.path));
+    const result = this.adoptTranscript(session, this.resolveTranscript(session, wt.path));
+    if (session.surface === "cli") this.ptys.observeCli(result.session);
+    return result;
   }
 
   private resolveTranscript(session: AgentSessionRecord, cwd: string) {
@@ -686,6 +698,11 @@ export class AgentSessionService {
       controller.abort();
     }
     await Promise.allSettled([...this.pending, ...this.returning.values()]);
+    for (const terminal of this.ptys.listSessions()) {
+      if (!terminal.linkedAgentSessionId) continue;
+      const session = this.store.getAgentSession(terminal.linkedAgentSessionId);
+      if (session?.activeTerminalId === terminal.id) this.ptys.observeCli(session);
+    }
     this.activeControllers.clear();
   }
 }

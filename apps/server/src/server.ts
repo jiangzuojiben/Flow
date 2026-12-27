@@ -15,6 +15,7 @@ import { GitWorktreeManager } from "./git/worktreeManager.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
+import { CliWriters } from "./pty/cliWriters.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
@@ -142,7 +143,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     onLifecycleChange: () => {
       broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
     },
-  });
+  }, new CliWriters(store));
 
   store.setLiveTerminalsProvider(() => ptys.listSessions());
   const publishAgents = () => {

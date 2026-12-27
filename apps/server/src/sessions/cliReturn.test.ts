@@ -4,8 +4,9 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 import { CliWorkTracker } from "../pty/cliWork.js";
+import { CliWriters } from "../pty/cliWriters.js";
 import { initialCmdTree } from "../pty/cmdJob.js";
-import { pinTerminalProcesses, terminalTree } from "../pty/terminalProcesses.js";
+import { hasExited, pinTerminalProcesses, terminalTree } from "../pty/terminalProcesses.js";
 
 // No test PID may reach taskkill. Use the real manager, RPC, SQLite and
 // transcript resolver with a controlled process table and in-memory PTY.
@@ -19,7 +20,7 @@ const handles = vi.hoisted(() => ({ running: vi.fn(), stop: vi.fn(), exited: vi.
 vi.mock("node-pty", () => ({ spawn: () => pty }));
 vi.mock("../pty/cmdJob.js", () => ({ initialCmdTree: vi.fn() }));
 vi.mock("../pty/terminalProcesses.js", () => ({
-  terminalStart: () => "start", terminalTree: vi.fn(), pinTerminalProcesses: vi.fn(() => handles),
+  terminalStart: () => "start", terminalTree: vi.fn(), hasExited: vi.fn(() => false), pinTerminalProcesses: vi.fn(() => handles),
 }));
 
 const shell = { pid: 0, parent: 900, name: "pwsh", started: "start" };
@@ -80,6 +81,7 @@ describe("CLI return admission", () => {
   });
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(hasExited).mockReturnValue(false);
     handles.running.mockReturnValue(true);
     handles.stop.mockImplementation(() => {
       pty.onExit.mock.calls[0][0]({ exitCode: 1 });
@@ -95,6 +97,19 @@ describe("CLI return admission", () => {
   });
   afterEach(() => {
     if (windows) expect(pty.kill).not.toHaveBeenCalled();
+  });
+
+  it.runIf(windows)("does not clear an unreadable new job member using the previous holder of that PID", () => {
+    const guard = new CliWriters(server.store);
+    guard.remember(current(), [{ pid: 41, started: "100" }]);
+    guard.rememberJob(sessionId, terminalId, [{ pid: 41, started: "" }]);
+    vi.mocked(hasExited).mockImplementation(p => p.started === "100");
+    expect(guard.blocked(current())).toBe(true);
+    expect(hasExited).toHaveBeenCalledWith({ pid: 41, started: "" });
+    guard.rememberJob(sessionId, terminalId, [{ pid: 41, started: "101" }]);
+    expect(guard.blocked(current())).toBe(true);
+    vi.mocked(hasExited).mockReturnValue(true);
+    expect(guard.blocked(current())).toBe(false);
   });
 
   it("closes only the original launch, once", async () => {
@@ -144,6 +159,46 @@ describe("CLI return admission", () => {
     expect(server.sessions.listMessages(sessionId)).toEqual([]);
   });
 
+  it.runIf(windows)("blocks every writer after console exit until the last process exits, including native aliases", async () => {
+    const alias = (await server.executeCommand({ type: "session.create", worktreeId, providerId: "mock" })).session;
+    server.store.updateAgentSession(alias.id, { providerSessionId: current().providerSessionId!.toUpperCase() });
+    const reconnect = (id = sessionId) => server.executeCommand({
+      type: "session.switchSurface", sessionId: id, targetSurface: "cli",
+    });
+    handles.exited.mockReturnValueOnce(false);
+    await expect(back()).rejects.toThrow(/已保留终端/);
+    vi.mocked(hasExited).mockImplementation(p => p.pid !== agent.pid);
+    expect(server.ptys.listSessions().find(t => t.id === terminalId)?.status).toBe("exited");
+    await Promise.all([reconnect(), reconnect(), reconnect(alias.id),
+      server.sessions.sendMessage(alias.id, "blocked"),
+      server.sessions.sendMessage(alias.id, "queued", [], "unused"),
+      server.sessions.manageQueue(alias.id, { action: "add", prompt: "blocked" }),
+      server.sessions.manageQueue(alias.id, { action: "resume" }),
+    ].map(attempt => expect(attempt).rejects.toThrow(/避免重复写入/)));
+    expect((await back()).terminalWarning).toEqual({ reason: "unknown" });
+    expect(server.sessions.listMessages(alias.id)).toEqual([]);
+    expect(current().activeTerminalId).toBe(terminalId);
+    expect(pty.onExit).toHaveBeenCalledTimes(1);
+    expect(hasExited).toHaveBeenCalledWith({ pid: agent.pid, started: agent.started });
+    vi.mocked(hasExited).mockReturnValue(true);
+    expect((await back()).session.surface).toBe("chat");
+    expect((await reconnect()).terminal!.id).not.toBe(terminalId);
+    expect(pty.onExit).toHaveBeenCalledTimes(2);
+  });
+
+  it.runIf(windows)("checks cancelled observations even after the terminal tab disappears", async () => {
+    tree.mockReturnValue([shell, task]);
+    expect((await back()).terminalWarning?.reason).toBe("other");
+    pty.onExit.mock.calls[0][0]({ exitCode: 0 });
+    await server.executeCommand({ type: "terminal.close", terminalId });
+    expect((await back()).terminalWarning).toEqual({ reason: "unknown" });
+    await expect(server.executeCommand({ type: "session.switchSurface", sessionId, targetSurface: "cli" }))
+      .rejects.toThrow(/避免重复写入/);
+    expect(stop).not.toHaveBeenCalled();
+    vi.mocked(hasExited).mockReturnValue(true);
+    expect((await back()).session.surface).toBe("chat");
+  });
+
   it.runIf(windows)("keeps the PTY and conversation isolated after a partial stop", async () => {
     handles.stop.mockReturnValueOnce(false);
     await expect(back()).rejects.toThrow(/已保留终端/);
@@ -162,6 +217,11 @@ describe("CLI return admission", () => {
     expect(handles.stop).toHaveBeenCalledTimes(1);
     expect(pinTerminalProcesses).toHaveBeenCalledWith([shell, task]);
     await expect(back(terminalWarning!.token)).rejects.toThrow(/正在返回聊天/);
+    await expect(server.executeCommand({ type: "session.switchSurface", sessionId, targetSurface: "cli" }))
+      .rejects.toThrow(/正在返回聊天/);
+    await expect(server.executeCommand({ type: "session.delete", sessionId })).rejects.toThrow(/正在返回聊天/);
+    await expect(server.sessions.manageQueue(sessionId, { action: "resume" })).rejects.toThrow(/聊天/);
+    await expect(server.sessions.sendMessage(sessionId, "queued", [], "pending")).rejects.toThrow(/聊天/);
     await expect(server.executeCommand({ type: "session.send", sessionId, prompt: "blocked" })).rejects.toThrow(/正在返回聊天/);
     expect(server.sessions.listMessages(sessionId)).toEqual([]);
     expect(current().surface).toBe("cli");
@@ -322,6 +382,8 @@ describe("CLI return admission", () => {
     const other = await server.executeCommand({ type: "session.create", worktreeId, providerId: "mock", surface: "cli" });
     server.store.updateAgentSession(sessionId, { activeTerminalId: other.terminal!.id });
     await expect(back()).rejects.toThrow(/不匹配/);
+    await expect(server.executeCommand({ type: "session.switchSurface", sessionId, targetSurface: "cli" }))
+      .rejects.toThrow(/不匹配/);
     expect(stop).not.toHaveBeenCalled();
   });
 

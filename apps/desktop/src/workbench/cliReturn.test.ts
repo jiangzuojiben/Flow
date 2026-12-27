@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentSessionRecord, FlowCommandResultMap } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { show, switchSurface, useOverlay } from "./actions";
+import { fail, show, switchSurface, useOverlay } from "./actions";
 import { useDesk } from "./desk";
 
 const session = {
@@ -104,5 +104,32 @@ describe("return to chat from the terminal", () => {
     await expect(pending).rejects.toThrow("offline");
     expect(dispatch).toHaveBeenCalledTimes(1);
     expect(useFlowStore.getState().switchingSurface).toBe(false);
+  });
+
+  it("keeps a handoff failure on cancellation and replaces it with the successful retry notice", async () => {
+    vi.spyOn(useDesk.getState(), "open").mockImplementation(() => {});
+    dispatch.mockRejectedValueOnce(new Error("任务已变更，已保留终端。"))
+      .mockResolvedValue({ session, importedCount: 0, terminalWarning: { reason: "unknown" } });
+    await back().catch(fail);
+    const store = useFlowStore.getState;
+    expect(store().lastError).toContain("任务已变更");
+    await store().switchSessionSurface(session.id, "chat", async () => false);
+    expect(store().lastError).toContain("任务已变更");
+    await store().switchSessionSurface(session.id, "chat", async () => true);
+    expect(store().lastError).toBeNull();
+    expect(store().sessionNotice).toContain("已保留终端并打开新聊天");
+  });
+
+  it("does not dismiss errors for other sessions, or errors that arrive during a retry", async () => {
+    const store = useFlowStore.getState;
+    dispatch.mockRejectedValueOnce(new Error("连接失败")).mockResolvedValue({ session, importedCount: 0 });
+    await store().switchSessionSurface(session.id, "cli").catch(fail);
+    await store().switchSessionSurface("another", "cli");
+    expect(store().lastError).toBe("连接失败");
+    const retry = store().switchSessionSurface(session.id, "cli");
+    fail(new Error("其他操作失败"));
+    await retry;
+    expect(store().lastError).toBe("其他操作失败");
+    expect(store().sessionNotice).toBe("已切换至 CLI");
   });
 });

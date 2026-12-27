@@ -4,7 +4,8 @@ import type { AgentProviderId } from "@flow/shared";
 import { initialCmdTree } from "./cmdJob.js";
 import { terminalStart, terminalTree, type TerminalProcess } from "./terminalProcesses.js";
 
-type CliWork = { verdict: "agent" | "other"; tree: TerminalProcess[] } | { verdict: "exited" } | { verdict: "unknown" };
+type CliWork = { verdict: "agent" | "other"; tree: TerminalProcess[] }
+  | { verdict: "exited"; tree: TerminalProcess[] } | { verdict: "unknown" };
 
 const shell = /^(?:powershell|pwsh|cmd|bash|zsh|sh|fish|wsl)$/i;
 const identity = (tree: TerminalProcess[]) => JSON.stringify(tree.map(p => [p.pid, p.parent, p.started, p.name]));
@@ -12,7 +13,7 @@ const identity = (tree: TerminalProcess[]) => JSON.stringify(tree.map(p => [p.pi
 // Only AgentSessionService supplies launch metadata. A terminal title or a
 // linkedAgentSessionId supplied to terminal.create cannot prove ownership.
 export class CliWorkTracker {
-  private readonly started: string | undefined;
+  readonly started: string | undefined;
   private readonly batch: boolean;
   private anchor?: string;
   private observing: boolean;
@@ -48,11 +49,17 @@ export class CliWorkTracker {
     const tree = terminalTree(this.pid);
     if (!tree?.length || !this.started || tree.some(p => !p.started)) return { verdict: "unknown" };
     if (tree[0].started !== this.started) throw new Error("终端进程已变更，已保留终端。");
-    if (this.batch) {
-      if (!this.terminalId || !this.file || tree.length < 3) return { verdict: "unknown" };
+    if (process.platform === "win32" && this.file) {
+      if (!this.terminalId || tree.length < (this.batch ? 3 : 2)) return { verdict: "unknown" };
       const initial = initialCmdTree(this.terminalId, tree.map(p => p.pid));
       if (initial === undefined) return { verdict: "unknown" };
       const [shim, cmd, program, native] = tree;
+      if (!this.batch) {
+        const expected = basename(this.file).replace(/\.exe$/i, "").toLowerCase();
+        if (shell.test(cmd.name) && tree.length === 2) return { verdict: "unknown" };
+        const original = initial && tree.length === 2 && cmd.parent === shim.pid && cmd.name === expected;
+        return { verdict: original ? "agent" : "other", tree };
+      }
       const expected = basename(this.file).replace(/\.(cmd|bat)$/i, "").toLowerCase();
       const original = initial && cmd.name === "cmd" && cmd.parent === shim.pid && program.parent === cmd.pid &&
         ["node", expected, this.provider].includes(program.name) && (tree.length === 3 ||
@@ -62,7 +69,7 @@ export class CliWorkTracker {
 
     if (this.provider === "mock") {
       if (!this.anchor) return { verdict: "unknown" };
-      if (tree.length === 1) return { verdict: "exited" };
+      if (tree.length === 1) return { verdict: "exited", tree };
       return { verdict: identity(tree) === this.anchor ? "agent" : "other", tree };
     }
 

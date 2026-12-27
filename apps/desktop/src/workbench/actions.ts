@@ -33,7 +33,10 @@ export const flow = useFlowStore.getState;
 export const desk = useDesk.getState;
 
 export function fail(error: unknown) {
-  useFlowStore.setState({ lastError: error instanceof Error ? error.message : String(error) });
+  useFlowStore.setState(state => ({
+    lastError: error instanceof Error ? error.message : String(error),
+    surfaceError: state.surfaceError?.cause === error ? state.surfaceError : null,
+  }));
 }
 export function report(action: Promise<unknown>) {
   void action.catch(fail);
@@ -310,7 +313,7 @@ function confirmCliReturn(reason: CliReturnWarning["reason"]) {
     if (useOverlay.getState().overlay) return resolve(false);
     const dialog: Overlay = reason === "unknown" ? {
       type: "confirm", title: "无法确认终端任务状态", neutral: true,
-      message: "关闭终端可能会终止任务和子进程，导致未保存的进度丢失。新聊天不会带入原对话。取消后会保留终端并停留在 CLI。",
+      message: "原任务可能仍在写入。关闭终端可能会终止任务和子进程，导致未保存的进度丢失。为避免重复写入，新聊天不会带入原对话。取消后会保留终端并停留在 CLI。",
       accept: "保留终端并新建聊天", run: () => resolve(true),
     } : {
       type: "confirm", title: "终端中有其他任务正在运行",

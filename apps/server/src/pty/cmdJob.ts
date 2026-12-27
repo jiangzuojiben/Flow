@@ -20,18 +20,53 @@ function jobApi() {
 let windows: ReturnType<typeof jobApi> | undefined;
 const name = (id: string) => "Local\\FlowCli-" + id;
 
-// Called in the shim before cmd.exe can start any program. If nesting is
-// unavailable the CLI still works, but there is no launch proof to trust.
-export function trackCmdLaunch(id: string) {
+function members(api: ReturnType<typeof jobApi>, job: number | bigint, capacity: number) {
+  // JobObjectBasicProcessIdList contains two DWORD counts and ULONG_PTR IDs.
+  const list = Buffer.alloc(8 + capacity * api.pointerSize);
+  if (!api.query(job, 3, list, list.length, null)) return;
+  const count = list.readUInt32LE(0);
+  if (count > capacity || count !== list.readUInt32LE(4)) return;
+  return Array.from({ length: count }, (_, i) => list.readUInt32LE(8 + i * api.pointerSize));
+}
+
+function accounting(api: ReturnType<typeof jobApi>, job: number | bigint) {
+  const stats = Buffer.alloc(48); // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION
+  if (!api.query(job, 1, stats, stats.length, null)) return;
+  return { total: stats.readUInt32LE(36), active: stats.readUInt32LE(40) };
+}
+
+// Hold an observation handle outside the shim. Its detached writers can
+// outlive both cmd.exe and the last client attached to the pseudoconsole.
+export function createCmdJob(id: string) {
   try {
     const api = windows ??= jobApi();
     const job = api.create(null, name(id));
     if (!job) return;
-    if (api.error() === 183 || !api.assign(job, api.current())) { // ERROR_ALREADY_EXISTS
+    if (api.error() === 183) { // ERROR_ALREADY_EXISTS
       api.close(job);
       return;
     }
-    process.once("exit", () => { api.close(job); });
+    return {
+      members(ended: boolean) {
+        const active = members(api, job, 256);
+        // An empty job that the shim never joined proves nothing on exit.
+        if (ended && active?.length === 0 && !accounting(api, job)?.total) return;
+        return active;
+      },
+      release: () => api.close(job),
+    };
+  } catch { return undefined; }
+}
+
+// Called in the shim before the provider can start any program. If nesting is
+// unavailable the CLI still works, but there is no launch proof to trust.
+export function trackCmdLaunch(id: string) {
+  try {
+    const api = windows ??= jobApi();
+    const job = api.open(0x0001, 0, name(id)); // JOB_OBJECT_ASSIGN_PROCESS
+    if (!job) return;
+    try { api.assign(job, api.current()); }
+    finally { api.close(job); }
   } catch { /* The parent treats a missing job as unknown. */ }
 }
 
@@ -41,17 +76,13 @@ export function initialCmdTree(id: string, pids: number[]): boolean | undefined 
     const job = api.open(0x0004, 0, name(id)); // JOB_OBJECT_QUERY
     if (!job) return;
     try {
-      // JobObjectBasicProcessIdList contains two DWORD counts and ULONG_PTR IDs.
-      const list = Buffer.alloc(8 + pids.length * api.pointerSize);
-      if (!api.query(job, 3, list, list.length, null) || list.readUInt32LE(0) !== pids.length ||
-          list.readUInt32LE(4) !== pids.length) return;
-      const members = new Set(pids.map((_, i) => list.readUInt32LE(8 + i * api.pointerSize)));
-      if (!pids.every(pid => members.has(pid))) return;
+      const active = members(api, job, pids.length);
+      if (active?.length !== pids.length || !pids.every(pid => active.includes(pid))) return;
       // JobObjectBasicAccountingInformation counts all launches, including
       // processes that have already exited. ActiveProcesses must agree too.
-      const stats = Buffer.alloc(48);
-      if (!api.query(job, 1, stats, stats.length, null) || stats.readUInt32LE(40) !== pids.length) return;
-      return stats.readUInt32LE(36) === pids.length;
+      const stats = accounting(api, job);
+      if (stats?.active !== pids.length) return;
+      return stats.total === pids.length;
     } finally { api.close(job); }
   } catch { return undefined; }
 }

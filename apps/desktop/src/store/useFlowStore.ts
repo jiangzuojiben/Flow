@@ -102,6 +102,7 @@ export interface FlowUiState {
   switchingSurface: boolean;
   sessionNotice: string | null;
   lastError: string | null;
+  surfaceError: { sessionId: string; cause: unknown } | null;
 
   initialize: () => Promise<void>;
   setActiveNav: (nav: NavSection) => void;
@@ -153,6 +154,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   switchingSurface: false,
   sessionNotice: null,
   lastError: null,
+  surfaceError: null,
 
   initialize: async () => {
     let resolvedUrl = "http://127.0.0.1:4317";
@@ -312,7 +314,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     get().selectWorktree(id, true);
   },
 
-  clearError: () => set({ lastError: null }),
+  clearError: () => set({ lastError: null, surfaceError: null }),
   setSessionNotice: (notice) => set({ sessionNotice: notice }),
 
   dispatchCommand: async <C extends FlowCommand>(
@@ -324,7 +326,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
     }).catch(error => {
-      if (cmd.type !== "files.search") set({ lastError: "无法连接本地运行时，请稍后重试。" });
+      if (cmd.type !== "files.search") set({ lastError: "无法连接本地运行时，请稍后重试。", surfaceError: null });
       throw error;
     });
     const payload = (await res.json()) as {
@@ -334,7 +336,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     };
     if (!res.ok || !payload.ok || payload.result === undefined) {
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
-      if (!cmd.type.startsWith("files.")) set({ lastError: errMsg });
+      if (!cmd.type.startsWith("files.")) set({ lastError: errMsg, surfaceError: null });
       throw new Error(errMsg);
     }
     return payload.result;
@@ -382,6 +384,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
 
   switchSessionSurface: async (sessionId, targetSurface, confirmClose) => {
     if (get().switchingSurface) return;
+    const previous = get().surfaceError;
     set({ switchingSurface: true, sessionNotice: null });
     try {
       const sourceTerminalId = targetSurface === "chat"
@@ -412,6 +415,14 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         const notice = res.importedCount > 0 ? `已从 CLI 同步 ${res.importedCount} 条消息` : "已返回聊天";
         set({ sessionNotice: res.detachedTerminal ? notice + "。原智能体已退出，终端已保留。" : notice });
       }
+      // Only a completed retry of this session supersedes its own error.
+      if (previous?.sessionId === sessionId && get().surfaceError === previous &&
+          get().lastError === (previous.cause instanceof Error ? previous.cause.message : String(previous.cause))) {
+        get().clearError();
+      }
+    } catch (cause) {
+      set({ lastError: cause instanceof Error ? cause.message : String(cause), surfaceError: { sessionId, cause } });
+      throw cause;
     } finally {
       set({ switchingSurface: false });
     }
