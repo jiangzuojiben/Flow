@@ -118,7 +118,7 @@ async function accessFile(full: string, path: string, maxSize: number, update?: 
     if (data.includes(0) || !isUtf8(data)) throw new Error("不支持二进制文件或非 UTF-8 编码");
     const previous = data.toString("utf8");
     if (!update) return { path, text: previous, version: version(previous) };
-    if (update.version !== version(previous)) throw new Error("文件已在其他地方改动。请先复制编辑内容，再重新加载。");
+    if (update.version !== version(previous)) throw new Error("文件已在其他地方改动，请对照磁盘版本后再保存。");
     if (typeof update.text !== "string" || Buffer.byteLength(update.text) > FILE_LIMIT || update.text.includes("\0")) {
       throw new Error("仅支持 1 MB 以内的文本文件");
     }

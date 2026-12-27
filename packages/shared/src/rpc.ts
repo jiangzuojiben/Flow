@@ -107,6 +107,12 @@ export type FlowCommand =
       path: string;
     }
   | {
+      type: "files.check";
+      worktreeId: string;
+      path: string;
+      version: string;
+    }
+  | {
       type: "files.save";
       worktreeId: string;
       file: WorkspaceFile;
@@ -372,6 +378,7 @@ export type FlowCommandResultMap = {
   "files.list": { paths: string[]; truncated: boolean };
   "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
   "files.read": { file: WorkspaceFile };
+  "files.check": { file: WorkspaceFile | null };
   "files.create": { file: WorkspaceFile };
   "files.save": { file: WorkspaceFile };
   "worktree.remove": { removedId: string };

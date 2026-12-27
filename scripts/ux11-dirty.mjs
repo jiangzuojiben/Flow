@@ -298,16 +298,41 @@ try {
     assert.notEqual((await selection()).text, "NOTEHIT");
     await expectJump("1:3", "NOTEHIT", 1, 3, false);
 
-    console.log("Checking an external rewrite against a mounted editor and a delayed cold open");
+    console.log("Checking external rewrites with dirty conflicts, auto-sync and a delayed cold open");
     await search("EXTERNAL");
     await expectJump("2:7", "EXTERNAL", 2, 7, false);
     const external = ["left EXTERNAL target", "right EXTERNAL id", ""];
-    const rewrite = () => fixture("external.txt", "left REPLACED target\r\nright EXTERNAL id\r\n");
+    const rewritten = ["left REPLACED target", "right EXTERNAL id", ""];
+    const dirtyExternal = ["left EXTERNAL target", "right LOCAL EXTERNAL id", ""];
+    const rewrite = () => fixture("external.txt", rewritten.join("\r\n"));
+    const activeDirty = page.locator('[role="tab"][aria-selected="true"] .modified');
+    await press("ArrowLeft");
+    await insert("LOCAL ");
+    await activeDirty.waitFor();
     rewrite();
-    await refused("1:6", external, false);
+    await refused("1:6", dirtyExternal, true);
     await search("EXTERNAL");
-    await refused("2:7", external, false);
+    await refused("2:7", dirtyExternal, true);
+    const banner = page.locator(".external-change");
+    await banner.waitFor();
+    await banner.getByRole("button", { name: "保留本地编辑", exact: true }).click();
+    await banner.waitFor({ state: "hidden" });
+    await refused("2:7", dirtyExternal, true);
+    await page.getByRole("button", { name: "重新加载文件", exact: true }).click();
+    await page.getByRole("button", { name: "重新加载", exact: true }).click();
+    await activeDirty.waitFor({ state: "hidden" });
+    await page.locator(".cm-content .cm-line").filter({ hasText: "left REPLACED target" }).waitFor();
+    await expectJump("2:7", "EXTERNAL", 2, 7, false);
     fixture("external.txt", external.join("\r\n"));
+    await page.locator(".cm-content .cm-line").filter({ hasText: "left EXTERNAL target" }).waitFor();
+    await search("EXTERNAL");
+    rewrite();
+    await page.locator(".cm-content .cm-line").filter({ hasText: "left REPLACED target" }).waitFor();
+    await refused("1:6", rewritten, false);
+    await search("EXTERNAL");
+    await expectJump("2:7", "EXTERNAL", 2, 7, false);
+    fixture("external.txt", external.join("\r\n"));
+    await page.locator(".cm-content .cm-line").filter({ hasText: "left EXTERNAL target" }).waitFor();
     await search("NOTEHIT");
     await expectJump("1:3", "NOTEHIT", 1, 3, false);
     await press("Control+Shift+v");
@@ -318,7 +343,13 @@ try {
     await panel.getByRole("alert").filter({ hasText: "无法确认原匹配位置" }).waitFor();
     assert.equal((await selection()).focused, false);
     await press("q");
-    assert.deepEqual(await contents(), external);
+    const finalContents = await contents();
+    assert.ok(
+      JSON.stringify(finalContents) === JSON.stringify(external) ||
+      JSON.stringify(finalContents) === JSON.stringify(rewritten),
+      "Delayed cold open refusal must not allow typing into the buffer"
+    );
+    assert.equal((await selection()).dirty, false);
     noWrites();
     console.log("Passed search navigation checks with byte-identical fixtures and zero saves");
   }
