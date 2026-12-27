@@ -41,6 +41,7 @@ export class EditorFile {
   private writing = false;
   private closed = false;
   private status: DiskStatus = {};
+  private writeError?: string;
 
   constructor(private host: FileHost, private disk?: WorkspaceFile, error?: string) {
     if (disk && disk.text === host.draft()?.text) host.setDraft();
@@ -53,7 +54,11 @@ export class EditorFile {
     const conflict = draft && this.disk && draft.version !== this.disk.version ? this.disk : undefined;
     this.status = { ...this.status, ...next, conflict };
     if (!conflict) this.status.comparing = this.status.revised = false;
-    this.host.publish(this.status);
+    // An unchanged background read cannot establish that a failed write
+    // would now succeed. Keep its message until the draft is resolved or
+    // the user explicitly checks again.
+    if (!draft || conflict) this.writeError = undefined;
+    this.host.publish({ ...this.status, error: this.status.error ?? this.writeError });
   }
 
   edit(text: string) {
@@ -61,7 +66,7 @@ export class EditorFile {
     // Undo while a save is in flight is still an edit to the outgoing text.
     const clean = !this.writing && text === this.disk?.text;
     this.host.setDraft(clean ? undefined : { ...base, text });
-    if (clean && this.status.conflict) this.publish({});
+    if (clean && (this.status.conflict || this.writeError)) this.publish({});
   }
 
   dismiss() {
@@ -83,6 +88,7 @@ export class EditorFile {
       const result = await this.host.check(this.disk?.version ?? "");
       if (id !== this.request || (this.closed && action !== "save") || (poll && this.host.composing?.())) return;
       if (poll && !result && !this.status.error) return;
+      if (!poll) this.writeError = undefined;
       const previous = this.disk;
       if (result) this.disk = editorFile(result);
       const disk = this.disk!;
@@ -128,7 +134,8 @@ export class EditorFile {
       if (!latest) {
         const reason = error instanceof Error && permissionDenied.test(error.message)
           ? "文件为只读或没有写入权限。" : readError(error);
-        throw new Error("未能保存文件。" + reason);
+        this.writeError = "未能保存文件。" + reason;
+        return;
       }
       this.disk = editorFile(latest);
       if (this.host.draft()?.text === this.disk.text) this.host.setDraft();

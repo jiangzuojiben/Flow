@@ -165,8 +165,30 @@ describe("external file changes", () => {
     save.mockRejectedValueOnce(new Error("EPERM private path"));
     await session.run("save");
     expect(status().error).toBe("未能保存文件。文件为只读或没有写入权限。");
+    await session.run("poll");
+    expect(status().error).toContain("写入权限");
     expect(draft()).toEqual(file("A", "mine"));
     expect(replace).not.toHaveBeenCalled();
+    expect(save).toHaveBeenCalledTimes(1);
+    await session.run("save");
+    expect(status().error).toBeUndefined();
+    expect(draft()).toBeUndefined();
+  });
+
+  it.each(["undo", "recheck", "conflict"])("clears an obsolete write error after %s", async action => {
+    const { session, save, check, status } = setup();
+    session.edit("unsaved");
+    save.mockRejectedValueOnce(new Error("EACCES"));
+    await session.run("save");
+    expect(status().error).toContain("写入权限");
+    if (action === "undo") session.edit("A");
+    if (action === "recheck") await session.run("compare");
+    if (action === "conflict") {
+      check.mockResolvedValueOnce(file("B"));
+      await session.run("poll");
+      expect(status().conflict).toEqual(file("B"));
+    }
+    expect(status().error).toBeUndefined();
     expect(save).toHaveBeenCalledTimes(1);
   });
 
