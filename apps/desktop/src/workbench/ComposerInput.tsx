@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type KeyboardEventHandler } from "react";
-import { usePasteWarning } from "./desk";
 import { clipboardText, draftTextLimit, longPaste, pastedRanges } from "./pastedText";
 import type { InitialPaste } from "./pasteEditor";
 import type { useComposerField } from "./useComposerField";
@@ -24,10 +23,6 @@ export function ComposerInput(props: Props) {
   const [editing, setEditing] = useState(!!pastes?.length);
   const [removed, setRemoved] = useState(false);
   const [error, setError] = useState("");
-  const { readError, saveError, skipped } = usePasteWarning();
-  const warning = readError ? "无法读取草稿，已暂停自动保存。请重新打开应用后再试。" :
-    saveError ? "草稿保存失败，重启后可能无法恢复粘贴文本。" :
-    skipped ? "草稿总容量不足，部分文字未保存。请缩短正文或清理其他草稿。" : "";
   const needed = editing || !!pastes?.length;
   const rich = !!driver && needed;
 
@@ -143,7 +138,6 @@ export function ComposerInput(props: Props) {
     },
   };
   return <>
-    {warning && <div role="alert" className="composer-alert">{warning}</div>}
     {error && <div role="alert" className="composer-alert">{error}
       <button className="underline" onClick={() => setError("")}>关闭</button></div>}
     {clearMissing && <div role="alert" className="composer-alert">

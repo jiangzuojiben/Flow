@@ -4,6 +4,7 @@ import type {
 } from "@flow/shared";
 
 import { agentNames, agentPermissions, agentPolicy, chooseAgent } from "@flow/shared";
+import { pinnedFirst, tabAppearance, type TabAppearance } from "./tabAppearance";
 export const providerNames = agentNames;
 export const effortNames: Record<string, string> = {
   minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高", ultra: "极高", persistent: "持续",
@@ -17,16 +18,19 @@ export type ChatConfig = {
   botId?: string;
 };
 
-export type DraftTab = ChatConfig & { id: string; kind: "draft"; title?: string; placeholder?: boolean; confirmFullAccess?: boolean };
-export type Tab = DraftTab
+export type DraftTab = ChatConfig & {
+  id: string; kind: "draft"; title?: string; placeholder?: boolean; confirmFullAccess?: boolean; recoveryOnly?: boolean;
+};
+export type FileSelection = { column: number; length: number; search?: true };
+export type Tab = TabAppearance & (DraftTab
   | { id: string; kind: "browser" }
   | { id: string; kind: "room" }
   | { id: string; kind: "session" }
   | { id: string; kind: "terminal"; title?: string }
   | { id: string; kind: "diff"; path: string }
-  | { id: string; kind: "file"; path: string; line?: number };
+  | { id: string; kind: "file"; path: string; line?: number; selection?: FileSelection });
 export type Direction = "right" | "down";
-export type Group = { tabs: Tab[]; active: string; previous?: string };
+export type Group = { tabs: Tab[]; active: string; previous?: string; recent?: string[] };
 export type Layout = {
   groups: Group[];
   focused: number;
@@ -81,7 +85,7 @@ export function tabName(tab: Tab, snap: AppStateSnapshot) {
 }
 
 export function getChat(tab: Tab, snap: AppStateSnapshot): DraftTab | AgentSessionRecord | undefined {
-  if (tab.kind === "draft") return tab;
+  if (tab.kind === "draft") return tab.recoveryOnly ? undefined : tab;
   return tab.kind === "session" ? snap.agentSessions.find(s => s.id === tab.id) : undefined;
 }
 
@@ -101,12 +105,33 @@ export function activeTab(group: Group) {
   return group.tabs.find(tab => tab.id === group.active) ?? group.tabs[0];
 }
 
-function activate(group: Group, id: string): Group {
-  return group.active === id ? group : { ...group, previous: group.active, active: id };
+// Older saved groups only know their previous tab. Keep actual visits separate
+// from unvisited tabs, which follow the strip order at the end of the switcher.
+function visited(group: Group, id = group.active) {
+  const open = new Set(group.tabs.map(tab => tab.id));
+  const recent = Array.isArray(group.recent) ? group.recent : [];
+  return [id, group.active, ...recent, group.previous]
+    .filter((key): key is string => typeof key === "string" && open.delete(key));
+}
+
+export function recentTabs(group: Group) {
+  const tabs = new Map(group.tabs.map(tab => [tab.id, tab]));
+  const ordered = visited(group).map(id => {
+    const tab = tabs.get(id)!;
+    tabs.delete(id);
+    return tab;
+  });
+  return [...ordered, ...tabs.values()];
+}
+
+function activate(group: Group, id = group.active): Group {
+  const recent = visited(group, id);
+  if (!recent.length) recent.push(group.tabs.at(-1)!.id);
+  return { ...group, tabs: pinnedFirst(group.tabs), active: recent[0], previous: recent[1], recent };
 }
 
 function makeGroup(tab: Tab): Group {
-  return { tabs: [tab], active: tab.id };
+  return { tabs: [tab], active: tab.id, recent: [tab.id] };
 }
 
 export function emptyLayout(): Layout {
@@ -114,11 +139,7 @@ export function emptyLayout(): Layout {
 }
 
 function normalize(layout: Layout): Layout {
-  const groups = layout.groups.filter(g => g.tabs.length).map(g => {
-    const active = g.tabs.some(t => t.id === g.active) ? g.active :
-      g.tabs.find(t => t.id === g.previous)?.id ?? g.tabs.at(-1)!.id;
-    return active === g.active ? g : { ...g, active };
-  });
+  const groups = layout.groups.filter(g => g.tabs.length).map(g => activate(g));
   return {
     ...layout, groups, expanded: groups.length > 1 && !!layout.expanded,
     focused: Math.max(0, Math.min(groups.length - 1, layout.focused)),
@@ -159,6 +180,8 @@ export function openTab(layout: Layout, tab: Tab, groupIndex = layout.focused): 
     if (visible) return layout;
   }
   const found = layout.groups.findIndex(g => g.tabs.some(t => t.id === tab.id));
+  const closed = layout.closed.find(t => t.id === tab.id);
+  if (found < 0 && closed) tab = { ...tab, ...tabAppearance(closed) };
   const focused = found >= 0 ? found : layout.groups[groupIndex] ? groupIndex : layout.focused;
   const groups = layout.groups.slice();
   const group = groups[focused];
@@ -184,7 +207,9 @@ export function splitTab(layout: Layout, tab: Tab, direction: Direction): Layout
 export function mergeGroups(layout: Layout): Layout {
   if (layout.groups.length < 2) return layout;
   const group = layout.groups[layout.focused];
-  return { ...layout, focused: 0, expanded: false, groups: [{ ...group, tabs: layout.groups.flatMap(g => g.tabs) }] };
+  const recent = [...visited(group), ...visited(layout.groups[1 - layout.focused])];
+  const merged = activate({ ...group, tabs: layout.groups.flatMap(g => g.tabs), recent });
+  return { ...layout, focused: 0, expanded: false, groups: [merged] };
 }
 
 export function removeTab(layout: Layout, id: string, remember = true): Layout {
@@ -203,14 +228,16 @@ export function removeTab(layout: Layout, id: string, remember = true): Layout {
 /** The session snapshot can arrive before the create request returns. Replace the
  * draft exactly in place without introducing a duplicate or stealing focus. */
 export function replaceDraft(layout: Layout, id: string, sessionId: string): Layout {
-  const tab: Tab = { kind: "session", id: sessionId };
+  const replace = (tab: Tab): Tab => tab.id === id
+    ? { kind: "session", id: sessionId, ...tabAppearance(tab) } : tab;
   const cleaned = removeTab(layout, sessionId, false);
   const groups = cleaned.groups.map(g => ({
-    tabs: g.tabs.map(t => t.id === id ? tab : t),
+    ...g, tabs: g.tabs.map(replace),
     active: g.active === id ? sessionId : g.active,
     previous: g.previous === id ? sessionId : g.previous,
+    recent: g.recent?.map(key => key === id ? sessionId : key),
   }));
-  return { ...cleaned, groups, closed: cleaned.closed.map(t => t.id === id ? tab : t) };
+  return { ...cleaned, groups, closed: cleaned.closed.map(replace) };
 }
 
 export function moveTab(layout: Layout, id: string, to: number, before?: string): Layout {

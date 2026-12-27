@@ -36,7 +36,7 @@ export function clipboardText(data: Pick<DataTransfer, "getData" | "types">, rem
 
 // Keep v1's id -> string entries readable by older clients. A non-string
 // member in the same JSON write holds only ranges, never a second text copy.
-const indexKey = "$pasteRanges";
+export const pasteIndexKey = "$pasteRanges";
 type Index = Record<string, { length: number; ranges: [number, number][]; checksum: number; missing?: true } | null>;
 
 // Detect accidental mismatches between drafts even for equal-length text.
@@ -51,13 +51,14 @@ function checksum(id: string, text: string, ranges: [number, number][]) {
 export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string>) {
   const texts: [string, string][] = [];
   const index: Index = Object.create(null);
+  const skippedIds = new Set<string>();
+  const savedIds: string[] = [];
   let remaining = draftTextLimit;
-  let skipped = false;
   for (const [id, { text, pastes, pasteMissing }] of entries.toReversed()) {
     if (!ids.has(id)) continue;
     if (text.length > remaining) {
       if (pastes?.length || pasteMissing) index[id] = null;
-      skipped = true;
+      skippedIds.add(id);
       continue;
     }
     if (text) {
@@ -68,10 +69,12 @@ export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string
       const ranges = pastes.map(({ from, to }): [number, number] => [from, to]);
       index[id] = { length: text.length, ranges, checksum: checksum(id, text, ranges), missing: pasteMissing };
     } else if (pasteMissing) index[id] = null;
+    if (text || pastes?.length || pasteMissing) savedIds.push(id);
   }
   const data: Record<string, unknown> = Object.fromEntries(texts.reverse());
-  if (Object.keys(index).length) data[indexKey] = index;
-  return { serialized: JSON.stringify(data), skipped };
+  if (Object.keys(index).length) data[pasteIndexKey] = index;
+  const empty = !texts.length && !Object.keys(index).length;
+  return { serialized: JSON.stringify(data), empty, skipped: skippedIds.size > 0, skippedIds, savedIds };
 }
 
 function restoreRanges(id: string, text: string, entry: Index[string]) {
@@ -94,9 +97,9 @@ export function loadPromptTexts(serialized: string) {
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("草稿数据无效");
   const prompts: Record<string, PasteDraft> = Object.create(null);
   for (const [id, text] of Object.entries(data)) {
-    if (typeof text === "string" && text && id !== indexKey) prompts[id] = { text };
+    if (typeof text === "string" && text && id !== pasteIndexKey) prompts[id] = { text };
   }
-  const index = data[indexKey];
+  const index = data[pasteIndexKey];
   if (index !== undefined) {
     if (!index || typeof index !== "object" || Array.isArray(index)) throw new Error("粘贴文本记录无效");
     for (const [id, entry] of Object.entries(index as Index)) {

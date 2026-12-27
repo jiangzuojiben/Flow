@@ -211,9 +211,19 @@ try {
   await saved("核对" + log);
   await page.evaluate(id => {
     const key = "flow.prompt-text.v1";
+    const checkpointKey = "flow.draft-checkpoint.v1";
     const data = JSON.parse(localStorage.getItem(key));
     delete data[id];
-    window.addEventListener("pagehide", () => localStorage.setItem(key, JSON.stringify(data)), { once: true });
+    const serialized = JSON.stringify(data);
+    window.addEventListener("pagehide", () => {
+      localStorage.setItem(key, serialized);
+      const raw = localStorage.getItem(checkpointKey);
+      if (raw) {
+        const marker = JSON.parse(raw);
+        marker.snapshot.text = serialized;
+        localStorage.setItem(checkpointKey, JSON.stringify(marker));
+      }
+    }, { once: true });
   }, session.id);
   await app.close();
   await launch();
@@ -282,7 +292,7 @@ try {
   });
   await app.close();
   await launch();
-  await page.getByRole("alert").filter({ hasText: "无法读取草稿" }).waitFor();
+  await page.getByRole("alert").filter({ hasText: /工作台或草稿读取失败|无法读取草稿/ }).waitFor();
   await input().fill("临时输入");
   await paste(log);
   await count(1);
