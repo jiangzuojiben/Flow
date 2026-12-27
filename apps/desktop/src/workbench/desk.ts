@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings, type TerminalShellId } from "@flow/shared";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
+import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
@@ -88,7 +89,8 @@ export const useDesk = create<DesktopState>((set, get) => ({
     for (const group of next.groups) {
       group.tabs = group.tabs.map(tab => {
         if (tab.kind !== "draft" || !tab.placeholder || tab.botId || tab.title || useBuffers.getState().prompts[tab.id]) return tab;
-        return { ...draft(snapshot.installedAgents, agentPreferences(snapshot), undefined, undefined, tab.id), placeholder: true };
+        return { ...draft(snapshot.installedAgents, agentPreferences(snapshot), undefined, undefined, tab.id),
+          ...tabAppearance(tab), placeholder: true };
       });
     }
     if (JSON.stringify(next) !== JSON.stringify(current)) get().update(wtId, () => next);
