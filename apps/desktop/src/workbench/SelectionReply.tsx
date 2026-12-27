@@ -54,8 +54,9 @@ export function SelectionReply({ timeline, messages, assistantName }: {
   const reply = () => {
     setOffer(undefined);
     const message = messages.find(m => m.id === offer.messageId);
-    const input = timeline.current?.closest(".chat")?.querySelector<HTMLTextAreaElement>(".composer textarea");
-    if (!message || !input || input.readOnly) return;
+    const input = timeline.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)");
+    const readOnly = input instanceof HTMLTextAreaElement ? input.readOnly : input?.getAttribute("aria-readonly") === "true";
+    if (!message || !input || readOnly) return;
     const author = message.author?.name ?? (message.role === "user" ? "我" : assistantName ?? "智能体");
     updatePrompt(message.sessionId, { quote: { messageId: message.id, author, text: offer.text } });
     window.getSelection()?.removeAllRanges();
@@ -68,7 +69,7 @@ export function SelectionReply({ timeline, messages, assistantName }: {
 }
 
 export function QuotePreview({ id, quote, input }: {
-  id: string; quote: MessageQuote; input: RefObject<HTMLTextAreaElement | null>;
+  id: string; quote: MessageQuote; input: RefObject<HTMLElement | null>;
 }) {
   return <div className="quote-preview">
     <div role="status">
