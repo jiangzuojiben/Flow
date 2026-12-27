@@ -8,12 +8,13 @@ import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
-import { copyText, flow, notice, report, selected, show } from "./actions";
+import { copyText, flow, notice, overlayOpen, report, selected, show } from "./actions";
 import { useBuffers, useDesk } from "./desk";
 import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
 import Reply from "./Reply";
 import { contextText } from "./review";
+import { activeEditors, recentEditors as recent, savingFiles as saves } from "./fileRename";
 import { searchRequests } from "./searchSelection";
 import { searchPosition, trackEdits, verifyLine } from "./searchPosition";
 import { EditorFile, editorFile, readError, type DiskStatus } from "./editorFile";
@@ -50,9 +51,6 @@ const theme = EditorView.theme({
 
 // Keep undo/selection local to the open tab. Serialized state avoids retaining
 // destroyed views, event listeners and React closures. Never write it to disk.
-const recent = new Map<string, { state: ReturnType<EditorState["toJSON"]>; scroll: ReturnType<EditorView["scrollSnapshot"]> }>();
-const saves = new Map<string, Promise<void>>();
-
 function replaceText(editor: EditorView, text: string, scroll = editor.scrollSnapshot()) {
   const { state } = editor;
   const previous = state.doc.toString();
@@ -81,7 +79,6 @@ function replaceText(editor: EditorView, text: string, scroll = editor.scrollSna
   }), state.selection.mainIndex);
   editor.dispatch({ changes, selection, effects: scroll.map(scrollChanges) }, diskReplacement());
 }
-
 function isOpen(key: string) {
   const wt = key.slice(0, key.indexOf(":"));
   return useDesk.getState().layouts[wt]?.groups.some(g => g.tabs.some(t => wt + ":" + t.id === key));
@@ -172,6 +169,10 @@ export function Editor({ wt, tab, focused }: {
         : EditorState.create({ doc, extensions });
       const editor = new EditorView({ parent: host.current, state, scrollTo: cached?.scroll });
       if (cached && !restoreHistory) replaceText(editor, doc, cached.scroll);
+      activeEditors.set(key, () => ({
+        state: editor.state.toJSON(historyFields),
+        scroll: editor.scrollSnapshot(),
+      }));
       view.current = editor;
       session.current = new EditorFile({
         draft, setDraft: value => useBuffers.getState().setFile(key, value),
@@ -190,11 +191,10 @@ export function Editor({ wt, tab, focused }: {
       session.current?.close();
       session.current = null;
       const editor = view.current;
-      if (editor && isOpen(key)) {
-        recent.set(key, {
-          state: editor.state.toJSON(historyFields),
-          scroll: editor.scrollSnapshot(),
-        });
+      const snapshot = activeEditors.get(key);
+      activeEditors.delete(key);
+      if (editor && snapshot && isOpen(key)) {
+        recent.set(key, snapshot());
         if (recent.size > 12) recent.delete(recent.keys().next().value!);
       }
       editor?.destroy();
@@ -279,7 +279,7 @@ export function Editor({ wt, tab, focused }: {
     if (!focused || !loaded || !editor) return;
     // Restored editor state may contain an unrelated selection. A search
     // only acquires focus after its specific interval has been verified.
-    if (!preview && !tab.selection?.search) editor.focus();
+    if (!preview && !overlayOpen() && !tab.selection?.search) editor.focus();
     const find = () => { setPreview(false); openSearchPanel(editor); };
     const handle = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||

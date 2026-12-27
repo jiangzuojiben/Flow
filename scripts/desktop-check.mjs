@@ -10,6 +10,8 @@ import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { MockAgentAdapter } from "../apps/server/dist/adapters/cliAdapters.js";
 import { bindTestPort } from "./test-port.mjs";
+import { checkPreviewTabSwitch, checkTabNavigation } from "./desktop-tabs-check.mjs";
+import { checkMixedTabInput } from "./desktop-tab-input.mjs";
 import { checkContentSearch } from "./content-search-check.mjs";
 
 // A real Electron renderer, private user profile, temporary repository and random
@@ -222,6 +224,7 @@ try {
   assert.equal(await address.inputValue(), previewUrl + "/two");
   console.log("Checking page element selection without triggering the underlying page");
   const viewId = await page.locator("webview").evaluate(view => view.getWebContentsId());
+  await checkPreviewTabSwitch(app, page, viewId);
   const pickElement = async selector => {
     await button("选择页面元素").click();
     const cover = page.locator(".element-picker");
@@ -789,6 +792,7 @@ try {
   await dialog.waitFor({state: "hidden"});
   await count(page.locator(".project-title"), 2);
   assert.deepEqual(snapshot().projects.map(p => p.name).sort(), ["Flow", "项目笔记"]);
+  await checkTabNavigation(page, shot, resize);
   console.log("Checking file changes from tool results");
   await page.locator(".wt-top").filter({ hasText: "main" }).click();
   const at = snapshot().worktrees.find(w => w.branch === "main");
@@ -879,7 +883,6 @@ try {
   assert.match(git("diff", "--name-only").toString(), /src\/index.ts/);
   await count(page.getByRole("alert"), 0);
   assert.deepEqual(errors, []);
-  console.log("Flow desktop checks passed");
 } catch (error) {
   if (page) {
     console.error((await page.locator("body").innerText({ timeout: 1000 }).catch(() => "")).slice(0, 900));
@@ -893,3 +896,5 @@ try {
   await server.close();
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
+await checkMixedTabInput();
+console.log("Flow desktop checks passed");

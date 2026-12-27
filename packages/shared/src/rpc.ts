@@ -97,6 +97,7 @@ export type FlowCommand =
   | {
       type: "files.list";
       worktreeId: string;
+      includeDirectories?: boolean;
     }
   | ({
       type: "files.search";
@@ -107,6 +108,19 @@ export type FlowCommand =
       type: "files.create";
       worktreeId: string;
       path: string;
+      createParents?: boolean;
+    }
+  | {
+      type: "files.mkdir";
+      worktreeId: string;
+      path: string;
+    }
+  | {
+      type: "files.rename";
+      worktreeId: string;
+      path: string;
+      name: string;
+      directory: boolean;
     }
   | {
       type: "files.read";
@@ -373,6 +387,7 @@ export type FlowCommand =
       type: "team.room.send";
       roomId: string;
       message: string;
+      quote?: { messageId: string; text: string };
       triggerRounds?: boolean;
     }
   | {
@@ -411,11 +426,13 @@ export type FlowCommandResultMap = {
   "worktree.update": { worktree: WorktreeRecord };
   "worktree.branches": { branches: string[]; current: string };
   "worktree.switchBranch": { worktree: WorktreeRecord };
-  "files.list": { paths: string[]; truncated: boolean };
+  "files.list": { paths: string[]; directories?: string[]; truncated: boolean };
   "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
   "files.read": { file: WorkspaceFile };
   "files.check": { file: WorkspaceFile | null };
   "files.create": { file: WorkspaceFile };
+  "files.mkdir": { path: string };
+  "files.rename": { from: string; path: string; directory: boolean };
   "files.save": { file: WorkspaceFile };
   "worktree.remove": { removedId: string };
   "worktree.history": GitHistoryPage;

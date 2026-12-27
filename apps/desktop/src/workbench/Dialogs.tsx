@@ -1,8 +1,9 @@
-import { lazy, Suspense, useEffect, useState, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, GitBranch } from "lucide-react";
 import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, importProject, openFile, openRoom, show, useOverlay, type Overlay } from "./actions";
+import { desk, flow, importProject, notice, openFile, openRoom, show, useOverlay, type Overlay } from "./actions";
+import { renameFileEntry } from "./fileRename";
 import { AGENT_CATALOG, canLaunch } from "@flow/shared";
 import { providerNames, tabName, worktreeName } from "./tabs";
 import { Avatar, mascotCount, Modal } from "./ui";
@@ -102,16 +103,47 @@ function ReviewForm({ scope, edit }: { scope: CodeContext; edit?: ReviewNote }) 
   </Form>;
 }
 
-function FileForm({ wt, markdown }: Extract<Overlay, { type: "newFile" }>) {
+function FileForm(props: Extract<Overlay, { type: "newFile" | "newDirectory" }>) {
+  const { wt, parent } = props;
+  const folder = props.type === "newDirectory";
+  const markdown = !folder && props.markdown;
   const [name, setName] = useState("");
-  const path = name.trim() + (markdown && !/\.(md|markdown)$/i.test(name.trim()) ? ".md" : "");
-  return <Form title={markdown ? "新建 Markdown" : "新建文件"} accept="创建文件" disabled={!name.trim()} submit={async () => {
-    const { file } = await flow().dispatchCommand({ type: "files.create", worktreeId: wt.id, path });
-    openFile(wt.id, file.path);
-  }}>
-    <p className="modal-sub">{wt.path}</p>
-    <label>文件名或相对路径<input data-autofocus required maxLength={260} value={name}
-      placeholder={markdown ? "工作笔记.md" : "src/index.ts"} onChange={e => setName(e.target.value)}/></label>
+  const path = (parent ? parent + "/" : "") + name.trim() + (markdown && !/\.(md|markdown)$/i.test(name.trim()) ? ".md" : "");
+  return <Form title={folder ? "新建目录" : markdown ? "新建 Markdown" : "新建文件"}
+    accept={folder ? "创建目录" : "创建文件"} disabled={!name.trim()} submit={async () => {
+      if (folder) {
+        const result = await flow().dispatchCommand({ type: "files.mkdir", worktreeId: wt.id, path });
+        notice("已创建目录 " + result.path);
+      } else {
+        const { file } = await flow().dispatchCommand({ type: "files.create", worktreeId: wt.id, path, createParents: true });
+        openFile(wt.id, file.path);
+      }
+    }}>
+    <p className="modal-sub"><span className="truncate" title={wt.path}>位置 · {parent || wt.path}</span></p>
+    <label>{folder ? "目录名或相对路径" : "文件名或相对路径"}<input data-autofocus required maxLength={260} value={name}
+      placeholder={folder ? "文档/指南" : markdown ? "工作笔记.md" : "src/index.ts"} onChange={e => setName(e.target.value)}/></label>
+    {/[\\/]/.test(name) && <p className="modal-sub">缺少的上级目录将一并创建。</p>}
+  </Form>;
+}
+
+function RenameEntry({ wt, path, directory }: Extract<Overlay, { type: "renameEntry" }>) {
+  const original = path.split("/").at(-1)!;
+  const [name, setName] = useState(original);
+  const initialFocus = useRef(true);
+  return <Form title={directory ? "重命名目录" : "重命名文件"} accept="重命名"
+    disabled={!name.trim() || name === original} submit={async () => {
+      const result = await renameFileEntry(wt, path, name, directory);
+      notice("已重命名为 " + result.path);
+    }}>
+    <p className="modal-sub"><span className="truncate" title={path}>{path}</span></p>
+    <label>新名称<input data-autofocus required maxLength={255} value={name}
+      onFocus={e => {
+        if (!initialFocus.current) return;
+        initialFocus.current = false;
+        const dot = name.lastIndexOf(".");
+        e.target.setSelectionRange(0, !directory && dot > 0 ? dot : name.length);
+      }} onChange={e => setName(e.target.value)}/></label>
+    {directory && <p className="modal-sub">目录内已打开的文件和未保存的更改将保留在新路径。</p>}
   </Form>;
 }
 
@@ -248,7 +280,9 @@ export function Dialogs() {
     case "room": return <RoomForm wt={overlay.wt}/>;
     case "import": return <ImportForm/>;
     case "orcaProjects": return <OrcaProjects/>;
-    case "newFile": return <FileForm {...overlay}/>;
+    case "newFile":
+    case "newDirectory": return <FileForm {...overlay}/>;
+    case "renameEntry": return <RenameEntry {...overlay}/>;
     case "commit": return <GitCommit wt={overlay.wt}/>;
     case "review": return <ReviewForm scope={overlay.scope} edit={overlay.edit}/>;
     case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent} target={overlay.agent}/></Suspense>;
