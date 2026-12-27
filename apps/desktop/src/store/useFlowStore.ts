@@ -325,8 +325,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
+      signal: cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined,
     }).catch(error => {
-      if (cmd.type !== "files.search") set({ lastError: "无法连接本地运行时，请稍后重试。", surfaceError: null });
+      if (cmd.type !== "files.search" && cmd.type !== "files.check") set({ lastError: "无法连接本地运行时，请稍后重试。", surfaceError: null });
       throw error;
     });
     const payload = (await res.json()) as {
