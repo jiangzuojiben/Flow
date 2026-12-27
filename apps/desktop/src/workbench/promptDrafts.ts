@@ -4,7 +4,7 @@ import type { Attachment, PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
 import { DraftWriteError, ownersOf, prepareDraftCommit, readDraftSnapshot, sameOwners, type DraftSnapshot } from "./draftCommit";
 import { retainedTabs, withoutRemoved, type DraftTargets } from "./draftOwnership";
-import { loadPromptTexts, pasteIndexKey, savePromptTexts } from "./pastedText";
+import { copyQueueRequest, loadPromptTexts, pasteIndexKey, queueRequestsKey, savePromptTexts } from "./pastedText";
 import type { Workbench } from "./workbenchStorage";
 
 type Prompts = Record<string, PromptDraft>;
@@ -51,7 +51,9 @@ export function loadDrafts(prefs: Partial<Options>, snapshot?: DraftSnapshot): P
     return prompts;
   }
   for (const [id, draft] of Object.entries(loadPromptTexts(snapshot.text ?? "{}"))) {
-    prompts[id] = { ...draft, attachments: [] };
+    const prompt: PromptDraft = { ...draft, attachments: [] };
+    copyQueueRequest(draft, prompt);
+    prompts[id] = prompt;
   }
   if (prefs.rememberDraftAttachments !== true) return prompts;
   for (const [id, entries] of read(snapshot.index)) {
@@ -142,7 +144,9 @@ function mergeRestored(current: Prompts, restored: Map<Attachment, Attachment>) 
         if (copyState.has(file)) copyState.set(attachments[i], "indexed");
       }
     });
-    prompts[id] = { ...prompt, attachments };
+    const next = { ...prompt, attachments };
+    copyQueueRequest(prompt, next);
+    prompts[id] = next;
   }
   return prompts;
 }
@@ -169,7 +173,7 @@ function retainVersion(previous: DraftSnapshot, keepFiles: boolean, workbench: s
       (files.length > 0 && prefs.rememberDraftAttachments !== true) ||
       files.some(([, list]) => !Array.isArray(list) || !list.length ||
         list.some(slot => typeof slot?.key !== "string" || !slot.key)) ||
-      rawTexts.some(([id, value]) => id !== pasteIndexKey && (typeof value !== "string" || !value)) ||
+      rawTexts.some(([id, value]) => id !== pasteIndexKey && id !== queueRequestsKey && (typeof value !== "string" || !value)) ||
       !sameOwners(ownersOf(layouts, allIds), previous.owners)) throw new Error("无法核验草稿版本");
   prefs.rememberDraftAttachments = keepFiles;
   const next = targets ? withoutRemoved(layouts, targets) : layouts;

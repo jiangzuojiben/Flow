@@ -6,7 +6,7 @@ import { defaultWorkspaceView, statusGroups, type WorkspaceView } from "./worksp
 import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import type { ShortcutOverrides } from "./keybindings";
-import type { PasteDraft } from "./pastedText";
+import { assignQueueRequest, queueRequest, type PasteDraft } from "./pastedText";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
@@ -122,6 +122,17 @@ interface Buffers {
   setFile: (key: string, value: WorkspaceFile | undefined) => void;
 }
 
+// Editing creates a new draft object. Only an unchanged retry reuses the ID,
+// including after a reload when the user has opted to retain draft text.
+export { queueRequest };
+
+export function reserveQueueRequest(draft: PromptDraft) {
+  const existing = queueRequest(draft);
+  if (existing) return existing;
+  const id = assignQueueRequest(draft);
+  flushDrafts();
+  return id;
+}
 export const useBuffers = create<Buffers>((set) => ({
   prompts: {},
   files: {},

@@ -35,8 +35,24 @@ export function clipboardText(data: Pick<DataTransfer, "getData" | "types">, rem
 }
 
 // Keep v1's id -> string entries readable by older clients. A non-string
-// member in the same JSON write holds only ranges, never a second text copy.
+// member in the same JSON write holds only ranges or pending retry IDs,
+// never a second text copy or attachments.
 export const pasteIndexKey = "$pasteRanges";
+export const queueRequestsKey = "$queueRequests";
+const queueRequests = new WeakMap<PasteDraft, string>();
+const queueIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+export const queueRequest = (draft: PasteDraft) => queueRequests.get(draft);
+export function assignQueueRequest(draft: PasteDraft) {
+  const existing = queueRequests.get(draft);
+  if (existing) return existing;
+  const id = crypto.randomUUID();
+  queueRequests.set(draft, id);
+  return id;
+}
+export function copyQueueRequest(source: PasteDraft, target: PasteDraft) {
+  const id = queueRequests.get(source);
+  if (id) queueRequests.set(target, id);
+}
 type Index = Record<string, { length: number; ranges: [number, number][]; checksum: number; missing?: true } | null>;
 
 // Detect accidental mismatches between drafts even for equal-length text.
@@ -51,10 +67,12 @@ function checksum(id: string, text: string, ranges: [number, number][]) {
 export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string>) {
   const texts: [string, string][] = [];
   const index: Index = Object.create(null);
+  const requests: Record<string, string> = Object.create(null);
   const skippedIds = new Set<string>();
   const savedIds: string[] = [];
   let remaining = draftTextLimit;
-  for (const [id, { text, pastes, pasteMissing }] of entries.toReversed()) {
+  for (const [id, draft] of entries.toReversed()) {
+    const { text, pastes, pasteMissing } = draft;
     if (!ids.has(id)) continue;
     if (text.length > remaining) {
       if (pastes?.length || pasteMissing) index[id] = null;
@@ -64,6 +82,8 @@ export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string
     if (text) {
       remaining -= text.length;
       texts.push([id, text]);
+      const request = queueRequests.get(draft);
+      if (request) requests[id] = request;
     }
     if (pastes?.length) {
       const ranges = pastes.map(({ from, to }): [number, number] => [from, to]);
@@ -73,6 +93,7 @@ export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string
   }
   const data: Record<string, unknown> = Object.fromEntries(texts.reverse());
   if (Object.keys(index).length) data[pasteIndexKey] = index;
+  if (Object.keys(requests).length) data[queueRequestsKey] = requests;
   const empty = !texts.length && !Object.keys(index).length;
   return { serialized: JSON.stringify(data), empty, skipped: skippedIds.size > 0, skippedIds, savedIds };
 }
@@ -96,8 +117,16 @@ export function loadPromptTexts(serialized: string) {
   const data = JSON.parse(serialized);
   if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("草稿数据无效");
   const prompts: Record<string, PasteDraft> = Object.create(null);
+  const rawRequests = data[queueRequestsKey];
+  const requests = rawRequests && typeof rawRequests === "object" && !Array.isArray(rawRequests)
+    ? rawRequests as Record<string, unknown> : undefined;
   for (const [id, text] of Object.entries(data)) {
-    if (typeof text === "string" && text && id !== pasteIndexKey) prompts[id] = { text };
+    if (typeof text === "string" && text && id !== pasteIndexKey && id !== queueRequestsKey) {
+      const draft: PasteDraft = { text };
+      const request = requests?.[id];
+      if (typeof request === "string" && queueIdPattern.test(request)) queueRequests.set(draft, request);
+      prompts[id] = draft;
+    }
   }
   const index = data[pasteIndexKey];
   if (index !== undefined) {
