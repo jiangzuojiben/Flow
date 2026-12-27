@@ -1,10 +1,10 @@
 import { killProcessTree } from "./processTree.js";
 import { spawn } from "cross-spawn";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { AgentProviderId, AgentStreamEvent, SessionToolEvent } from "@flow/shared";
-import type { AgentAdapter, AgentTurnRequest, AgentTurnResult, InteractiveCliLaunchSpec, InteractiveParams } from "./types.js";
+import type { AgentAdapter, AgentTurnRequest, AgentTurnResult, ForkRequest, InteractiveCliLaunchSpec, InteractiveParams } from "./types.js";
 import { buildInteractive, quoteArg, resolveProgram } from "./agentLaunch.js";
 import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
@@ -12,6 +12,7 @@ import { askQuestions } from "./agentQuestions.js";
 import { CatalogAdapter } from "./acpAdapter.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
+import { forkCodex } from "./codexFork.js";
 import { record, stringValue, type ObjectValue } from "./agentRpc.js";
 import { AGENT_IDS } from "@flow/shared";
 import { withImagePaths } from "../sessions/chatImages.js";
@@ -338,6 +339,11 @@ export class CodexCliAdapter implements AgentAdapter {
   readonly providerId: AgentProviderId = "codex";
   constructor(private settings?: AgentSettingsService, private approvals?: AgentApprovals) {}
 
+  async forkSession(req: ForkRequest) {
+    if (!this.settings) throw new Error("无法读取 Codex 设置。");
+    return forkCodex(req, this.settings);
+  }
+
   async runTurn(
     req: AgentTurnRequest,
     onEvent: (event: AgentStreamEvent) => void,
@@ -377,6 +383,7 @@ export class CodexCliAdapter implements AgentAdapter {
     let outputText = "";
     let thinkingText = "";
 
+    let wrongThread = false;
     let failure = "";
     const { exitCode, stderr } = await runJsonlProcess({
       command: program.file, env: program.env,
@@ -385,8 +392,14 @@ export class CodexCliAdapter implements AgentAdapter {
       stdinText: fullPrompt,
       signal,
       onJsonLine: (obj) => {
+        if (wrongThread) return;
         const type = String(obj.type || "");
         if (type === "thread.started" && typeof obj.thread_id === "string") {
+          // A resumed fork must never rebind itself to the parent or a new thread.
+          if (req.providerSessionId && obj.thread_id !== req.providerSessionId) {
+            wrongThread = true;
+            return;
+          }
           capturedSessionId = obj.thread_id;
           onEvent({ type: "session_init", providerSessionId: obj.thread_id });
         } else if (type === "item.started" || type === "item.updated" || type === "item.completed") {
@@ -432,12 +445,14 @@ export class CodexCliAdapter implements AgentAdapter {
         }
       },
       onRawLine: (line) => {
+        if (wrongThread) return;
         outputText += (outputText ? "\n" : "") + line;
         onEvent({ type: "text_delta", text: line + "\n" });
       },
     });
 
     const durationMs = Date.now() - start;
+    if (wrongThread) throw new Error("Codex 未返回对应的会话，请检查本地聊天记录。");
     if (exitCode !== 0 || (!outputText && failure)) {
       throw new Error(failure || stderr || `codex exited with code ${exitCode}`);
     }
@@ -619,6 +634,16 @@ rl.on("line", (line) => {
 
   getTranscriptPath(providerSessionId: string): string {
     return join(this.transcriptsDir, `${providerSessionId}.jsonl`);
+  }
+
+  async forkSession({ history }: ForkRequest) {
+    const providerSessionId = `mock-${randomUUID()}`;
+    const transcriptPath = this.getTranscriptPath(providerSessionId);
+    const lines = history.map(m => JSON.stringify({
+      id: m.source === "cli_imported" ? m.externalId : randomUUID(), role: m.role, content: m.content, timestamp: m.createdAt,
+    }));
+    writeFileSync(transcriptPath, lines.join("\n") + "\n", { flag: "wx" });
+    return { providerSessionId, transcriptPath, discard: () => unlinkSync(transcriptPath) };
   }
 
   async runTurn(

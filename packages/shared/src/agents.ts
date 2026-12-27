@@ -1,5 +1,5 @@
 import { AGENT_CATALOG, type AgentProviderId } from "./agentCatalog.ts";
-import type { AgentCliHealth, PermissionPolicy, SessionSurfaceMode } from "./domain.js";
+import type { AgentCliHealth, AgentSessionRecord, PermissionPolicy, SessionMessageRecord, SessionSurfaceMode } from "./domain.js";
 
 // Workflow and bot policies stay restricted to PermissionPolicy. Interactive
 // sessions snapshot their own choice at creation, including after a restart.
@@ -77,6 +77,18 @@ export function supportsImages(id: AgentProviderId, agent?: AgentCliHealth) {
 
 export function supportsEffort(id: AgentProviderId) {
   return id === "claude" || id === "codex" || id === "gemini" || id === "pi" || AGENT_CATALOG[id].chat === "acp";
+}
+
+export function supportsSessionFork(session: AgentSessionRecord) {
+  if (session.surface !== "chat" || session.activeTerminalId || !session.providerSessionId) return false;
+  // A new thread must have a concrete policy. Never silently grant full access.
+  return session.providerId === "mock" || (session.providerId === "codex" &&
+    ["plan_readonly", "ask", "auto", "worktree_write"].includes(session.policy));
+}
+
+export function isForkReply(message: SessionMessageRecord) {
+  return message.source === "chat" && message.role === "assistant" &&
+    message.status === "completed" && !!message.content.trim();
 }
 
 // Native CLI resume syntax. Providers not listed must keep the old tab and

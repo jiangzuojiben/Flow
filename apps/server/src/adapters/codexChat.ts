@@ -181,7 +181,7 @@ export async function runCodexChat(
     if (!outputText && !thinkingText && !tools.size) throw new Error(failure || "Codex 没有返回内容");
     const durationMs = Date.now() - started;
     emit({ type: "turn_done", outputText, exitCode: 0, durationMs });
-    return { outputText, thinkingText, providerSessionId: threadId, durationMs, exitCode: 0 };
+    return { outputText, thinkingText, providerSessionId: threadId, providerTurnId: turnId, durationMs, exitCode: 0 };
   } finally {
     await rpc.close();
   }

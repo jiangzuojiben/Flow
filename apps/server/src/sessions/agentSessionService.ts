@@ -342,6 +342,7 @@ export class AgentSessionService {
         if (controller.signal.aborted) throw new Error("回合已停止");
         this.store.updateSessionMessage(assistantMessage.id, {
           content: res.outputText || accText,
+          externalId: res.providerTurnId,
           thinking: res.thinkingText || accThinking || undefined,
           toolEvents: finishTools("done"),
           status: "completed",

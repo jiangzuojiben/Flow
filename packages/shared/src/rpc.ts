@@ -149,6 +149,12 @@ export type FlowCommand =
       confirmFullAccess?: boolean;
     }
   | {
+      type: "session.fork";
+      sessionId: string;
+      messageId: string;
+      requestId: string;
+    }
+  | {
       type: "session.update";
       sessionId: string;
       title?: string;
@@ -372,6 +378,7 @@ export type FlowCommandResultMap = {
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
   "session.create": { session: AgentSessionRecord; terminal?: TerminalSessionRecord };
+  "session.fork": { session: AgentSessionRecord };
   "session.update": { session: AgentSessionRecord };
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
   "session.queue": { prompt?: string };

@@ -19,6 +19,7 @@ import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
 import { AgentSessionService } from "./sessions/agentSessionService.js";
+import { SessionForks } from "./sessions/sessionFork.js";
 import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
@@ -155,6 +156,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   }));
   await agents.refresh();
   const adapters = new AgentAdapterRegistry(dataDir, agents, approvals);
+  const forks = new SessionForks(store, adapters);
   const plans = new PlanService(store, worktrees, adapters);
   const workflows = new WorkflowEngine(store, worktrees, adapters);
   const teamwork = new TeamWorkEngine(store, worktrees, adapters, {
@@ -180,7 +182,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   // A review has no pipeline row yet while Git is preparing its checkout.
   const preparingReviews = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string) {
-    if (gitOperations.has(id) || [...preparingReviews.values()].includes(id) || store.hasRunningTasks(id)) {
+    if (gitOperations.has(id) || forks.inProgress(id) || [...preparingReviews.values()].includes(id) || store.hasRunningTasks(id)) {
       throw new Error("这个工作区有正在进行的任务，请先等待完成或停止任务。");
     }
   }
@@ -194,7 +196,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
     if (gitOperations.size) {
-      const id = "worktreeId" in cmd ? cmd.worktreeId :
+      const id = cmd.type === "session.fork" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
+        "worktreeId" in cmd ? cmd.worktreeId :
         cmd.type === "workflow.run.resume" ? store.getWorkflowRun(cmd.runId)?.worktreeId :
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
         "sessionId" in cmd ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
@@ -408,6 +411,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       case "session.create": {
         return await sessions.createSession(cmd) as FlowCommandResultMap[C["type"]];
+      }
+
+      case "session.fork": {
+        return { session: await forks.create(cmd) } as FlowCommandResultMap[C["type"]];
       }
 
       case "session.update": {
@@ -732,7 +739,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     executeCommand,
     close: async () => {
       closing = true;
-      await Promise.all([workflows.disposeAll(), sessions.disposeAll(), teamwork.disposeAll(), agents.flush()]);
+      await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), teamwork.disposeAll(), agents.flush()]);
       await Promise.allSettled(preparingReviews.keys());
       await Promise.allSettled(pendingDiffs.values());
       ptys.disposeAll();

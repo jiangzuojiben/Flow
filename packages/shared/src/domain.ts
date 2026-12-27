@@ -156,6 +156,8 @@ export interface AgentSessionRecord {
   effort?: string;
   botId?: string;
   lastMessage?: string;
+  /** The last inherited reply has a new local id, independent of its source. */
+  forkedFrom?: { sessionId: string; messageId: string; inheritedMessageId: string };
   queue?: { paused: boolean; items: QueuedPrompt[] };
   surface: SessionSurfaceMode; // Orca-style seamless Chat | CLI toggle
   policy: AgentPermission;

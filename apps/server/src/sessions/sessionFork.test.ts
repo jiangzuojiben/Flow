@@ -1,0 +1,323 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { isForkReply, supportsSessionFork, type AgentPermission, type ChatImage, type SessionMessageRecord } from "@flow/shared";
+import { createFlowServer, type FlowServerHandle } from "../server.js";
+import { throughReply } from "./sessionFork.js";
+
+let runtime: FlowServerHandle | undefined;
+let root: string;
+
+afterEach(async () => {
+  await runtime?.close();
+  runtime = undefined;
+  vi.unstubAllEnvs();
+  if (root) rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+});
+
+async function setup(providerId: "codex" | "mock" = "mock", policy: AgentPermission = "plan_readonly") {
+  root = mkdtempSync(join(tmpdir(), "flow-fork-"));
+  const project = join(root, "project"), home = join(root, "home"), dataDir = join(root, "runtime");
+  mkdirSync(project);
+  mkdirSync(home);
+  vi.stubEnv("CODEX_HOME", home);
+  const mode = (name: string) => writeFileSync(join(home, "fork-fixture-mode"), name);
+  const calls = () => readFileSync(join(home, "calls.jsonl"), "utf8").trim().split("\n").map(row => JSON.parse(row));
+  mode("normal");
+  const server = runtime = await createFlowServer({ dataDir, port: 0 });
+  const cmd = server.executeCommand;
+  const { mainWorktree } = await cmd({ type: "project.import", repoPath: project });
+  if (providerId === "codex") {
+    const win = process.platform === "win32";
+    const file = join(root, "Offline Codex" + (win ? ".cmd" : ""));
+    const script = fileURLToPath(new URL("../../../../scripts/fixtures/codex-fork.mjs", import.meta.url));
+    writeFileSync(file, win
+      ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${process.execPath}" "${script}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+    const { agents } = await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: { command: file } } });
+    expect(agents.find(a => a.providerId === "codex")?.binaryPath).toBe(file);
+  }
+  const { session } = await cmd({
+    type: "session.create", worktreeId: mainWorktree.id, providerId, policy, surface: "chat",
+    title: "原聊天", model: "offline", effort: "high",
+  });
+  return { server, cmd, session, store: server.store, calls, mode, dataDir };
+}
+
+async function send(sessionId: string, prompt: string, images?: ChatImage[]) {
+  const server = runtime!;
+  const { assistantMessage } = await server.executeCommand({ type: "session.send", sessionId, prompt, images });
+  await vi.waitFor(() => expect(server.store.getAgentSession(sessionId)?.status).not.toBe("running"),
+    { timeout: 8000, interval: 20 });
+  const row = server.store.listSessionMessages(sessionId).find(m => m.id === assistantMessage.id)!;
+  expect(row.status, row.content).toBe("completed");
+  return row;
+}
+
+const fork = (reply: SessionMessageRecord) => ({
+  type: "session.fork" as const, sessionId: reply.sessionId, messageId: reply.id, requestId: randomUUID(),
+});
+
+describe("session.fork", () => {
+  it("copies a committed prefix including images and tools, keeping both independent across restart and deletion", async () => {
+    const { server, store, cmd, session, dataDir } = await setup();
+    const image: ChatImage = { mime: "image/png", name: "图片.png",
+      base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a+QAAAAASUVORK5CYII=" };
+    await send(session.id, "一", [image]);
+    const selected = await send(session.id, "二");
+    await send(session.id, "仅在原会话");
+    const original = store.listSessionMessages(session.id);
+    await cmd({ type: "session.queue", sessionId: session.id, operation: { action: "add", prompt: "原待发", images: [image] } });
+    const before = store.getSnapshot().agentSessions[0];
+    const published: number[] = [];
+    const unsubscribe = store.subscribe(event => {
+      if (event.type === "session.created") published.push(store.listSessionMessages(event.entityId).length);
+    });
+    const request = fork(selected);
+    const [{ session: child }, duplicate] = await Promise.all([cmd(request), cmd(request)]);
+    unsubscribe();
+    expect(published).toEqual([4]);
+    expect(duplicate.session.id).toBe(child.id);
+    expect(child).toMatchObject({
+      policy: "plan_readonly", providerId: "mock", worktreeId: session.worktreeId, model: "offline",
+      status: "idle", surface: "chat", forkedFrom: { sessionId: session.id, messageId: selected.id },
+    });
+    expect(child.providerSessionId).not.toBe(before.providerSessionId);
+    expect(child.transcriptPath).not.toBe(before.transcriptPath);
+    const rows = store.listSessionMessages(child.id);
+    expect(rows.map(m => m.content)).toEqual(original.slice(0, 4).map(m => m.content));
+    expect(rows[1].toolEvents).toEqual(original[1].toolEvents);
+    expect(rows[1].thinking).toBe(original[1].thinking);
+    expect(rows[3].id).toBe(child.forkedFrom?.inheritedMessageId);
+    expect(rows.every(m => m.sessionId === child.id && !original.some(other => other.id === m.id))).toBe(true);
+    expect(store.getMessageImages(rows[0].id)).toEqual([image]);
+    expect(store.getSnapshot().agentSessions.find(s => s.id === session.id)).toEqual(before);
+    expect(store.getSnapshot().agentSessions.find(s => s.id === child.id)?.queue).toBeUndefined();
+    expect(store.listSessionMessages(session.id)).toEqual(original);
+    expect(server.sessions.syncTranscriptFromDisk(child.id).importedCount).toBe(0);
+    expect(readFileSync(child.transcriptPath!, "utf8")).not.toMatch(/仅在原会话|原待发/);
+    await server.close();
+    runtime = await createFlowServer({ port: 0, dataDir });
+    const after = runtime.executeCommand;
+    expect((await after(request)).session).toEqual(child);
+    await expect(after({ ...request, messageId: original[1].id })).rejects.toThrow("不匹配");
+    expect(runtime.store.getSnapshot().agentSessions.find(s => s.id === child.id)?.forkedFrom).toEqual(child.forkedFrom);
+    await after({ type: "session.delete", sessionId: session.id });
+    expect(runtime.store.getMessageImages(rows[0].id)).toEqual([image]);
+    const continued = await send(child.id, "分叉后第一轮");
+    expect(continued.thinking).toContain("已加载 4 条历史消息");
+    expect(runtime.sessions.syncTranscriptFromDisk(child.id).importedCount).toBe(0);
+    const nested = await after(fork(rows[1]));
+    expect(nested.session.forkedFrom?.sessionId).toBe(child.id);
+    expect(runtime.store.listSessionMessages(nested.session.id)).toHaveLength(2);
+  });
+
+  it("uses insertion order and includes acknowledged inputs belonging to the chosen response only", async () => {
+    const { session, store, cmd } = await setup();
+    const target = await send(session.id, "重复");
+    const later = await send(session.id, "重复");
+    const [one, , two] = store.listSessionMessages(session.id);
+    const steer = { ...one, id: "supplement", content: "本轮补充", steeredTo: target.id };
+    const other = { ...two, id: "unrelated", content: "后续补充", steeredTo: later.id };
+    expect(throughReply([two, other, target, one, later, steer], [one.id, target.id]))
+      .toEqual([one, steer, target]);
+    expect(() => throughReply([one, target, { ...steer, status: "streaming" }], [one.id, target.id]))
+      .toThrow("尚不完整");
+    store.db.prepare("UPDATE session_messages SET created_at = ? WHERE id IN (?, ?)").run(one.createdAt, two.id, later.id);
+    const { session: child } = await cmd(fork(target));
+    expect(store.listSessionMessages(child.id).map(m => m.content)).toEqual([one.content, target.content]);
+  });
+
+  it("remaps late turn inputs to the new reply without accepting launch or queue metadata from the caller", async () => {
+    const { session, store, cmd } = await setup();
+    const reply = await send(session.id, "本轮输入");
+    const later = await send(session.id, "后续输入");
+    // Provide the optional turn links at the store boundary on schemas that
+    // predate follow-up messages. Both inputs were saved after their replies.
+    const [user] = store.listSessionMessages(session.id);
+    const supplement = { ...user, id: randomUUID(), content: "已接收的补充", steeredTo: reply.id };
+    const excluded = { ...user, id: randomUUID(), content: "下一轮补充", steeredTo: later.id };
+    const list = store.listSessionMessages.bind(store);
+    vi.spyOn(store, "listSessionMessages").mockImplementation(id =>
+      id === session.id ? [...list(id), supplement, excluded] : list(id));
+    const insert = vi.spyOn(store, "insertSessionMessage");
+    const request = { ...fork(reply), worktreeId: randomUUID(), providerSessionId: "untrusted",
+      model: "override", policy: "full-access", confirmFullAccess: true, queue: { paused: false } };
+    const { session: child } = await cmd(request);
+    expect(child).toMatchObject({ worktreeId: session.worktreeId, policy: session.policy, model: session.model });
+    expect(child.providerSessionId).not.toBe("untrusted");
+    expect(child.queue).toBeUndefined();
+    const rows = insert.mock.calls.map(([row]) => row);
+    expect(rows.map(row => row.content)).toEqual([user.content, supplement.content, reply.content]);
+    expect(rows[1]).toMatchObject({ steeredTo: rows[2].id });
+    expect(rows[2].id).not.toBe(reply.id);
+    const log = readFileSync(child.transcriptPath!, "utf8");
+    expect(log).toContain(supplement.content);
+    expect(log).not.toContain(excluded.content);
+  });
+
+  it("rejects cross-session, unsupported, user, imported, incomplete and failed replies without creating a session", async () => {
+    const { session, store, cmd } = await setup();
+    const reply = await send(session.id, "原消息");
+    const [user] = store.listSessionMessages(session.id);
+    expect(supportsSessionFork({ ...session, surface: "cli" })).toBe(false);
+    expect(supportsSessionFork({ ...session, providerId: "claude" })).toBe(false);
+    expect(supportsSessionFork({ ...session, providerId: "codex", policy: "full-access" })).toBe(false);
+    expect(isForkReply({ ...reply, content: "" })).toBe(false);
+    expect(isForkReply({ ...reply, source: "cli_imported" })).toBe(false);
+    await expect(cmd(fork(user))).rejects.toThrow("已完成");
+    const other = await cmd({ type: "session.create", providerId: "mock", surface: "chat", worktreeId: session.worktreeId });
+    await expect(cmd({ ...fork(reply), sessionId: other.session.id })).rejects.toThrow("已完成");
+    for (const status of ["error", "aborted", "streaming"] as const) {
+      store.updateSessionMessage(reply.id, { status });
+      await expect(cmd(fork(reply))).rejects.toThrow("已完成");
+    }
+    store.updateSessionMessage(reply.id, { status: "completed" });
+    store.updateAgentSession(session.id, { providerId: "gemini" });
+    await expect(cmd(fork(reply))).rejects.toThrow("不支持");
+    expect(store.getSnapshot().agentSessions).toHaveLength(2);
+  });
+
+  it("rolls back a partial copy including mock history, then accepts the same request on retry", async () => {
+    const { session, store, dataDir, cmd } = await setup();
+    const request = fork(await send(session.id, "原消息"));
+    const files = () => readdirSync(join(dataDir, "mock-transcripts"));
+    const before = files();
+    store.db.exec(`CREATE TEMP TRIGGER fail_copy BEFORE INSERT ON session_messages WHEN NEW.role = 'assistant'
+      BEGIN SELECT RAISE(ABORT, 'copy rejected'); END`);
+    await expect(cmd(request)).rejects.toThrow("copy rejected");
+    expect(store.getSnapshot().agentSessions).toHaveLength(1);
+    expect(store.db.prepare("SELECT count(*) AS n FROM session_messages").get()?.n).toBe(2);
+    expect(files()).toEqual(before);
+    store.db.exec("DROP TRIGGER fail_copy");
+    expect((await cmd(request)).session.forkedFrom?.messageId).toBe(request.messageId);
+  });
+
+  it.each(["ask", "plan_readonly", "auto", "worktree_write"] as const)(
+    "creates and resumes a verified, independently persisted Codex fork under %s", async policy => {
+      const { session, cmd, calls, store, dataDir, server } = await setup("codex", policy);
+      await send(session.id, "第一轮");
+      const selected = await send(session.id, "重复");
+      await send(session.id, "重复");
+      const source = store.getAgentSession(session.id)!;
+      const request = fork(selected);
+      const [opened, next] = await Promise.allSettled([cmd(request), send(session.id, "原会话仍可继续")]);
+      if (next.status === "rejected") throw next.reason;
+      if (opened.status === "rejected") throw opened.reason;
+      const { session: child } = opened.value;
+      expect(child.providerSessionId).toBeTruthy();
+      expect(child.providerSessionId).not.toBe(source.providerSessionId);
+      expect(child.transcriptPath).toBeUndefined();
+      expect(child.policy).toBe(policy);
+      expect(child.effort).toBe("high");
+      expect(store.listSessionMessages(child.id)).toHaveLength(4);
+      expect(store.listSessionMessages(session.id)).toHaveLength(8);
+      const [{ params }] = calls().filter(c => c.method === "thread/fork");
+      expect(params.threadId).toBe(source.providerSessionId);
+      if (policy !== "worktree_write") expect(params.lastTurnId).toBe(selected.externalId);
+      expect(params).toMatchObject({ sandbox: "read-only", approvalsReviewer: "user", approvalPolicy: "never" });
+      await server.close();
+      runtime = await createFlowServer({ port: 0, dataDir });
+      await send(child.id, "分叉第一次续聊");
+      await send(session.id, "原会话再续聊");
+      expect(calls().slice(-2)).toEqual([
+        { threadId: child.providerSessionId, prompt: "分叉第一次续聊", before: ["第一轮", "重复"] },
+        { threadId: source.providerSessionId, prompt: "原会话再续聊", before: ["第一轮", "重复", "重复", "原会话仍可继续"] },
+      ]);
+    });
+
+  it("does not inherit or settle a running turn, approval, queue or native handle", async () => {
+    const { session, cmd, store } = await setup("codex", "ask");
+    const reply = await send(session.id, "开头");
+    const { assistantMessage } = await cmd({ type: "session.send", sessionId: session.id, prompt: "等待审批" });
+    await vi.waitFor(() => expect(store.getSnapshot().agentApprovals).toHaveLength(1), { timeout: 6000 });
+    await cmd({ type: "session.queue", sessionId: session.id, operation: { action: "add", prompt: "待发" } });
+    await expect(cmd(fork(assistantMessage))).rejects.toThrow("已完成");
+    const before = store.getSnapshot();
+    const { session: child } = await cmd(fork(reply));
+    const after = store.getSnapshot();
+    expect(after.agentApprovals).toEqual(before.agentApprovals);
+    expect(after.agentSessions.find(s => s.id === session.id)).toEqual(before.agentSessions[0]);
+    expect(after.agentSessions.find(s => s.id === child.id)).toMatchObject({ status: "idle", queue: undefined });
+    expect(child.lastTurnCompletedAt).toBeUndefined();
+    expect(child.activeTerminalId).toBeUndefined();
+    expect(store.listSessionMessages(child.id)).toHaveLength(2);
+    await cmd({ type: "session.abort", sessionId: session.id });
+    await send(child.id, "不等待原会话审批");
+  });
+
+  it("upgrades a database without fork records or checkpoint ids and refuses a changed legacy prefix", async () => {
+    const { server, session, dataDir } = await setup("codex", "ask");
+    const first = await send(session.id, "一");
+    const selected = await send(session.id, "二");
+    await send(session.id, "三");
+    await server.close();
+    const legacy = new DatabaseSync(join(dataDir, "state.sqlite"));
+    legacy.exec("DROP TABLE session_forks; UPDATE session_messages SET external_id = NULL");
+    legacy.close();
+    runtime = await createFlowServer({ port: 0, dataDir });
+    const { store, executeCommand } = runtime;
+    expect(store.getAgentSession(session.id)?.forkedFrom).toBeUndefined();
+    store.updateSessionMessage(first.id, { content: "不一致的较早回答" });
+    await expect(executeCommand(fork(selected))).rejects.toThrow("无法核验");
+    store.updateSessionMessage(first.id, { content: first.content });
+    const { session: child } = await executeCommand(fork(selected));
+    expect(store.listSessionMessages(child.id)).toHaveLength(4);
+  });
+
+  it("keeps the verified child identity if exec reports the parent's id on the next turn", async () => {
+    const { session, store, mode, cmd } = await setup("codex", "worktree_write");
+    const { session: child } = await cmd(fork(await send(session.id, "保留这轮")));
+    mode("wrong-resume");
+    await cmd({ type: "session.send", sessionId: child.id, prompt: "不应续接原会话" });
+    await vi.waitFor(() => expect(store.getAgentSession(child.id)?.status).toBe("error"), { timeout: 6000 });
+    expect(store.getAgentSession(child.id)?.providerSessionId).toBe(child.providerSessionId);
+    expect(store.listSessionMessages(child.id).at(-1)?.content).not.toContain("unrelated reply");
+    expect(store.listSessionMessages(session.id)).toHaveLength(2);
+  });
+
+  it("rejects unsupported or unverifiable copies and redacts provider errors before a successful retry", async () => {
+    const { session, cmd, store, mode } = await setup("codex");
+    await send(session.id, "第一轮");
+    const request = fork(await send(session.id, "第二轮"));
+    await send(session.id, "后续轮次");
+    for (const scenario of ["wrong-workspace", "unsupported", "same-id", "overrun", "short", "altered", "loop",
+      "unsafe", "wrong-origin", "mismatch"]) {
+      mode(scenario);
+      const error = await cmd(request).then(() => "", err => err.message);
+      expect(error, scenario).toContain("无法核验");
+      expect(error).not.toContain("untrusted-provider-output");
+      expect(error).not.toContain(root);
+      expect(store.getSnapshot().agentSessions).toHaveLength(1);
+    }
+    mode("normal");
+    const { session: child } = await cmd(request);
+    expect(store.listSessionMessages(child.id)).toHaveLength(4);
+  });
+
+  it("refuses races on the selected prefix, permission, settings and source existence", async () => {
+    const { session, store, cmd } = await setup("codex", "ask");
+    const reply = await send(session.id, "边界");
+    const request = fork(reply);
+    const changed = cmd(request);
+    store.updateSessionMessage(reply.id, { content: "编辑过" });
+    await expect(changed).rejects.toThrow("已变更");
+    store.updateSessionMessage(reply.id, { content: reply.content });
+    const restricted = cmd(request);
+    await cmd({ type: "session.update", sessionId: session.id, policy: "plan_readonly" });
+    await expect(restricted).rejects.toThrow("已变更");
+    const reconfigured = cmd(request);
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: { enabled: false } } });
+    await expect(reconfigured).rejects.toThrow("已变更");
+    await expect(cmd(request)).rejects.toThrow("已停用");
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: { enabled: true } } });
+    const deleted = cmd(request);
+    await cmd({ type: "session.delete", sessionId: session.id });
+    await expect(deleted).rejects.toThrow("已变更");
+    expect(store.getSnapshot().agentSessions).toHaveLength(0);
+  });
+});

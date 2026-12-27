@@ -249,6 +249,18 @@
 .message:is(:hover,:focus-within,:last-child) .message-actions { opacity: 1; }
 .message-actions .icon-btn { width: 20px; height: 20px; }
 .message-actions svg { width: 13px; height: 13px; }
+.fork-origin {
+  display: flex; align-items: center; gap: 10px; width: 100%; margin: 6px 0;
+  color: #999; font-size: 12px; white-space: nowrap; user-select: none;
+}
+.fork-origin::before, .fork-origin::after { content: ""; flex: 1; height: 1px; background: #343434; }
+.fork-origin button {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 85%; padding: 4px 8px;
+  color: #bfbfbf; border: 1px solid #3b3b3b; border-radius: 16px; background: #202020;
+}
+.fork-origin button:hover, .fork-origin button:focus-visible { color: #eee; background: var(--hover); }
+.fork-origin svg { flex: none; width: 13px; height: 13px; }
+.fork-origin bdi { color: #ddd; min-width: 0; }
 .activity-detail { max-width: 100%; }
 .activity-detail summary { cursor: pointer; padding: 2px 0; }
 .activity-detail summary::before { content: "›"; font-size: 15px; }

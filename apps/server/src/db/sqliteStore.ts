@@ -128,6 +128,15 @@ export class FlowSqliteStore {
       CREATE INDEX IF NOT EXISTS idx_session_messages_session_created
         ON session_messages (session_id, created_at);
 
+      -- Only the child owns this link. Deleting the source must leave the copy usable.
+      CREATE TABLE IF NOT EXISTS session_forks (
+        session_id TEXT PRIMARY KEY REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL UNIQUE,
+        source_session_id TEXT NOT NULL,
+        source_message_id TEXT NOT NULL,
+        inherited_message_id TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS session_images (
         message_id TEXT NOT NULL REFERENCES session_messages(id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
@@ -641,7 +650,8 @@ export class FlowSqliteStore {
 
   getAgentSession(sessionId: string): AgentSessionRecord | undefined {
     const row = this.db
-      .prepare("SELECT * FROM agent_sessions WHERE id = ?")
+      .prepare(`SELECT s.*, f.source_session_id, f.source_message_id, f.inherited_message_id
+        FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id WHERE s.id = ?`)
       .get(sessionId) as Record<string, unknown> | undefined;
     return row ? this.mapSession(row) : undefined;
   }
@@ -1679,7 +1689,8 @@ export class FlowSqliteStore {
     const sessionRows = this.db
       .prepare(`SELECT s.*, (SELECT substr(m.content, 1, 140) FROM session_messages m
         WHERE m.session_id = s.id AND m.content <> '' ORDER BY m.created_at DESC LIMIT 1)
-        AS last_message FROM agent_sessions s ORDER BY s.updated_at DESC`)
+        AS last_message, f.source_session_id, f.source_message_id, f.inherited_message_id
+        FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id ORDER BY s.updated_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const planRows = this.db
       .prepare("SELECT * FROM plans ORDER BY created_at DESC")
@@ -1784,6 +1795,10 @@ export class FlowSqliteStore {
       effort: r.effort ? String(r.effort) : undefined,
       botId: r.bot_id ? String(r.bot_id) : undefined,
       lastMessage: r.last_message ? String(r.last_message) : undefined,
+      forkedFrom: r.source_session_id ? {
+        sessionId: String(r.source_session_id), messageId: String(r.source_message_id),
+        inheritedMessageId: String(r.inherited_message_id),
+      } : undefined,
       surface: String(r.surface) as AgentSessionRecord["surface"],
       policy: String(r.policy) as AgentSessionRecord["policy"],
       providerSessionId: r.provider_session_id ? String(r.provider_session_id) : undefined,
