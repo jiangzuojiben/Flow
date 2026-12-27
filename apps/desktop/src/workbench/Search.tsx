@@ -3,7 +3,9 @@ import { AGENT_CATALOG, agentSurface, canLaunch, type MessageMatch } from "@flow
 import { CornerDownLeft, FileText, FolderOpen, GitBranch, Globe, House, MessageSquare, Plus, Search as SearchIcon, Settings, SquareTerminal, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { addProject, botChat, createRoom, createWorktree, desk, flow, newAgent, newBrowser, newChat, newTerminal, openChat, openFile, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
-import { agentPreferences } from "./desk";
+import { agentPreferences, useDesk } from "./desk";
+import { shortcutLabel } from "./keybindings";
+import { inputMethodActive } from "./inputMethod";
 import { worktreeName } from "./tabs";
 import { matchingFiles, useFiles } from "./useFiles";
 import { fileQuery } from "./fileSearch";
@@ -43,6 +45,7 @@ export function Search({ scope: start }: { scope?: SearchScope }) {
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
   const snap = useFlowStore(s => s.snapshot);
+  const overrides = useDesk(s => s.prefs.shortcuts);
   const selected = useFlowStore(s => s.selectedWorktreeId);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -87,13 +90,13 @@ export function Search({ scope: start }: { scope?: SearchScope }) {
   }
   if (!scope) rows.push(
     { label: "添加本地项目", hint: "项目", icon: <FolderOpen/>, run: () => report(addProject()) },
-    { label: "新建工作区", hint: "Ctrl N", icon: <GitBranch/>, run: () => createWorktree() },
-    { label: "新建智能体", hint: "Ctrl ⇧ U", icon: <Plus/>, run: () => newAgent() },
+    { label: "新建工作区", hint: shortcutLabel("newWorkspace", overrides, true), icon: <GitBranch/>, run: () => createWorktree() },
+    { label: "新建智能体", hint: shortcutLabel("newAgent", overrides, true), icon: <Plus/>, run: () => newAgent() },
     { label: "新建聊天", hint: "智能体", icon: <Plus/>, run: () => newChat() },
     { label: "新建群聊", hint: "Bots", icon: <Users/>, run: createRoom },
-    { label: "新建浏览器标签", hint: "Ctrl ⇧ B", icon: <Globe/>, run: () => newBrowser() },
-    { label: "新建终端", hint: "Ctrl T", icon: <SquareTerminal/>, run: () => report(newTerminal()) },
-    { label: "智能体设置", hint: "Ctrl ,", icon: <Settings/>, keywords: "Flow 权限 打开方式 管理智能体", run: () => show({ type: "settings" }) },
+    { label: "新建浏览器标签", hint: shortcutLabel("newBrowser", overrides, true), icon: <Globe/>, run: () => newBrowser() },
+    { label: "新建终端", hint: shortcutLabel("newTerminal", overrides, true), icon: <SquareTerminal/>, run: () => report(newTerminal()) },
+    { label: "智能体设置", hint: shortcutLabel("settings", overrides, true), icon: <Settings/>, keywords: "Flow 权限 打开方式 管理智能体", run: () => show({ type: "settings" }) },
   );
   if (!scope && q) {
     const settings = agentPreferences(snap);
@@ -159,7 +162,7 @@ export function Search({ scope: start }: { scope?: SearchScope }) {
         value={query} maxLength={256} placeholder={fileScope ? "按名称搜索当前工作区的文件…" : "搜索 Bots、工作区、会话与消息…"}
         onChange={e => { setQuery(e.target.value); setIndex(0); }}
         onKeyDown={e => {
-          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (inputMethodActive(e.nativeEvent)) return;
           if (e.key === "Tab") {
             e.preventDefault();
             const at = scopes.findIndex(([key]) => key === (scope ?? ""));

@@ -4,6 +4,7 @@ import type { AgentSessionRecord, FlowCommand } from "@flow/shared";
 import { fail, flow, report, show } from "./actions";
 import { SendNowButton } from "./SendNowButton";
 import { IconButton, Modal } from "./ui";
+import { useDismissOnNotice, useNoticeEditor } from "./notifications";
 
 type Operation = Extract<FlowCommand, { type: "session.queue" }>["operation"];
 type Editor = { id: string; text: string; original: string; images: number };
@@ -17,17 +18,26 @@ export function PromptQueue({ session, connected, canSend, allowImages }: {
   const busy = working || !connected || !!session.turn?.sendingId;
   const [error, setError] = useState("");
   const queue = session.queue;
+  const generation = useRef(0);
+  useNoticeEditor(editor && (working || editor.text !== editor.original) && queue?.items.length
+    ? "编辑待发消息" : undefined, working);
+  useDismissOnNotice(!!queue?.items.length, () => {
+    // An edit response may arrive after the notification took focus.
+    generation.current++;
+    setEditor(undefined);
+  });
   if (!queue?.items.length) return null;
   const { paused, items } = queue;
   const unconfirmed = items.some(item => item.unconfirmed && item.id !== session.turn?.sendingId);
   const perform = async (operation: Operation) => {
     if (busy || submitting.current) return;
+    const started = generation.current;
     submitting.current = true;
     setBusy(true);
     try {
       const { prompt, deliveryError } = await flow().dispatchCommand({ type: "session.queue", sessionId: session.id, operation });
       if (deliveryError) fail(deliveryError);
-      if (operation.action === "edit" && prompt !== undefined) {
+      if (operation.action === "edit" && prompt !== undefined && started === generation.current) {
         setError("");
         setEditor({ id: operation.id, text: prompt, original: prompt, images: items.find(q => q.id === operation.id)?.imageCount ?? 0 });
       }

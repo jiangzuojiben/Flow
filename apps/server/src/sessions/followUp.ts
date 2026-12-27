@@ -3,6 +3,7 @@ import { supportsImages, type AgentSessionRecord, type ChatImage, type SessionMe
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import type { Steer } from "../adapters/types.js";
 import { allowSelected, changeQueue, claimPrompt, nextPrompt, type QueueOperation } from "../db/promptQueue.js";
+import { linkReviews } from "../db/reviewNotes.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { validateImages } from "./chatImages.js";
 
@@ -89,6 +90,7 @@ export async function steerPrompt(
     store.runInTx(() => {
       allowSelected(store.db, sessionId, item);
       store.insertSessionMessage(userInput(sessionId, item.prompt, item.images, turn.id), item.images, item.id);
+      if (item.reviewRefs?.length) linkReviews(store.db, sessionId, item.prompt, item.reviewRefs, { replyId: turn.id });
       // Publishing the new message must not erase deltas already on screen.
       store.updateSessionMessage(turn.id, turn.partial());
       store.appendEvent("session.queue.changed", sessionId, { action: "steer" });

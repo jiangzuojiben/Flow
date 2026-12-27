@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Activity, Coffee, GitBranch, Hand, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, report, show, toggleFloating } from "./actions";
+import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
 import { Action, AgentIcon, IconButton, Popup } from "./ui";
 import { providerNames } from "./tabs";
@@ -30,7 +30,7 @@ export function StatusBar() {
       {snap.installedAgents.filter(a => a.installed).map(agent =>
         <Action key={agent.providerId} icon={<AgentIcon id={agent.providerId}/>}
           hint={agent.enabled === false ? "已停用" : "已安装"} onClick={() => show({ type: "settings", agent: agent.providerId })}>{agent.displayName}</Action>)}
-      <hr/><Action icon={<Settings/>} onClick={() => show({ type: "settings" })}>设置</Action>
+      <hr/><Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
     </Popup>
     {snap.installedAgents.filter(a => a.installed && a.enabled !== false && a.providerId !== "mock").map(a => {
       const count = snap.agentSessions.filter(s => s.providerId === a.providerId && s.status === "running").length;
@@ -43,9 +43,9 @@ export function StatusBar() {
     <div className="spacer"/>
     {!!snap.agentApprovals?.length && <button className="status-item" title="查看智能体提问和工具审批"
       onClick={() => flow().setActiveNav("inbox")}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
-    {current && <IconButton label="浮动终端 (Ctrl+Alt+A)" className="icon-btn floating-toggle"
+    {current && <IconButton label="浮动终端" shortcut="floating" className="icon-btn floating-toggle"
       aria-pressed={!!floating?.visible} onClick={() => report(toggleFloating())}><SquareTerminal/></IconButton>}
-    {diff && diff.changedFiles.length > 0 && <button className="status-item" onClick={() => showPanel("diff")} title="查看更改">
+    {diff && diff.changedFiles.length > 0 && <button className="status-item" onClick={() => showChange(diff.worktreeId, "")} title="查看更改">
       <GitBranch/>{diff.changedFiles.length}
     </button>}
     {window.flowDesktop?.keepAwake && <IconButton label={autoAwake ? "智能体运行时防止休眠" : awake ? "允许电脑休眠" : "防止电脑休眠"}

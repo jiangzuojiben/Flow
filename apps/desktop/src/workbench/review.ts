@@ -1,35 +1,85 @@
+import { useEffect } from "react";
 import { create } from "zustand";
-import { desk, notice } from "./actions";
-import { appendContext } from "./ChatTarget";
-import type { Side } from "./patchRows";
+import { reviewLocation as locationLabel, type ReviewNote, type ReviewOperation, type ReviewSource } from "@flow/shared";
+import { useFlowStore } from "../store/useFlowStore";
+import { desk, fail, flow, notice, showChange } from "./actions";
+import { appendContext, isChatTarget } from "./ChatTarget";
+import { useBuffers } from "./desk";
+import { reviewContext, reviewDraftStatus } from "./reviewDraft";
 import type { Tab } from "./tabs";
 
-export type CodeContext = { wtId: string; path: string; from: number; to: number; excerpt: string; side?: Side };
-export type ReviewNote = CodeContext & { id: string; text: string };
-export const locationLabel = (c: CodeContext) => c.path + ":" + c.from + (c.to > c.from ? "–" + c.to : "") +
-  (c.side === "before" ? "（修改前）" : c.side === "after" ? "（修改后）" : "");
+export type CodeContext = ReviewSource & { wtId: string };
+export { locationLabel, type ReviewNote };
 export const contextText = (c: CodeContext) => [locationLabel(c), c.excerpt].filter(Boolean).join("\n");
 
-// Selected code never goes into preferences. A review stays scoped to its
-// worktree and is handed to the composer for inspection before any model call.
-export const useReviews = create<{ notes: ReviewNote[]; reveal?: string }>(() => ({ notes: [] }));
-export function addNote(scope: CodeContext, text: string, id?: string) {
-  useReviews.setState(s => ({ notes: id ? s.notes.map(n => n.id === id ? { ...n, text: text.trim() } : n) :
-    [...s.notes, { ...scope, id: crypto.randomUUID(), text: text.trim() }] }));
-  desk().showPanel("diff", false);
-}
-
-export function removeNote(id: string) {
-  useReviews.setState(s => ({ notes: s.notes.filter(note => note.id !== id) }));
-}
-
-export function draftReview(wtId: string, target?: Tab) {
-  const notes = useReviews.getState().notes.filter(n => n.wtId === wtId);
-  if (!notes.length) return notice("当前工作区还没有评审意见");
-  const attachments = notes.map(n => ({ name: locationLabel(n), text: n.excerpt }));
-  const prompt = ["请逐条检查以下评审意见，说明建议的修改和验证方法。", ...notes.map((n, i) =>
-    (i + 1) + ". " + locationLabel(n) + "\n" + n.text)].join("\n\n");
-  if (appendContext(wtId, { title: "代码评审", prompt, attachments }, target)) {
-    useReviews.setState(s => ({ notes: s.notes.filter(n => n.wtId !== wtId) }));
+// This is only the current worktree's cache. The runtime owns durable notes.
+export const useReviews = create<{ notes: ReviewNote[]; reveal?: string; failed?: string }>(() => ({ notes: [] }));
+let request = 0;
+async function syncNotes(wtId: string, operation: ReviewOperation) {
+  const token = ++request;
+  try {
+    const { notes } = await flow().dispatchCommand({ type: "review.notes", worktreeId: wtId, operation });
+    if (token === request && flow().selectedWorktreeId === wtId) useReviews.setState({ notes, failed: undefined });
+  } catch (error) {
+    if (operation.action !== "list") {
+      if (error instanceof TypeError) throw new Error("无法连接本地运行时，请稍后重试。");
+      throw error;
+    }
+    if (token === request && flow().selectedWorktreeId === wtId) useReviews.setState({ failed: wtId });
   }
+}
+
+export const refreshReviews = (wtId: string) => syncNotes(wtId, { action: "list" });
+
+export function useReviewSync(wtId: string | null) {
+  const ready = useFlowStore(s => s.ready && s.connected);
+  const hasNotes = useReviews(s => s.notes.length > 0);
+  const changed = useFlowStore(s => s.snapshot.recentEvents.find(event =>
+    event.type === "review.changed" && event.entityId === wtId ||
+    hasNotes && (event.type === "session.deleted" ||
+      (event.type === "session.queue.changed" || event.type.startsWith("session.turn.")) &&
+        s.snapshot.agentSessions.some(chat => chat.id === event.entityId && chat.worktreeId === wtId)))?.id);
+  const running = useFlowStore(s => hasNotes && s.snapshot.agentSessions.filter(chat =>
+    chat.worktreeId === wtId && chat.status === "running").map(chat => chat.id).join());
+  useEffect(() => () => {
+    request++;
+    useReviews.setState({ notes: [], failed: undefined, reveal: undefined });
+  }, [wtId]);
+  useEffect(() => {
+    if (wtId && ready) void refreshReviews(wtId);
+  }, [wtId, ready, changed, running]);
+}
+
+export async function addNote(scope: CodeContext, text: string, id: string, edit?: ReviewNote) {
+  const { wtId, ...source } = scope;
+  await syncNotes(wtId, edit ? { action: "edit", id: edit.id, revision: edit.revision, text } :
+    { action: "add", source, text, id });
+  if (flow().selectedWorktreeId === wtId) showChange(wtId, scope.path);
+}
+
+export function removeNote({ wtId, id, revision }: ReviewNote) {
+  return syncNotes(wtId, { action: "remove", id, revision });
+}
+
+export const canDraft = (n: ReviewNote) => !n.delivery || n.delivery.status === "failed" || n.delivery.status === "aborted";
+
+export function findReviewDraft(wtId: string, notes: ReviewNote[]) {
+  const layout = desk().layouts[wtId];
+  if (!layout || !notes.length) return;
+  const prompts = useBuffers.getState().prompts;
+  return [...layout.groups.flatMap(g => g.tabs), ...layout.closed].find(tab =>
+    prompts[tab.id] && isChatTarget(wtId, tab, flow().snapshot) && notes.every(note => reviewDraftStatus(prompts[tab.id], note)));
+}
+
+export function draftReview(wtId: string, target?: Tab, only?: string) {
+  const notes = useReviews.getState().notes.filter(n => n.wtId === wtId && canDraft(n) && (!only || n.id === only));
+  if (!notes.length) return notice("当前工作区没有可带入的评审意见");
+  const tab = target ?? findReviewDraft(wtId, notes);
+  const context = reviewContext(notes, tab && useBuffers.getState().prompts[tab.id]);
+  try {
+    if (!target && tab && desk().layouts[wtId]?.closed.some(t => t.id === tab.id)) desk().open(wtId, tab);
+    if (appendContext(wtId, context, tab)) {
+      notice(context.prompt || context.attachments.length ? "评审意见已带入草稿，发送成功后自动移除" : "这些意见已在草稿中");
+    }
+  } catch (error) { fail(error); }
 }

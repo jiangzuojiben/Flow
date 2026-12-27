@@ -2,6 +2,7 @@ import type {
   AgentProviderId,
   AgentStreamEvent,
   ChatImage,
+  ComposerEntry,
   AgentPermission,
 } from "@flow/shared";
 
@@ -20,6 +21,8 @@ export interface AgentTurnRequest {
   interactiveChat?: boolean;
   /** Offered by a live transport only after it can accept a follow-up. */
   onInput?: (input?: "interrupt" | Steer) => void;
+  /** Only supplied for an existing Flow chat, never for background tasks. */
+  onCatalog?: (providerSessionId: string, entries: ComposerEntry[]) => void;
   policy: AgentPermission;
   providerSessionId?: string;
 }

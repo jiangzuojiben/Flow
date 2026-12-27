@@ -5,6 +5,7 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentTurnRequest, AgentTurnResult, Steer } from "./types.js";
 import { resolveProgram } from "./agentLaunch.js";
 import { AgentRpcRejection, record, records, startAgentRpc, stringValue, type ObjectValue } from "./agentRpc.js";
+import { CodexContext } from "./contextUsage.js";
 
 const decisions = [
   { optionId: "decline", kind: "reject_once", name: "拒绝" },
@@ -53,6 +54,7 @@ export async function runCodexChat(
   let threadId = "", turnId = "", outputText = "", thinkingText = "", failure = "";
   let finished = false;
   let steering: ReturnType<Steer> | undefined;
+  const context = new CodexContext(usage => emit({ type: "context_usage", providerSessionId: threadId, usage }));
   const tools = new Map<string, SessionToolEvent>();
   const pendingInputs = new Map<string, string>();
   const messages = new Set<string>();
@@ -71,6 +73,7 @@ export async function runCodexChat(
   }, {
     notify(method, params) {
       if (!threadId || params.threadId !== threadId || (turnId && params.turnId && params.turnId !== turnId)) return;
+      context.observe(method, params);
       const itemId = stringValue(params.itemId);
       if (method === "turn/completed") {
         const turn = record(params.turn);
@@ -180,6 +183,7 @@ export async function runCodexChat(
     });
     turnId = stringValue(record(result.turn).id);
     if (!turnId) throw new Error("Codex 未启动本轮对话");
+    context.start(turnId);
     if (req.interactiveChat && record(result.turn).status === "inProgress" && !finished && !signal.aborted) {
       req.onInput?.(({ id, prompt, images }) => {
         if (finished || signal.aborted) return Promise.resolve("rejected");

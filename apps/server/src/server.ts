@@ -11,10 +11,15 @@ import type {
   WsServerMessage,
 } from "@flow/shared";
 import { FlowSqliteStore } from "./db/sqliteStore.js";
+import { reviewNotes } from "./db/reviewNotes.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
+import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
+import { createDirectory, renameEntry } from "./git/workspaceTree.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
+import { CliWriters } from "./pty/cliWriters.js";
+import { createServiceScanner } from "./services/localServices.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
@@ -81,6 +86,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   const worktreesDir = join(dataDir, "worktrees");
 
   const store = new FlowSqliteStore(dbPath);
+  // On Windows the detached CLI observer can be committing an exit on
+  // its own connection. Let SQLite serialize a short overlap with the UI.
+  // A longer conflict still fails before we can start another writer.
+  if (process.platform === "win32") store.db.exec("PRAGMA busy_timeout = 250");
   const worktrees = new GitWorktreeManager(worktreesDir);
 
   const clients = new Set<WebSocket>();
@@ -115,7 +124,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         refreshAgain.delete(id);
         const wt = store.getWorktree(id);
         if (!wt || !store.getProject(wt.projectId)?.isGitRepo) break;
-        const diff = await worktrees.getDiffSnapshot(wt);
+        const diff = await worktrees.getDiffSnapshot(wt, "uncommitted");
         if (!closing && !refreshAgain.has(id) && store.getWorktree(id)?.branch === wt.branch)
           broadcastWs({ kind: "worktree.diff", diff });
       } while (!closing && refreshAgain.has(id));
@@ -142,7 +151,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     onLifecycleChange: () => {
       broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
     },
-  });
+  }, new CliWriters(store));
 
   store.setLiveTerminalsProvider(() => ptys.listSessions());
   const publishAgents = () => {
@@ -191,7 +200,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   }
 
   async function executeCommand<C extends FlowCommand>(
-    cmd: C
+    cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
     if (gitOperations.size) {
@@ -202,10 +211,21 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       ensureGitIdle(id);
     }
     switch (cmd.type) {
+      case "review.notes": {
+        try {
+          return reviewNotes(store, cmd.worktreeId, cmd.operation) as FlowCommandResultMap[C["type"]];
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ERR_SQLITE_ERROR") throw error;
+          throw new Error(cmd.operation.action === "list" ? "无法读取评审意见，请稍后重试。" :
+            "未能保存评审意见，请检查本机存储后重试。");
+        }
+      }
       case "agents.update":
         return await agents.update(cmd.change, cmd.confirmFullAccess) as FlowCommandResultMap[C["type"]];
       case "agents.refresh":
         return await agents.refresh() as FlowCommandResultMap[C["type"]];
+      case "agents.discover":
+        return await sessions.discover(cmd) as FlowCommandResultMap[C["type"]];
       case "agents.checkUpdates":
         return await agents.checkUpdates(cmd.manual === true) as FlowCommandResultMap[C["type"]];
       case "agents.version":
@@ -337,14 +357,30 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       case "files.list":
       case "files.create":
+      case "files.mkdir":
+      case "files.rename":
       case "files.search":
       case "files.read":
+      case "files.check":
       case "files.save": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
-        if (cmd.type === "files.list") return await listFiles(wt) as FlowCommandResultMap[C["type"]];
-        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query) as FlowCommandResultMap[C["type"]];
-        const file = cmd.type === "files.create" ? await createFile(wt.path, cmd.path) :
+        if (cmd.type === "files.list") return await listFiles(wt, cmd.includeDirectories === true) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.mkdir" || cmd.type === "files.rename") {
+          const result = cmd.type === "files.mkdir" ? await createDirectory(wt.path, cmd.path) :
+            await renameEntry(wt.path, cmd.path, cmd.name, cmd.directory);
+          store.appendEvent(cmd.type === "files.mkdir" ? "directory.created" : "file.renamed", wt.id, result);
+          refreshWorktree(wt.id);
+          return result as FlowCommandResultMap[C["type"]];
+        }
+        if (cmd.type === "files.check") {
+          // Use the same path and content checks as a full read, but don't send
+          // the whole document to a polling editor when nothing changed.
+          const file = await readOrSaveFile(wt.path, cmd.path);
+          return { file: file.version === cmd.version ? null : file } as FlowCommandResultMap[C["type"]];
+        }
+        const file = cmd.type === "files.create" ? await createFile(wt.path, cmd.path, cmd.createParents === true) :
           cmd.type === "files.read" ? await readOrSaveFile(wt.path, cmd.path) :
           await readOrSaveFile(wt.path, cmd.file.path, cmd.file);
         if (cmd.type !== "files.read") {
@@ -354,6 +390,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { file } as FlowCommandResultMap[C["type"]];
       }
 
+      case "worktree.history":
+      case "worktree.historyDiff":
+      case "worktree.historyPatch": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt || !store.getProject(wt.projectId)?.isGitRepo) throw new Error("请选择 Git 工作区。");
+        const result = cmd.type === "worktree.history" ? await readHistory(wt, cmd) :
+          cmd.type === "worktree.historyDiff" ? await readHistoryDiff(wt, cmd.scope) : await readHistoryPatch(wt, cmd);
+        return result as FlowCommandResultMap[C["type"]];
+      }
       case "worktree.index":
       case "worktree.stage":
       case "worktree.commit": {
@@ -407,6 +452,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { closedId: cmd.terminalId } as FlowCommandResultMap[C["type"]];
       }
 
+      case "services.list":
+        if (!["127.0.0.1", "::1", "localhost"].includes(host)) throw new Error("仅本地运行时支持查看本机服务。");
+        return await listServices(cmd.fresh === true) as FlowCommandResultMap[C["type"]];
+
       case "session.create": {
         return await sessions.createSession(cmd) as FlowCommandResultMap[C["type"]];
       }
@@ -416,7 +465,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "session.send": {
-        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images)) as FlowCommandResultMap[C["type"]];
+        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images, undefined, cmd.reviewRefs)) as FlowCommandResultMap[C["type"]];
       }
       case "session.queue": {
         return (await sessions.manageQueue(cmd.sessionId, cmd.operation)) as FlowCommandResultMap[C["type"]];
@@ -435,8 +484,13 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "session.switchSurface": {
         return (await sessions.switchSurface(
           cmd.sessionId,
-          cmd.targetSurface
+          cmd.targetSurface,
+          cmd
         )) as FlowCommandResultMap[C["type"]];
+      }
+
+      case "session.cancelTerminalClose": {
+        return { cancelled: ptys.cancelChatReturn(cmd.sessionId, cmd.terminalId, cmd.token) } as FlowCommandResultMap[C["type"]];
       }
 
       case "session.syncTranscript": {
@@ -609,7 +663,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           sendJson(res, 404, { ok: false, error: "Worktree not found" });
           return;
         }
-        const diff = await worktrees.getDiffSnapshot(wt);
+        const diff = await worktrees.getDiffSnapshot(wt, url.searchParams.get("scope") === "uncommitted" ? "uncommitted" : "workspace");
         sendJson(res, 200, { ok: true, diff });
         return;
       }
@@ -640,7 +694,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
-        const result = await executeCommand(cmd);
+        const search = cmd.type === "files.search" ? new AbortController() : undefined;
+        if (search) res.once("close", () => search.abort());
+        const result = await executeCommand(cmd, search?.signal);
         sendJson(res, 200, { ok: true, result });
         return;
       }
@@ -691,6 +747,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           case "pty.input":
             ptys.write(msg.terminalId, msg.data);
             break;
+          case "pty.focus":
+            if (typeof msg.focused === "boolean") ptys.reportFocus(msg.terminalId, msg.focused);
+            break;
           case "pty.resize":
             ptys.resize(msg.terminalId, msg.cols, msg.rows);
             break;
@@ -719,6 +778,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   const addr = httpServer.address();
   store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
   const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  const listServices = createServiceScanner(() => ptys.listSessions(), actualPort);
 
   return {
     port: actualPort,
@@ -736,7 +796,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), teamwork.disposeAll(), agents.flush()]);
       await Promise.allSettled(preparingReviews.keys());
       await Promise.allSettled(pendingDiffs.values());
-      ptys.disposeAll();
+      await ptys.disposeAll();
       for (const ws of clients) {
         ws.close();
       }
