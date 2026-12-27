@@ -8,7 +8,7 @@ import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
-import { copyText, flow, notice, report, selected, show } from "./actions";
+import { copyText, flow, notice, overlayOpen, report, selected, show } from "./actions";
 import { useBuffers, useDesk } from "./desk";
 import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
@@ -279,7 +279,7 @@ export function Editor({ wt, tab, focused }: {
     if (!focused || !loaded || !editor) return;
     // Restored editor state may contain an unrelated selection. A search
     // only acquires focus after its specific interval has been verified.
-    if (!preview && !tab.selection?.search) editor.focus();
+    if (!preview && !overlayOpen() && !tab.selection?.search) editor.focus();
     const find = () => { setPreview(false); openSearchPanel(editor); };
     const handle = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||

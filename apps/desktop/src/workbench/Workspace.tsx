@@ -11,6 +11,7 @@ import { StatusBar } from "./StatusBar";
 import { Dialogs } from "./Dialogs";
 import { Features } from "./Features";
 import { Panes } from "./Panes";
+import { RecentTabSwitcher } from "./RecentTabSwitcher";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
 import { useDesktopNotifications } from "./notifications";
@@ -133,6 +134,7 @@ export function Workspace() {
 
   const desktop = window.flowDesktop?.setZoom ? window.flowDesktop.platform : "web";
   return <div className={`workspace ${desktop}${right ? " with-inspector" : ""}${!prefs.leftOpen ? " hide-sidebar" : ""}`}>
+    <RecentTabSwitcher wtId={active === "workspace" ? wt?.id : undefined}/>
     <div className="desk" inert={settingsOpen}>
       {(prefs.leftOpen || prefs.rail) && <div className="left" style={{ width: prefs.leftOpen ? leftWidth : 40 }}>
         {prefs.leftOpen ? <SideHeader/> :
