@@ -9,6 +9,7 @@ import { QuotePreview } from "./SelectionReply";
 import { Action, Avatar, IconButton, Popup } from "./ui";
 import { providerNames } from "./tabs";
 import { useComposerField } from "./useComposerField";
+import { ComposerInput } from "./ComposerInput";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
 
@@ -24,8 +25,9 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const [find, setFind] = useState(false);
   const [sending, setSending] = useState(false);
   const [rounds, setRounds] = useState(true);
-  const update = (value: string) => updatePrompt(id, { text: value });
-  const { fieldProps, input, composing, prefix, hide, insert } = useComposerField(text, update);
+  const update = (next: Partial<typeof prompt>) => updatePrompt(id, next);
+  const { fieldProps, input, composing, prefix, hide, insert } = useComposerField(text,
+    (text, pastes) => update({ text, pastes }), prompt.pastes);
   const token = prefix.match(/(?:^|\s)(@[^@\n\s]*)$/)?.[1] ?? "";
   const [index, setIndex] = useState(0);
   const timeline = useMemo<DisplayMessage[]>(() => (messages ?? []).map(message => ({
@@ -52,7 +54,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const choices = token ? members.filter(b => b.name.toLowerCase().includes(token.slice(1).toLowerCase())) : [];
   const mention = (name: string) => insert("@" + name + " ", token);
   const send = async () => {
-    if (isolated || running || sending || !text.trim() || !connected || rounds && pending) return;
+    if (isolated || running || sending || !text.trim() || !connected || rounds && pending || prompt.pasteMissing) return;
     const last = messages?.length ?? 0;
     input.current?.focus({ preventScroll: true });
     setSending(true);
@@ -103,7 +105,8 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
           </button>)}
         </div>}
         {quote && <QuotePreview id={id} quote={quote} input={input}/>}
-        <textarea aria-label="群聊输入框" {...fieldProps}
+        <ComposerInput aria-label="群聊输入框" {...fieldProps} readOnly={sending}
+          clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
           placeholder={rounds ? "向群聊发送消息，可 @ 指定成员" : "发一条消息，不触发讨论"} onKeyDown={e => {
             if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
             if (choices.length && !e.shiftKey) {
@@ -132,7 +135,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
             <Action checked={!rounds} onClick={() => setRounds(false)}>仅发消息</Action>
           </Popup>
           {running ? <IconButton label="停止讨论" className="send-button" onClick={stop}><Square size={13} fill="currentColor"/></IconButton> :
-            <IconButton label="发送到群聊" className="send-button" disabled={isolated || !text.trim() || sending || !connected || rounds && pending}
+            <IconButton label="发送到群聊" className="send-button" disabled={isolated || !text.trim() || sending || !connected || rounds && pending || prompt.pasteMissing}
               onClick={() => report(send())}><ArrowUp/></IconButton>}
         </div>
       </div>
