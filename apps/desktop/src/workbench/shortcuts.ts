@@ -1,7 +1,8 @@
 import { useEffect } from "react";
-import { closeTab, createWorktree, desk, flow, newBrowser, newFile, newTerminal, removeWorktree, reopen, report, selected, show, split, switchSurface, toggleExpanded, toggleFloating, useOverlay } from "./actions";
+import { closeTab, createWorktree, desk, flow, newBrowser, newFile, newTerminal, overlayOpen, removeWorktree, reopen, report, selected, show, split, switchSurface, toggleExpanded, toggleFloating } from "./actions";
 import { newAgent } from "./actions";
-import { revealWorktree, toggleProjects } from "./Sidebar";
+import { revealWorktree, scrollToWorktree, toggleProjects } from "./Sidebar";
+import { useActivity } from "./activity";
 import { workspaceShortcuts } from "./tabs";
 
 export const shortcutList = [
@@ -17,18 +18,22 @@ export const shortcutList = [
   ["显示或隐藏浮动终端", "Ctrl Alt A"], ["终端全选", "Ctrl Shift A"],
   ["向右 / 向下拆分", "Ctrl Shift D / Alt Shift D"], ["按序切换标签", "Alt 1–9"],
   ["切换窗格", "Ctrl [ / ]"], ["展开或还原窗格", "Ctrl Shift Enter"],
-  ["上一个 / 下一个标签", "Ctrl Shift [ / ]"], ["最近标签", "Ctrl Tab"],
+  ["上一个 / 下一个标签", "Ctrl Shift [ / ]"], ["最近访问（松开 Ctrl 切换，Esc 取消）", "Ctrl Tab"],
+  ["反向选择最近标签", "Ctrl Shift Tab"],
   ["关闭标签", "Ctrl W"], ["恢复已关闭标签", "Ctrl Shift T"],
   ["新建 / 打开 Markdown", "Ctrl Shift M / O"], ["预览 Markdown", "Ctrl Shift V"],
   ["自动换行", "Alt Z"], ["复制代码上下文", "Ctrl Alt C"], ["添加评审意见", "Ctrl Shift A"],
   ["查找", "Ctrl F"], ["保存文件", "Ctrl S"], ["缩放", "Ctrl + / − / 0"], ["快捷键", "Ctrl /"],
 ];
 
+export function shortcutBlocked(e: KeyboardEvent) {
+  return e.defaultPrevented || e.isComposing || e.keyCode === 229 || overlayOpen();
+}
+
 export function useShortcuts() {
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || useOverlay.getState().overlay ||
-        document.querySelector(".popup, dialog[open]")) return;
+      if (shortcutBlocked(e)) return;
       const mod = e.metaKey || e.ctrlKey;
       const shift = e.shiftKey;
       const code = e.code;
@@ -104,25 +109,24 @@ export function useShortcuts() {
             break;
           case "ArrowUp": case "ArrowDown": {
             if (target?.closest("input, textarea, [contenteditable=true]") && !target.closest(".composer, .xterm")) return;
-            const wts = workspaceShortcuts(flow().snapshot, prefs);
+            const wts = workspaceShortcuts(flow().snapshot, prefs, useActivity.getState().unread);
             if (wt && wts.length) claim(() => {
               const at = wts.findIndex(w => w.id === wt.id);
               const up = code === "ArrowUp";
               const next = wts[at < 0 ? (up ? wts.length - 1 : 0) : (at + (up ? -1 : 1) + wts.length) % wts.length];
               flow().selectWorktree(next.id);
-              if (prefs.leftOpen) revealWorktree(next, !!target?.closest(".wt-top"));
+              if (prefs.leftOpen) scrollToWorktree(next, !!target?.closest(".wt-top"));
             });
             return;
           }
         }
       }
       if (workspace && wt && group && tab && (
-        code === "Tab" || code === "PageUp" || code === "PageDown" || shift && ["BracketLeft", "BracketRight"].includes(code)
+        code === "PageUp" || code === "PageDown" || shift && ["BracketLeft", "BracketRight"].includes(code)
       )) return claim(() => {
         const tabs = group.tabs;
-        const offset = code === "PageUp" || code === "BracketLeft" || (code === "Tab" && shift) ? -1 : 1;
-        const recent = code === "Tab" && !shift && tabs.find(t => t.id === group.previous);
-        desk().open(wt.id, recent || tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length]);
+        const offset = code === "PageUp" || code === "BracketLeft" ? -1 : 1;
+        desk().open(wt.id, tabs[(tabs.indexOf(tab) + offset + tabs.length) % tabs.length]);
       });
       if (code === "Equal" || code === "Minus" || code === "Digit0" || code === "NumpadAdd" || code === "NumpadSubtract") {
         return claim(() => {
@@ -132,10 +136,10 @@ export function useShortcuts() {
       }
       if (shift) return;
       if (/^Digit[1-9]$/.test(code)) {
-        const row = workspaceShortcuts(flow().snapshot, prefs)[Number(code.slice(-1)) - 1];
+        const row = workspaceShortcuts(flow().snapshot, prefs, useActivity.getState().unread)[Number(code.slice(-1)) - 1];
         if (row) claim(() => {
           flow().selectWorktree(row.id);
-          if (prefs.leftOpen) revealWorktree(row);
+          if (prefs.leftOpen) scrollToWorktree(row);
         });
       }
       switch (code) {

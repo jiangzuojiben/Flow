@@ -4,10 +4,14 @@ import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { ArrowDown, ArrowUp, Columns2, Maximize2, MessageSquare, Minimize2, Minus, PanelTop, RefreshCw, Search, SquareTerminal, X } from "lucide-react";
 import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowStore";
-import { closeTab, desk, dockFloating, fail, flow, report, split, switchSurface, toggleFloating } from "./actions";
+import { closeTab, desk, dockFloating, fail, flow, notice, openFile, overlayOpen, report, split, switchSurface, toggleFloating } from "./actions";
+import { openPreview } from "./BrowserTab";
+import { registerTerminalLinks } from "./terminalLinkProvider";
 import { surfaceAction } from "./tabs";
+import { observeTerminalInput, replayTerminalHistory } from "./terminalHistory";
 import { useDesk } from "./desk";
 import { IconButton, ResizeHandle } from "./ui";
+import { TerminalQuickCommands } from "./TerminalQuickCommands";
 
 export function TerminalView({ id, sessionId, focused, floating }: {
   id?: string; sessionId?: string; focused: boolean; floating?: boolean;
@@ -16,15 +20,18 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const termRef = useRef<Terminal | null>(null);
   const search = useRef<SearchAddon | null>(null);
   const [find, setFind] = useState(false);
+  const [attached, setAttached] = useState<string>();
   const [value, setValue] = useState("");
   const connected = useFlowStore(s => s.connected);
+  const switching = useFlowStore(s => s.switchingSurface);
   const record = useFlowStore(s => s.snapshot.terminals.find(t => t.id === id));
+  const root = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === record?.worktreeId)?.path);
   const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === sessionId));
   const agent = useFlowStore(s => s.snapshot.installedAgents.find(a => a.providerId === session?.providerId));
   const fontSize = useDesk(s => s.prefs.terminalFont);
   const running = record?.status === "running";
   useEffect(() => {
-    if (!id || !host.current || !connected || !record) return;
+    if (!id || !host.current || !connected || !record || !root) return;
     const terminal = new Terminal({
       fontFamily: '"Cascadia Mono", Consolas, monospace', fontSize, lineHeight: 1.25,
       cursorBlink: true, scrollback: 10_000,
@@ -42,6 +49,26 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     termRef.current = terminal;
     search.current = addon;
     terminal.open(host.current);
+    const { worktreeId, cwd } = record;
+    let request = 0;
+    const unregisterLinks = registerTerminalLinks(terminal, root, cwd, target => {
+      const turn = ++request;
+      const current = () => turn === request && flow().selectedWorktreeId === worktreeId &&
+        document.activeElement === terminal.textarea;
+      if (!current()) return;
+      if (target.kind === "preview") {
+        try { openPreview(worktreeId, target.url); } catch (error) { fail(error); }
+        return;
+      }
+      // Check real paths and symlinks through the file service before creating
+      // a tab. A slow read must not take focus back after a later click or unmount.
+      void flow().dispatchCommand({ type: "files.read", worktreeId, path: target.path }).then(() => {
+        if (current()) openFile(worktreeId, target.path, target.line,
+          target.column === undefined ? undefined : { column: target.column, length: 0 });
+      }, () => {
+        if (current()) notice("无法打开文件，请确认它是当前工作区内可读取的文本文件。");
+      });
+    });
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown" || !event.ctrlKey || !event.shiftKey) return true;
       if (event.code === "KeyA") {
@@ -61,14 +88,18 @@ export function TerminalView({ id, sessionId, focused, floating }: {
       }
       return true;
     });
-    const onData = terminal.onData(data => sendWsFrame({ kind: "pty.input", terminalId: id, data }));
+    const onData = observeTerminalInput(terminal,
+      data => sendWsFrame({ kind: "pty.input", terminalId: id, data }),
+      focused => sendWsFrame({ kind: "pty.focus", terminalId: id, focused }));
     let ready = false;
     const unsubscribe = subscribePtyStream(id, event => {
       if (event.type === "scrollback") {
         ready = true;
+        setAttached(id);
         terminal.reset();
-        terminal.write(event.data);
+        replayTerminalHistory(terminal, event.data);
       } else if (event.type === "output" && ready) terminal.write(event.data);
+      else if (event.type === "exit") setAttached(undefined);
     });
     const resize = () => {
       if (!host.current?.clientWidth) return;
@@ -80,21 +111,24 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     const firstFrame = requestAnimationFrame(() => {
       resize();
       sendWsFrame({ kind: "pty.attach", terminalId: id, cols: terminal.cols, rows: terminal.rows });
-      if (host.current?.closest(".focused")) terminal.focus();
+      if (host.current?.closest(".focused") && !overlayOpen()) terminal.focus();
     });
     return () => {
       cancelAnimationFrame(firstFrame);
       observer.disconnect();
       unsubscribe();
       onData.dispose();
+      setAttached(undefined);
+      request++;
+      unregisterLinks();
       search.current = null;
       termRef.current = null;
       terminal.dispose();
     };
-  }, [id, connected, fontSize, Boolean(record)]);
+  }, [id, connected, fontSize, record?.worktreeId, record?.cwd, root]);
   useEffect(() => {
     if (!focused) return;
-    termRef.current?.focus();
+    if (!overlayOpen()) termRef.current?.focus();
     const listener = () => setFind(true);
     const event = floating ? "flow:find-floating" : "flow:find";
     window.addEventListener(event, listener);
@@ -105,10 +139,12 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     <div className="pane-actions">
       {record?.launchWarning && <span className="terminal-launch-warning" role="status"
         title={record.launchWarning} aria-label={record.launchWarning}>未确认隔离</span>}
-      {session && agent?.supportsStructuredChat && <button className="back-chat" onClick={() =>
+      {session && agent?.supportsStructuredChat && <button className="back-chat" disabled={switching || !connected} onClick={() =>
         report(switchSurface(session.worktreeId, { kind: "session", id: session.id }))}>
         <MessageSquare size={13}/>{surfaceAction(session, agent).label}
       </button>}
+      {id && !sessionId && !record?.linkedAgentSessionId && connected && running && attached === id &&
+        <TerminalQuickCommands key={id} id={id} floating={!!floating} focus={() => termRef.current?.focus()}/>}
       <IconButton label="查找 (Ctrl+F)" onClick={() => setFind(true)}><Search/></IconButton>
       {!floating && <IconButton label="向右拆分" onClick={() => split("right")}><Columns2/></IconButton>}
     </div>
@@ -126,7 +162,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     <div ref={host} className="terminal-body"/>
     {!connected || !running ? <div className="terminal-ended">
       {!connected ? "正在重新连接…" : "终端已退出" + (record?.exitCode !== undefined ? " · " + record.exitCode : "")}
-      {sessionId && connected && <button className="secondary" onClick={() => report(flow().switchSessionSurface(sessionId, "cli"))}>
+      {sessionId && connected && <button className="secondary" disabled={switching} onClick={() => report(flow().switchSessionSurface(sessionId, "cli"))}>
         <RefreshCw size={14}/>重新连接 CLI
       </button>}
     </div> : null}

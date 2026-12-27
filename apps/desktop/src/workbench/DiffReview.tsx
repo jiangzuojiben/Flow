@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Columns2, FileCode, MessageSquare, Plus, RefreshCw, Rows2 } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, notice, openDiff, openFile, show } from "./actions";
+import { flow, notice, openDiff, openFile, show, showChange } from "./actions";
 import { parsePatch, patchExcerpt, sectionFor, type PatchLine, type Side } from "./patchRows";
 import { useReviews, type ReviewNote } from "./review";
 import { Action, IconButton, Popup } from "./ui";
@@ -110,12 +110,12 @@ export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; 
       <div className="spacer"/>
       <IconButton label="统一差异" aria-pressed={!split} onClick={() => setParallel(false)}><Rows2/></IconButton>
       <IconButton label="并排对照" aria-pressed={split} onClick={() => setParallel(true)}><Columns2/></IconButton>
-      <IconButton label="查看评审意见" onClick={() => desk().showPanel("diff", false)}><MessageSquare/></IconButton>
+      <IconButton label="查看评审意见" onClick={() => showChange(wt.id, path)}><MessageSquare/></IconButton>
       {file && file.status !== "D" && <IconButton label="打开工作区文件" onClick={() => openFile(wt.id, path)}><FileCode/></IconButton>}
       <IconButton label="刷新文件变更" onClick={() => void flow().refreshDiff(wt.id)}><RefreshCw/></IconButton>
     </div>
-    {split && <div className="patch-headings"><span>修改前 · {diff?.headCommit === "UNBORN" ? "空仓库" :
-      wt.isMainCheckout ? "HEAD" : wt.baseCommit.slice(0, 7)}</span><span>修改后 · 工作区</span></div>}
+    {split && <div className="patch-headings"><span>修改前 · {diff?.headCommit === "UNBORN" ? "空仓库" : "HEAD"}</span>
+      <span>修改后 · 工作区</span></div>}
     <div className={"patch-scroll" + (split ? " parallel" : "")} tabIndex={0}>
       {!!stale.length && <div className="patch-stale">以下意见的原文已变化或未显示，点击查看原始片段。{stale.map(comment)}</div>}
       {patch.rows.map((row, i) => "header" in row ? <div className="patch-header" key={i}>{row.header}</div> :
