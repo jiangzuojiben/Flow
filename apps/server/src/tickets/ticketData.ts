@@ -1,6 +1,7 @@
-import type {
-  TeamTicketRecord, TicketChecklistItem, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
-  TicketUiVerifySlot,
+import {
+  isAgentId,
+  type TeamTicketRecord, type TicketAgentSpec, type TicketChecklistItem, type TicketPriority,
+  type TicketSplitDraftItem, type TicketSplitProposal, type TicketUiVerifySlot,
 } from "@flow/shared";
 import { metadata } from "./attachments.js";
 import type { TicketData } from "./ticketRepository.js";
@@ -45,12 +46,34 @@ function uiSlot(slot?: TicketUiVerifySlot): TicketUiVerifySlot | undefined {
   return { mode: slot.mode, targetUrl, baselineNote: slot.baselineNote?.trim() || undefined };
 }
 
+export function cleanAgentSpec(spec?: TicketAgentSpec | null): TicketAgentSpec | undefined {
+  if (!spec || typeof spec !== "object") return undefined;
+  const rawProvider = typeof spec.providerId === "string" ? spec.providerId.trim().toLowerCase() : "";
+  if (!isAgentId(rawProvider)) return undefined;
+  const rawModel = typeof spec.model === "string" ? spec.model.trim() : "";
+  const model = rawModel && rawModel.length <= 256 && !/^-|[\x00-\x1f]/.test(rawModel) ? rawModel : undefined;
+  const rawEffort = typeof spec.effort === "string" ? spec.effort.trim() : "";
+  const effort = rawEffort && /^[\w-]{1,48}$/.test(rawEffort) ? rawEffort : undefined;
+  const rawBotId = typeof spec.botId === "string" ? spec.botId.trim() : "";
+  const botId = rawBotId && /^[\w.-]{1,128}$/.test(rawBotId) ? rawBotId : undefined;
+  const fast = rawProvider === "codex" && spec.fast === true;
+  return {
+    providerId: rawProvider,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(fast ? { fast: true } : {}),
+    ...(botId ? { botId } : {}),
+  };
+}
+
 function ticketFields(item: TicketSplitDraftItem | TeamTicketRecord) {
   const useCase = required(item.useCase, "用例");
   if (Array.from(useCase).length > useCaseLimit) throw new Error("用例描述请控制在 200 字以内");
+  const agentSpec = cleanAgentSpec(item.agentSpec);
   return {
     title: required(item.title, "子单标题"),
     assignee: item.assignee?.trim() || undefined,
+    ...(agentSpec ? { agentSpec } : {}),
     useCase,
     priority: priority(item.priority),
     dependsOn: strings(item.dependsOn),

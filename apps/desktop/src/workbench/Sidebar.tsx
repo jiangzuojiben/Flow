@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowRight, Bell, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
+  ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
   CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, House, Layers,
   List, MessageSquare, MessageSquarePlus, PanelLeft, Pencil, Pin, Plus, Search, Settings,
   SquareTerminal, Trash2, Users, X,
@@ -307,6 +307,9 @@ function Project({ project }: { project: ProjectRecord }) {
       </button>
       <div className="row-tools">
         <Popup className="icon-btn row-menu" label={project.name + " 的项目操作"} trigger={<Ellipsis/>} align="end">
+          <Action icon={<BookOpen/>} onClick={() => show({ type: "projectMemory", projectId: project.id })}>
+            项目共享记忆{project.memoryRules?.length ? ` (${project.memoryRules.length})` : ""}
+          </Action>
           <Action icon={<Copy/>} onClick={() => copyText(project.repoPath)}>复制路径</Action>
           {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(project.repoPath))}>打开项目文件夹</Action>}
           <Action icon={<Trash2/>} danger onClick={() => show({

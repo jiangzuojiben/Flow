@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, type AgentMutation } from "@flow/shared";
-import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
+import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, TicketSplitProposal, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
@@ -20,7 +20,17 @@ export type Overlay =
   | { type: "editWorktree"; wt: WorktreeRecord }
   | { type: "bot"; bot?: RoleBotRecord }
   | { type: "room"; wt: WorktreeRecord }
-  | { type: "ticketSplit"; wt: WorktreeRecord; sessionId?: string; initialPrompt?: string; providerId?: AgentProviderId; model?: string }
+  | { type: "projectMemory"; projectId?: string }
+  | {
+      type: "ticketSplit";
+      wt: WorktreeRecord;
+      sessionId?: string;
+      initialPrompt?: string;
+      providerId?: AgentProviderId;
+      model?: string;
+      initialDraft?: TicketSplitProposal;
+      initialAutoStartMine?: boolean;
+    }
   | { type: "history"; id: string; title: string }
   | { type: "rename"; wtId: string; tab: Tab }
   | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean };
@@ -237,7 +247,7 @@ export function split(direction: Direction) {
   }
   const next = desk().createDraft(flow().snapshot);
   if (config) Object.assign(next, {
-    providerId: config.providerId, model: config.model, effort: config.effort, policy: config.policy,
+    providerId: config.providerId, model: config.model, effort: config.effort, fast: config.fast, policy: config.policy,
   });
   desk().update(wt.id, current => splitTab(current, next, direction));
 }
@@ -305,7 +315,9 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
       title: tab.title || bot?.name ||
         (desk().prefs.agentTitles && useBuffers.getState().prompts[tab.id]?.text.trim().split(/\r?\n/)[0].slice(0, 48)) ||
         providerNames[tab.providerId] + " Chat",
-      providerId: tab.providerId, model: tab.model, policy: tab.policy, effort: tab.effort, botId: tab.botId,
+      providerId: tab.providerId, model: tab.model, policy: tab.policy, effort: tab.effort,
+      ...(tab.providerId === "codex" && tab.fast !== undefined ? { fast: tab.fast } : {}),
+      botId: tab.botId,
       confirmFullAccess: tab.policy === "full-access" && tab.confirmFullAccess === true,
     });
     const buffers = useBuffers.getState();
@@ -346,7 +358,9 @@ export async function switchSurface(wtId: string, tab: Tab) {
       run: async () => {
         const { session } = await flow().dispatchCommand({
           type: "session.create", worktreeId: wtId, providerId: chat.providerId, surface: target, policy,
-          model: chat.model, effort: chat.effort, confirmFullAccess: policy === "full-access",
+          model: chat.model, effort: chat.effort,
+          ...(chat.providerId === "codex" && chat.fast !== undefined ? { fast: chat.fast } : {}),
+          confirmFullAccess: policy === "full-access",
           title: providerNames[chat.providerId] + (target === "cli" ? " CLI" : " Chat"),
         });
         desk().open(wtId, { kind: "session", id: session.id });
@@ -368,7 +382,7 @@ export function changeChat(wtId: string, tab: Tab, config: Partial<ChatConfig>) 
     report(flow().dispatchCommand({
       type: "session.update", sessionId: tab.id, policy: config.policy,
       confirmFullAccess: config.policy === "full-access",
-      model: config.model, effort: config.effort,
+      model: config.model, effort: config.effort, fast: config.fast,
     }));
   }
 }

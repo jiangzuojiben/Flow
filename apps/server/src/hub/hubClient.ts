@@ -28,6 +28,7 @@ export class HubClient {
   private local!: TeamMemberRecord;
   private changing = false;
   private stopped = false;
+  private startupTask?: Promise<void>;
 
   constructor(private store: FlowSqliteStore, private tickets: TicketService, private notify: () => void) {}
 
@@ -36,9 +37,13 @@ export class HubClient {
     this.notify();
   }
 
-  private async refresh(key?: string) {
+  private async refresh(key?: string, revision?: string) {
     const projects = this.store.getSnapshot().projects.filter(p => !key || this.repo?.keys.get(p.id) === key);
-    await Promise.all(projects.map(p => this.tickets.reload(p.id)));
+    await Promise.all(projects.map(p => {
+      if (revision && this.repo?.peekCached(p.id)?.revision === revision) return;
+      this.repo?.invalidate(p.id);
+      return this.tickets.reload(p.id, revision);
+    }));
   }
 
   async start() {
@@ -79,6 +84,8 @@ export class HubClient {
   private async activate(config: HubConfig | undefined, members: TeamMemberRecord[], save: boolean) {
     if (this.stopped) throw new Error("Flow 服务已关闭");
     this.stopSocket();
+    await this.startupTask?.catch(() => {});
+    this.startupTask = undefined;
     const repo = config && new HttpTicketRepository(config);
     await this.tickets.switchRepository(repo, () => {
       if (save) this.store.setHubConfig(config);
@@ -89,6 +96,19 @@ export class HubClient {
       });
     });
     if (this.stopped) return;
+    if (!save && config) {
+      const bg = this.connect(config).then(async () => {
+        if (!this.stopped && this.repo === repo && this.store.teamHub.connected) await this.refresh();
+      }).catch(() => {});
+      this.startupTask = bg;
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([bg, new Promise<void>(r => { timer = setTimeout(r, 1200); })]);
+      } finally {
+        clearTimeout(timer);
+      }
+      return;
+    }
     if (config) {
       await this.connect(config);
       if (this.stopped || !save && !this.store.teamHub.connected) return;
@@ -99,7 +119,7 @@ export class HubClient {
   private connect(config: HubConfig, retry = 0) {
     return new Promise<void>(resolve => {
       const ws = new WebSocket(config.serverUrl.replace(/^http/, "ws") + "/ws", {
-        headers: { Authorization: "Bearer " + config.token }, handshakeTimeout: 3500,
+        headers: { Authorization: "Bearer " + config.token }, handshakeTimeout: 12_000,
       });
       this.socket = ws;
       let error = "团队服务器连接中断，正在重连";
@@ -110,7 +130,7 @@ export class HubClient {
       };
       ws.on("ping", heartbeat);
       ws.on("open", () => {
-        if (ws === this.socket) this.watchdog = setTimeout(() => ws.terminate(), 5000);
+        if (ws === this.socket) this.watchdog = setTimeout(() => ws.terminate(), 15_000);
       });
       ws.on("message", raw => {
         if (ws !== this.socket) return;
@@ -121,11 +141,17 @@ export class HubClient {
             const members: TeamMemberRecord[] = msg.members;
             const self = members.find(m => m.id === config.self.id) ?? config.self;
             this.status({ ...this.store.teamHub, connected: true, lastError: undefined, members, self });
-            if (retry) void this.refresh();
+            const flushed = this.tickets.flushDirtyProjects();
+            if (retry) {
+              void flushed.finally(() => {
+                if (!this.stopped && ws === this.socket) void this.refresh();
+              });
+            }
             retry = 0;
             resolve();
           } else if (msg.kind === "hub.project.updated" && typeof msg.projectKey === "string") {
-            void this.refresh(msg.projectKey);
+            const rev = typeof msg.revision === "string" ? msg.revision : undefined;
+            void this.refresh(msg.projectKey, rev);
           }
         } catch { ws.terminate(); }
       });
@@ -153,6 +179,7 @@ export class HubClient {
   async close() {
     this.stopped = true;
     this.stopSocket();
+    await this.startupTask?.catch(() => {});
     await this.tickets.drain();
   }
 }

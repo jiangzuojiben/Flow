@@ -14,6 +14,7 @@ export type ChatConfig = {
   policy: AgentPermission;
   model?: string;
   effort?: string;
+  fast?: boolean;
   botId?: string;
 };
 
@@ -41,10 +42,13 @@ export function draft(agents: AgentCliHealth[], settings: AgentSettings, bot?: R
   id = "draft:" + crypto.randomUUID()): DraftTab {
   const providerId = bot?.providerId ?? chosen ?? chooseAgent(agents, settings.preferred, "chat")?.providerId ?? "codex";
   const profile = settings.profiles[providerId];
+  const agent = agents.find(a => a.providerId === providerId);
   return {
     kind: "draft", id, providerId,
     policy: bot?.policy ?? agentPolicy(settings, providerId, "chat"),
-    model: bot?.model ?? profile?.model, effort: profile?.effort, botId: bot?.id,
+    model: bot?.model ?? profile?.model, effort: profile?.effort,
+    ...(providerId === "codex" && agent?.defaultFast ? { fast: true } : {}),
+    botId: bot?.id,
   };
 }
 

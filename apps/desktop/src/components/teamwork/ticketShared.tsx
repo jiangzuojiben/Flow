@@ -1,11 +1,15 @@
 import { useState } from "react";
-import type { TeamTicketRecord, TicketPriority, TicketStatus, WorktreeRecord } from "@flow/shared";
+import { canLaunch, supportsEffort } from "@flow/shared";
+import type {
+  AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketPriority, TicketStatus, WorktreeRecord,
+} from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
 import { preparePreview } from "../../workbench/BrowserTab";
 import { useBuffers } from "../../workbench/desk";
 import { projectTintColor } from "../../workbench/Features";
-import { splitTab } from "../../workbench/tabs";
+import { effortNames, providerNames, splitTab } from "../../workbench/tabs";
+import { AgentIcon, Avatar } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import { textLogs } from "./TicketAttachments";
 import { useTicketReview } from "./TicketReview";
@@ -19,6 +23,30 @@ export const STATUS_LABELS: Record<TicketStatus, string> = {
 
 export const STATUS_KEYS: TicketStatus[] = ["open", "in_progress", "in_review", "done"];
 export const PRIORITIES: TicketPriority[] = ["P0", "P1", "P2", "P3"];
+
+const AUTO_START_MINE_KEY = "flow.autoStartMine";
+
+export function loadAutoStartMinePref(): boolean {
+  try {
+    return localStorage.getItem(AUTO_START_MINE_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function saveAutoStartMinePref(enabled: boolean): void {
+  try {
+    localStorage.setItem(AUTO_START_MINE_KEY, enabled ? "1" : "0");
+  } catch {
+    /* ignore */
+  }
+}
+
+export function isMineTicket(assignee: string | undefined, self?: TeamMemberRecord): boolean {
+  const trimmed = assignee?.trim();
+  if (!trimmed) return true;
+  return isAssignedTo(trimmed, self);
+}
 
 export function ticketKey(item: { projectId: string; id: string }) {
   return `${item.projectId}:${item.id}`;
@@ -46,12 +74,19 @@ export function ticketBrief(ticket: TeamTicketRecord) {
 export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecord) {
   const base = worktreeForProject(ticket.projectId, fallbackWt);
   if (!base) throw new Error("找不到该单子所属项目的工作区");
+  const hasAssignedAgent = Boolean(ticket.agentSpec?.providerId);
+  const fallbackDraft = hasAssignedAgent ? undefined : desk().createDraft(flow().snapshot);
   const { session, worktree, ticket: claimed } = await flow().dispatchCommand({
     type: "ticket.claim",
     projectId: ticket.projectId,
     ticketId: ticket.id,
     baseWorktreeId: base.id,
-    providerId: desk().createDraft(flow().snapshot).providerId,
+    ...(hasAssignedAgent
+      ? (ticket.agentSpec?.providerId === "codex" && ticket.agentSpec.fast ? { fast: true } : {})
+      : {
+          providerId: fallbackDraft!.providerId,
+          ...(fallbackDraft!.providerId === "codex" && fallbackDraft!.fast ? { fast: true } : {}),
+        }),
   });
   if (!session || !worktree) throw new Error("未能打开单子会话");
   const text = ticketBrief(claimed) + await textLogs(claimed);
@@ -109,6 +144,233 @@ export function ProjectBadge({ projectId }: { projectId: string }) {
     <span className="ticket-project-dot"/>
     <span className="truncate">{name}</span>
   </span>;
+}
+
+function candidateEfforts(providerId: AgentProviderId, agent?: AgentCliHealth, modelId?: string, currentEffort?: string): string[] {
+  if (!supportsEffort(providerId)) return [];
+  const matched = modelId ? agent?.models?.find(m => m.id === modelId) : undefined;
+  let base: string[] = [];
+  if (matched?.efforts?.length) {
+    base = matched.efforts;
+  } else {
+    const observed = [...new Set(agent?.models?.flatMap(m => m.efforts) ?? [])];
+    if (observed.length) base = observed;
+    else if (providerId === "codex") base = ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+    else if (providerId === "claude") base = ["low", "medium", "high", "max"];
+    else base = ["low", "medium", "high", "xhigh"];
+  }
+  return currentEffort && !base.includes(currentEffort) ? [...base, currentEffort] : base;
+}
+
+export function TicketAgentBadge({ spec }: { spec?: TicketAgentSpec }) {
+  const bot = useFlowStore(s => spec?.botId ? s.snapshot.roleBots.find(b => b.id === spec.botId) : undefined);
+  const agent = useFlowStore(s => spec ? s.snapshot.installedAgents.find(a => a.providerId === spec.providerId) : undefined);
+  if (!spec) return null;
+  const providerLabel = providerNames[spec.providerId] ?? spec.providerId;
+  const modelObj = spec.model ? agent?.models?.find(m => m.id === spec.model) : undefined;
+  const modelShort = modelObj?.label || spec.model;
+  const effortShort = spec.effort ? (effortNames[spec.effort] ?? spec.effort) : undefined;
+  const isFast = spec.providerId === "codex" && Boolean(spec.fast);
+  const text = bot
+    ? [bot.name, spec.model && spec.model !== bot.model ? modelShort : undefined, effortShort].filter(Boolean).join(" · ")
+    : [modelShort ? `${providerLabel} · ${modelShort}` : providerLabel, effortShort].filter(Boolean).join(" · ");
+  const tooltip = [
+    `执行指派：${providerLabel}`,
+    bot && `Bot：${bot.name}`,
+    spec.model && `模型：${spec.model}`,
+    spec.effort && `推理强度：${effortShort} (${spec.effort})`,
+    isFast && "服务层：⚡Speed (Codex Fast 2x)",
+  ].filter(Boolean).join(" · ");
+  return <span className={"ticket-agent-badge" + (isFast ? " has-fast" : "")} title={tooltip}>
+    {bot ? <Avatar bot={bot} size={13}/> : <AgentIcon id={spec.providerId} size={11}/>}
+    <span className="truncate">{text}</span>
+    {isFast && <span className="ticket-agent-fast">· ⚡Speed</span>}
+  </span>;
+}
+
+export function TicketAgentField({
+  value,
+  onChange,
+  disabled,
+  compact,
+}: {
+  value?: TicketAgentSpec;
+  onChange: (next: TicketAgentSpec | undefined) => void;
+  disabled?: boolean;
+  compact?: boolean;
+}) {
+  const installedAgents = useFlowStore(s => s.snapshot.installedAgents);
+  const roleBots = useFlowStore(s => s.snapshot.roleBots);
+  const [manualModel, setManualModel] = useState(false);
+
+  const chatAgents = installedAgents.filter(a => canLaunch(a, "chat") && a.providerId !== "mock");
+  const mockAgent = installedAgents.find(a => a.providerId === "mock" && a.installed);
+  const selectableAgents = chatAgents.length ? (mockAgent ? [...chatAgents, mockAgent] : chatAgents) : installedAgents.filter(a => a.installed);
+
+  const activeBot = value?.botId ? roleBots.find(b => b.id === value.botId) : undefined;
+  const selectValue = value
+    ? (activeBot ? `bot:${activeBot.id}` : `agent:${value.providerId}`)
+    : "";
+  const missingAgent = value && !activeBot && !selectableAgents.some(a => a.providerId === value.providerId)
+    ? value.providerId
+    : undefined;
+
+  const currentAgent = value ? installedAgents.find(a => a.providerId === value.providerId) : undefined;
+  const knownModels = currentAgent?.models ?? [];
+  const modelInList = !value?.model || knownModels.some(m => m.id === value.model);
+  const showCustomInput = Boolean(value) && (manualModel || !knownModels.length || !modelInList);
+  const efforts = value ? candidateEfforts(value.providerId, currentAgent, value.model, value.effort) : [];
+
+  return <div className={"ticket-agent-field" + (compact ? " is-compact" : "")} onClick={e => e.stopPropagation()}>
+    <select
+      aria-label="执行智能体"
+      disabled={disabled}
+      value={selectValue}
+      onChange={e => {
+        const next = e.target.value;
+        setManualModel(false);
+        if (!next) {
+          onChange(undefined);
+          return;
+        }
+        if (next.startsWith("bot:")) {
+          const bot = roleBots.find(b => b.id === next.slice(4));
+          if (bot) {
+            onChange({
+              providerId: bot.providerId,
+              ...(bot.model ? { model: bot.model } : {}),
+              botId: bot.id,
+            });
+          }
+          return;
+        }
+        if (next.startsWith("agent:")) {
+          const providerId = next.slice(6) as AgentProviderId;
+          onChange({ providerId });
+        }
+      }}
+    >
+      <option value="">跟随默认智能体</option>
+      <optgroup label="执行智能体">
+        {selectableAgents.map(a => (
+          <option key={a.providerId} value={`agent:${a.providerId}`}>
+            {providerNames[a.providerId] ?? a.displayName}
+          </option>
+        ))}
+        {missingAgent && (
+          <option value={`agent:${missingAgent}`}>
+            {providerNames[missingAgent] ?? missingAgent}（本机未安装）
+          </option>
+        )}
+      </optgroup>
+      {roleBots.length > 0 && (
+        <optgroup label="角色 Bot">
+          {roleBots.map(b => (
+            <option key={b.id} value={`bot:${b.id}`}>
+              {b.name} · {providerNames[b.providerId]}
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </select>
+
+    {value && value.providerId !== "mock" && (
+      showCustomInput ? (
+        <div className="ticket-agent-model-input">
+          <input
+            aria-label="执行模型"
+            disabled={disabled}
+            value={value.model ?? ""}
+            maxLength={128}
+            placeholder={currentAgent?.defaultModel ? `默认 (${currentAgent.defaultModel})，可填模型 ID` : "模型 ID（可选）"}
+            onChange={e => {
+              const m = e.target.value.trim();
+              onChange({
+                ...value,
+                model: e.target.value ? m || undefined : undefined,
+              });
+            }}
+          />
+          {knownModels.length > 0 && (
+            <button
+              type="button"
+              className="ticket-agent-list-back"
+              title="切换回模型列表"
+              disabled={disabled}
+              onClick={() => {
+                setManualModel(false);
+                if (value.model && !knownModels.some(m => m.id === value.model)) {
+                  onChange({ ...value, model: undefined });
+                }
+              }}
+            >
+              列表
+            </button>
+          )}
+        </div>
+      ) : (
+        <select
+          aria-label="执行模型"
+          disabled={disabled}
+          value={value.model ?? ""}
+          onChange={e => {
+            const v = e.target.value;
+            if (v === "__custom__") {
+              setManualModel(true);
+              return;
+            }
+            const picked = knownModels.find(m => m.id === v);
+            onChange({
+              ...value,
+              model: v || undefined,
+              effort: picked?.defaultEffort ?? value.effort,
+            });
+          }}
+        >
+          <option value="">
+            默认模型{currentAgent?.defaultModel ? ` (${currentAgent.defaultModel})` : ""}
+          </option>
+          {knownModels.map(m => (
+            <option key={m.id} value={m.id}>{m.label}</option>
+          ))}
+          <option value="__custom__">手动输入模型…</option>
+        </select>
+      )
+    )}
+
+    {value && value.providerId !== "mock" && efforts.length > 0 && (
+      <select
+        aria-label="推理强度"
+        disabled={disabled}
+        value={value.effort ?? ""}
+        onChange={e => onChange({ ...value, effort: e.target.value || undefined })}
+      >
+        <option value="">默认推理</option>
+        {efforts.map(ef => (
+          <option key={ef} value={ef}>
+            {effortNames[ef] ? `${effortNames[ef]} (${ef})` : ef}
+          </option>
+        ))}
+      </select>
+    )}
+
+    {value && (value.providerId === "codex" || activeBot?.providerId === "codex") && (
+      <button
+        type="button"
+        className="ticket-agent-fast-btn"
+        disabled={disabled}
+        aria-pressed={Boolean(value.fast)}
+        title="开启/关闭 Codex Fast 极速模式 (2x Speed · 增加用量)"
+        onClick={() => {
+          const nextFast = !value.fast;
+          const { fast: _prevFast, ...rest } = value;
+          onChange(nextFast ? { ...rest, providerId: "codex", fast: true } : { ...rest, providerId: "codex" });
+        }}
+      >
+        ⚡Speed
+      </button>
+    )}
+  </div>;
 }
 
 export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRecord; disabled?: boolean }) {

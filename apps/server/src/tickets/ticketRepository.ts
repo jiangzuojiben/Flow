@@ -20,6 +20,8 @@ export interface TicketRepository {
   save(project: ProjectRecord, before: TicketData, after: TicketData, uploads?: TicketUpload[]): Promise<void>;
   readAttachment?(project: ProjectRecord, ticketId: string, attachmentId: string): Promise<TicketAttachmentPayload>;
   sync(project: ProjectRecord): Promise<{ data: TicketData; remoteSynced: boolean; note: string }>;
+  invalidate?(projectId?: string): void;
+  peekCached?(projectId: string): TicketData | undefined;
 }
 
 const ref = "refs/heads/flow-tickets";
@@ -38,6 +40,16 @@ export class GitTicketRepository implements TicketRepository {
   private cache = new Map<string, TicketData>();
 
   constructor(private readonly dataDir: string) {}
+
+  invalidate(projectId?: string) {
+    if (projectId !== undefined) this.cache.delete(projectId);
+    else this.cache.clear();
+  }
+
+  peekCached(projectId: string): TicketData | undefined {
+    const cached = this.cache.get(projectId);
+    return cached ? structuredClone(cached) : undefined;
+  }
 
   private folderFile(project: ProjectRecord) {
     return join(this.dataDir, "tickets", project.id, "tickets.json");

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Pencil, Trash2 } from "lucide-react";
-import type { LocalTempTicketRecord, TeamTicketRecord, TicketEpicRecord, TicketPriority, WorktreeRecord } from "@flow/shared";
+import type { LocalTempTicketRecord, TeamTicketRecord, TicketAgentSpec, TicketEpicRecord, TicketPriority, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
 import { useBuffers } from "../../workbench/desk";
@@ -8,7 +8,7 @@ import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { TicketCriteria } from "./TicketSplitDialog";
 import { useTicketFiles } from "./TicketAttachments";
-import { ProjectBadge, worktreeForProject } from "./ticketShared";
+import { ProjectBadge, TicketAgentField, worktreeForProject } from "./ticketShared";
 
 const labels = { pending_handoff: "待流转", local_fixing: "本地修复中", done: "已处理" };
 
@@ -106,6 +106,7 @@ function HandoffDialog({ temp, epics, close }: {
   const [assignee, setOwner] = useState("");
   const [title, setTitle] = useState(temp.title);
   const [priority, setPriority] = useState(temp.priority);
+  const [agentSpec, setAgentSpec] = useState<TicketAgentSpec | undefined>();
   const [useCase, setDescription] = useState(temp.summary);
   const [criteria, setCriteria] = useState<Pick<TeamTicketRecord, "verifyCommand" | "uiVerify"> & { acceptance: string[] }>({ acceptance: [] });
   const { busy, submit, error, dismiss } = useSubmit(close);
@@ -116,7 +117,7 @@ function HandoffDialog({ temp, epics, close }: {
     if (!acceptance.length) throw new Error("请填写验收项");
     const { formalTicket } = await flow().dispatchCommand({
       type: "ticket.temp.spawnFormal", projectId: temp.projectId, tempTicketId: temp.id, epicId: epicId || undefined,
-      title, priority, useCase, assignee, ...criteria, acceptance, attachments: files.attachments,
+      title, priority, useCase, assignee, agentSpec, ...criteria, acceptance, attachments: files.attachments,
     });
     notice(`${formalTicket.id} 已指派给 ${formalTicket.assignee} · ${temp.id} 继续保留`);
   };
@@ -135,6 +136,9 @@ function HandoffDialog({ temp, epics, close }: {
         <label>正式单标题<input required value={title} onChange={e => setTitle(e.target.value)}/></label>
         <Priority value={priority} change={setPriority}/>
       </div>
+      <label>执行智能体 / 模型（可选）
+        <TicketAgentField value={agentSpec} onChange={setAgentSpec} disabled={busy}/>
+      </label>
       <label>简短描述 · {Array.from(useCase).length}/200
         <textarea required rows={3} value={useCase} onChange={e => setDescription(e.target.value)}/>
       </label>

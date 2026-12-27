@@ -145,8 +145,14 @@ export async function runCodexChat(
       capabilities: { experimentalApi: true },
     });
     rpc.notify("initialized", {});
+    const serviceTier = req.fast === true
+      ? "fast"
+      : req.providerSessionId && req.fast === false
+        ? "default"
+        : undefined;
     const thread = await rpc.call(req.providerSessionId ? "thread/resume" : "thread/start", {
       ...permission, cwd: req.cwd, model: req.model, threadId: req.providerSessionId,
+      ...(serviceTier ? { serviceTier } : {}),
       developerInstructions: req.systemPrompt,
     });
     const sandbox = record(thread.sandbox).type ?? thread.sandbox;
@@ -165,6 +171,7 @@ export async function runCodexChat(
     if (!req.providerSessionId) emit({ type: "session_init", providerSessionId: threadId });
     const result = await rpc.call("turn/start", {
       threadId, cwd: req.cwd, model: req.model, effort: req.effort,
+      ...(serviceTier ? { serviceTier } : {}),
       collaborationMode: model ? {
         mode: plan ? "plan" : "default",
         settings: { model, reasoning_effort: req.effort ?? thread.reasoningEffort ?? null, developer_instructions: null },

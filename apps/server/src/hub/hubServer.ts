@@ -65,7 +65,7 @@ export async function createFlowHubServer({ dataDir, port = 4318, host = "0.0.0.
           if (post) {
             const result = store.save(key, await body(req));
             send(200, result);
-            broadcast({ kind: "hub.project.updated", projectKey: key });
+            broadcast({ kind: "hub.project.updated", projectKey: key, revision: result.revision });
             return;
           }
         } else if (get) {

@@ -409,11 +409,11 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (targetSurface === "cli") {
         set({ sessionNotice: "已切换至 CLI" });
       } else if (res.preservedTerminal) {
-        const { providerId, policy, model, effort, botId, worktreeId } = res.session;
+        const { providerId, policy, model, effort, fast, botId, worktreeId } = res.session;
         const desk = useDesk.getState();
         const bot = get().snapshot.roleBots.find(b => b.id === botId);
         const tab = desk.createDraft(get().snapshot, bot, providerId);
-        desk.open(worktreeId, { ...tab, policy, model, effort });
+        desk.open(worktreeId, { ...tab, policy, model, effort, ...(fast !== undefined ? { fast } : {}) });
         set({ sessionNotice: "未找到可续接的记录，已保留终端并打开新聊天。" });
       } else {
         await get().fetchSessionMessages(sessionId);

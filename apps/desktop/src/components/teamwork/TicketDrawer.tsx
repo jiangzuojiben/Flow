@@ -8,7 +8,7 @@ import { isAssignedTo } from "./TeamHubDialog";
 import { TicketFiles } from "./TicketAttachments";
 import { setTicketStatus, TicketChecks } from "./TicketReview";
 import {
-  enterTicket, InlineAssigneeCell, PRIORITIES, ProjectBadge, startTicket, STATUS_KEYS, STATUS_LABELS,
+  enterTicket, InlineAssigneeCell, PRIORITIES, ProjectBadge, startTicket, STATUS_KEYS, STATUS_LABELS, TicketAgentField,
 } from "./ticketShared";
 
 export function TicketDrawer({
@@ -213,6 +213,21 @@ export function TicketDrawer({
         <div className="drawer-prop-row">
           <span className="drawer-prop-key">负责人</span>
           <InlineAssigneeCell ticket={ticket} disabled={busy}/>
+        </div>
+
+        <div className="drawer-prop-row">
+          <span className="drawer-prop-key">执行模型</span>
+          <TicketAgentField
+            compact
+            value={ticket.agentSpec}
+            disabled={busy}
+            onChange={next => report(run(() => flow().dispatchCommand({
+              type: "ticket.update",
+              projectId: ticket.projectId,
+              ticketId: ticket.id,
+              agentSpec: next ?? null,
+            })))}
+          />
         </div>
       </div>
 

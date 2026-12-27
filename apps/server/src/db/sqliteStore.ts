@@ -8,6 +8,7 @@ import type {
   ChatImage,
   DecisionGateRecord,
   DomainEventRecord,
+  EpicAutoRunRecord,
   PlanRecord,
   ProjectRecord,
   RoleBotRecord,
@@ -18,6 +19,7 @@ import type {
   TeamHubStatus,
   TeamMemberRecord,
   LocalTempTicketRecord,
+  TicketAgentSpec,
   TicketAttachmentPayload,
   TicketEpicRecord,
   TerminalSessionRecord,
@@ -49,6 +51,7 @@ export class FlowSqliteStore {
     () => ({ installedAgents: [] });
   teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
+  private epicAutoRunsProvider: () => EpicAutoRunRecord[] = () => [];
 
   constructor(dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -84,6 +87,7 @@ export class FlowSqliteStore {
         repo_path TEXT NOT NULL UNIQUE,
         default_branch TEXT NOT NULL,
         is_git_repo INTEGER NOT NULL DEFAULT 1,
+        memory_rules_json TEXT NOT NULL DEFAULT '[]',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -112,6 +116,7 @@ export class FlowSqliteStore {
         provider_id TEXT NOT NULL,
         model TEXT,
         effort TEXT,
+        fast INTEGER,
         bot_id TEXT,
         surface TEXT NOT NULL DEFAULT 'chat',
         policy TEXT NOT NULL DEFAULT 'worktree_write',
@@ -282,6 +287,12 @@ export class FlowSqliteStore {
         ticket_id TEXT NOT NULL, id TEXT NOT NULL, payload_json TEXT NOT NULL,
         PRIMARY KEY (project_id, ticket_id, id)
       );
+      CREATE TABLE IF NOT EXISTS local_ticket_agents (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        ticket_id TEXT NOT NULL,
+        spec_json TEXT NOT NULL,
+        PRIMARY KEY (project_id, ticket_id)
+      );
       CREATE TABLE IF NOT EXISTS ticket_epics (
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         id TEXT NOT NULL,
@@ -357,6 +368,12 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
       this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'memory_rules_json'").get()) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN memory_rules_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('agent_sessions') WHERE name = 'fast'").get()) {
+      this.db.exec("ALTER TABLE agent_sessions ADD COLUMN fast INTEGER");
+    }
 
     // Safe additive migrations for existing Step 1/2 SQLite databases
     for (const alterSql of [
@@ -387,6 +404,10 @@ export class FlowSqliteStore {
 
   setLiveTerminalsProvider(provider: () => TerminalSessionRecord[]): void {
     this.liveTerminalsProvider = provider;
+  }
+
+  setEpicAutoRunsProvider(provider: () => EpicAutoRunRecord[]): void {
+    this.epicAutoRunsProvider = provider;
   }
 
   subscribe(listener: StoreListener): () => void {
@@ -466,14 +487,17 @@ export class FlowSqliteStore {
       project.id,
       { name: project.name, repoPath: project.repoPath },
       () => {
+        const hasRules = project.memoryRules !== undefined;
+        const rulesJson = JSON.stringify(project.memoryRules ?? []);
         this.db
           .prepare(
-            `INSERT INTO projects (id, name, repo_path, default_branch, is_git_repo, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO projects (id, name, repo_path, default_branch, is_git_repo, memory_rules_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(repo_path) DO UPDATE SET
                name = excluded.name,
                is_git_repo = excluded.is_git_repo,
                default_branch = excluded.default_branch,
+               memory_rules_json = CASE WHEN ? = 1 THEN excluded.memory_rules_json ELSE projects.memory_rules_json END,
                updated_at = excluded.updated_at`
           )
           .run(
@@ -482,8 +506,10 @@ export class FlowSqliteStore {
             project.repoPath,
             project.defaultBranch,
             project.isGitRepo ? 1 : 0,
+            rulesJson,
             project.createdAt,
-            project.updatedAt
+            project.updatedAt,
+            hasRules ? 1 : 0
           );
 
         this.db
@@ -514,6 +540,27 @@ export class FlowSqliteStore {
           );
       }
     );
+  }
+
+  updateProject(projectId: string, patch: { name?: string; memoryRules?: string[] }): ProjectRecord {
+    const current = this.getProject(projectId);
+    if (!current) throw new Error("找不到该项目");
+    const nextName = patch.name !== undefined ? (patch.name.trim() || current.name) : current.name;
+    const nextRules = patch.memoryRules !== undefined
+      ? [...new Set(patch.memoryRules.map(r => (typeof r === "string" ? r.trim() : "")).filter(Boolean))]
+      : (current.memoryRules ?? []);
+    const now = new Date().toISOString();
+    this.appendEvent(
+      "project.updated",
+      projectId,
+      { name: nextName, memoryRuleCount: nextRules.length },
+      () => {
+        this.db
+          .prepare("UPDATE projects SET name = ?, memory_rules_json = ?, updated_at = ? WHERE id = ?")
+          .run(nextName, JSON.stringify(nextRules), now, projectId);
+      }
+    );
+    return this.getProject(projectId)!;
   }
 
   removeProject(projectId: string): void {
@@ -602,10 +649,10 @@ export class FlowSqliteStore {
         this.db
           .prepare(
             `INSERT INTO agent_sessions (
-               id, project_id, worktree_id, title, provider_id, model, effort, bot_id, surface, policy,
+               id, project_id, worktree_id, title, provider_id, model, effort, fast, bot_id, surface, policy,
                provider_session_id, transcript_path, active_terminal_id, cli_started_at,
                status, last_error, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             session.id,
@@ -615,6 +662,7 @@ export class FlowSqliteStore {
             session.providerId,
             session.model ?? null,
             session.effort ?? null,
+            session.fast === true ? 1 : session.fast === false ? 0 : null,
             session.botId ?? null,
             session.surface,
             session.policy,
@@ -645,11 +693,14 @@ export class FlowSqliteStore {
       ...patch,
       updatedAt: new Date().toISOString(),
     };
+    if ("fast" in patch && patch.fast === undefined) {
+      delete next.fast;
+    }
     const mutate = () => {
       this.db
         .prepare(
           `UPDATE agent_sessions SET
-             title = ?, provider_id = ?, model = ?, effort = ?, surface = ?, policy = ?,
+             title = ?, provider_id = ?, model = ?, effort = ?, fast = ?, surface = ?, policy = ?,
              provider_session_id = ?, transcript_path = ?, active_terminal_id = ?,
              cli_started_at = ?, last_turn_completed_at = ?, status = ?, last_error = ?, updated_at = ?
            WHERE id = ?`
@@ -659,6 +710,7 @@ export class FlowSqliteStore {
           next.providerId,
           next.model ?? null,
           next.effort ?? null,
+          next.fast === true ? 1 : next.fast === false ? 0 : null,
           next.surface,
           next.policy,
           next.providerSessionId ?? null,
@@ -1785,6 +1837,33 @@ export class FlowSqliteStore {
     return JSON.parse(String(row.payload_json));
   }
 
+  saveLocalTicketAgent(projectId: string, ticketId: string, spec: TicketAgentSpec): void {
+    this.db.prepare("INSERT OR REPLACE INTO local_ticket_agents (project_id, ticket_id, spec_json) VALUES (?, ?, ?)")
+      .run(projectId, ticketId, JSON.stringify(spec));
+  }
+
+  deleteLocalTicketAgent(projectId: string, ticketId: string): void {
+    this.db.prepare("DELETE FROM local_ticket_agents WHERE project_id = ? AND ticket_id = ?")
+      .run(projectId, ticketId);
+  }
+
+  hydrateTicketAgents(projectId: string, tickets: TeamTicketRecord[]): TeamTicketRecord[] {
+    const rows = this.db.prepare("SELECT ticket_id, spec_json FROM local_ticket_agents WHERE project_id = ?")
+      .all(projectId) as Array<Record<string, unknown>>;
+    if (!rows.length) return tickets;
+    const byId = new Map<string, TicketAgentSpec>();
+    for (const row of rows) {
+      try {
+        byId.set(String(row.ticket_id), JSON.parse(String(row.spec_json)) as TicketAgentSpec);
+      } catch { /* ignore malformed row */ }
+    }
+    return tickets.map(t => {
+      if (t.agentSpec) return t;
+      const cached = byId.get(t.id);
+      return cached ? { ...t, agentSpec: cached } : t;
+    });
+  }
+
   replaceTickets(projectId: string, epics: TicketEpicRecord[], tickets: TeamTicketRecord[],
     event: string, entityId = projectId, linked?: LocalTempTicketRecord, files: TicketAttachmentPayload[] = []): void {
     this.appendEvent(event, entityId, { projectId, epics: epics.length, tickets: tickets.length }, () => {
@@ -1797,14 +1876,38 @@ export class FlowSqliteStore {
         const unlink = this.db.prepare(`UPDATE local_temp_tickets
           SET record_json = json_set(json_remove(record_json, '$.linkedFormalTicketId', '$.linkedFormalCreatedAt'), '$.updatedAt', ?)
           WHERE project_id=? AND json_extract(record_json, '$.linkedFormalTicketId')=?`);
+        const deleteAgent = this.db.prepare("DELETE FROM local_ticket_agents WHERE project_id=? AND ticket_id=?");
         const now = new Date().toISOString();
-        for (const id of removed) unlink.run(now, projectId, id);
+        for (const id of removed) {
+          unlink.run(now, projectId, id);
+          deleteAgent.run(projectId, id);
+        }
       }
-      for (const [table, records] of [["ticket_epics", epics], ["team_tickets", tickets]] as const) {
+      const existingSpecs = new Map<string, TicketAgentSpec>();
+      for (const row of this.db.prepare("SELECT ticket_id, spec_json FROM local_ticket_agents WHERE project_id=?")
+        .all(projectId) as Array<Record<string, unknown>>) {
+        try {
+          existingSpecs.set(String(row.ticket_id), JSON.parse(String(row.spec_json)) as TicketAgentSpec);
+        } catch { /* ignore */ }
+      }
+      const upsertAgent = this.db.prepare(
+        "INSERT OR REPLACE INTO local_ticket_agents (project_id, ticket_id, spec_json) VALUES (?, ?, ?)"
+      );
+      const mergedTickets = tickets.map(ticket => {
+        if (ticket.agentSpec) {
+          upsertAgent.run(projectId, ticket.id, JSON.stringify(ticket.agentSpec));
+          return ticket;
+        }
+        const localSpec = existingSpecs.get(ticket.id);
+        return localSpec ? { ...ticket, agentSpec: localSpec } : ticket;
+      });
+      for (const [table, records] of [["ticket_epics", epics], ["team_tickets", mergedTickets]] as const) {
         this.db.prepare(`DELETE FROM ${table} WHERE project_id = ?`).run(projectId);
         const insert = this.db.prepare(`INSERT INTO ${table} (project_id, id, record_json) VALUES (?, ?, ?)`);
         for (const record of records) insert.run(projectId, record.id, JSON.stringify(record));
       }
+      this.db.prepare(`DELETE FROM local_ticket_agents WHERE project_id=?
+        AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
       if (linked) this.writeTemp(linked);
       if (!this.teamHub.paired) {
         for (const file of files) this.db.prepare("INSERT INTO local_ticket_attachments VALUES (?,?,?,?)")
@@ -1861,6 +1964,7 @@ export class FlowSqliteStore {
       .all() as Array<Record<string, unknown>>;
 
     const queues = queuePreviews(this.db);
+    const epicAutoRuns = this.epicAutoRunsProvider();
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
@@ -1876,6 +1980,7 @@ export class FlowSqliteStore {
         .map(r => JSON.parse(String(r.record_json)) as TicketEpicRecord),
       teamTickets: this.db.prepare("SELECT record_json FROM team_tickets").all()
         .map(r => JSON.parse(String(r.record_json)) as TeamTicketRecord),
+      ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
       teamHub: this.teamHub,
       localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()
         .map(r => JSON.parse(String(r.record_json)) as LocalTempTicketRecord),
@@ -1897,12 +2002,27 @@ export class FlowSqliteStore {
   }
 
   private mapProject(r: Record<string, unknown>): ProjectRecord {
+    let rules: string[] = [];
+    if (typeof r.memory_rules_json === "string" && r.memory_rules_json) {
+      try {
+        const parsed = JSON.parse(r.memory_rules_json);
+        if (Array.isArray(parsed)) {
+          rules = parsed
+            .filter((item): item is string => typeof item === "string")
+            .map(item => item.trim())
+            .filter(Boolean);
+        }
+      } catch {
+        // Ignore invalid legacy JSON
+      }
+    }
     return {
       id: String(r.id),
       name: String(r.name),
       repoPath: String(r.repo_path),
       defaultBranch: String(r.default_branch),
       isGitRepo: Boolean(r.is_git_repo),
+      ...(rules.length ? { memoryRules: rules } : {}),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
@@ -1935,6 +2055,7 @@ export class FlowSqliteStore {
       providerId: String(r.provider_id) as AgentSessionRecord["providerId"],
       model: r.model ? String(r.model) : undefined,
       effort: r.effort ? String(r.effort) : undefined,
+      ...(r.fast === 1 ? { fast: true } : r.fast === 0 ? { fast: false } : {}),
       botId: r.bot_id ? String(r.bot_id) : undefined,
       lastMessage: r.last_message ? String(r.last_message) : undefined,
       surface: String(r.surface) as AgentSessionRecord["surface"],

@@ -12,6 +12,7 @@ export interface AgentModel {
   label: string;
   efforts: string[];
   defaultEffort?: string;
+  supportsFast?: boolean;
 }
 
 export interface AgentCliHealth {
@@ -31,6 +32,7 @@ export interface AgentCliHealth {
   models?: AgentModel[];
   defaultModel?: string;
   defaultEffort?: string;
+  defaultFast?: boolean;
 }
 
 export interface ProjectRecord {
@@ -39,6 +41,7 @@ export interface ProjectRecord {
   repoPath: string;
   defaultBranch: string;
   isGitRepo: boolean;
+  memoryRules?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -154,6 +157,7 @@ export interface AgentSessionRecord {
   providerId: AgentProviderId;
   model?: string;
   effort?: string;
+  fast?: boolean;
   botId?: string;
   lastMessage?: string;
   queue?: { paused: boolean; items: QueuedPrompt[] };
@@ -541,9 +545,18 @@ export interface TicketUiVerifySlot {
   baselineNote?: string;
 }
 
+export interface TicketAgentSpec {
+  providerId: AgentProviderId;
+  model?: string;
+  effort?: string;
+  fast?: boolean;
+  botId?: string;
+}
+
 export interface TicketSplitDraftItem {
   tempKey: string;
   assignee?: string;
+  agentSpec?: TicketAgentSpec;
   title: string;
   priority: TicketPriority;
   useCase: string;
@@ -575,6 +588,19 @@ export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" |
   updatedAt: string;
 }
 
+export interface EpicAutoRunRecord {
+  epicId: string;
+  projectId: string;
+  worktreeId?: string;
+  branch?: string;
+  status: "running" | "paused" | "completed" | "failed";
+  activeTicketId?: string;
+  activeSessionId?: string;
+  completedTicketIds: string[];
+  lastError?: string;
+  updatedAt: string;
+}
+
 export interface AppStateSnapshot {
   projects: ProjectRecord[];
   worktrees: WorktreeRecord[];
@@ -588,6 +614,7 @@ export interface AppStateSnapshot {
   teamRooms: TeamRoomRecord[];
   ticketEpics: TicketEpicRecord[];
   teamTickets: TeamTicketRecord[];
+  epicAutoRuns?: EpicAutoRunRecord[];
   teamHub: TeamHubStatus;
   localTempTickets: LocalTempTicketRecord[];
   decisionGates: DecisionGateRecord[];

@@ -1,21 +1,21 @@
 import { useMemo, useRef, useState } from "react";
 import {
-  CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch, Paperclip, Plus,
-  RefreshCw, Search, Table2, Tickets, X,
+  AlertTriangle, BookOpen, CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch, LoaderCircle,
+  Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, X,
 } from "lucide-react";
 import type {
-  LocalTempTicketRecord, TeamTicketRecord, TicketEpicRecord, TicketPriority, TicketStatus, WorktreeRecord,
+  EpicAutoRunRecord, LocalTempTicketRecord, TeamTicketRecord, TicketEpicRecord, TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
-import { flow, notice, report, show } from "../../workbench/actions";
+import { flow, notice, openChat, report, show } from "../../workbench/actions";
 import { AssigneeField, HubBadge, isAssignedTo } from "./TeamHubDialog";
 import { TempCard, TempTicketDialog } from "./TempTickets";
 import { QuickTicketDialog, type QuickTicketSeed } from "./QuickTicketDialog";
 import { TicketDrawer } from "./TicketDrawer";
 import { setTicketStatus } from "./TicketReview";
 import {
-  enterTicket, InlineAssigneeCell, PRIORITIES, ProjectBadge, startTicket,
-  STATUS_KEYS, STATUS_LABELS, ticketKey, worktreeForProject,
+  enterTicket, InlineAssigneeCell, isMineTicket, PRIORITIES, ProjectBadge, startTicket,
+  STATUS_KEYS, STATUS_LABELS, TicketAgentBadge, ticketKey, worktreeForProject,
 } from "./ticketShared";
 
 type ViewMode = "table" | "kanban";
@@ -57,6 +57,7 @@ export function TicketBoard({
   const [quickDialogSeed, setQuickDialogSeed] = useState<QuickTicketSeed | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [busyTicketKey, setBusyTicketKey] = useState<string | null>(null);
+  const [busyEpicKey, setBusyEpicKey] = useState<string | null>(null);
 
   // Collapsible states
   const [collapsedEpics, setCollapsedEpics] = useState<Record<string, boolean>>({});
@@ -131,6 +132,8 @@ export function TicketBoard({
           t.id.toLowerCase().includes(needle) ||
           t.title.toLowerCase().includes(needle) ||
           (t.assignee ?? "").toLowerCase().includes(needle) ||
+          (t.agentSpec?.providerId ?? "").toLowerCase().includes(needle) ||
+          (t.agentSpec?.model ?? "").toLowerCase().includes(needle) ||
           t.useCase.toLowerCase().includes(needle) ||
           projName.includes(needle);
         if (!hit) return false;
@@ -318,6 +321,143 @@ export function TicketBoard({
 
   const hasFilters = Boolean(query || priorityFilter || statusFilter);
   const splitTargetWt = worktreeForProject(wt.projectId, wt) ?? wt;
+  const currentProject = snap.projects.find(p => p.id === wt.projectId);
+  const memoryCount = scope === "all"
+    ? snap.projects.reduce((sum, p) => sum + (p.memoryRules?.length ?? 0), 0)
+    : (currentProject?.memoryRules?.length ?? 0);
+
+  const autoRunsByEpic = useMemo(() => {
+    const map = new Map<string, EpicAutoRunRecord>();
+    for (const run of snap.epicAutoRuns ?? []) {
+      map.set(`${run.projectId}:${run.epicId}`, run);
+    }
+    return map;
+  }, [snap.epicAutoRuns]);
+
+  const runEpicAutoAction = async (epic: TicketEpicRecord, action: "start" | "stop") => {
+    const eKey = ticketKey(epic);
+    if (busyEpicKey === eKey) return;
+    setBusyEpicKey(eKey);
+    try {
+      const baseWt = worktreeForProject(epic.projectId, wt);
+      await flow().dispatchCommand({
+        type: "ticket.epic.autorun",
+        projectId: epic.projectId,
+        epicId: epic.id,
+        action,
+        baseWorktreeId: baseWt?.id,
+      });
+      notice(action === "start" ? `${epic.id} 已启动自动连跑` : `${epic.id} 已暂停连跑`);
+    } finally {
+      setBusyEpicKey(prev => (prev === eKey ? null : prev));
+    }
+  };
+
+  const renderEpicAutoRunControls = (epic: TicketEpicRecord, siblings: TeamTicketRecord[]) => {
+    const eKey = ticketKey(epic);
+    const autoRun = autoRunsByEpic.get(eKey);
+    const busy = busyEpicKey === eKey;
+    const unfinishedMine = siblings.filter(
+      t => isMineTicket(t.assignee, hub.self) && (t.status === "open" || t.status === "in_progress")
+    );
+    const reviewTicket = [...siblings].reverse().find(t => t.status === "in_review");
+
+    if (autoRun?.status === "running") {
+      const canWatch = Boolean(autoRun.worktreeId && autoRun.activeSessionId);
+      return <div className="epic-autorun-controls" onClick={e => e.stopPropagation()}>
+        <button
+          type="button"
+          className="epic-autorun-pill is-running"
+          disabled={!canWatch && !autoRun.worktreeId}
+          title={canWatch ? "点击打开正在实时编码的执行会话" : "正在准备母单共享隔离工作树…"}
+          onClick={() => {
+            if (autoRun.worktreeId && autoRun.activeSessionId) {
+              openChat(autoRun.worktreeId, autoRun.activeSessionId);
+            } else if (autoRun.worktreeId) {
+              flow().selectWorktree(autoRun.worktreeId);
+            }
+          }}
+        >
+          <LoaderCircle size={12} className="animate-spin"/>
+          <span>自动连跑中 · {autoRun.activeTicketId ?? "准备中"}</span>
+        </button>
+        <button
+          type="button"
+          className="epic-autorun-btn is-stop"
+          disabled={busy}
+          onClick={() => report(runEpicAutoAction(epic, "stop"))}
+        >
+          <Pause size={11}/>暂停连跑
+        </button>
+      </div>;
+    }
+
+    const activeTicketObj = autoRun?.activeTicketId
+      ? siblings.find(t => t.id === autoRun.activeTicketId)
+      : undefined;
+    const sessionWtId = autoRun?.worktreeId ?? activeTicketObj?.worktreeId;
+    const sessionTargetId = autoRun?.activeSessionId ?? activeTicketObj?.sessionId;
+    const canJumpSession = Boolean(
+      sessionWtId &&
+      sessionTargetId &&
+      snap.worktrees.some(w => w.id === sessionWtId && w.status !== "archived") &&
+      snap.agentSessions.some(s => s.id === sessionTargetId)
+    );
+
+    return <div className="epic-autorun-controls" onClick={e => e.stopPropagation()}>
+      {(autoRun?.status === "paused" || autoRun?.status === "failed") && (
+        canJumpSession ? (
+          <button
+            type="button"
+            className={"epic-autorun-pill " + (autoRun.status === "failed" ? "is-failed" : "is-paused")}
+            title={`${autoRun.lastError || "连跑已暂停"}（点击打开执行会话排障）`}
+            onClick={() => openChat(sessionWtId!, sessionTargetId!)}
+          >
+            {autoRun.status === "failed" && <AlertTriangle size={11}/>}
+            <span className="truncate">{autoRun.lastError || "连跑已暂停"}</span>
+          </button>
+        ) : (
+          <span
+            className={"epic-autorun-pill " + (autoRun.status === "failed" ? "is-failed" : "is-paused")}
+            title={autoRun.lastError || "连跑已暂停"}
+          >
+            {autoRun.status === "failed" && <AlertTriangle size={11}/>}
+            <span className="truncate">{autoRun.lastError || "连跑已暂停"}</span>
+          </span>
+        )
+      )}
+
+      {unfinishedMine.length > 0 && (
+        <button
+          type="button"
+          className="epic-autorun-btn is-start"
+          disabled={busy}
+          title={`在母单共享隔离工作树按拓扑依赖自动接力执行 ${unfinishedMine.length} 张本人子单`}
+          onClick={() => report(runEpicAutoAction(epic, "start"))}
+        >
+          <Play size={11}/>
+          <span>
+            {busy
+              ? "启动中…"
+              : (autoRun?.status === "paused" || autoRun?.status === "failed")
+                ? "继续连跑"
+                : "自动连跑我的单子"}
+          </span>
+        </button>
+      )}
+
+      {reviewTicket && (
+        <button
+          type="button"
+          className="epic-autorun-btn is-review"
+          title={`打开 ${reviewTicket.id} 所在隔离工作树进行整张母单累积变更面板对比总验收`}
+          onClick={() => enterTicket(reviewTicket, wt, true)}
+        >
+          面板对比总验收
+        </button>
+      )}
+    </div>;
+  };
 
   const renderPrimaryAction = (ticket: TeamTicketRecord, siblings: TeamTicketRecord[]) => {
     const key = ticketKey(ticket);
@@ -429,6 +569,15 @@ export function TicketBoard({
         </button>
         <button type="button" className="secondary" onClick={() => show({ type: "ticketSplit", wt: splitTargetWt })}>
           <Tickets size={13}/>AI 拆单
+        </button>
+        <button
+          type="button"
+          className="secondary"
+          title="编辑项目级共享工程规则（自动注入该项目所有对话与子单会话）"
+          onClick={() => show({ type: "projectMemory", projectId: wt.projectId })}
+        >
+          <BookOpen size={13}/>
+          {memoryCount > 0 ? `项目记忆 · ${memoryCount}` : "项目记忆"}
         </button>
         <button type="button" className="secondary" disabled={syncing} onClick={() => report(syncTickets())}>
           <RefreshCw size={13} className={syncing ? "animate-spin" : ""}/>
@@ -630,6 +779,7 @@ export function TicketBoard({
                             </button>
                             <span className="bitable-epic-desc truncate" title={epic.summary}>{epic.summary}</span>
                             <span className="spacer"/>
+                            {renderEpicAutoRunControls(epic, siblings)}
                             <span className="bitable-epic-progress" title={`已完成 ${doneCount}/${siblings.length}`}>
                               <span className="bitable-progress-track">
                                 <span className="bitable-progress-fill" style={{ width: `${pct}%` }}/>
@@ -676,6 +826,7 @@ export function TicketBoard({
                           <td className="col-title">
                             <div className="bitable-title-cell">
                               <span className="bitable-title-text truncate" title={ticket.title}>{ticket.title}</span>
+                              {ticket.agentSpec && <TicketAgentBadge spec={ticket.agentSpec}/>}
                               {!!ticket.attachments?.length && (
                                 <span className="bitable-meta-tag" title={`${ticket.attachments.length} 个附件`}>
                                   <Paperclip size={11}/>{ticket.attachments.length}
@@ -862,6 +1013,25 @@ export function TicketBoard({
 
             {/* VIEW B: Feishu 4-Column Kanban Swimlane View */}
             {viewMode === "kanban" && (
+              <>
+                {sortedEpics.some(epic => (siblingsByEpic.get(ticketKey(epic)) ?? []).length > 0) && (
+                  <div className="kanban-epic-strip" aria-label="母单自动连跑与进度控制栏">
+                    {sortedEpics.map(epic => {
+                      const eKey = ticketKey(epic);
+                      const siblings = siblingsByEpic.get(eKey) ?? [];
+                      if (!siblings.length) return null;
+                      const doneCount = siblings.filter(t => t.status === "done").length;
+                      return <div key={eKey} className="kanban-epic-chip">
+                        {scope === "all" && <ProjectBadge projectId={epic.projectId}/>}
+                        <strong className="kanban-epic-name truncate" title={`${epic.id} · ${epic.title}`}>
+                          {epic.id} · {epic.title}
+                        </strong>
+                        <span className="kanban-epic-count">{doneCount}/{siblings.length}</span>
+                        {renderEpicAutoRunControls(epic, siblings)}
+                      </div>;
+                    })}
+                  </div>
+                )}
               <div className="kanban-board">
                 {STATUS_KEYS.map(colStatus => {
                   const colTickets = filteredTickets
@@ -969,6 +1139,11 @@ export function TicketBoard({
 
                           <strong className="kanban-card-title">{ticket.title}</strong>
                           <p className="kanban-card-desc">{ticket.useCase}</p>
+                          {ticket.agentSpec && (
+                            <div className="kanban-card-agent">
+                              <TicketAgentBadge spec={ticket.agentSpec}/>
+                            </div>
+                          )}
 
                           <div className="kanban-card-foot">
                             <span className="kanban-assignee" data-mine={mine} title={`负责人：${ticket.assignee || "未指派"}`}>
@@ -999,6 +1174,7 @@ export function TicketBoard({
                   </section>;
                 })}
               </div>
+              </>
             )}
           </>
         )}

@@ -40,13 +40,22 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
   const agents = snap.installedAgents.filter(a => canLaunch(a, "chat"));
   const agent = agents.find(a => a.providerId === config.providerId);
   const { model, effort, name } = modelInfo(config, agent);
+  const isFast = config.providerId === "codex" && Boolean(config.fast);
+  const showFast = config.providerId === "codex" && (
+    Boolean(model?.supportsFast) ||
+    (!config.model && Boolean(agent?.models?.some(m => m.supportsFast))) ||
+    (!model && Boolean(config.model)) ||
+    Boolean(config.fast)
+  );
   const [custom, setCustom] = useState(config.model ?? "");
   useEffect(() => { setCustom(config.model ?? ""); }, [config.providerId, config.model]);
   return <Popup label="模型和推理强度" above align="end" width={296} className="model-trigger" disabled={busy}
     trigger={<>
       <AgentIcon id={config.providerId} size={12}/>
       <span className="truncate">{name}</span>
-      {effort && <span className="effort">{effortNames[effort] || effort}</span>}<ChevronDown size={12}/>
+      {effort && <span className="effort">{effortNames[effort] || effort}</span>}
+      {isFast && <span className="fast-pill" title="Codex Fast 极速模式已开启 (2x Speed)">⚡Speed</span>}
+      <ChevronDown size={12}/>
     </>}>
     {close => <>
       {draft && <><div className="menu-title">智能体</div>
@@ -55,8 +64,13 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
             disabled={!a.installed} aria-pressed={a.providerId === config.providerId}
             onClick={() => {
               const profile = settings.profiles[a.providerId];
-              change({ providerId: a.providerId, model: profile?.model ?? "", effort: profile?.effort ?? "",
-                policy: agentPolicy(settings, a.providerId, "chat") });
+              change({
+                providerId: a.providerId,
+                model: profile?.model ?? "",
+                effort: profile?.effort ?? "",
+                fast: a.providerId === "codex" && a.defaultFast ? true : undefined,
+                policy: agentPolicy(settings, a.providerId, "chat"),
+              });
               setCustom(profile?.model ?? "");
             }}>
             <AgentIcon id={a.providerId}/>{a.providerId === "mock" ? "Mock" : providerNames[a.providerId]}
@@ -84,6 +98,24 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
           {model.efforts.map(level => <button key={level} aria-pressed={level === effort} data-close
             onClick={() => change({ effort: level })}>{effortNames[level] ?? level}</button>)}
         </div>
+      </>}
+      {showFast && <>
+        <hr/><div className="menu-title">极速服务层</div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={isFast}
+          className="fast-toggle-row"
+          onClick={() => change({ fast: !config.fast })}
+        >
+          <span className="fast-toggle-copy">
+            <span className="fast-toggle-label">⚡ Fast 极速模式 (2x Speed)</span>
+            <small className="fast-toggle-hint">2x 速度 · 增加用量</small>
+          </span>
+          <span className="fast-toggle-switch" data-on={isFast}>
+            <span className="fast-toggle-knob"/>
+          </span>
+        </button>
       </>}
     </>}
   </Popup>;

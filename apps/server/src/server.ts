@@ -24,6 +24,7 @@ import { WorkflowEngine } from "./workflow/workflowEngine.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
 import { GitTicketRepository } from "./tickets/ticketRepository.js";
 import { TicketService } from "./tickets/ticketService.js";
+import { EpicAutoRunner } from "./tickets/epicAutoRunner.js";
 import { HubClient } from "./hub/hubClient.js";
 
 export interface FlowServerOptions {
@@ -177,6 +178,16 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
 
   const tickets = new TicketService(store, new GitTicketRepository(dataDir), worktrees, sessions, adapters);
+  const epicRunner = new EpicAutoRunner(store, tickets, worktrees, sessions, adapters, {
+    onStateChanged: () => {
+      if (!closing && clients.size) {
+        broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
+      }
+    },
+    onWorktreeChanged: refreshWorktree,
+  });
+  store.setEpicAutoRunsProvider(() => epicRunner.list());
+  tickets.setAutoRunner(epicRunner);
   const hub = new HubClient(store, tickets, () => broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() }));
 
   store.subscribe((event, snapshot) => {
@@ -187,7 +198,12 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   // A review has no pipeline row yet while Git is preparing its checkout.
   const preparingReviews = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string) {
-    if (gitOperations.has(id) || [...preparingReviews.values()].includes(id) || store.hasRunningTasks(id)) {
+    if (
+      gitOperations.has(id) ||
+      [...preparingReviews.values()].includes(id) ||
+      epicRunner.isWorktreeBusy(id) ||
+      store.hasRunningTasks(id)
+    ) {
       throw new Error("这个工作区有正在进行的任务，请先等待完成或停止任务。");
     }
   }
@@ -232,6 +248,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           repoPath: info.normalizedPath,
           defaultBranch: info.defaultBranch,
           isGitRepo: info.isGitRepo,
+          ...(existing?.memoryRules?.length ? { memoryRules: existing.memoryRules } : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         };
@@ -256,7 +273,22 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
         store.upsertProjectWithMainWorktree(project, mainWorktree);
         await tickets.reload(project.id);
-        return { project, mainWorktree } as FlowCommandResultMap[C["type"]];
+        return { project: store.getProject(project.id) ?? project, mainWorktree } as FlowCommandResultMap[C["type"]];
+      }
+
+      case "project.update": {
+        if (cmd.memoryRules !== undefined && !Array.isArray(cmd.memoryRules)) {
+          throw new Error("项目记忆规则格式无效");
+        }
+        const cleanedRules = cmd.memoryRules?.map(line => {
+          if (typeof line !== "string") throw new Error("项目记忆规则必须是文本");
+          return line.trim();
+        }).filter(Boolean);
+        const project = store.updateProject(cmd.projectId, {
+          name: cmd.name,
+          memoryRules: cleanedRules ? [...new Set(cleanedRules)] : undefined,
+        });
+        return { project } as FlowCommandResultMap[C["type"]];
       }
 
       case "project.remove": {
@@ -552,6 +584,16 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return await tickets.deleteTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.sync":
         return await tickets.sync(cmd.projectId) as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.autorun": {
+        const autoRun = cmd.action === "stop"
+          ? epicRunner.stop(cmd.projectId, cmd.epicId)
+          : epicRunner.start({
+              projectId: cmd.projectId,
+              epicId: cmd.epicId,
+              baseWorktreeId: cmd.baseWorktreeId,
+            });
+        return { autoRun } as FlowCommandResultMap[C["type"]];
+      }
 
       case "team.pipeline.start": {
         const start = teamwork.startReviewPipeline(cmd);
@@ -786,6 +828,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     executeCommand,
     close: async () => {
       closing = true;
+      await epicRunner.close();
       await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), teamwork.disposeAll(), agents.flush()]);
       await Promise.allSettled(preparingReviews.keys());

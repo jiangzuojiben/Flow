@@ -7,6 +7,7 @@ import type {
   ChatImage,
   DecisionGateRecord,
   DomainEventRecord,
+  EpicAutoRunRecord,
   PermissionPolicy,
   PlanDecisionAction,
   PlanDecisionsExport,
@@ -22,6 +23,7 @@ import type {
   TeamTicketRecord,
   TeamHubStatus,
   LocalTempTicketRecord,
+  TicketAgentSpec,
   TicketAttachmentInput,
   TicketAttachmentPayload,
   TicketChecklistItem,
@@ -56,6 +58,12 @@ export type FlowCommand =
       type: "project.import";
       repoPath: string;
       name?: string;
+    }
+  | {
+      type: "project.update";
+      projectId: string;
+      name?: string;
+      memoryRules?: string[];
     }
   | {
       type: "project.remove";
@@ -155,6 +163,7 @@ export type FlowCommand =
       title?: string;
       model?: string;
       effort?: string;
+      fast?: boolean;
       botId?: string;
       policy?: AgentPermission;
       surface?: SessionSurfaceMode;
@@ -166,6 +175,7 @@ export type FlowCommand =
       title?: string;
       model?: string;
       effort?: string;
+      fast?: boolean;
       policy?: AgentPermission;
       confirmFullAccess?: boolean;
     }
@@ -346,6 +356,7 @@ export type FlowCommand =
       priority: TicketPriority;
       useCase: string;
       assignee: string;
+      agentSpec?: TicketAgentSpec;
       acceptance: string[];
       verifyCommand?: string;
       uiVerify?: TicketUiVerifySlot;
@@ -368,6 +379,8 @@ export type FlowCommand =
       epicTitle: string;
       epicSummary: string;
       tickets: TicketSplitDraftItem[];
+      autoStartMine?: boolean;
+      baseWorktreeId?: string;
     }
   | {
       type: "ticket.create";
@@ -379,12 +392,22 @@ export type FlowCommand =
       priority: TicketPriority;
       useCase: string;
       assignee?: string;
+      agentSpec?: TicketAgentSpec;
       dependsOn?: string[];
       acceptance: string[];
       verifyCommand?: string;
       uiVerify?: TicketUiVerifySlot;
       targetPaths?: string[];
       attachments?: TicketAttachmentInput[];
+      autoStartMine?: boolean;
+      baseWorktreeId?: string;
+    }
+  | {
+      type: "ticket.epic.autorun";
+      projectId: string;
+      epicId: string;
+      action: "start" | "stop";
+      baseWorktreeId?: string;
     }
   | {
       type: "ticket.claim";
@@ -394,6 +417,10 @@ export type FlowCommand =
       assignee?: string;
       startChat?: boolean;
       providerId?: AgentProviderId;
+      model?: string;
+      effort?: string;
+      fast?: boolean;
+      botId?: string;
     }
   | {
       type: "ticket.update";
@@ -410,6 +437,7 @@ export type FlowCommand =
       verifyCommand?: string;
       uiVerify?: TicketUiVerifySlot;
       assignee?: string;
+      agentSpec?: TicketAgentSpec | null;
     }
   | { type: "ticket.delete"; projectId: string; ticketId: string }
   | { type: "ticket.sync"; projectId: string }
@@ -473,6 +501,7 @@ export type FlowCommandResultMap = {
   "agents.respond": { resolved: boolean };
   "agents.answer": { resolved: boolean };
   "project.import": { project: ProjectRecord; mainWorktree: WorktreeRecord };
+  "project.update": { project: ProjectRecord };
   "project.remove": { removedId: string };
   "worktree.create": { worktree: WorktreeRecord };
   "worktree.update": { worktree: WorktreeRecord };
@@ -534,8 +563,9 @@ export type FlowCommandResultMap = {
   "ticket.temp.spawnFormal": { tempTicket: LocalTempTicketRecord; epic: TicketEpicRecord; formalTicket: TeamTicketRecord };
   "ticket.attachment.read": { attachment: TicketAttachmentPayload };
   "ticket.split.propose": { proposal: TicketSplitProposal };
-  "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
-  "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
+  "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[]; autoRun?: EpicAutoRunRecord };
+  "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord; autoRun?: EpicAutoRunRecord };
+  "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.update": { ticket: TeamTicketRecord };
   "ticket.delete": { deletedId: string };

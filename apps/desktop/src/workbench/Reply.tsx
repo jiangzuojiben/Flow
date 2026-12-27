@@ -1,27 +1,539 @@
+import { isValidElement, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
-import type { WorktreeRecord } from "@flow/shared";
+import { isAgentId } from "@flow/shared";
+import type {
+  AgentProviderId, EpicAutoRunRecord, TicketAgentSpec, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
+  TicketUiVerifySlot, WorktreeRecord,
+} from "@flow/shared";
 import remarkGfm from "remark-gfm";
-import { Copy } from "lucide-react";
+import { ArrowRight, Check, Copy, LoaderCircle, MessageSquareCode, SlidersHorizontal, Tickets, Zap } from "lucide-react";
+import { useFlowStore, useTicketScope } from "../store/useFlowStore";
+import { loadAutoStartMinePref, saveAutoStartMinePref, TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { IconButton } from "./ui";
-import { copyText, openFile } from "./actions";
+import { copyText, flow, notice, openChat, openFile, show } from "./actions";
 import { fileLink } from "./fileLink";
 
-export default function Reply({ content, wt, path }: {
-  content: string; wt?: Pick<WorktreeRecord, "id" | "path">; path?: string;
+function extractText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") return String(node);
+  if (Array.isArray(node)) return node.map(extractText).join("");
+  if (isValidElement<{ children?: ReactNode }>(node)) return extractText(node.props.children);
+  return "";
+}
+
+function normalizeProviderAlias(raw: unknown): AgentProviderId | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const key = raw.trim().toLowerCase();
+  if (isAgentId(key)) return key;
+  if (key === "openai" || key === "openai codex" || key === "openai-codex") return "codex";
+  if (key === "agy" || key === "google antigravity") return "antigravity";
+  if (key === "claude code" || key === "claude-code" || key === "anthropic") return "claude";
+  if (key === "google gemini" || key === "gemini-cli") return "gemini";
+  return undefined;
+}
+
+const KNOWN_EFFORT_TIERS = new Set([
+  "off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "fast",
+]);
+
+function normalizeClientEffort(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (KNOWN_EFFORT_TIERS.has(lower)) return lower;
+  if (/^(?:x|extra)[\s_-]+high$/.test(lower)) return "xhigh";
+  const tokens = lower.split(/[\s_/-]+/).filter(Boolean);
+  const matchedTier = tokens.find(t => KNOWN_EFFORT_TIERS.has(t));
+  if (matchedTier) return matchedTier;
+  if (/^[\w-]{1,48}$/.test(trimmed)) return trimmed;
+  return tokens.find(t => /^[\w-]{1,48}$/.test(t));
+}
+
+function truncateChars(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join("")}…` : text;
+}
+
+function parseClientAgentSpec(raw: unknown): TicketAgentSpec | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Record<string, unknown>;
+  const providerId = normalizeProviderAlias(rec.providerId ?? rec.provider);
+  if (!providerId) return undefined;
+  const modelRaw = typeof rec.model === "string" ? rec.model.trim() : "";
+  const model = modelRaw && modelRaw.length <= 256 && !/^-|[\x00-\x1f]/.test(modelRaw) ? modelRaw : undefined;
+  const effortRaw = typeof rec.effort === "string" ? rec.effort.trim() : "";
+  let effort: string | undefined;
+  let fast = false;
+  if (providerId === "codex") {
+    const tierRaw = String(rec.serviceTier ?? rec.service_tier ?? "").trim().toLowerCase();
+    const effortTokens = effortRaw ? effortRaw.toLowerCase().split(/[\s_/-]+/).filter(Boolean) : [];
+    const effortHasFast = effortTokens.some(t => t === "fast" || t === "speed");
+    fast =
+      rec.fast === true ||
+      rec.speed === true ||
+      tierRaw === "fast" ||
+      tierRaw === "priority" ||
+      effortHasFast;
+    if (effortHasFast) {
+      const cleanedEffort = effortTokens.filter(t => t !== "fast" && t !== "speed" && t !== "2x").join(" ");
+      effort = cleanedEffort ? normalizeClientEffort(cleanedEffort) : undefined;
+    } else {
+      effort = normalizeClientEffort(rec.effort);
+    }
+  } else {
+    effort = normalizeClientEffort(rec.effort);
+  }
+  const botRaw = typeof rec.botId === "string" ? rec.botId.trim() : "";
+  const botId = botRaw && /^[\w.-]{1,128}$/.test(botRaw) ? botRaw : undefined;
+  return {
+    providerId,
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+    ...(fast ? { fast: true } : {}),
+    ...(botId ? { botId } : {}),
+  };
+}
+
+function parseClientUiVerify(raw: unknown): TicketUiVerifySlot | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Record<string, unknown>;
+  const mode = rec.mode;
+  if (mode !== "none" && mode !== "split_preview" && mode !== "diff_panel") return undefined;
+  let targetUrl: string | undefined;
+  if (typeof rec.targetUrl === "string" && /^https?:\/\//i.test(rec.targetUrl.trim())) {
+    try {
+      const parsedUrl = new URL(rec.targetUrl.trim());
+      if ((parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") && !parsedUrl.username && !parsedUrl.password) {
+        targetUrl = rec.targetUrl.trim();
+      }
+    } catch {
+      targetUrl = undefined;
+    }
+  }
+  const baselineNote = typeof rec.baselineNote === "string" && rec.baselineNote.trim()
+    ? rec.baselineNote.trim()
+    : undefined;
+  return { mode, ...(targetUrl ? { targetUrl } : {}), ...(baselineNote ? { baselineNote } : {}) };
+}
+
+function parseJsonPayload(trimmed: string): unknown {
+  const objStart = trimmed.indexOf("{");
+  const arrStart = trimmed.indexOf("[");
+  const pairs: [number, number][] = [];
+  if (objStart >= 0 && (arrStart < 0 || objStart < arrStart)) {
+    pairs.push([objStart, trimmed.lastIndexOf("}")]);
+    if (arrStart >= 0) pairs.push([arrStart, trimmed.lastIndexOf("]")]);
+  } else if (arrStart >= 0) {
+    pairs.push([arrStart, trimmed.lastIndexOf("]")]);
+    if (objStart >= 0) pairs.push([objStart, trimmed.lastIndexOf("}")]);
+  }
+  for (const [start, end] of pairs) {
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(trimmed.slice(start, end + 1));
+      } catch {
+        // try fallback outer delimiter pair
+      }
+    }
+  }
+  return null;
+}
+
+function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
+  const parsed = parseJsonPayload(rawText.trim());
+  if (!parsed || typeof parsed !== "object") return null;
+  const isTopArray = Array.isArray(parsed);
+  const obj = isTopArray ? null : (parsed as Record<string, unknown>);
+  const rawList = isTopArray
+    ? parsed
+    : Array.isArray(obj?.tickets)
+      ? obj.tickets
+      : Array.isArray(obj?.items)
+        ? obj.items
+        : null;
+  if (!rawList || !rawList.length) return null;
+  const ticketEntries = rawList.filter(
+    (entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object" && !Array.isArray(entry))
+  );
+  if (!ticketEntries.length) return null;
+
+  const usedKeys = new Set<string>();
+  const aliasToTempKey = new Map<string, string>();
+  let hasFirstExplicitTitle = false;
+
+  const draftItems: TicketSplitDraftItem[] = ticketEntries.map((rec, idx) => {
+    const rawKeyVal = rec.tempKey ?? rec.id ?? rec.key;
+    const rawKeyStr = typeof rawKeyVal === "string"
+      ? rawKeyVal.trim()
+      : typeof rawKeyVal === "number"
+        ? String(rawKeyVal)
+        : "";
+    const candidateKey = /^T[1-9]\d*$/i.test(rawKeyStr)
+      ? `T${rawKeyStr.slice(1)}`
+      : /^[1-9]\d*$/.test(rawKeyStr)
+        ? `T${rawKeyStr}`
+        : "";
+    const tempKey = candidateKey && !usedKeys.has(candidateKey)
+      ? candidateKey
+      : (() => {
+          let n = idx + 1;
+          while (usedKeys.has(`T${n}`)) n++;
+          return `T${n}`;
+        })();
+    usedKeys.add(tempKey);
+    if (rawKeyStr && !aliasToTempKey.has(rawKeyStr)) {
+      aliasToTempKey.set(rawKeyStr, tempKey);
+    }
+
+    const explicitTitle = typeof rec.title === "string" ? rec.title.trim() : "";
+    if (idx === 0 && explicitTitle) hasFirstExplicitTitle = true;
+    const title = explicitTitle || `子单 ${tempKey}`;
+    const prioUpper = typeof rec.priority === "string" ? rec.priority.trim().toUpperCase() : "";
+    const priority: TicketPriority =
+      prioUpper === "P0" || prioUpper === "P1" || prioUpper === "P2" || prioUpper === "P3"
+        ? prioUpper
+        : "P1";
+    const assignee = typeof rec.assignee === "string" && rec.assignee.trim() ? rec.assignee.trim() : undefined;
+    const useCaseVal = rec.useCase ?? rec.summary ?? rec.description;
+    const rawUseCase = (typeof useCaseVal === "string" && useCaseVal.trim()) || title;
+    const useCase = truncateChars(rawUseCase, 200);
+
+    const accVal = rec.acceptance ?? rec.acceptanceCriteria ?? rec.criteria;
+    const rawAcceptance = Array.isArray(accVal)
+      ? [...new Set(accVal.map(a => {
+          if (typeof a === "string") return a.trim();
+          if (a && typeof a === "object" && typeof (a as Record<string, unknown>).text === "string") {
+            return ((a as Record<string, unknown>).text as string).trim();
+          }
+          return "";
+        }).filter(Boolean))]
+      : typeof accVal === "string" && accVal.trim()
+        ? [...new Set(accVal.split(/\r?\n/).map(s => s.replace(/^\s*(?:[-*+]|\d+\.)\s*(?:\[[ xX]\]\s*)?/, "").trim()).filter(Boolean))]
+        : [];
+    const acceptance = rawAcceptance.length ? rawAcceptance : ["完成功能实现并通过验收"];
+
+    const rawDeps = Array.isArray(rec.dependsOn)
+      ? [...new Set(rec.dependsOn.map(d => (typeof d === "string" || typeof d === "number" ? String(d).trim() : "")).filter(Boolean))]
+      : [];
+    const verifyCommand = typeof rec.verifyCommand === "string" && rec.verifyCommand.trim()
+      ? rec.verifyCommand.trim()
+      : undefined;
+    const uiVerify = parseClientUiVerify(rec.uiVerify);
+    const pathsVal = rec.targetPaths ?? rec.files ?? rec.paths;
+    const targetPaths = Array.isArray(pathsVal)
+      ? [...new Set(pathsVal.map(p => (typeof p === "string" ? p.trim() : "")).filter(Boolean))]
+      : undefined;
+    const agentSpec = parseClientAgentSpec(rec.agentSpec);
+
+    return {
+      tempKey,
+      title,
+      priority,
+      ...(assignee ? { assignee } : {}),
+      ...(agentSpec ? { agentSpec } : {}),
+      useCase,
+      dependsOn: rawDeps,
+      acceptance,
+      ...(verifyCommand ? { verifyCommand } : {}),
+      ...(uiVerify ? { uiVerify } : {}),
+      ...(targetPaths?.length ? { targetPaths } : {}),
+    };
+  });
+
+  // Keep only valid in-epic prerequisites without self-references or cycles
+  const byKey = new Map(draftItems.map(t => [t.tempKey, t]));
+  for (const item of draftItems) {
+    item.dependsOn = [...new Set(
+      item.dependsOn
+        .map(dep => aliasToTempKey.get(dep) ?? (/^t[1-9]\d*$/i.test(dep) ? `T${dep.slice(1)}` : dep))
+        .filter(dep => dep !== item.tempKey && byKey.has(dep))
+    )];
+  }
+  const canReach = (from: string, target: string, seen = new Set<string>()): boolean => {
+    if (from === target) return true;
+    if (seen.has(from)) return false;
+    seen.add(from);
+    return (byKey.get(from)?.dependsOn ?? []).some(next => canReach(next, target, seen));
+  };
+  for (const item of draftItems) {
+    item.dependsOn = item.dependsOn.filter(dep => !canReach(dep, item.tempKey));
+  }
+
+  const explicitEpicTitle = obj && typeof obj.epicTitle === "string" ? obj.epicTitle.trim() : "";
+  const epicTitle = explicitEpicTitle || (
+    draftItems.length === 1
+      ? draftItems[0].title
+      : hasFirstExplicitTitle
+        ? draftItems[0].title
+        : `拆单提案（${draftItems.length} 张子单）`
+  );
+  const explicitEpicSummary = obj && typeof obj.epicSummary === "string" ? obj.epicSummary.trim() : "";
+  const epicSummary = explicitEpicSummary || truncateChars(
+    draftItems.map(t => t.title).join("；"),
+    160
+  );
+
+  return { epicTitle, epicSummary, tickets: draftItems };
+}
+
+function FlowTicketProposalCard({
+  proposal,
+  wtId,
+  sessionId,
+}: {
+  proposal: TicketSplitProposal;
+  wtId?: string;
+  sessionId?: string;
 }) {
-  return <Markdown remarkPlugins={[remarkGfm]}
+  const fullWt = useFlowStore(s => wtId ? s.snapshot.worktrees.find(w => w.id === wtId) : undefined);
+  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name);
+  const existingEpic = useFlowStore(s =>
+    fullWt
+      ? s.snapshot.ticketEpics.find(
+          e => e.projectId === fullWt.projectId &&
+            e.title === proposal.epicTitle &&
+            Boolean(sessionId && e.sourceSessionId === sessionId)
+        )
+      : undefined
+  );
+
+  const [publishing, setPublishing] = useState(false);
+  const [publishedId, setPublishedId] = useState<string>();
+  const [startedAutoRun, setStartedAutoRun] = useState<EpicAutoRunRecord>();
+  const [autoStartMine, setAutoStartMine] = useState(loadAutoStartMinePref);
+  const [error, setError] = useState("");
+
+  const activeEpicId = publishedId ?? existingEpic?.id;
+  const liveAutoRun = useFlowStore(s =>
+    fullWt && activeEpicId
+      ? s.snapshot.epicAutoRuns?.find(r => r.projectId === fullWt.projectId && r.epicId === activeEpicId)
+      : undefined
+  );
+  const effectiveAutoRun = liveAutoRun ?? startedAutoRun;
+
+  const openBoard = () => {
+    if (!fullWt) return;
+    useTicketScope.getState().setScope("project");
+    flow().selectWorktree(fullWt.id, false, true);
+    flow().setActiveNav("teamwork");
+  };
+
+  const publishDirectly = async () => {
+    if (!fullWt || publishing) return;
+    setPublishing(true);
+    setError("");
+    try {
+      const fallbackOwner = selfName?.trim() || undefined;
+      const tickets = proposal.tickets.map(t => ({
+        ...t,
+        assignee: t.assignee?.trim() || fallbackOwner,
+        acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
+      }));
+      const result = await flow().dispatchCommand({
+        type: "ticket.split.publish",
+        projectId: fullWt.projectId,
+        sourceSessionId: sessionId,
+        epicTitle: proposal.epicTitle,
+        epicSummary: proposal.epicSummary,
+        tickets,
+        autoStartMine,
+        baseWorktreeId: fullWt.id,
+      });
+      setPublishedId(result.epic.id);
+      if (result.autoRun) setStartedAutoRun(result.autoRun);
+      notice(
+        result.autoRun
+          ? `${result.epic.id} 已入池（${result.tickets.length} 张子单）· 正在后台自动连跑`
+          : `${result.epic.id} 已入池 · ${result.tickets.length} 张子单`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      flow().clearError();
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  return <section className="flow-proposal-card" aria-label={`拆单提案 ${proposal.epicTitle}`}>
+    <header className="flow-proposal-head">
+      <span className="flow-proposal-icon"><Tickets size={15}/></span>
+      <span className="flow-proposal-kicker">母单提案</span>
+      <strong className="flow-proposal-epic truncate" title={proposal.epicTitle}>{proposal.epicTitle}</strong>
+      <span className="spacer"/>
+      <span className="flow-proposal-count">{proposal.tickets.length} 张子单</span>
+    </header>
+
+    <p className="flow-proposal-summary">{proposal.epicSummary}</p>
+
+    <div className="flow-proposal-list">
+      {proposal.tickets.map(t => (
+        <div key={t.tempKey} className="flow-proposal-item">
+          <div className="flow-proposal-item-main">
+            <code className="flow-proposal-key">{t.tempKey}</code>
+            <span className="ticket-priority" data-priority={t.priority}>{t.priority}</span>
+            <strong className="flow-proposal-title">{t.title}</strong>
+            {t.agentSpec && <TicketAgentBadge spec={t.agentSpec}/>}
+            {t.assignee && <span className="flow-proposal-tag is-owner">@{t.assignee}</span>}
+            {t.dependsOn.length > 0 && (
+              <span className="flow-proposal-tag">前置 {t.dependsOn.join("、")}</span>
+            )}
+            <span className="flow-proposal-tag">验收 {t.acceptance.length} 项</span>
+          </div>
+          <p className="flow-proposal-usecase">{t.useCase}</p>
+        </div>
+      ))}
+    </div>
+
+    {error && <p className="flow-proposal-error" role="alert">{error}</p>}
+
+    {fullWt && (
+      <footer className="flow-proposal-foot">
+        {activeEpicId ? (
+          <>
+            <span className="flow-proposal-published">
+              <Check size={13}/>已发布至单子池（{activeEpicId}）
+            </span>
+            {effectiveAutoRun?.status === "running" && (
+              <span className="flow-proposal-autorun-badge is-running">
+                <Zap size={12}/>正在后台自动连跑{effectiveAutoRun.activeTicketId ? ` · ${effectiveAutoRun.activeTicketId}` : ""}
+              </span>
+            )}
+            {effectiveAutoRun?.status === "completed" && (
+              <span className="flow-proposal-autorun-badge is-completed">
+                <Check size={12}/>自动连跑已完成 · 待总验收
+              </span>
+            )}
+            {(effectiveAutoRun?.status === "paused" || effectiveAutoRun?.status === "failed") && (
+              <span
+                className={"flow-proposal-autorun-badge " + (effectiveAutoRun.status === "failed" ? "is-failed" : "is-paused")}
+                title={effectiveAutoRun.lastError}
+              >
+                {effectiveAutoRun.lastError || "连跑已暂停"}
+              </span>
+            )}
+            <span className="spacer"/>
+            {effectiveAutoRun?.worktreeId && effectiveAutoRun.activeSessionId && (
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => openChat(effectiveAutoRun.worktreeId!, effectiveAutoRun.activeSessionId!)}
+              >
+                <MessageSquareCode size={13}/>查看执行会话
+              </button>
+            )}
+            <button
+              type="button"
+              className="secondary"
+              onClick={() => show({
+                type: "ticketSplit",
+                wt: fullWt,
+                sessionId,
+                initialDraft: proposal,
+                initialAutoStartMine: autoStartMine,
+              })}
+            >
+              <SlidersHorizontal size={13}/>调整并另存
+            </button>
+            <button type="button" className="primary" onClick={openBoard}>
+              查看单子看板<ArrowRight size={13}/>
+            </button>
+          </>
+        ) : (
+          <>
+            <label
+              className="flow-proposal-autostart"
+              title="入池后在共享隔离分支按依赖顺序自动接力执行指派给我的子单"
+            >
+              <input
+                type="checkbox"
+                checked={autoStartMine}
+                disabled={publishing}
+                onChange={e => {
+                  const next = e.target.checked;
+                  setAutoStartMine(next);
+                  saveAutoStartMinePref(next);
+                }}
+              />
+              <span>自动开工我的单子</span>
+            </label>
+            <span className="spacer"/>
+            <button
+              type="button"
+              className="secondary"
+              disabled={publishing}
+              onClick={() => show({
+                type: "ticketSplit",
+                wt: fullWt,
+                sessionId,
+                initialDraft: proposal,
+                initialAutoStartMine: autoStartMine,
+              })}
+            >
+              <SlidersHorizontal size={13}/>审阅并调整入池
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={publishing}
+              onClick={() => void publishDirectly()}
+            >
+              {publishing ? <><LoaderCircle size={13} className="animate-spin"/>入池中…</> : <><Tickets size={13}/>一键直接入池</>}
+            </button>
+          </>
+        )}
+      </footer>
+    )}
+  </section>;
+}
+
+export default function Reply({
+  content,
+  wt,
+  path,
+  sessionId,
+  streaming,
+}: {
+  content: string;
+  wt?: Pick<WorktreeRecord, "id" | "path">;
+  path?: string;
+  sessionId?: string;
+  streaming?: boolean;
+}) {
+  return <Markdown
+    remarkPlugins={[remarkGfm]}
     urlTransform={(url, key) => key === "href" && wt && fileLink(url, wt.path, path) ? url : defaultUrlTransform(url)}
     components={{
-    a: ({ href, children }) => {
-      if (href && /^https?:\/\//i.test(href)) return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
-      const file = wt && href && fileLink(href, wt.path, path);
-      return wt && file ? <button className="file-link" type="button" title={file.path + (file.line ? ":" + file.line : "")}
-        onClick={() => openFile(wt.id, file.path, file.line)}>{children}</button> : <span>{children}</span>;
-    },
-    img: ({ alt }) => <span>{alt}</span>,
-    pre: ({ children }) => <div className="code-block">
-      <IconButton label="复制代码" onClick={e => copyText(e.currentTarget.nextElementSibling?.textContent ?? "")}><Copy/></IconButton>
-      <pre>{children}</pre>
-    </div>,
-  }}>{content}</Markdown>;
+      a: ({ href, children }) => {
+        if (href && /^https?:\/\//i.test(href)) return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
+        const file = wt && href && fileLink(href, wt.path, path);
+        return wt && file ? <button className="file-link" type="button" title={file.path + (file.line ? ":" + file.line : "")}
+          onClick={() => openFile(wt.id, file.path, file.line)}>{children}</button> : <span>{children}</span>;
+      },
+      img: ({ alt }) => <span>{alt}</span>,
+      pre: ({ children }) => {
+        if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
+          const cls = children.props.className ?? "";
+          if (/\blanguage-flow-tickets\b/i.test(cls)) {
+            const raw = extractText(children.props.children);
+            const proposal = parseFlowTicketsProposal(raw);
+            if (proposal) {
+              return <FlowTicketProposalCard proposal={proposal} wtId={wt?.id} sessionId={sessionId}/>;
+            }
+            if (streaming) {
+              return <div className="flow-proposal-card is-streaming" aria-live="polite">
+                <div className="flow-proposal-head">
+                  <LoaderCircle size={15} className="animate-spin"/>
+                  <strong>正在生成拆单提案…</strong>
+                </div>
+                <p className="flow-proposal-summary">正在整理母单目标、子单验收标准与执行智能体指派…</p>
+              </div>;
+            }
+          }
+        }
+        return <div className="code-block">
+          <IconButton label="复制代码" onClick={e => copyText(e.currentTarget.nextElementSibling?.textContent ?? "")}><Copy/></IconButton>
+          <pre>{children}</pre>
+        </div>;
+      },
+    }}
+  >{content}</Markdown>;
 }

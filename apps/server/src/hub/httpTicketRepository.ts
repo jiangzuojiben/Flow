@@ -37,18 +37,20 @@ export async function requestHub<T>(serverUrl: string, path: string, token?: str
   const response = await fetch(serverUrl + "/api/hub" + path, {
     method: body === undefined ? "GET" : "POST",
     headers: { "Content-Type": "application/json", ...(token && { Authorization: "Bearer " + token }) },
-    body: JSON.stringify(body), signal: AbortSignal.timeout(10_000), redirect: "error",
+    body: JSON.stringify(body), signal: AbortSignal.timeout(30_000), redirect: "error",
   });
-  const result = await response.json();
+  const result = await response.json().catch(() => undefined);
   if (!response.ok) {
     const error = result && typeof result === "object" && "error" in result ? result.error : undefined;
-    throw new Error(typeof error === "string" ? error : "团队服务器请求失败");
+    throw new Error(typeof error === "string" ? error : `团队服务器请求失败 (${response.status})`);
   }
+  if (result === undefined) throw new Error("团队服务器响应格式无效");
   return result as T;
 }
 
 export class HttpTicketRepository implements TicketRepository {
   readonly keys = new Map<string, string>();
+  private cache = new Map<string, TicketData>();
 
   constructor(private readonly config: HubConfig) {}
 
@@ -56,23 +58,62 @@ export class HttpTicketRepository implements TicketRepository {
     return requestHub<T>(this.config.serverUrl, `/projects/${encodeURIComponent(key)}/${path}`, this.config.token, body);
   }
 
-  async load(project: ProjectRecord) {
+  invalidate(projectId?: string) {
+    if (projectId !== undefined) this.cache.delete(projectId);
+    else this.cache.clear();
+  }
+
+  peekCached(projectId: string): TicketData | undefined {
+    const cached = this.cache.get(projectId);
+    return cached ? structuredClone(cached) : undefined;
+  }
+
+  private async fetchRemote(project: ProjectRecord): Promise<TicketData> {
     const key = await projectKey(project);
     this.keys.set(project.id, key);
     const data = await this.request<TicketData>(key, "tickets");
-    return { ...validateTicketData(data, project.id), projectKey: key };
+    const validated: TicketData = { ...validateTicketData(data, project.id), projectKey: key };
+    this.cache.set(project.id, structuredClone(validated));
+    return validated;
+  }
+
+  async load(project: ProjectRecord): Promise<TicketData> {
+    const cached = this.cache.get(project.id);
+    if (cached) {
+      if (cached.projectKey) this.keys.set(project.id, cached.projectKey);
+      return structuredClone(cached);
+    }
+    return this.fetchRemote(project);
   }
 
   async save(project: ProjectRecord, before: TicketData, after: TicketData, uploads: TicketUpload[] = []) {
     const key = before.projectKey;
-    if (!key || key !== this.keys.get(project.id)) throw new Error("请重新同步项目");
-    await this.request(key, "tickets", {
-      revision: before.revision, epics: after.epics, tickets: after.tickets, attachments: uploads,
-    });
+    if (!key || key !== this.keys.get(project.id)) {
+      this.cache.delete(project.id);
+      throw new Error("请重新同步项目");
+    }
+    try {
+      const res = await this.request<{ ok?: boolean; revision?: string | number }>(key, "tickets", {
+        revision: before.revision, epics: after.epics, tickets: after.tickets, attachments: uploads,
+      });
+      const revision = String(res?.revision ?? Number(before.revision ?? 0) + 1);
+      const next: TicketData = {
+        ...validateTicketData(after, project.id),
+        revision,
+        projectKey: key,
+      };
+      this.cache.set(project.id, structuredClone(next));
+    } catch (err) {
+      if (err instanceof Error && (err.message.includes("团队单子已更新") || err.message.includes("409"))) {
+        this.cache.delete(project.id);
+      }
+      throw err;
+    }
   }
 
   async sync(project: ProjectRecord) {
-    return { data: await this.load(project), remoteSynced: true, note: "已同步团队服务器" };
+    this.invalidate(project.id);
+    return { data: await this.fetchRemote(project), remoteSynced: true, note: "已同步团队服务器" };
   }
 
   async readAttachment(project: ProjectRecord, ticketId: string, attachmentId: string) {

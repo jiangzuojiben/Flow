@@ -367,6 +367,7 @@ export class CodexCliAdapter implements AgentAdapter {
     args.push("--json", "--skip-git-repo-check");
     if (req.model) args.push("-m", req.model);
     if (req.effort) args.push("--effort", req.effort);
+    if (req.fast === true) args.push("-c", "service_tier=fast");
     if (req.providerSessionId) args.push(req.providerSessionId);
     args.push("-");
 

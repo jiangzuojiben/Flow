@@ -176,6 +176,76 @@
 }
 .bitable-group-add:hover { background: #304057; color: #fff; }
 
+/* Phase 5: Auto-Start Checkbox & Epic Mode-A AutoRun Controls */
+.ticket-autostart-check {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #d1dbed;
+  cursor: pointer; user-select: none;
+}
+.ticket-autostart-check input { accent-color: #6ea8ff; cursor: pointer; }
+
+.epic-autorun-controls {
+  display: inline-flex; align-items: center; gap: 6px; flex: none; min-width: 0;
+}
+.epic-autorun-pill {
+  display: inline-flex; align-items: center; gap: 5px; height: 23px; max-width: 240px;
+  padding: 0 9px; border-radius: 99px; font-size: 11px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.epic-autorun-pill.is-running {
+  color: #cae2ff; background: linear-gradient(180deg, #244064 0%, #1c314d 100%);
+  box-shadow: inset 0 0 0 1px #72b0ff55; cursor: pointer;
+}
+.epic-autorun-pill.is-running:hover:not(:disabled) {
+  color: #fff; background: linear-gradient(180deg, #2c4e79 0%, #233c5e 100%);
+}
+.epic-autorun-pill.is-paused {
+  color: #ffd694; background: #3f2f17; box-shadow: inset 0 0 0 1px #ffb95238;
+}
+.epic-autorun-pill.is-failed {
+  color: #ffb7b3; background: #482121; box-shadow: inset 0 0 0 1px #ff7e7942;
+}
+button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hover {
+  filter: brightness(1.14); color: #fff;
+}
+.epic-autorun-btn {
+  display: inline-flex; align-items: center; gap: 4px; height: 23px; padding: 0 8px;
+  border-radius: 5px; font-size: 11px; font-weight: 560; white-space: nowrap; flex: none;
+}
+.epic-autorun-btn.is-start {
+  color: #c5f3d7; background: #1e3d2b; box-shadow: inset 0 0 0 1px #61cc8c45;
+}
+.epic-autorun-btn.is-start:hover:not(:disabled) {
+  color: #fff; background: #274f38;
+}
+.epic-autorun-btn.is-stop {
+  color: #ffd598; background: #3d2e18; box-shadow: inset 0 0 0 1px #f3ae4942;
+}
+.epic-autorun-btn.is-stop:hover:not(:disabled) {
+  color: #fff; background: #4e3b1f;
+}
+.epic-autorun-btn.is-review {
+  color: #ebd9ff; background: #432f5a; box-shadow: inset 0 0 0 1px #c394ff45;
+}
+.epic-autorun-btn.is-review:hover:not(:disabled) {
+  color: #fff; background: #543b70;
+}
+
+.kanban-epic-strip {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 14px 0; flex: none;
+}
+.kanban-epic-chip {
+  display: inline-flex; align-items: center; gap: 7px; min-height: 30px; max-width: 100%;
+  padding: 3px 9px; border-radius: 8px; background: #1c1e24; border: 1px solid #2d313b;
+}
+.kanban-epic-name {
+  font-size: 12px; font-weight: 590; color: #e6ebf4; max-width: 220px;
+}
+.kanban-epic-count {
+  font-size: 11px; color: #97a0ad; font-variant-numeric: tabular-nums;
+  padding: 0 5px; border-radius: 99px; background: #ffffff10; flex: none;
+}
+
 .bitable-row {
   height: 38px; border-bottom: 1px solid #232323; background: var(--canvas);
   cursor: pointer; transition: background 60ms;
@@ -501,6 +571,91 @@
 .ticket-file small { flex: none; color: #aaa; }
 .ticket-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; overflow: auto; max-height: 65vh; }
 .ticket-preview img { object-fit: contain; max-width: 100%; max-height: 74vh; }
+
+/* Phase 4: Ticket Agent Assignment Badge & Selector */
+.ticket-agent-badge {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 242px; height: 20px; flex: none;
+  padding: 0 6px; border-radius: 5px; font-size: 11px; font-weight: 520;
+  color: #cbe0ff; background: #232d3d; box-shadow: inset 0 0 0 1px #7ab1ff2e;
+}
+.ticket-agent-badge.has-fast {
+  box-shadow: inset 0 0 0 1px #f7b84b45;
+}
+.ticket-agent-fast {
+  flex: none; color: #ffd073; font-weight: 650; white-space: nowrap;
+}
+.ticket-agent-fast-btn {
+  display: inline-flex; align-items: center; gap: 3px; height: 28px; padding: 0 9px;
+  border-radius: 6px; font-size: 11.5px; font-weight: 600; flex: none; white-space: nowrap;
+  color: #a9b0bc; background: #191b20; border: 1px solid #383d48;
+  transition: background 90ms, color 90ms, border-color 90ms;
+}
+.ticket-agent-field.is-compact .ticket-agent-fast-btn {
+  height: 25px; padding: 0 7px; font-size: 11px;
+}
+.ticket-agent-fast-btn:hover:not(:disabled) {
+  color: #ffe09e; border-color: #6b552c; background: #25211a;
+}
+.ticket-agent-fast-btn[aria-pressed=true] {
+  color: #ffd37a; background: linear-gradient(180deg, #473312 0%, #33240c 100%);
+  border-color: #e09c2b8c; box-shadow: 0 0 0 1px #ffb84d1f;
+}
+.kanban-card-agent { display: flex; align-items: center; min-width: 0; }
+.ticket-agent-row { font-size: 12px; flex-wrap: wrap !important; }
+.ticket-agent-label { color: var(--muted); font-size: 11.5px; flex: none; }
+.ticket-agent-field {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1;
+}
+.ticket-agent-field select, .ticket-agent-model-input input {
+  height: 28px; padding: 0 8px; border-radius: 6px; background: #191b20;
+  border: 1px solid #383d48; color: #eaecef; font-size: 12px; outline: none; min-width: 0;
+}
+.ticket-agent-field.is-compact select, .ticket-agent-field.is-compact .ticket-agent-model-input input {
+  height: 25px; padding: 0 6px; font-size: 11.5px;
+}
+.ticket-agent-field select:focus, .ticket-agent-model-input input:focus { border-color: #6184b8; }
+.ticket-agent-model-input {
+  display: inline-flex; align-items: center; gap: 4px; flex: 1 1 140px; min-width: 120px;
+}
+.ticket-agent-model-input input { flex: 1; width: 100%; }
+.ticket-agent-list-back {
+  height: 24px; padding: 0 6px; border-radius: 5px; font-size: 11px; color: #9ec1f5;
+  background: #273142; flex: none;
+}
+.ticket-agent-list-back:hover { background: #324058; color: #fff; }
+
+/* Phase 4: Project Shared Memory Dialog */
+.project-memory-form { gap: 10px; }
+.project-memory-banner {
+  display: flex; align-items: flex-start; gap: 8px; margin: 0;
+}
+.project-memory-banner svg { flex: none; margin-top: 2px; color: #8ec0ff; }
+.project-memory-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.project-memory-import-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 27px; padding: 0 9px; font-size: 11.5px;
+}
+.project-memory-hint { color: #9ee2b7; font-size: 11.5px; }
+.project-memory-list-wrap { display: flex; flex-direction: column; gap: 8px; }
+.project-memory-list {
+  display: flex; flex-direction: column; gap: 6px; max-height: 270px; overflow-y: auto; padding-right: 2px;
+}
+.project-memory-item {
+  display: flex; align-items: center; gap: 6px;
+}
+.project-memory-index {
+  width: 22px; text-align: right; font: 550 11px var(--font-mono); color: #8e95a2; flex: none;
+}
+.project-memory-item input {
+  flex: 1; min-width: 0; height: 29px; padding: 0 9px; border-radius: 6px;
+  background: #18191d; border: 1px solid #353944; color: #ededed; font-size: 12px; outline: none;
+}
+.project-memory-item input:focus { border-color: #6184b8; }
+.project-memory-empty {
+  margin: 0; padding: 18px 14px; border-radius: 8px; border: 1px dashed #383c46;
+  background: #1b1c20; color: #969da8; font-size: 12px; text-align: center; line-height: 1.55;
+}
 
 @media (max-width: 580px) {
   .ticket-split .form-pair, .handoff-form .form-pair { grid-template-columns: minmax(0, 1fr); }

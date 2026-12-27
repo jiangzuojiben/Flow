@@ -1,12 +1,12 @@
 import { useState } from "react";
-import type { TeamTicketRecord, TicketPriority, TicketUiVerifySlot, WorktreeRecord } from "@flow/shared";
+import type { TeamTicketRecord, TicketAgentSpec, TicketPriority, TicketUiVerifySlot, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
 import { flow, notice } from "../../workbench/actions";
 import { Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { useTicketFiles } from "./TicketAttachments";
 import { TicketCriteria } from "./TicketSplitDialog";
-import { PRIORITIES } from "./ticketShared";
+import { loadAutoStartMinePref, PRIORITIES, saveAutoStartMinePref, TicketAgentField, worktreeForProject } from "./ticketShared";
 
 export interface QuickTicketSeed {
   projectId?: string;
@@ -14,6 +14,7 @@ export interface QuickTicketSeed {
   title?: string;
   priority?: TicketPriority;
   assignee?: string;
+  agentSpec?: TicketAgentSpec;
 }
 
 export function QuickTicketDialog({
@@ -46,6 +47,7 @@ export function QuickTicketDialog({
   const [title, setTitle] = useState(seed?.title ?? "");
   const [priority, setPriority] = useState<TicketPriority>(seed?.priority ?? "P1");
   const [assignee, setAssignee] = useState(defaultAssignee);
+  const [agentSpec, setAgentSpec] = useState<TicketAgentSpec | undefined>(seed?.agentSpec);
   const [useCase, setUseCase] = useState("");
   const [dependsOn, setDependsOn] = useState<string[]>([]);
   const [criteria, setCriteria] = useState<{
@@ -55,8 +57,10 @@ export function QuickTicketDialog({
   }>({ acceptance: ["完成功能实现并通过验收"] });
 
   const [busy, setBusy] = useState(false);
+  const [autoStartMine, setAutoStartMine] = useState(loadAutoStartMinePref);
   const [error, setError] = useState("");
   const files = useTicketFiles();
+  const targetWt = worktreeForProject(projectId, wt) ?? wt;
 
   const epicSiblings = epicId
     ? snap.teamTickets
@@ -91,7 +95,7 @@ export function QuickTicketDialog({
       if (paired && !(assignee.trim() || snap.teamHub.self?.name)) {
         throw new Error("请指定负责人");
       }
-      const { ticket } = await flow().dispatchCommand({
+      const { ticket, autoRun } = await flow().dispatchCommand({
         type: "ticket.create",
         projectId,
         epicId: epicId || undefined,
@@ -101,13 +105,16 @@ export function QuickTicketDialog({
         priority,
         useCase: finalUseCase,
         assignee: assignee.trim() || undefined,
+        agentSpec,
         dependsOn: epicId ? dependsOn : [],
         acceptance: finalAcceptance,
         verifyCommand: criteria.verifyCommand?.trim() || undefined,
         uiVerify: criteria.uiVerify,
         attachments: files.attachments,
+        autoStartMine,
+        baseWorktreeId: targetWt.id,
       });
-      notice(`已新建正式单 ${ticket.id}`);
+      notice(autoRun ? `已新建正式单 ${ticket.id} · 正在后台自动连跑` : `已新建正式单 ${ticket.id}`);
       onCreated?.(ticket);
       close();
     } catch (err) {
@@ -165,6 +172,10 @@ export function QuickTicketDialog({
         </label>
       </div>
 
+      <label>执行智能体 / 模型（可选，认领开工时自动使用）
+        <TicketAgentField value={agentSpec} onChange={setAgentSpec} disabled={busy}/>
+      </label>
+
       <label>用例描述 · {Array.from(useCase).length}/200（留空默认同标题）
         <textarea rows={2} maxLength={200} value={useCase}
           placeholder="一句话描述触发条件与预期结果…"
@@ -190,6 +201,23 @@ export function QuickTicketDialog({
       {files.picker}
       {error && <span className="error-text" role="alert">{error}</span>}
       <footer>
+        <label
+          className="ticket-autostart-check"
+          title="入池后在共享隔离分支按依赖顺序自动接力执行指派给我的单子"
+        >
+          <input
+            type="checkbox"
+            checked={autoStartMine}
+            disabled={busy}
+            onChange={e => {
+              const next = e.target.checked;
+              setAutoStartMine(next);
+              saveAutoStartMinePref(next);
+            }}
+          />
+          <span>自动开工我的单子</span>
+        </label>
+        <span className="spacer"/>
         <button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>
         <button type="submit" className="primary" disabled={busy || files.reading || !title.trim()}>
           {busy ? "创建中…" : "创建正式单"}
