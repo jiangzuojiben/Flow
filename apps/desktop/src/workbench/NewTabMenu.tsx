@@ -2,8 +2,8 @@ import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ArrowRightLeft, FilePlus, FileText, Globe, Plus, Search } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, fail, newBrowser, newFile, openFile, selected } from "./actions";
-import { usePreviews } from "./browserPreview";
+import { desk, fail, newBrowser, newFile, openFile, openFileInPane, selected } from "./actions";
+import { usePreviews } from "./previews";
 import { useDesk } from "./desk";
 import { originPane, searchTabEntries, tabOrigin, type TabSearchRow } from "./tabSearch";
 import { Popup } from "./ui";
@@ -32,7 +32,7 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
   const { paths, loading, error, truncated } = useFiles(wt.id);
   const { rows, message } = useMemo(() => searchTabEntries(query, {
     groups: layout.groups, index: pane, snapshot, previews, root: wt.path, paths, loading, error, truncated,
-    serverUrl, rendererPort: location.port, canPreview: Boolean(window.flowDesktop?.onPreviewShortcut),
+    serverUrl, rendererUrl: location.href, canPreview: Boolean(window.flowDesktop?.onPreviewShortcut),
   }), [query, layout.groups, pane, snapshot, previews, wt.path, paths, loading, error, truncated, serverUrl]);
   const active = selection ? rows.findIndex(row => row.key === selection) : rows.length ? 0 : -1;
   useLayoutEffect(() => {
@@ -47,14 +47,18 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
   }, [active, query]);
 
   const choose = (row: TabSearchRow) => {
+    if (row.kind === "file") {
+      openFileInPane(origin, row.path, row.line);
+      return close();
+    }
     const current = selected();
     const target = originPane(origin, current.wt, current.layout);
     if (target < 0 || !current.layout) return close();
     if (row.kind === "tab") {
       const tab = current.layout.groups.flatMap(g => g.tabs).find(t => t.id === row.id);
-      if (tab) desk().open(wt.id, tab.kind === "file" && row.line ? { ...tab, line: row.line } : tab);
-    } else if (row.kind === "file") openFile(wt.id, row.path, row.line, target);
-    else if (row.kind === "create") newFile(false, target, row.path);
+      if (tab?.kind === "file" && row.line) openFile(wt.id, tab.path, row.line);
+      else if (tab) desk().open(wt.id, tab);
+    } else if (row.kind === "create") newFile(false, target, row.path);
     else {
       try { newBrowser(target, row.url); } catch (e) { fail(e); }
     }

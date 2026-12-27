@@ -1,5 +1,6 @@
 import type { AppStateSnapshot, WorktreeRecord } from "@flow/shared";
-import { previewAddress, type Preview } from "./browserPreview";
+import { previewAddress } from "./browserPreview";
+import type { Preview } from "./previews";
 import { fileLink } from "./fileLink";
 import { fileQuery, matchingFiles } from "./fileSearch";
 import { tabName, type Group, type Layout } from "./tabs";
@@ -31,7 +32,7 @@ export type TabSearchRow = { key: string; title: string; detail: string } & (
 type SearchInput = {
   groups: Group[]; index: number; snapshot: AppStateSnapshot; previews: Record<string, Preview>;
   root: string; paths: string[]; loading: boolean; error: string; truncated: boolean;
-  serverUrl: string; rendererPort: string; canPreview: boolean;
+  serverUrl: string; rendererUrl: string; canPreview: boolean;
 };
 
 // An explicit HTTP(S) scheme always works for domains ending in a common file extension.
@@ -85,7 +86,7 @@ export function searchTabEntries(query: string, context: SearchInput): { rows: T
   if (explicit || host) {
     try {
       if (explicit && (!/^https?:\/\/[^/\\\s]/i.test(input) || /[\\\s]/.test(input))) throw new TypeError();
-      url = previewAddress(input, context.serverUrl, context.rendererPort);
+      url = previewAddress(input, context.serverUrl, context.rendererUrl);
     } catch (e) { message = e instanceof TypeError ? "请输入正确的网址" : (e as Error).message; }
   }
   // A dotted filename with :line can also parse as a domain and port. Keep both choices until the list settles.

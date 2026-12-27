@@ -15,7 +15,7 @@ const right = group(file("lib/入口.ts"), { kind: "room", id: "room" }, { kind:
 const base = {
   groups: [left, right], index: 1, snapshot, root: wt.path, paths: ["src/入口.ts", "lib/入口.ts", "app/入口.ts", "package.json"],
   previews: { web: { url: "https://example.test/Guide?lang=zh", title: "使用说明" } },
-  serverUrl: "http://127.0.0.1:4317", rendererPort: "5173", canPreview: true, loading: false, truncated: false, error: "",
+  serverUrl: "http://127.0.0.1:4317", rendererUrl: "http://localhost:5173", canPreview: true, loading: false, truncated: false, error: "",
 };
 function find(query: string, change: Partial<Parameters<typeof searchTabEntries>[1]> = {}) {
   return searchTabEntries(query, { ...base, ...change });
@@ -103,6 +103,14 @@ describe("new tab search", () => {
       "data:text/html,hi", "ftp://example.test", "http://", "https://name@example.test", "http://invalid host",
       "http://localhost:4317/api", "127.0.0.1:5173", "https://other.test:4317", "localhost:99999",
     ]) expect(find(query).rows, query).toHaveLength(0);
+  });
+
+  test("protects the Flow server and renderer on default ports without blocking a file renderer", () => {
+    const ports = { serverUrl: "http://localhost:80", rendererUrl: "https://localhost:443" };
+    for (const query of ["http://localhost", "http://127.0.0.1:80", "https://localhost", "http://127.0.0.1:443"]) {
+      expect(find(query, ports)).toMatchObject({ rows: [], message: "不能在预览标签中打开 Flow 自身的服务。" });
+    }
+    expect(find("https://example.test", { rendererUrl: "file:///app/index.html" }).rows[0].kind).toBe("url");
   });
 });
 

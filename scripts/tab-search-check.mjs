@@ -18,7 +18,8 @@ let visits = 0;
 const fixture = createServer((req, res) => {
   if (req.url.startsWith("/preview")) visits++;
   res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.end('<title>隔离预览</title><script>if (window.require || window.flowDesktop || window.process) document.title = "Unisolated"</script>');
+  const title = req.url.startsWith("/preview/next") ? "第二页" : "隔离预览";
+  res.end('<title>' + title + '</title><script>if (window.require || window.flowDesktop || window.process) document.title = "Unisolated"</script>');
 });
 
 try {
@@ -149,11 +150,22 @@ try {
   await selected.filter({ hasText: "切换标签" }).waitFor();
   await press("Enter");
   await pane(0).locator(".cm-activeLine").filter({ hasText: "third" }).waitFor();
+  assert.equal(await page.getByRole("tab").count(), tabCount);
+  assert.match(await pane(0).locator(".cm-content").innerText(), /unsaved second/);
   await open(last, "src/记录.md");
   await options.filter({ hasText: "新建文件" }).click();
   const dialog = page.getByRole("dialog", { name: "新建文件" });
   assert.equal(await dialog.getByRole("textbox").inputValue(), "src/记录.md");
   assert.ok(!existsSync(join(project, "src/记录.md")));
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  assert.ok(!existsSync(join(project, "src/记录.md")));
+  assert.equal(await page.getByRole("tab").count(), tabCount);
+  await open(last, "src/记录.md");
+  await options.filter({ hasText: "新建文件" }).click();
+  // Simulate a queued focus change while the modal owns keyboard focus.
+  await pane(0).dispatchEvent("focusin");
+  assert.ok(await pane(0).evaluate(el => el.classList.contains("focused")));
   await dialog.getByRole("button", { name: "创建文件" }).click();
   await pane(last).getByRole("tab", { name: "记录.md", selected: true }).waitFor();
   await pane(last).locator(".cm-content").waitFor();
@@ -179,8 +191,11 @@ try {
   }
   await input.fill(address);
   await selected.filter({ hasText: "打开网址" }).waitFor();
+  await press("Escape");
   assert.equal(await page.locator("webview").count(), 0);
   assert.equal(visits, 0);
+  await open(0, address);
+  await selected.filter({ hasText: "打开网址" }).waitFor();
   await press("Enter");
   await pane(0).getByRole("tab", { name: "隔离预览", selected: true }).waitFor();
   assert.equal(await pane(0).locator("webview").getAttribute("partition"), "flow-preview-" + alpha.id);
@@ -194,6 +209,34 @@ try {
   }
   assert.equal(visits, 1);
   assert.equal(await page.locator("webview").count(), 1);
+
+  console.log("Checking preview titles and addresses after history navigation");
+  const bar = pane(0).getByRole("textbox", { name: "网址", exact: true });
+  await bar.fill(env.FLOW_SERVER_URL);
+  await press("Enter");
+  await pane(0).getByRole("alert").filter({ hasText: "不能在预览标签中打开 Flow 自身的服务" }).waitFor();
+  const next = address.replace("/preview?", "/preview/next?");
+  await bar.fill(next);
+  await press("Enter");
+  await pane(0).getByRole("tab", { name: "第二页", selected: true }).waitFor();
+  await open(last, address);
+  await selected.filter({ hasText: "打开网址" }).waitFor();
+  await press("Escape");
+  assert.equal(visits, 2);
+  for (const [button, title, url] of [["网页后退", "隔离预览", address], ["网页前进", "第二页", next]]) {
+    await pane(0).getByRole("button", { name: button }).click();
+    await pane(0).getByRole("tab", { name: title, selected: true }).waitFor();
+    const before = visits;
+    await open(last, title);
+    await selected.filter({ hasText: "切换标签" }).waitFor();
+    await input.fill(url);
+    await selected.filter({ hasText: "切换标签" }).waitFor();
+    assert.equal(await options.count(), 1);
+    await press("Enter");
+    assert.ok(await pane(0).evaluate(el => el.classList.contains("focused")));
+    assert.equal(await page.locator("webview").count(), 1);
+    assert.equal(visits, before);
+  }
 
   console.log("Checking late file listings after switching projects");
   let held;

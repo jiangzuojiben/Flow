@@ -3,8 +3,9 @@ import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, pe
 import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
-import { previewAddress, usePreviews } from "./browserPreview";
-import { tabOrigin, type TabOrigin } from "./tabSearch";
+import { previewAddress } from "./browserPreview";
+import { usePreviews } from "./previews";
+import { originPane, tabOrigin, type TabOrigin } from "./tabSearch";
 import type { CodeContext, ReviewNote } from "./review";
 import {
   activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, surfaceAction, tabName, worktreeName,
@@ -90,9 +91,9 @@ export function removeWorktree(wt: WorktreeRecord) {
   });
 }
 
-export function openFile(wtId: string, path: string, line?: number, group?: number) {
+export function openFile(wtId: string, path: string, line?: number) {
   flow().selectWorktree(wtId);
-  desk().open(wtId, { kind: "file", id: "file:" + path, path, line }, group);
+  desk().open(wtId, { kind: "file", id: "file:" + path, path, line });
 }
 
 export function openDiff(wtId: string, path: string) {
@@ -105,6 +106,17 @@ export function showChange(wtId: string, path: string) {
   useDiffTarget.setState({ target: { wtId, path } });
   flow().selectWorktree(wtId);
   desk().showPanel("diff", false);
+}
+
+export function openFileInPane(origin: TabOrigin, path: string, line?: number) {
+  const { wt, layout } = selected();
+  const pane = originPane(origin, wt, layout);
+  if (pane < 0 || !layout) return false;
+  // The source pane may have lost focus while a create request was in flight.
+  // openFile still activates an existing tab in its original pane.
+  if (layout.focused !== pane) desk().update(origin.wtId, l => ({ ...l, focused: pane }));
+  openFile(origin.wtId, path, line);
+  return true;
 }
 
 export function newFile(markdown = false, group?: number, initialPath?: string) {
@@ -193,7 +205,7 @@ export function newBrowser(group?: number, value?: string) {
   if (!wt) return report(addProject());
   const id = "browser:" + crypto.randomUUID();
   if (value) {
-    const url = previewAddress(value, flow().serverUrl, location.port);
+    const url = previewAddress(value, flow().serverUrl, location.href);
     usePreviews.setState({ [id]: { url, title: new URL(url).host } });
   }
   flow().setActiveNav("workspace");

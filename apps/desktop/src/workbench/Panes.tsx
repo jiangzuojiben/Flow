@@ -15,8 +15,7 @@ import { activeTab, getChat, moveTab, providerNames, surfaceAction, tabName, typ
 import { AppMenu } from "./Sidebar";
 import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui";
 import { Chat } from "./Chat";
-import { BrowserTab } from "./BrowserTab";
-import { usePreviews } from "./browserPreview";
+import { BrowserTab, usePreviews } from "./BrowserTab";
 import { NewTabMenu } from "./NewTabMenu";
 import { Room } from "./Room";
 

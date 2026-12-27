@@ -4,7 +4,17 @@ import type { WebviewTag } from "electron";
 import { IconButton } from "./ui";
 import { desk, flow } from "./actions";
 import { ElementPicker } from "./ElementPicker";
-import { previewAddress, usePreviews } from "./browserPreview";
+import { previewAddress } from "./browserPreview";
+import { usePreviews, type Preview } from "./previews";
+
+export { usePreviews } from "./previews";
+function remember(id: string, partial: Preview) {
+  usePreviews.setState(current => ({ [id]: { ...current[id], ...partial } }));
+}
+
+function address(value: string) {
+  return previewAddress(value, flow().serverUrl, location.href);
+}
 
 export function BrowserTab({ wtId, id, active, focused }: {
   wtId: string; id: string; active: boolean; focused: boolean;
@@ -28,7 +38,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
   const guest = () => ready.current ? element.current as unknown as WebviewTag : undefined;
   const go = () => {
     try {
-      const url = previewAddress(value, flow().serverUrl, location.port);
+      const url = address(value);
       setValue(url);
       setError("");
       if (!initial) setInitial(url);
@@ -86,7 +96,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
       if (document.activeElement !== field.current) setValue(url);
       setBack(view.canGoBack());
       setForward(view.canGoForward());
-      usePreviews.setState({ [id]: { url, title: view.getTitle() || new URL(url).host } });
+      remember(id, { url, title: view.getTitle() || new URL(url).host });
     };
     const cleanups: (() => void)[] = [];
     const on = (type: string, listener: EventListener) => {
