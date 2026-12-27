@@ -137,11 +137,29 @@ describe("nested workbench panes", () => {
     expect(layout.tree?.ratio).toBe(0.38);
     expect(paneFrames(layout.tree!, { width: 1200, height: 800 }, 140).seams[0].size).toBe(456);
   });
+
+  test("preserves tab recency, pins and colors across multi-pane moves, merges and draft replacement", () => {
+    const pinnedChat: Tab = { ...draft("chat"), pinned: true, color: "purple" };
+    const start = openTab(openTab(emptyLayout(), pinnedChat), { ...file, color: "green" });
+    const split = moveToSplit(openTab(start, terminal), terminal.id, 0, "right");
+    const tri = moveToSplit(openTab(split, draft("third")), "third", 1, "down");
+    const moved = moveTab(tri, "chat", 1);
+    expect(moved.groups[1].tabs[0]).toMatchObject({ id: "chat", pinned: true, color: "purple" });
+    expect(moved.groups[1].recent).toEqual(["chat", "shell"]);
+    const replaced = replaceDraft(moved, "chat", "session-1");
+    expect(replaced.groups[1].tabs[0]).toMatchObject({ id: "session-1", kind: "session", pinned: true, color: "purple" });
+    expect(replaced.groups[1].recent).toEqual(["session-1", "shell"]);
+    const merged = mergeGroups(replaced);
+    expect(merged.groups).toHaveLength(1);
+    expect(merged.groups[0].tabs[0]).toMatchObject({ id: "session-1", pinned: true, color: "purple" });
+    expect(merged.groups[0].tabs.find(t => t.id === file.id)).toMatchObject({ color: "green" });
+    expect(merged.groups[0].recent).toEqual(["session-1", "shell", file.id, "third"]);
+  });
 });
 
 describe("workbench layout recovery", () => {
   test.each(["right", "down"] as const)("migrates legacy %s pairs without changing group, tab or draft metadata", direction => {
-    const chat = { ...draft(), pinned: true, color: "blue", extra: 42 };
+    const chat = { ...draft(), pinned: true, color: "blue" as const, extra: 42 };
     const group = { tabs: [chat, file], active: chat.id, previous: file.id, recent: [chat.id, file.id] };
     const saved = {
       ...emptyLayout(), extra: { custom: true }, groups: [group, { tabs: [terminal], active: "shell" }],

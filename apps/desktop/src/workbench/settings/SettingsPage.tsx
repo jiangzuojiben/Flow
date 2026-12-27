@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
-  Activity, ArrowLeft, Bot, CalendarClock, Check, ChevronRight, CircleDashed, CircleEllipsis, CircleUserRound,
+  Activity, ArrowLeft, Bell, Bot, CalendarClock, Check, ChevronRight, CircleDashed, CircleEllipsis, CircleUserRound,
   ClipboardCheck, Ellipsis, FileStack, Folder, Folders, GitBranch, Globe, House, Keyboard, LayoutGrid, LockKeyhole, MessageSquare,
   Network, Palette, PanelLeft, Search, Server, Settings2, SquareTerminal, UserRoundCog, X,
 } from "lucide-react";
@@ -10,8 +10,12 @@ import { addProject, desk, flow, newBrowser, newTerminal, report, show, useOverl
 import { useDesk, defaults } from "../desk";
 import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
-import { shortcutList } from "../shortcuts";
+import { matchShortcut } from "../keybindings";
+import { inputMethodActive } from "../inputMethod";
+import { ShortcutSettings } from "./ShortcutSettings";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
+import { DraftReadWarning, DraftWarning } from "../DraftWarning";
+import { useDraftStatus } from "../promptDrafts";
 import "./settings.css";
 
 const pages = [
@@ -21,7 +25,7 @@ const pages = [
   { id: "agents", title: "智能体", icon: Bot, group: "智能体", keywords: "打开方式 默认 权限 命令 参数 环境变量 聊天 终端 检测 安装 CLI 自动审批 休眠 模型" },
   { id: "providers", title: "AI 提供商账户", icon: UserRoundCog, group: "智能体", keywords: "登录 账户 环境变量" },
   { id: "bots", title: "机器人", icon: CircleEllipsis, group: "智能体", keywords: "Bots 角色 指令" },
-  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿" },
+  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿 附件" },
   { id: "teamwork", title: "编排", icon: Network, group: "智能体", keywords: "团队 协作 流水线" },
   { id: "workflows", title: "自动化", icon: CalendarClock, group: "智能体", keywords: "工作流 DAG" },
   { id: "browser", title: "浏览器", icon: Globe, group: "智能体", keywords: "网页 预览" },
@@ -30,7 +34,8 @@ const pages = [
   { id: "terminal", title: "终端", icon: SquareTerminal, group: "工作区", keywords: "终端字号 命令行 CLI" },
   { id: "git", title: "Git 与代码审查", icon: GitBranch, group: "工作区", keywords: "源代码管理 变更" },
   { id: "shortcuts", title: "键盘快捷键", icon: Keyboard, group: "应用", keywords: "快捷键 快捷方式 按键" },
-  { id: "privacy", title: "隐私与安全", icon: LockKeyhole, group: "应用", keywords: "权限 草稿 本地" },
+  { id: "notifications", title: "系统通知", icon: Bell, group: "应用", keywords: "后台 提醒 完成 需要输入 提问 审批 待决 静音 聚焦" },
+  { id: "privacy", title: "隐私与安全", icon: LockKeyhole, group: "应用", keywords: "权限 草稿 附件 本地" },
   { id: "usage", title: "使用情况", icon: Activity, group: "底部", keywords: "用量 统计" },
   { id: "projects", title: "项目设置", icon: Folders, group: "底部", keywords: "添加项目 仓库" },
   { id: "checklist", title: "入门清单", icon: CircleDashed, group: "底部", keywords: "入门" },
@@ -91,8 +96,8 @@ function SettingsRail({ onGo }: { onGo: (page: Page) => void }) {
   </nav>;
 }
 
-export function SettingsPage({ target }: { target?: AgentProviderId }) {
-  const [page, setPage] = useState<Page>("agents");
+export function SettingsPage({ target, initialPage }: { target?: AgentProviderId; initialPage?: "shortcuts" }) {
+  const [page, setPage] = useState<Page>(initialPage ?? "agents");
   const [focus, setFocus] = useState<AgentFocus | undefined>(() => target ? { id: target } : undefined);
   const [projectId, setProjectId] = useState<string>();
   const [query, setQuery] = useState("");
@@ -112,6 +117,7 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
   useLayoutEffect(() => {
     const before = document.activeElement;
     root.current?.focus({ preventScroll: true });
+    if (initialPage) root.current?.querySelector(".settings-nav [aria-current=page]")?.scrollIntoView({ block: "nearest" });
     void window.flowDesktop?.setSettingsChrome?.(true);
     return () => {
       void window.flowDesktop?.setSettingsChrome?.(false);
@@ -123,14 +129,16 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
   }, []);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.isComposing || e.defaultPrevented || document.querySelector("dialog[open], .popup")) return;
-      if ((e.ctrlKey || e.metaKey) && e.code === "KeyF") {
-        e.preventDefault(); search.current?.select();
+      if (e.repeat || inputMethodActive(e) || e.defaultPrevented || document.querySelector("dialog[open], .popup")) return;
+      const action = matchShortcut(e, "global", desk().prefs.shortcuts);
+      if (action === "find") {
+        e.preventDefault();
+        (root.current?.querySelector<HTMLInputElement>(".shortcut-search input") ?? search.current)?.select();
       }
       if (e.key === "Escape" && document.activeElement === search.current && query) {
         e.preventDefault(); setQuery(""); return;
       }
-      if (e.key === "Escape" || (e.ctrlKey || e.metaKey) && ["Comma", "KeyW"].includes(e.code)) {
+      if (e.key === "Escape" || action === "settings" || action === "closeTab") {
         e.preventDefault(); close();
       }
     };
@@ -182,7 +190,7 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
         <div className="pref-search">
           <Search size={15}/><input ref={search} aria-label="搜索设置" value={query} placeholder="搜索设置"
             onChange={e => setQuery(e.target.value)} onKeyDown={e => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+              if (e.key === "Enter" && !inputMethodActive(e.nativeEvent)) {
                 if (foundAgents.length) agentTarget(foundAgents[0].providerId);
                 else if (topics.length) highlight({ section: topics[0][0] });
                 else if (fields.length) fieldTarget(fields[0][2]);
@@ -222,7 +230,8 @@ export function SettingsPage({ target }: { target?: AgentProviderId }) {
         <section className="settings-scroll" ref={scroller}>
           <div className="pref-content">
             <header className="pref-intro"><h1>{title}</h1>{page === "agents" && <p>管理智能体、默认项与命令</p>}</header>
-            {page === "agents" ? <AgentsPage focus={focus}/> : page === "checklist" ?
+            {page === "agents" ? <AgentsPage focus={focus}/> : page === "shortcuts" ?
+              <ShortcutSettings openChat={() => go("chat")}/> : page === "checklist" ?
               <div className="pref-card">{checklist.map(row => <LinkRow key={row.text}
                 icon={row.done ? <Check/> : <ClipboardCheck/>} name={row.text} onClick={row.go}/>)}</div>
               : <Preferences page={page} projectId={projectId} go={go}/>}
@@ -249,8 +258,15 @@ function Preferences({ page, go, projectId }: {
   const [host, setHost] = useState("本机");
   useEffect(() => { void window.flowDesktop?.getHostname().then(setHost).catch(() => {}); }, []);
   const installed = snap.installedAgents.filter(a => a.installed && a.providerId !== "mock");
-  const drafts = <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
-    onChange={rememberDrafts => configure({ rememberDrafts })}/>;
+  const drafts = useDraftStatus(s => s.readError) ? <DraftReadWarning/> : <>
+    <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
+      description="关闭后清除本机的草稿和附件副本，保留当前输入和待发队列。"
+      onChange={rememberDrafts => configure({ rememberDrafts, rememberDraftAttachments: false })}/>
+    {prefs.rememberDrafts && <ToggleRow title="同时保留草稿附件" value={prefs.rememberDraftAttachments}
+      description="在本机保存图片和文本附件（含代码片段）的未加密副本。关闭后清除这些副本。"
+      onChange={rememberDraftAttachments => configure({ rememberDraftAttachments })}/>}
+    <DraftWarning/>
+  </>;
   const range = (key: "zoom" | "chatFont" | "terminalFont", label: string, min: number, max: number) =>
     <label className="pref-row"><h3>{label}</h3><span>{key === "zoom" ? Math.round(prefs.zoom * 100) + "%" : prefs[key] + " px"}</span>
       <input type="range" min={min} max={max} step={key === "zoom" ? 0.1 : 1} value={prefs[key]}
@@ -301,6 +317,15 @@ function Preferences({ page, go, projectId }: {
           <option value="enter">Enter</option><option value="mod">Ctrl + Enter</option>
         </select></label>{drafts}
     </>}
+    {page === "notifications" && (window.flowDesktop?.notify ? <>
+      <ToggleRow title="任务完成" description="智能体回复或群聊讨论结束时提醒，包括执行失败。"
+        value={prefs.notifyCompletion} onChange={notifyCompletion => configure({ notifyCompletion })}/>
+      <ToggleRow title="需要输入" description="有智能体提问、工具审批或待决事项时提醒。"
+        value={prefs.notifyInput} onChange={notifyInput => configure({ notifyInput })}/>
+      <ToggleRow title="窗口聚焦时静音" description="使用 Flow 时不发送系统通知，未读标记和待决事项仍会更新。"
+        value={prefs.muteFocused} onChange={muteFocused => configure({ muteFocused })}/>
+      <div className="pref-row"><p>通知不含对话内容。点击通知可返回原会话或待决事项。请在系统设置中允许 Flow 发送通知。</p></div>
+    </> : <div className="pref-row"><p>请在 Flow 桌面版中设置系统通知。</p></div>)}
     {page === "privacy" && <>{drafts}<LinkRow name="管理智能体权限" onClick={() => go("agents")}/></>}
     {page === "runtime" && <>
       <div className="pref-row"><h3>{host}</h3>{connected ? "运行时已连接" : "正在重新连接"}</div>
@@ -328,7 +353,6 @@ function Preferences({ page, go, projectId }: {
         }}/>)}
       <LinkRow name="添加项目" onClick={() => leave(() => report(addProject()))}/>
     </>}
-    {page === "shortcuts" && shortcutList.map(([action, keys]) => <div className="pref-row" key={action}>{action}<kbd>{keys}</kbd></div>)}
     {page === "git" && <LinkRow name="打开源代码管理" icon={<GitBranch/>} onClick={() => openPanel("diff")}/>}
     {page === "browser" && <LinkRow name="新建浏览器标签" icon={<Globe/>} onClick={() => leave(() => newBrowser())}/>}
     {(page === "workflows" || page === "teamwork") && <LinkRow icon={page === "workflows" ? <CalendarClock/> : <Network/>}
