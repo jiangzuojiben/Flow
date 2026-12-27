@@ -53,7 +53,7 @@ beforeEach(() => {
   } });
   useDiffTarget.setState({ target: { wtId: wt.id, path: "src/b.ts" } });
   useReviews.setState({ notes: [wt.id, "other"].map(wtId => ({
-    wtId, id: wtId, path: "src/a.md", from: 4, to: 4, text: "检查", excerpt: "line 4",
+    wtId, id: wtId, revision: 1, path: "src/a.md", from: 4, to: 4, text: "检查", excerpt: "line 4",
   })) });
 });
 

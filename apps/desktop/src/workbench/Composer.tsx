@@ -23,6 +23,8 @@ import { ContextUsage } from "./ContextUsage";
 import { AgentPrompt } from "./AgentPrompt";
 import { useNoticeTarget } from "./notifications";
 import { PromptQueue } from "./PromptQueue";
+import { useReviews } from "./review";
+import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
@@ -141,15 +143,20 @@ export function Composer({ wt, chat, focused }: Props) {
     let id = chat.id;
     try {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
+      const reviewRefs = reviewsForSend(prompt, useReviews.getState().notes);
       const body = prompt.pastes?.length ? text : text.trim();
       const content = [formatReply(body, prompt.quote), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) id = await materialize(wt.id, chat, "chat");
+      if (draft && useBuffers.getState().prompts[id] !== prompt) {
+        notice("草稿已更新，请检查后再发送。");
+        return;
+      }
       useBuffers.getState().setPrompt(id, blankPrompt);
       if (queued) await flow().dispatchCommand({
-        type: "session.queue", sessionId: id, operation: { action: "add", prompt: content, images },
+        type: "session.queue", sessionId: id, operation: { action: "add", prompt: content, images, reviewRefs },
       });
-      else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images });
+      else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images, reviewRefs });
       setCursor(0);
     } catch (error) {
       const current = useBuffers.getState().prompts[id];

@@ -31,6 +31,7 @@ import type {
   WorktreeRecord,
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
+import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
 
 export interface WorkspaceSearchOptions {
@@ -49,6 +50,7 @@ export type CliReturnWarning =
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | { type: "review.notes"; worktreeId: string; operation: ReviewOperation }
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
   | { type: "agents.refresh" }
   | { type: "agents.discover"; worktreeId: string; providerId: AgentProviderId; sessionId?: string }
@@ -218,12 +220,13 @@ export type FlowCommand =
       sessionId: string;
       prompt: string;
       images?: ChatImage[];
+      reviewRefs?: ReviewRef[];
     }
   | {
       type: "session.queue";
       sessionId: string;
       operation:
-        | { action: "add"; prompt: string; images?: ChatImage[] }
+        | { action: "add"; prompt: string; images?: ChatImage[]; reviewRefs?: ReviewRef[] }
         | { action: "pause" | "resume" }
         | { action: "up" | "down" | "remove" | "edit"; id: string }
         | { action: "save"; id: string; prompt: string; original: string };
@@ -438,6 +441,7 @@ export interface LocalServiceScan {
 }
 
 export type FlowCommandResultMap = {
+  "review.notes": { notes: ReviewNote[] };
   "agents.update": { settings: AgentSettings; agents: AppStateSnapshot["installedAgents"] };
   "agents.refresh": { detected: number };
   "agents.discover": ComposerCatalog;

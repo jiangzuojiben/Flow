@@ -92,13 +92,15 @@ function WorktreeForm({ project, wt, initialBase }: { project: ProjectRecord; wt
 
 function ReviewForm({ scope, edit }: { scope: CodeContext; edit?: ReviewNote }) {
   const [text, setText] = useState(edit?.text ?? "");
+  const [id] = useState(() => crypto.randomUUID());
   return <Form title={edit ? "编辑评审意见" : "添加评审意见"} accept={edit ? "保存意见" : "添加意见"}
-    disabled={!text.trim()} width={520} submit={() => addNote(scope, text, edit?.id)}>
+    disabled={!text.trim()} width={520} submit={() => addNote(scope, text, id, edit)}>
     <p className="modal-sub">{locationLabel(scope)}</p>
     {scope.excerpt && <pre className="review-code">{scope.excerpt}</pre>}
     <label>评审意见<textarea data-autofocus value={text} rows={4} maxLength={5000}
       placeholder="说明需要修改或确认的内容…" onChange={e => setText(e.target.value)}/></label>
-    <p className="modal-sub">可在右侧「源代码管理」中汇总意见，再带入聊天。</p>
+    <p className="modal-sub">{edit ? "保存不会改写已带入的草稿或待发消息。" :
+      "意见和选中原文保存在本机。可在「源代码管理」中带入聊天，发送成功后自动移除。"}</p>
   </Form>;
 }
 
