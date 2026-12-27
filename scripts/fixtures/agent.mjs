@@ -135,7 +135,9 @@ if (args.includes("--test-credential-error")) {
     const frame = JSON.parse(raw);
     log({ frame });
     if (frame.type === "user") {
-      write({ type: "system", subtype: "init", session_id: sessionId });
+      write({ type: "system", subtype: "init", session_id: sessionId, ...(args.includes("--test-catalog") ? {
+        slash_commands: ["compact", "review", "write", process.env.AGENT_TEST_COLOR], skills: ["review", "hidden"],
+      } : {}) });
       const question = args.includes("--test-questions");
       write({ type: "control_request", request_id, request: {
         subtype: "can_use_tool", tool_name: question ? "AskUserQuestion" : "Write", input: question ? { questions } : inputData,
@@ -163,6 +165,8 @@ if (args.includes("--test-credential-error")) {
       case "session/load":
       case "session/new":
         if (method === "session/load") text("不应再次显示的旧消息");
+        if (args.includes("--test-catalog")) update({ sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "acp-command", description: "private-metadata" }, { name: "skill:acp-skill" }] });
         reply(id, { sessionId, configOptions: [
           { id: "mode", category: "mode", currentValue: "default" },
           { id: "model", category: "model", currentValue: "offline", options: [
@@ -178,6 +182,9 @@ if (args.includes("--test-credential-error")) {
         break;
       case "session/prompt":
         promptId = id;
+        if (args.includes("--test-catalog")) write({ method: "session/update", params: {
+          sessionId: "other", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "foreign" }] },
+        } });
         update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "正在检查…" } });
         update({ ...read, sessionUpdate: "tool_call", status: "in_progress" });
         write({ jsonrpc: "2.0", id: "permission-1", method: "session/request_permission", params: {

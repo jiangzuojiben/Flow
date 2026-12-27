@@ -47,6 +47,9 @@ import type {
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, notice, report, show } from "../../workbench/actions";
+import { shortcutBlocked } from "../../workbench/shortcuts";
+import { useDesk } from "../../workbench/desk";
+import { matchShortcut, shortcutLabel } from "../../workbench/keybindings";
 import { clearWorkflow, editWorkflow, useWorkflowDrafts } from "../../workbench/workflowDrafts";
 
 interface DagNodeCardData extends Record<string, unknown> {
@@ -204,12 +207,12 @@ function autoLayoutGraph(
         target: it.id,
         animated: it.status === "running",
         style: {
-          stroke: isActive ? "#22d3ee" : "#475569",
+          stroke: isActive ? "var(--accent)" : "var(--border-strong)",
           strokeWidth: 2,
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          color: isActive ? "#22d3ee" : "#475569",
+          color: isActive ? "var(--accent)" : "var(--border-strong)",
         },
       });
     }
@@ -238,9 +241,9 @@ function CanvasTools({ graph }: { graph: string }) {
     return () => cancelAnimationFrame(frame);
   }, [graph, ready, width, height, fitView]);
   return <>
-    <Background color="#424242" gap={20}/>
+    <Background color="var(--border)" gap={20}/>
     <Controls showInteractive={false} fitViewOptions={{ padding: 0.14, maxZoom: 1.22 }}/>
-    {width >= 720 && height >= 480 && <MiniMap nodeColor="#9c9c9c" maskColor="rgba(25, 25, 25, 0.7)"
+    {width >= 720 && height >= 480 && <MiniMap nodeColor="var(--subtle)" maskColor="color-mix(in srgb, var(--canvas) 70%, transparent)"
       className="!bg-slate-950 !border !border-slate-800" style={{ width: 155, height: 96 }}/>}
   </>;
 }
@@ -252,6 +255,7 @@ export function WorkflowStudio({
   decisionGates,
 }: WorkflowStudioProps) {
   const { dispatchCommand, selectWorktree, setActiveNav, snapshot } = useFlowStore();
+  const saveKey = useDesk(s => shortcutLabel("save", s.prefs.shortcuts));
 
   const projectWorkflows = useMemo(
     () => workflows.filter((w) => w.projectId === worktree.projectId),
@@ -415,8 +419,8 @@ export function WorkflowStudio({
 
   useEffect(() => {
     const save = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey ||
-        e.code !== "KeyS" || document.querySelector("dialog[open], .popup, .floating-terminal:focus-within")) return;
+      if (matchShortcut(e, "editor", desk().prefs.shortcuts) !== "save" ||
+        shortcutBlocked(e) || document.querySelector(".floating-terminal:focus-within")) return;
       e.preventDefault();
       if (!e.repeat && !activeRun) report(handleSaveActive());
     };
@@ -730,7 +734,8 @@ export function WorkflowStudio({
               </div>
             )}
             {!activeRun && edited && <div className="workflow-dirty">
-              <span>{stale ? "版本已更新。请保留需要的内容，再载入最新版本。" : "有未保存的修改，按 Ctrl+S 保存后可运行。"}</span>
+              <span>{stale ? "版本已更新。请保留需要的内容，再载入最新版本。" :
+                "有未保存的修改，" + (saveKey ? "按 " + saveKey + " " : "") + "保存后可运行。"}</span>
               <span className="spacer"/>
               <button type="button" className="secondary" disabled={saving} onClick={() => show({
                 type: "confirm", title: "放弃工作流修改？", message: "将恢复到上次保存的版本。",
@@ -909,7 +914,7 @@ export function WorkflowStudio({
                     value={draftTs}
                     onChange={(e) => setDraftTs(e.target.value)}
                     spellCheck={false}
-                    className="flex-1 resize-none rounded-xl border border-slate-800 bg-[#181818] p-4 font-mono text-xs leading-relaxed text-cyan-100 focus:border-cyan-500/60 focus:outline-none"
+                    className="flex-1 resize-none rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-relaxed text-cyan-100 focus:border-cyan-500/60 focus:outline-none"
                   />
                 </div>
               ) : (
@@ -932,7 +937,7 @@ export function WorkflowStudio({
                       <span>保存 JSON DAG</span>
                     </button>
                   </div>
-                  <pre className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-[#181818] p-4 font-mono text-xs text-emerald-200">
+                  <pre className="flex-1 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-emerald-200">
                     {JSON.stringify(draftNodes, null, 2)}
                   </pre>
                 </div>

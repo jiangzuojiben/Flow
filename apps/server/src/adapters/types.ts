@@ -2,8 +2,13 @@ import type {
   AgentProviderId,
   AgentStreamEvent,
   ChatImage,
+  ComposerEntry,
   AgentPermission,
+  AgentSessionRecord,
+  SessionMessageRecord,
 } from "@flow/shared";
+
+export type Steer = (input: { id: string; prompt: string; images: ChatImage[] }) => Promise<"accepted" | "rejected">;
 
 export interface AgentTurnRequest {
   sessionId: string;
@@ -17,6 +22,10 @@ export interface AgentTurnRequest {
   systemPrompt?: string;
   /** A user can respond to interactive questions in this turn. */
   interactiveChat?: boolean;
+  /** Offered by a live transport only after it can accept a follow-up. */
+  onInput?: (input?: "interrupt" | Steer) => void;
+  /** Only supplied for an existing Flow chat, never for background tasks. */
+  onCatalog?: (providerSessionId: string, entries: ComposerEntry[]) => void;
   policy: AgentPermission;
   providerSessionId?: string;
 }
@@ -24,6 +33,8 @@ export interface AgentTurnRequest {
 export interface AgentTurnResult {
   outputText: string;
   thinkingText?: string;
+  /** Native checkpoint of this reply, when reported by the provider. */
+  providerTurnId?: string;
   providerSessionId?: string;
   transcriptPath?: string;
   exitCode: number;
@@ -38,8 +49,26 @@ export interface InteractiveCliLaunchSpec {
 
 export type InteractiveParams = Pick<AgentTurnRequest, "providerSessionId" | "model" | "effort" | "fast" | "policy"> & { cwd?: string };
 
+export interface ForkRequest {
+  source: AgentSessionRecord;
+  cwd: string;
+  history: SessionMessageRecord[];
+  signal: AbortSignal;
+  /** Persist the attempt synchronously, immediately before the native side effect. */
+  beforeCreate: () => void;
+  verifiedId?: string;
+}
+
+export interface ForkResult {
+  providerSessionId: string;
+  transcriptPath?: string;
+  discard?: () => void;
+}
+
 export interface AgentAdapter {
   readonly providerId: AgentProviderId;
+  /** Prepare a separate resumable history before the child is published in Flow. */
+  forkSession?(req: ForkRequest): Promise<ForkResult>;
   runTurn(
     req: AgentTurnRequest,
     onEvent: (event: AgentStreamEvent) => void,

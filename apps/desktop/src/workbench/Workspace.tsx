@@ -1,7 +1,9 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
+import { TerminalShellError } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk } from "./desk";
+import { flushDrafts, useBuffers, useDesk } from "./desk";
+import { DraftReadWarning } from "./DraftWarning";
 import { addProject, desk, flow, report, show, useOverlay } from "./actions";
 import { IconButton, ResizeHandle } from "./ui";
 import { AppMenu, Rail, Sidebar, SideHeader } from "./Sidebar";
@@ -11,10 +13,15 @@ import { Dialogs } from "./Dialogs";
 import { Features } from "./Features";
 import { Panes } from "./Panes";
 import { TicketReview } from "../components/teamwork/TicketReview";
+import { RecentTabSwitcher } from "./RecentTabSwitcher";
 import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
+import { useDesktopNotifications } from "./notifications";
+import { NoticeConfirmation } from "./NoticeConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
-import { useReviews } from "./review";
+import { useReviewSync } from "./review";
+import { useWorkbenchAppearance } from "./useAppearance";
+import { useSettingsFocus } from "./settings/useSettingsFocus";
 
 const FloatingTerminal = lazy(() => import("./TerminalView").then(m => ({ default: m.FloatingTerminal })));
 
@@ -58,7 +65,10 @@ function Toast() {
   }, [notice, error]);
   if (!error && !notice) return null;
   return <div className="toast" role={error ? "alert" : "status"}>
-    {error && <CircleAlert size={15} className="danger"/>}<span>{error || notice}</span>
+    {error && <CircleAlert size={15} className="danger"/>}<span>{error instanceof Error ? error.message : error || notice}</span>
+    {error instanceof TerminalShellError && <button className="secondary" onClick={() => {
+      close(); show({ type: "settings", page: "terminal" });
+    }}>修复 Shell</button>}
     <IconButton label="关闭提示" onClick={close}><X/></IconButton>
   </div>;
 }
@@ -80,6 +90,10 @@ export function Workspace() {
   const rightWidth = Math.min(prefs.rightWidth, Math.max(276, width - (prefs.leftOpen && !compact ? leftWidth : 0) - 360));
   useShortcuts();
   useConversationActivity();
+  useReviewSync(selected);
+  useDesktopNotifications();
+  useSettingsFocus(settingsOpen);
+  useWorkbenchAppearance(settingsOpen || Boolean(right && !compact));
 
   useEffect(() => {
     if (!watchChanges || !selected) return;
@@ -89,24 +103,13 @@ export function Workspace() {
     }, 6500);
     return () => clearInterval(timer);
   }, [watchChanges, selected]);
-  useEffect(() => {
-    const clean = () => {
-      if (!flow().ready) return;
-      const { notes } = useReviews.getState();
-      const kept = notes.filter(n => flow().snapshot.worktrees.some(w => w.id === n.wtId));
-      if (kept.length !== notes.length) useReviews.setState({ notes: kept });
-    };
-    return useFlowStore.subscribe((s, prev) => {
-      if (s.snapshot.worktrees !== prev.snapshot.worktrees) clean();
-    });
-  }, []);
 
   useEffect(() => {
     void flow().initialize();
     const resize = () => setWidth(innerWidth);
     const preventDrop = (e: DragEvent) => { if (e.dataTransfer?.types.includes("Files")) e.preventDefault(); };
     const checkUnsaved = (e: BeforeUnloadEvent) => {
-      if (Object.keys(useBuffers.getState().files).length || Object.keys(useWorkflowDrafts.getState().drafts).length) {
+      if (flushDrafts() || Object.keys(useBuffers.getState().files).length || Object.keys(useWorkflowDrafts.getState().drafts).length) {
         e.preventDefault();
         e.returnValue = true;
       }
@@ -130,6 +133,7 @@ export function Workspace() {
 
   const desktop = window.flowDesktop?.setZoom ? window.flowDesktop.platform : "web";
   return <div className={`workspace ${desktop}${right ? " with-inspector" : ""}${!prefs.leftOpen ? " hide-sidebar" : ""}`}>
+    <RecentTabSwitcher wtId={active === "workspace" ? wt?.id : undefined}/>
     <div className="desk" inert={settingsOpen}>
       {(prefs.leftOpen || prefs.rail) && <div className="left" style={{ width: prefs.leftOpen ? leftWidth : 40 }}>
         {prefs.leftOpen ? <SideHeader/> :
@@ -158,9 +162,11 @@ export function Workspace() {
     {wt && floating?.visible && <Suspense fallback={null}>
       <FloatingTerminal wtId={wt.id} name={wt.name} id={floating.id} key={floating.id}/>
     </Suspense>}
+    {!settingsOpen && <DraftReadWarning/>}
     <StatusBar/>
     <Toast/>
     <Dialogs/>
+    <NoticeConfirmation/>
   </div>;
 }
 

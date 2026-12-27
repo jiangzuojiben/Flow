@@ -7,6 +7,7 @@ import { agentPermissions, agentPolicy, canLaunch, permissionLabels, type AgentC
 import { useFlowStore } from "../store/useFlowStore";
 import { type ChatConfig, effortNames, providerNames } from "./tabs";
 import { Action, AgentIcon, Popup } from "./ui";
+import { useNoticeEditor } from "./notifications";
 
 type Props = {
   config: ChatConfig;
@@ -48,6 +49,7 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
     Boolean(config.fast)
   );
   const [custom, setCustom] = useState(config.model ?? "");
+  useNoticeEditor(custom !== (config.model ?? "") ? "指定模型" : undefined, busy, () => setCustom(config.model ?? ""));
   useEffect(() => { setCustom(config.model ?? ""); }, [config.providerId, config.model]);
   return <Popup label="模型和推理强度" above align="end" width={296} className="model-trigger" disabled={busy}
     trigger={<>

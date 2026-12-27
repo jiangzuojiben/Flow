@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { contextUsage } from "@flow/shared";
 import type {
   AgentSessionRecord,
   AppStateSnapshot,
@@ -28,8 +29,21 @@ import type {
   WorktreeRecord,
 } from "@flow/shared";
 import { queuePreviews } from "./promptQueue.js";
+import { initReviewNotes } from "./reviewNotes.js";
 
 export type StoreListener = (event: DomainEventRecord, snapshot: AppStateSnapshot) => void;
+
+function storedContextUsage(value: unknown) {
+  if (typeof value !== "string") return;
+  try {
+    const data = JSON.parse(value);
+    return contextUsage(data.usedTokens, data.windowTokens, data.estimated);
+  } catch { return undefined; }
+}
+
+export function nativeClaimHash(providerId: string, nativeId: string): string {
+  return createHash("sha256").update(`${providerId}\0${nativeId.toLowerCase()}`).digest("hex");
+}
 
 // Keep the executable definition private. Only its version belongs in live snapshots.
 const runColumns = `id, workflow_id, workflow_name, workflow_kind, project_id, worktree_id,
@@ -52,6 +66,7 @@ export class FlowSqliteStore {
   teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
   private epicAutoRunsProvider: () => EpicAutoRunRecord[] = () => [];
+  private liveTurn: (sessionId: string) => AgentSessionRecord["turn"] = () => undefined;
 
   constructor(dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -125,6 +140,7 @@ export class FlowSqliteStore {
         active_terminal_id TEXT,
         cli_started_at TEXT,
         last_turn_completed_at TEXT,
+        context_usage_json TEXT,
         status TEXT NOT NULL DEFAULT 'idle',
         last_error TEXT,
         created_at TEXT NOT NULL,
@@ -147,6 +163,28 @@ export class FlowSqliteStore {
       CREATE INDEX IF NOT EXISTS idx_session_messages_session_created
         ON session_messages (session_id, created_at);
 
+      -- Only the child owns this link. Deleting the source must leave the copy usable.
+      CREATE TABLE IF NOT EXISTS session_forks (
+        session_id TEXT PRIMARY KEY REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL UNIQUE,
+        source_session_id TEXT NOT NULL,
+        source_message_id TEXT NOT NULL,
+        inherited_message_id TEXT NOT NULL
+      );
+
+      -- A missing verified ID means that the request may have reached Codex.
+      -- Also guard by boundary when the renderer loses its request ID on restart.
+      CREATE TABLE IF NOT EXISTS codex_fork_attempts (
+        request_id TEXT PRIMARY KEY,
+        source_session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        source_message_id TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE,
+        started_at INTEGER NOT NULL,
+        binding TEXT NOT NULL,
+        verified_id TEXT COLLATE NOCASE UNIQUE,
+        UNIQUE (source_session_id, source_message_id)
+      );
+
       CREATE TABLE IF NOT EXISTS session_images (
         message_id TEXT NOT NULL REFERENCES session_messages(id) ON DELETE CASCADE,
         position INTEGER NOT NULL,
@@ -166,6 +204,31 @@ export class FlowSqliteStore {
         images_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_queued_prompts ON queued_prompts (session_id, position);
+
+      CREATE TABLE IF NOT EXISTS queue_receipts (
+        session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, request_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS transcript_claims (
+        id TEXT PRIMARY KEY,
+        session_id TEXT REFERENCES agent_sessions(id) ON DELETE SET NULL,
+        worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+        provider_id TEXT NOT NULL,
+        native_hash TEXT,
+        started_at INTEGER NOT NULL,
+        bound_at INTEGER,
+        ended_at INTEGER,
+        owner_pid INTEGER,
+        owner_started TEXT
+      );
+      CREATE INDEX IF NOT EXISTS transcript_claims_scope
+        ON transcript_claims (worktree_id, provider_id, started_at);
+      CREATE INDEX IF NOT EXISTS transcript_claims_native
+        ON transcript_claims (provider_id, native_hash);
+      CREATE INDEX IF NOT EXISTS transcript_claims_open
+        ON transcript_claims (ended_at) WHERE ended_at IS NULL;
 
       CREATE TABLE IF NOT EXISTS plans (
         id TEXT PRIMARY KEY,
@@ -365,6 +428,7 @@ export class FlowSqliteStore {
         ON team_room_messages (room_id, created_at);
     `);
 
+    initReviewNotes(this.db);
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
       this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
     }
@@ -374,11 +438,21 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('agent_sessions') WHERE name = 'fast'").get()) {
       this.db.exec("ALTER TABLE agent_sessions ADD COLUMN fast INTEGER");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'revision'").get()) {
+      this.db.exec("ALTER TABLE queued_prompts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'unconfirmed'").get()) {
+      this.db.exec("ALTER TABLE queued_prompts ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'steered_to'").get()) {
+      this.db.exec("ALTER TABLE session_messages ADD COLUMN steered_to TEXT");
+    }
 
     // Safe additive migrations for existing Step 1/2 SQLite databases
     for (const alterSql of [
       "ALTER TABLE agent_sessions ADD COLUMN cli_started_at TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN last_turn_completed_at TEXT",
+      "ALTER TABLE agent_sessions ADD COLUMN context_usage_json TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN last_error TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN effort TEXT",
       "ALTER TABLE agent_sessions ADD COLUMN bot_id TEXT",
@@ -396,6 +470,60 @@ export class FlowSqliteStore {
         // Column already exists
       }
     }
+
+    this.backfillTranscriptClaims();
+  }
+
+  private backfillTranscriptClaims(): void {
+    const bound = this.db.prepare(`SELECT id, worktree_id, provider_id, provider_session_id
+      FROM agent_sessions WHERE provider_session_id IS NOT NULL`).all() as Array<Record<string, unknown>>;
+    for (const row of bound) {
+      this.recordNativeClaim(
+        String(row.id),
+        String(row.worktree_id),
+        String(row.provider_id),
+        String(row.provider_session_id)
+      );
+    }
+    const legacyChats = this.db.prepare(`SELECT s.id, s.worktree_id, s.provider_id, s.status, s.created_at, s.updated_at
+      FROM agent_sessions s
+      WHERE s.surface = 'chat' AND s.provider_session_id IS NULL
+        AND (s.status = 'running' OR s.last_error IS NOT NULL
+          OR EXISTS (SELECT 1 FROM session_messages m WHERE m.session_id = s.id))
+        AND NOT EXISTS (SELECT 1 FROM transcript_claims c WHERE c.session_id = s.id)`).all() as Array<Record<string, unknown>>;
+    if (!legacyChats.length) return;
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO transcript_claims
+      (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at)
+      VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`);
+    const now = Date.now();
+    for (const row of legacyChats) {
+      const started = Date.parse(String(row.created_at));
+      if (!Number.isFinite(started) || started <= 0) continue;
+      const updated = Date.parse(String(row.updated_at));
+      const ended = row.status === "running"
+        ? Math.max(started, now)
+        : Math.max(started, Number.isFinite(updated) ? updated : started);
+      insert.run(`legacy-chat/${String(row.id)}`, String(row.id), String(row.worktree_id),
+        String(row.provider_id), started, ended);
+    }
+  }
+
+  // Retain only a hash of a native conversation ID so deleting a Flow session
+  // never lets an unrelated unbound CLI claim it, without keeping paths or text.
+  recordNativeClaim(sessionId: string | null, worktreeId: string, providerId: string, nativeId: string): void {
+    if (!nativeId) return;
+    const hash = nativeClaimHash(providerId, nativeId);
+    if (sessionId && this.db.prepare(
+      "SELECT 1 FROM transcript_claims WHERE session_id = ? AND provider_id = ? AND native_hash = ? LIMIT 1"
+    ).get(sessionId, providerId, hash)) {
+      return;
+    }
+    if (!sessionId && !this.getWorktree(worktreeId)) return;
+    const id = sessionId ? `native/${sessionId}/${hash.slice(0, 24)}` : `native/detached/${randomUUID()}`;
+    this.db.prepare(`INSERT OR IGNORE INTO transcript_claims
+      (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at)
+      VALUES (?, ?, ?, ?, ?, 0, 0, 0)`)
+      .run(id, sessionId, worktreeId, providerId, hash);
   }
 
   setAgentStateProvider(provider: FlowSqliteStore["agentState"]): void {
@@ -408,6 +536,10 @@ export class FlowSqliteStore {
 
   setEpicAutoRunsProvider(provider: () => EpicAutoRunRecord[]): void {
     this.epicAutoRunsProvider = provider;
+  }
+
+  setLiveTurnProvider(provider: FlowSqliteStore["liveTurn"]): void {
+    this.liveTurn = provider;
   }
 
   subscribe(listener: StoreListener): () => void {
@@ -564,7 +696,10 @@ export class FlowSqliteStore {
   }
 
   removeProject(projectId: string): void {
-    this.appendEvent("project.removed", projectId, { projectId }, () => {
+    // After the cascade a reconnecting client cannot otherwise distinguish
+    // these worktrees from ones temporarily absent from its snapshot.
+    const worktreeIds = this.listWorktreesForProject(projectId).map(w => w.id);
+    this.appendEvent("project.removed", projectId, { projectId, worktreeIds }, () => {
       this.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
     });
   }
@@ -675,6 +810,9 @@ export class FlowSqliteStore {
             session.createdAt,
             session.updatedAt
           );
+        if (session.providerSessionId) {
+          this.recordNativeClaim(session.id, session.worktreeId, session.providerId, session.providerSessionId);
+        }
       }
     );
   }
@@ -696,13 +834,21 @@ export class FlowSqliteStore {
     if ("fast" in patch && patch.fast === undefined) {
       delete next.fast;
     }
+    if (next.surface !== "chat" || next.model !== existing.model || next.providerId !== existing.providerId ||
+        next.providerSessionId !== existing.providerSessionId) next.contextUsage = undefined;
+    if ("contextUsage" in patch) {
+      // Persist and publish only the three fields needed by the composer.
+      const usage = next.contextUsage;
+      next.contextUsage = contextUsage(usage?.usedTokens, usage?.windowTokens, usage?.estimated);
+      patch = { ...patch, contextUsage: next.contextUsage };
+    }
     const mutate = () => {
       this.db
         .prepare(
           `UPDATE agent_sessions SET
              title = ?, provider_id = ?, model = ?, effort = ?, fast = ?, surface = ?, policy = ?,
              provider_session_id = ?, transcript_path = ?, active_terminal_id = ?,
-             cli_started_at = ?, last_turn_completed_at = ?, status = ?, last_error = ?, updated_at = ?
+             cli_started_at = ?, last_turn_completed_at = ?, context_usage_json = ?, status = ?, last_error = ?, updated_at = ?
            WHERE id = ?`
         )
         .run(
@@ -718,11 +864,15 @@ export class FlowSqliteStore {
           next.activeTerminalId ?? null,
           next.cliStartedAt ?? null,
           next.lastTurnCompletedAt ?? null,
+          next.contextUsage ? JSON.stringify(next.contextUsage) : null,
           next.status,
           next.lastError ?? null,
           next.updatedAt,
           sessionId
         );
+      if (next.providerSessionId) {
+        this.recordNativeClaim(sessionId, next.worktreeId, next.providerId, next.providerSessionId);
+      }
     };
 
     if (eventType) {
@@ -744,13 +894,38 @@ export class FlowSqliteStore {
 
   getAgentSession(sessionId: string): AgentSessionRecord | undefined {
     const row = this.db
-      .prepare("SELECT * FROM agent_sessions WHERE id = ?")
+      .prepare(`SELECT s.*, f.source_session_id, f.source_message_id, f.inherited_message_id
+        FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id WHERE s.id = ?`)
       .get(sessionId) as Record<string, unknown> | undefined;
     return row ? this.mapSession(row) : undefined;
   }
 
   deleteAgentSession(sessionId: string): void {
     this.appendEvent("session.deleted", sessionId, { sessionId }, () => {
+      const row = this.db.prepare(`SELECT worktree_id, provider_id, provider_session_id, surface, status, created_at, updated_at, last_error,
+        EXISTS (SELECT 1 FROM session_messages m WHERE m.session_id = agent_sessions.id) AS has_messages,
+        EXISTS (SELECT 1 FROM transcript_claims c WHERE c.session_id = agent_sessions.id) AS has_claim
+        FROM agent_sessions WHERE id = ?`).get(sessionId) as Record<string, unknown> | undefined;
+      if (row) {
+        const worktreeId = String(row.worktree_id);
+        const providerId = String(row.provider_id);
+        if (row.provider_session_id) {
+          this.recordNativeClaim(sessionId, worktreeId, providerId, String(row.provider_session_id));
+        } else if (!row.has_claim && row.surface === "chat" &&
+          (row.status === "running" || row.last_error || row.has_messages)) {
+          const started = Date.parse(String(row.created_at));
+          const updated = Date.parse(String(row.updated_at));
+          if (Number.isFinite(started) && started > 0) {
+            const ended = row.status === "running"
+              ? Math.max(started, Date.now())
+              : Math.max(started, Number.isFinite(updated) ? updated : started);
+            this.db.prepare(`INSERT OR IGNORE INTO transcript_claims
+              (id, session_id, worktree_id, provider_id, native_hash, started_at, bound_at, ended_at)
+              VALUES (?, ?, ?, ?, NULL, ?, NULL, ?)`)
+              .run(`deleted-chat/${sessionId}`, sessionId, worktreeId, providerId, started, ended);
+          }
+        }
+      }
       this.db.prepare("DELETE FROM agent_sessions WHERE id = ?").run(sessionId);
     });
   }
@@ -758,7 +933,7 @@ export class FlowSqliteStore {
   insertSessionMessage(message: import("@flow/shared").SessionMessageRecord, images?: ChatImage[], queuedId?: string): void {
     this.runInTx(() => {
       if (queuedId) {
-        const removed = this.db.prepare("DELETE FROM queued_prompts WHERE session_id = ? AND id = ? AND paused = 0")
+        const removed = this.db.prepare("DELETE FROM queued_prompts WHERE session_id = ? AND id = ? AND paused = 0 AND unconfirmed = 0")
           .run(message.sessionId, queuedId);
         if (removed.changes !== 1) throw new Error("待发消息已变更，请重新确认。");
       }
@@ -766,8 +941,8 @@ export class FlowSqliteStore {
         .prepare(
           `INSERT INTO session_messages (
              id, session_id, role, source, external_id, content, thinking,
-             tool_events_json, status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             tool_events_json, status, created_at, steered_to
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           message.id,
@@ -779,7 +954,8 @@ export class FlowSqliteStore {
           message.thinking ?? null,
           JSON.stringify(message.toolEvents),
           message.status,
-          message.createdAt
+          message.createdAt,
+          message.steeredTo ?? null
         );
       if (images?.length) {
         const insert = this.db.prepare("INSERT INTO session_images (message_id, position, name, mime, data) VALUES (?, ?, ?, ?, ?)");
@@ -855,7 +1031,9 @@ export class FlowSqliteStore {
   listSessionMessages(sessionId: string): import("@flow/shared").SessionMessageRecord[] {
     const rows = this.db
       .prepare(`SELECT m.*, (SELECT count(*) FROM session_images i WHERE i.message_id = m.id) AS image_count
-        FROM session_messages m WHERE session_id = ? ORDER BY created_at ASC, m.rowid ASC`)
+        FROM session_messages m LEFT JOIN session_messages reply ON reply.id = m.steered_to AND reply.session_id = m.session_id
+        WHERE m.session_id = ? ORDER BY coalesce(reply.created_at, m.created_at), coalesce(reply.rowid, m.rowid),
+          m.steered_to IS NULL, m.rowid`)
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSessionMessage(r));
   }
@@ -1321,7 +1499,7 @@ export class FlowSqliteStore {
       this.db.exec(`
         UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
         UPDATE queued_prompts SET paused = 1;
-        UPDATE agent_sessions SET status = 'idle' WHERE status = 'running';
+        UPDATE agent_sessions SET status = 'idle', context_usage_json = NULL WHERE status = 'running';
         UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
       `);
       for (const row of this.db.prepare("SELECT id FROM team_pipelines WHERE status = 'running'").all()) {
@@ -1926,9 +2104,11 @@ export class FlowSqliteStore {
       .prepare("SELECT * FROM worktrees ORDER BY is_main_checkout DESC, created_at ASC")
       .all() as Array<Record<string, unknown>>;
     const sessionRows = this.db
-      .prepare(`SELECT s.*, (SELECT substr(m.content, 1, 140) FROM session_messages m
-        WHERE m.session_id = s.id AND m.content <> '' ORDER BY m.created_at DESC LIMIT 1)
-        AS last_message FROM agent_sessions s ORDER BY s.updated_at DESC`)
+      .prepare(`SELECT s.*, (SELECT substr(coalesce(nullif(reply.content, ''), m.content), 1, 140)
+        FROM session_messages m LEFT JOIN session_messages reply ON reply.id = m.steered_to AND reply.session_id = m.session_id
+        WHERE m.session_id = s.id AND m.content <> '' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
+        AS last_message, f.source_session_id, f.source_message_id, f.inherited_message_id
+        FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id ORDER BY s.updated_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const planRows = this.db
       .prepare("SELECT * FROM plans ORDER BY created_at DESC")
@@ -1969,7 +2149,9 @@ export class FlowSqliteStore {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
       terminals: this.liveTerminalsProvider(),
-      agentSessions: sessionRows.map((r) => ({ ...this.mapSession(r), queue: queues.get(String(r.id)) })),
+      agentSessions: sessionRows.map((r) => ({
+        ...this.mapSession(r), queue: queues.get(String(r.id)), turn: r.status === "running" ? this.liveTurn(String(r.id)) : undefined,
+      })),
       plans: planRows.map((r) => this.mapPlan(r)),
       workflows: workflowRows.map((r) => this.mapWorkflowDef(r)),
       workflowRuns: workflowRunRows.map((r) => this.mapWorkflowRun(r)),
@@ -2058,6 +2240,10 @@ export class FlowSqliteStore {
       ...(r.fast === 1 ? { fast: true } : r.fast === 0 ? { fast: false } : {}),
       botId: r.bot_id ? String(r.bot_id) : undefined,
       lastMessage: r.last_message ? String(r.last_message) : undefined,
+      forkedFrom: r.source_session_id ? {
+        sessionId: String(r.source_session_id), messageId: String(r.source_message_id),
+        inheritedMessageId: String(r.inherited_message_id),
+      } : undefined,
       surface: String(r.surface) as AgentSessionRecord["surface"],
       policy: String(r.policy) as AgentSessionRecord["policy"],
       providerSessionId: r.provider_session_id ? String(r.provider_session_id) : undefined,
@@ -2065,6 +2251,7 @@ export class FlowSqliteStore {
       activeTerminalId: r.active_terminal_id ? String(r.active_terminal_id) : undefined,
       cliStartedAt: r.cli_started_at ? String(r.cli_started_at) : undefined,
       lastTurnCompletedAt: r.last_turn_completed_at ? String(r.last_turn_completed_at) : undefined,
+      contextUsage: storedContextUsage(r.context_usage_json),
       status: String(r.status) as AgentSessionRecord["status"],
       lastError: r.last_error ? String(r.last_error) : undefined,
       createdAt: String(r.created_at),
@@ -2080,6 +2267,7 @@ export class FlowSqliteStore {
       sessionId: String(r.session_id),
       role: String(r.role) as import("@flow/shared").SessionMessageRecord["role"],
       source: String(r.source) as import("@flow/shared").SessionMessageRecord["source"],
+      steeredTo: r.steered_to ? String(r.steered_to) : undefined,
       externalId: r.external_id ? String(r.external_id) : undefined,
       imageCount: Number(r.image_count) || undefined,
       content: String(r.content),

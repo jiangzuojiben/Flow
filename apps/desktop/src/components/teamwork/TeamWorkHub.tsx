@@ -6,6 +6,7 @@ import { botChat, createRoom, deleteRoom, desk, newTerminal, openRoom, removeWor
 import { Avatar, IconButton, relativeTime } from "../../workbench/ui";
 import { providerNames } from "../../workbench/tabs";
 import { TicketBoard } from "./TicketBoard";
+import { useNoticeEditor } from "../../workbench/notifications";
 
 interface TeamWorkHubProps {
   worktree: WorktreeRecord;
@@ -71,6 +72,9 @@ export function TeamWorkHub({
   const [maxReworkRounds, setMaxReworkRounds] = useState(2);
   const [startingPipeline, setStartingPipeline] = useState(false);
   const writerAvailable = writers.some(b => b.id === writerBotId);
+  const edited = pipeTitle || pipeObjective || pipeVerify !== "npm test" || maxReworkRounds !== 2 ||
+    coordBotId !== defaultCoord || writerBotId !== defaultWriter || reviewerBotId !== defaultReviewer;
+  useNoticeEditor(edited ? "团队协作" : undefined, startingPipeline);
 
   // --- Topology B: Moderated Group Room State ---
   const projectRooms = useMemo(

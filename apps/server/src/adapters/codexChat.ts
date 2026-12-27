@@ -2,9 +2,10 @@ import type { AgentStreamEvent, SessionToolEvent } from "@flow/shared";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { askQuestions } from "./agentQuestions.js";
 import type { AgentSettingsService } from "./agentSettings.js";
-import type { AgentTurnRequest, AgentTurnResult } from "./types.js";
+import type { AgentTurnRequest, AgentTurnResult, Steer } from "./types.js";
 import { resolveProgram } from "./agentLaunch.js";
-import { record, records, startAgentRpc, stringValue, type ObjectValue } from "./agentRpc.js";
+import { AgentRpcRejection, record, records, startAgentRpc, stringValue, type ObjectValue } from "./agentRpc.js";
+import { CodexContext } from "./contextUsage.js";
 
 const decisions = [
   { optionId: "decline", kind: "reject_once", name: "拒绝" },
@@ -51,6 +52,9 @@ export async function runCodexChat(
   let finishTurn!: (turn: ObjectValue) => void;
   const completion = new Promise<ObjectValue>(resolve => { finishTurn = resolve; });
   let threadId = "", turnId = "", outputText = "", thinkingText = "", failure = "";
+  let finished = false;
+  let steering: ReturnType<Steer> | undefined;
+  const context = new CodexContext(usage => emit({ type: "context_usage", providerSessionId: threadId, usage }));
   const tools = new Map<string, SessionToolEvent>();
   const pendingInputs = new Map<string, string>();
   const messages = new Set<string>();
@@ -69,10 +73,15 @@ export async function runCodexChat(
   }, {
     notify(method, params) {
       if (!threadId || params.threadId !== threadId || (turnId && params.turnId && params.turnId !== turnId)) return;
+      context.observe(method, params);
       const itemId = stringValue(params.itemId);
       if (method === "turn/completed") {
         const turn = record(params.turn);
-        if (!turnId || turn.id === turnId) finishTurn(turn);
+        if (!turnId || turn.id === turnId) {
+          finished = true;
+          req.onInput?.();
+          finishTurn(turn);
+        }
       } else if (method === "error" && !params.willRetry) {
         failure = stringValue(record(params.error).message);
       } else if (method === "item/agentMessage/delta" || method === "item/plan/delta") {
@@ -181,15 +190,40 @@ export async function runCodexChat(
     });
     turnId = stringValue(record(result.turn).id);
     if (!turnId) throw new Error("Codex 未启动本轮对话");
+    context.start(turnId);
+    if (req.interactiveChat && record(result.turn).status === "inProgress" && !finished && !signal.aborted) {
+      req.onInput?.(({ id, prompt, images }) => {
+        if (finished || signal.aborted) return Promise.resolve("rejected");
+        // Keep sandbox, reviewer and approvals on the original thread. Unlike
+        // turn/start, steer fails closed if the expected turn is no longer live.
+        steering = rpc.call("turn/steer", {
+          threadId, expectedTurnId: turnId, clientUserMessageId: id,
+          input: [
+            { type: "text", text: prompt, text_elements: [] },
+            ...images.map(image => ({ type: "image", url: `data:${image.mime};base64,${image.base64}` })),
+          ],
+        }, 10_000, true).then(reply => {
+          if ((reply.turnId ?? record(reply.turn).id) !== turnId) throw new Error("Codex 未确认本轮补充指令");
+          return "accepted" as const;
+        }, error => {
+          if (error instanceof AgentRpcRejection) return "rejected" as const;
+          throw error;
+        });
+        return steering;
+      });
+    }
     const turn = await Promise.race([completion, rpc.exited]);
+    // Completion and the acknowledgement may arrive in either order.
+    await steering?.catch(() => {});
     if (turn instanceof Error) throw turn;
     if (turn.id !== turnId || turn.status !== "completed")
       throw new Error(stringValue(record(turn.error).message) || failure || "Codex 未完成本轮请求");
     if (!outputText && !thinkingText && !tools.size) throw new Error(failure || "Codex 没有返回内容");
     const durationMs = Date.now() - started;
     emit({ type: "turn_done", outputText, exitCode: 0, durationMs });
-    return { outputText, thinkingText, providerSessionId: threadId, durationMs, exitCode: 0 };
+    return { outputText, thinkingText, providerSessionId: threadId, providerTurnId: turnId, durationMs, exitCode: 0 };
   } finally {
+    req.onInput?.();
     await rpc.close();
   }
 }

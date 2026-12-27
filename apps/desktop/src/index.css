@@ -2,6 +2,7 @@
 @import "@fontsource-variable/geist";
 @import "@xterm/xterm/css/xterm.css";
 @import "@xyflow/react/dist/style.css";
+@import "./workbench/appearance.css";
 @import "./workbench/controls.css";
 @import "./workbench/shell.css";
 @import "./workbench/chat.css";

@@ -128,6 +128,8 @@ export interface SessionMessageRecord {
   source: "chat" | "cli_imported";
   externalId?: string;
   imageCount?: number;
+  /** Assistant message of the running turn that acknowledged this input. */
+  steeredTo?: string;
   content: string;
   thinking?: string;
   toolEvents: SessionToolEvent[];
@@ -135,8 +137,16 @@ export interface SessionMessageRecord {
   createdAt: string;
 }
 
+/** Latest context window for one chat. Never a cumulative billing total. */
+export interface AgentContextUsage {
+  usedTokens: number;
+  windowTokens: number;
+  estimated: boolean;
+}
+
 export type AgentStreamEvent =
   | { type: "session_init"; providerSessionId: string; transcriptPath?: string }
+  | { type: "context_usage"; providerSessionId: string; usage?: AgentContextUsage }
   | { type: "thinking_delta"; text: string }
   | { type: "text_delta"; text: string }
   | { type: "tool_activity"; tool: SessionToolEvent }
@@ -147,7 +157,14 @@ export interface QueuedPrompt {
   id: string;
   preview: string;
   imageCount: number;
+  revision?: number;
+  unconfirmed?: boolean;
 }
+
+export type SendNow =
+  | { kind: "send" }
+  | { kind: "steer"; turnId: string }
+  | { kind: "interrupt"; turnId: string; confirmed: true };
 
 export interface AgentSessionRecord {
   id: string;
@@ -160,7 +177,11 @@ export interface AgentSessionRecord {
   fast?: boolean;
   botId?: string;
   lastMessage?: string;
+  /** The last inherited reply has a new local id, independent of its source. */
+  forkedFrom?: { sessionId: string; messageId: string; inheritedMessageId: string };
   queue?: { paused: boolean; items: QueuedPrompt[] };
+  /** Live chat turn only. No action means the adapter can only queue input. */
+  turn?: { id: string; action?: "steer" | "interrupt"; sendingId?: string };
   surface: SessionSurfaceMode; // Orca-style seamless Chat | CLI toggle
   policy: AgentPermission;
   providerSessionId?: string; // Underlying CLI session UUID for --resume
@@ -168,6 +189,7 @@ export interface AgentSessionRecord {
   activeTerminalId?: string;
   cliStartedAt?: string;
   lastTurnCompletedAt?: string;
+  contextUsage?: AgentContextUsage;
   status: "idle" | "running" | "waiting_gate" | "error";
   lastError?: string;
   createdAt: string;
@@ -184,6 +206,12 @@ export interface WorkspaceMatch {
   path: string;
   line: number;
   preview: string;
+  /** Disk revision used to compute positional hits, including line endings. */
+  fileVersion?: string;
+  /** One-based column, zero-based preview offset and length in UTF-16 code units. */
+  column?: number;
+  previewOffset?: number;
+  matchLength?: number;
 }
 
 export type PlanDecisionAction = "pending" | "take" | "skip" | "needs_work";
