@@ -1,6 +1,6 @@
 import { create } from "zustand";
-import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, type AgentMutation } from "@flow/shared";
-import type { AgentProviderId, CliReturnWarning, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
+import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, TerminalShellError } from "@flow/shared";
+import type { AgentMutation, AgentProviderId, CliReturnWarning, ProjectRecord, RoleBotRecord, TeamRoomRecord, TerminalShellId, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
@@ -11,7 +11,7 @@ import {
 
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" }
-  | { type: "settings"; agent?: AgentProviderId; page?: "shortcuts" }
+  | { type: "settings"; agent?: AgentProviderId; page?: "terminal" | "shortcuts" }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string }
   | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }
@@ -38,8 +38,9 @@ export const flow = useFlowStore.getState;
 export const desk = useDesk.getState;
 
 export function fail(error: unknown) {
+  const lastError = error instanceof TerminalShellError ? error : error instanceof Error ? error.message : String(error);
   useFlowStore.setState(state => ({
-    lastError: error instanceof Error ? error.message : String(error),
+    lastError,
     surfaceError: state.surfaceError?.cause === error ? state.surfaceError : null,
   }));
 }
@@ -213,12 +214,20 @@ export function botChat(bot: RoleBotRecord) {
   desk().open(wt.id, pending);
 }
 
+function createOrdinaryTerminal(worktreeId: string, shell = desk().prefs.terminalShell, title?: string) {
+  if (flow().lastError instanceof TerminalShellError) flow().clearError();
+  const windows = !window.flowDesktop || window.flowDesktop.platform === "win32";
+  return flow().dispatchCommand({
+    type: "terminal.create", worktreeId, shell: windows ? shell : undefined, title: title ?? (windows ? undefined : "终端"),
+  });
+}
+
 export function split(direction: Direction) {
   const { wt, tab, layout } = selected();
   if (!wt || !layout || !tab) return;
   const config = getChat(tab, flow().snapshot);
   if (tab.kind === "terminal" || config && "surface" in config && config.surface === "cli") {
-    report(flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "终端" })
+    report(createOrdinaryTerminal(wt.id)
       .then(({ terminal }) => desk().update(wt.id, current =>
         splitTab(current, { kind: "terminal", id: terminal.id }, direction))));
     return;
@@ -254,7 +263,7 @@ export async function toggleFloating() {
   }
   startingFloating.add(wt.id);
   try {
-    const { terminal } = await flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "浮动终端" });
+    const { terminal } = await createOrdinaryTerminal(wt.id, undefined, "浮动终端");
     desk().update(wt.id, l => ({
       ...removeTab(l, terminal.id, false), floating: { id: terminal.id, visible: true },
     }));
@@ -269,7 +278,7 @@ export function dockFloating() {
   desk().update(wt.id, l => openTab({ ...l, floating: undefined }, { kind: "terminal", id, title: "终端" }));
 }
 
-export async function newTerminal(providerId?: AgentProviderId, group?: number) {
+export async function newTerminal(providerId?: AgentProviderId, group?: number, shell?: TerminalShellId) {
   if (providerId && savingAgents) await savingAgents;
   const { wt } = selected();
   if (!wt) return addProject();
@@ -281,7 +290,7 @@ export async function newTerminal(providerId?: AgentProviderId, group?: number) 
     });
     desk().open(wt.id, { kind: "session", id: session.id }, group);
   } else {
-    const { terminal } = await flow().dispatchCommand({ type: "terminal.create", worktreeId: wt.id, title: "终端" });
+    const { terminal } = await createOrdinaryTerminal(wt.id, shell);
     desk().open(wt.id, { kind: "terminal", id: terminal.id }, group);
   }
 }

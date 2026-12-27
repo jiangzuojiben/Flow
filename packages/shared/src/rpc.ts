@@ -31,6 +31,7 @@ import type {
   WorktreeRecord,
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
+import type { TerminalShellId, TerminalShellOption } from "./terminalShells.js";
 import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
 
@@ -180,10 +181,12 @@ export type FlowCommand =
       worktreeId: string;
       label?: string;
     }
+  | { type: "terminal.shells" }
   | {
       type: "terminal.create";
       worktreeId: string;
       title?: string;
+      shell?: TerminalShellId;
       command?: string;
       cols?: number;
       rows?: number;
@@ -471,6 +474,7 @@ export type FlowCommandResultMap = {
   "worktree.stage": { path: string; staged: boolean };
   "worktree.commit": { commitSha: string; branch: string };
   "worktree.checkpoint": { checkpointRef: string; commitSha: string };
+  "terminal.shells": { shells: TerminalShellOption[] };
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
   "services.list": LocalServiceScan;

@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
+import { TerminalShellError, terminalShellNames } from "@flow/shared";
 import type {
   FlowCommand,
   FlowCommandResultMap,
@@ -18,6 +19,7 @@ import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { createDirectory, renameEntry } from "./git/workspaceTree.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
+import { detectTerminalShells, resolveTerminalShell } from "./pty/terminalShells.js";
 import { CliWriters } from "./pty/cliWriters.js";
 import { createServiceScanner } from "./services/localServices.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
@@ -429,21 +431,33 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return cp as FlowCommandResultMap[C["type"]];
       }
 
+      case "terminal.shells":
+        return { shells: await detectTerminalShells() } as FlowCommandResultMap[C["type"]];
       case "terminal.create": {
+        const shell = await resolveTerminalShell(cmd.shell, cmd.linkedAgentSessionId);
+        // A checkout can close or start switching branches during discovery.
+        if (closing) throw new Error("服务正在关闭，请稍后重试。");
+        ensureGitIdle(cmd.worktreeId);
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) {
           throw new Error(`Worktree not found: ${cmd.worktreeId}`);
         }
-        const terminal = ptys.createSession({
-          worktreeId: wt.id,
-          cwd: wt.path,
-          title: cmd.title,
-          command: cmd.command,
-          cols: cmd.cols,
-          rows: cmd.rows,
-          linkedAgentSessionId: cmd.linkedAgentSessionId,
-        });
-        return { terminal } as FlowCommandResultMap[C["type"]];
+        try {
+          const terminal = ptys.createSession({
+            worktreeId: wt.id,
+            cwd: wt.path,
+            title: cmd.title ?? (shell && "终端 · " + terminalShellNames[shell.id]),
+            terminalShell: shell,
+            command: cmd.command,
+            cols: cmd.cols,
+            rows: cmd.rows,
+            linkedAgentSessionId: cmd.linkedAgentSessionId,
+          });
+          return { terminal } as FlowCommandResultMap[C["type"]];
+        } catch (error) {
+          if (!shell || !/File not found|Cannot create process|ENOENT|EACCES/i.test(String(error))) throw error;
+          throw new TerminalShellError("无法启动 " + terminalShellNames[shell.id] + "，请检查程序路径和工作区。");
+        }
       }
 
       case "terminal.close": {
@@ -703,7 +717,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       sendJson(res, 404, { ok: false, error: `Route not found: ${url.pathname}` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      sendJson(res, 400, { ok: false, error: message });
+      sendJson(res, 400, {
+        ok: false, error: message, code: err instanceof TerminalShellError ? TerminalShellError.code : undefined,
+      });
     }
   });
 
