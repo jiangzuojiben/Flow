@@ -25,6 +25,8 @@ export interface FlowDesktopBridge {
   pickPreviewElement: (id: number, x: number, y: number, detail: boolean) => Promise<PreviewElement | null>;
   openInExplorer: (targetPath: string) => Promise<void>;
   onPreviewShortcut: (callback: (key: PreviewShortcut) => void) => () => void;
+  setSwitchTabHeld: (held: boolean) => void;
+  onSwitchTabEnd: (callback: () => void) => () => void;
 }
 
 declare global {

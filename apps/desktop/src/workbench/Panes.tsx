@@ -17,7 +17,6 @@ import { Action, AgentIcon, Avatar, IconButton, Popup, ResizeHandle } from "./ui
 import { Chat } from "./Chat";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { Room } from "./Room";
-import { RecentTabSwitcher } from "./RecentTabSwitcher";
 import { tabColor } from "./tabAppearance";
 import { TabOptions } from "./TabOptions";
 import "./tabNavigation.css";
@@ -210,7 +209,6 @@ export function Panes({ wt }: { wt: WorktreeRecord }) {
   const length = () => (down ? frame.current?.clientHeight : frame.current?.clientWidth) || 1;
   const setRatio = (ratio: number) => desk().update(wt.id, l => ({ ...l, ratio: Math.max(0.24, Math.min(0.76, ratio)) }));
   return <div ref={frame} className={"panes" + (down ? " vertical" : "")}>
-    <RecentTabSwitcher wtId={wt.id} group={layout.groups[layout.focused]}/>
     {layout.groups.map((g, index) => {
       const tab = activeTab(g);
       const focused = layout.focused === index;

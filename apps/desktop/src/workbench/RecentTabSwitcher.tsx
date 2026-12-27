@@ -1,10 +1,10 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { FileDiff, FileText, Globe, History, MessageSquare, Pin, SquareTerminal, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, selected, useOverlay } from "./actions";
 import { usePreviews } from "./BrowserTab";
-import { useBuffers } from "./desk";
+import { useBuffers, useDesk } from "./desk";
 import { shortcutBlocked } from "./shortcuts";
 import { tabColor } from "./tabAppearance";
 import { getChat, recentTabs, tabName, type Group, type Tab } from "./tabs";
@@ -16,11 +16,24 @@ function consume(event: KeyboardEvent) {
   event.stopImmediatePropagation();
 }
 
-export function RecentTabSwitcher({ wtId, group }: { wtId: string; group: Group }) {
+export function RecentTabSwitcher({ wtId }: { wtId?: string }) {
+  const group = useDesk(s => {
+    const layout = wtId ? s.layouts[wtId] : undefined;
+    return layout?.groups[layout.focused];
+  });
   const [preview, setPreview] = useState<Preview>();
   const blocked = useOverlay(s => !!s.overlay);
+  // A physical press outlives its preview, including the listener replacement
+  // when the new pane, editor or terminal gets focus. A fresh down also ends
+  // the previous press if another window received the missing Tab keyup.
+  const held = useRef(false);
+  const setHeld = useCallback((value: boolean) => {
+    if (held.current === value) return;
+    held.current = value;
+    window.flowDesktop?.setSwitchTabHeld(value);
+  }, []);
+  useLayoutEffect(() => window.flowDesktop?.onSwitchTabEnd(() => setHeld(false)), [setHeld]);
   useLayoutEffect(() => {
-    if (blocked) return;
     // A quick tap can finish before React renders the list. Only commit on
     // modifier release and discard the snapshot if its pane changes meanwhile.
     let pending: Preview | undefined;
@@ -35,12 +48,18 @@ export function RecentTabSwitcher({ wtId, group }: { wtId: string; group: Group 
         cancel();
         return;
       }
-      if (event.code !== "Tab" || event.altKey || !(event.ctrlKey || event.metaKey)) {
+      if (event.code !== "Tab") {
         if (pending && !["Shift", "Control", "Meta"].includes(event.key)) cancel();
         return;
       }
-      if (shortcutBlocked(event) || (event.target as Element)?.closest?.(".floating-terminal")) return;
-      consume(event);
+      const cycle = !!group && !!wtId && !blocked && !event.altKey && (event.ctrlKey || event.metaKey) &&
+        !shortcutBlocked(event) && !(event.target as Element)?.closest?.(".floating-terminal");
+      if (!event.repeat) setHeld(cycle);
+      if (held.current) consume(event);
+      if (!cycle || !held.current) {
+        cancel();
+        return;
+      }
       if (group.tabs.length < 2 || event.repeat && !pending) return;
       const tabs = pending?.tabs ?? recentTabs(group);
       const index = ((pending?.index ?? 0) + (event.shiftKey ? -1 : 1) + tabs.length) % tabs.length;
@@ -48,7 +67,12 @@ export function RecentTabSwitcher({ wtId, group }: { wtId: string; group: Group 
       setPreview(pending);
     };
     const keyUp = (event: KeyboardEvent) => {
-      if (!pending || !(event.key === pending.modifier || event.code.startsWith(pending.modifier))) return;
+      if (event.code === "Tab" && held.current) {
+        setHeld(false);
+        consume(event);
+        return;
+      }
+      if (!pending || !group || !wtId || !(event.key === pending.modifier || event.code.startsWith(pending.modifier))) return;
       const target = pending.tabs[pending.index];
       cancel();
       if (shortcutBlocked(event) || selected().group !== group || target.id === group.active) return;
@@ -66,8 +90,8 @@ export function RecentTabSwitcher({ wtId, group }: { wtId: string; group: Group 
       window.removeEventListener("blur", cancel);
       cancel();
     };
-  }, [wtId, group, blocked]);
-  return preview && <RecentList wtId={wtId} group={group} preview={preview}/>;
+  }, [wtId, group, blocked, setHeld]);
+  return preview && wtId && group && <RecentList wtId={wtId} group={group} preview={preview}/>;
 }
 
 const kinds = {

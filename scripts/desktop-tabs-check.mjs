@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { checkMixedTabInput } from "./desktop-tab-input.mjs";
+
+if (import.meta.main) await checkMixedTabInput();
 
 const switcher = page => page.getByRole("listbox", { name: "最近访问的标签页" });
 
@@ -130,6 +133,14 @@ export async function checkTabNavigation(page, shot, resize) {
   assert.deepEqual(await labels(), ["需求", "开发", "发布", "评审"]);
   assert.ok(await list.evaluate(node => node.scrollWidth <= node.clientWidth));
   await keys.up("Control");
+  await current("开发");
+  await keys.press("Control+Shift+d");
+  const right = page.locator(".pane").nth(1);
+  const strip = right.getByRole("tablist");
+  await strip.waitFor();
+  assert.ok(await strip.evaluate(el => el.clientWidth >= 60), "Right pane needs a visible tab beside the window controls");
+  await keys.press("Control+w");
+  await right.waitFor({ state: "detached" });
   await current("开发");
   await resize(1460, 920);
   await keys.press("Control+w");

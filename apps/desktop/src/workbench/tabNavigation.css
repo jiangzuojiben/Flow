@@ -41,3 +41,11 @@
 .recent-tabs [aria-selected=true] small { color: #d1e4ff; }
 .recent-tabs small { flex: none; max-width: 40%; }
 .recent-tabs footer { border-top: 1px solid var(--line); padding: 9px 14px; }
+
+/* A narrow right pane cannot fit both tabs and the native caption buttons. */
+@container (max-width: 340px) {
+  :is(.win32, .linux):not(.with-inspector) .pane + .pane > .tab-bar.native-inset {
+    height: 72px;
+    padding: 36px 6px 0;
+  }
+}

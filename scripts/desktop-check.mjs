@@ -11,6 +11,7 @@ import { createFlowServer } from "../apps/server/dist/server.js";
 import { MockAgentAdapter } from "../apps/server/dist/adapters/cliAdapters.js";
 import { bindTestPort } from "./test-port.mjs";
 import { checkPreviewTabSwitch, checkTabNavigation } from "./desktop-tabs-check.mjs";
+import { checkMixedTabInput } from "./desktop-tab-input.mjs";
 
 // A real Electron renderer, private user profile, temporary repository and random
 // runtime port. All turns run against Flow's deterministic local test adapter.
@@ -873,7 +874,6 @@ try {
   assert.match(git("diff", "--name-only").toString(), /src\/index.ts/);
   await count(page.getByRole("alert"), 0);
   assert.deepEqual(errors, []);
-  console.log("Flow desktop checks passed");
 } catch (error) {
   if (page) {
     console.error((await page.locator("body").innerText({ timeout: 1000 }).catch(() => "")).slice(0, 900));
@@ -887,3 +887,5 @@ try {
   await server.close();
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
 }
+await checkMixedTabInput();
+console.log("Flow desktop checks passed");

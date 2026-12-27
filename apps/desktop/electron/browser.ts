@@ -15,6 +15,13 @@ export function configureBrowserTabs(host: WebContents, serverUrl: string, devUr
   };
   const configured = new Set<string>();
   const guests = new Map<number, WebContents>();
+  // Focus can cross between the host and different guests during one press.
+  // Only the host renderer knows if the workbench accepted the shortcut.
+  let switchTabHeld = false;
+  host.ipc.on("flow:switch-tab-held", (event, held) => {
+    if (event.senderFrame === host.mainFrame) switchTabHeld = held === true;
+  });
+  host.on("did-navigate", () => { switchTabHeld = false; });
   host.ipc.handle("flow:pick-preview-element", async (event, id, x, y, detail) => {
     const guest = guests.get(id);
     if (event.senderFrame !== host.mainFrame || !guest || guest.isDestroyed()) return null;
@@ -73,6 +80,16 @@ export function configureBrowserTabs(host: WebContents, serverUrl: string, devUr
       const release = switchModifier && input.type === "keyUp" && input.code.startsWith(switchModifier);
       const cancel = switchModifier && input.code === "Escape";
       const cycle = (mod || input.control) && !input.alt && input.code === "Tab";
+      if (input.code === "Tab") {
+        if (input.type === "keyUp" || !input.isAutoRepeat) {
+          // The guest can see Tab up before the IPC acknowledging its down.
+          if (switchTabHeld || input.type === "keyUp" && switchModifier) host.send("flow:switch-tab-end");
+          switchTabHeld = false;
+        } else if (switchTabHeld && !cycle) {
+          event.preventDefault();
+          return;
+        }
+      }
       if (!release && (input.type !== "keyDown" || input.isAutoRepeat && !cycle)) return;
       if (!release && !cancel && !cycle && !(mod && /^(Key[BFKLPTRW]|Digit[1-9]|BracketLeft|BracketRight)$/.test(input.code)) &&
           !(input.shift && (mod && input.code === "Enter" || (mod || input.alt) && input.code === "KeyD")) &&
