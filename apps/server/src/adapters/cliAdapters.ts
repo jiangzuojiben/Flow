@@ -12,6 +12,7 @@ import { askQuestions } from "./agentQuestions.js";
 import { CatalogAdapter } from "./acpAdapter.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
+import { ClaudeContext } from "./contextUsage.js";
 import { record, stringValue, type ObjectValue } from "./agentRpc.js";
 import { AGENT_IDS } from "@flow/shared";
 import { withImagePaths } from "../sessions/chatImages.js";
@@ -207,6 +208,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
     let outputText = "";
     let thinkingText = "";
     let sawPartialText = false;
+    const context = new ClaudeContext();
     let failure = "";
 
     const { exitCode, stderr } = await runJsonlProcess({
@@ -244,9 +246,14 @@ export class ClaudeCliAdapter implements AgentAdapter {
       signal,
       onJsonLine: (obj) => {
         const sid = typeof obj.session_id === "string" ? obj.session_id : undefined;
-        if (sid && sid !== capturedSessionId) {
+        if (sid && capturedSessionId && sid !== capturedSessionId) return;
+        if (sid && !capturedSessionId && obj.parent_tool_use_id == null && !obj.isSidechain && !obj.isReplay) {
           capturedSessionId = sid;
           onEvent({ type: "session_init", providerSessionId: sid });
+        }
+        if (sid && sid === capturedSessionId) {
+          const usage = context.observe(obj);
+          if (usage) onEvent({ type: "context_usage", providerSessionId: sid, usage });
         }
 
         const type = String(obj.type || "");
@@ -387,6 +394,7 @@ export class CodexCliAdapter implements AgentAdapter {
       onJsonLine: (obj) => {
         const type = String(obj.type || "");
         if (type === "thread.started" && typeof obj.thread_id === "string") {
+          if (!obj.thread_id || capturedSessionId && obj.thread_id !== capturedSessionId) return;
           capturedSessionId = obj.thread_id;
           onEvent({ type: "session_init", providerSessionId: obj.thread_id });
         } else if (type === "item.started" || type === "item.updated" || type === "item.completed") {

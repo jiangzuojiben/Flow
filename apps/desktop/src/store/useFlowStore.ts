@@ -268,7 +268,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       };
 
       ws.onclose = () => {
-        set({ connected: false });
+        // A reconnect opens before the new snapshot arrives. Don't briefly
+        // show a stale reading if the model or turn changed while offline.
+        set(({ snapshot }) => ({
+          connected: false,
+          snapshot: { ...snapshot, agentSessions: snapshot.agentSessions.map(session =>
+            session.contextUsage ? { ...session, contextUsage: undefined } : session) },
+        }));
         activeSocket = null;
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(connectWs, 1200);

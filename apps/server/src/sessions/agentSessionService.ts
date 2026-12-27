@@ -279,7 +279,7 @@ export class AgentSessionService {
 
     this.store.insertSessionMessage(userMessage, images, queuedId);
     this.store.insertSessionMessage(assistantMessage);
-    this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined });
+    this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined, contextUsage: undefined });
     this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
 
     const controller = new AbortController();
@@ -288,6 +288,7 @@ export class AgentSessionService {
     const adapter = this.adapters.get(currentSession.providerId);
     let accText = "";
     let accThinking = "";
+    let reportedContext = false;
     const toolMap = new Map<string, SessionToolEvent>();
     const finishTools = (status: "done" | "error") => Array.from(toolMap.values(), tool =>
       tool.status === "running" ? { ...tool, status } : tool);
@@ -310,7 +311,19 @@ export class AgentSessionService {
           providerSessionId: currentSession.providerSessionId,
         },
         (ev) => {
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || this.activeControllers.get(sessionId) !== controller) return;
+          if (ev.type === "context_usage") {
+            const active = this.store.getAgentSession(sessionId);
+            if (active?.status !== "running" || active.surface !== "chat" || active.model !== currentSession.model ||
+                active.providerId !== currentSession.providerId || !ev.providerSessionId || active.providerSessionId !== ev.providerSessionId) return;
+            reportedContext = true;
+            // Project once into the session snapshot, including for clients reconnecting mid-turn.
+            const prior = active.contextUsage;
+            const { usage } = ev;
+            if (prior?.usedTokens !== usage?.usedTokens || prior?.windowTokens !== usage?.windowTokens ||
+                prior?.estimated !== usage?.estimated) this.store.updateAgentSession(sessionId, { contextUsage: usage });
+            return;
+          }
           if (ev.type === "session_init") {
             this.store.updateAgentSession(sessionId, {
               providerSessionId: ev.providerSessionId,
@@ -347,21 +360,24 @@ export class AgentSessionService {
           status: "completed",
         });
 
-        // Resolve transcript path immediately after first real turn if not set
-        const resolvedTranscript =
-          res.transcriptPath ||
-          this.transcriptResolver.resolveAndParse({
-            providerId: currentSession.providerId,
-            cwd: wt.path,
-            providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
-            env: launchEnv,
-          })?.transcriptPath;
+        // Codex exec only streams billing totals. Reuse the already validated
+        // transcript read, never a different session or an earlier prompt.
+        const providerSessionId = res.providerSessionId ?? currentSession.providerSessionId;
+        const resolved = res.transcriptPath ? null : this.transcriptResolver.resolveAndParse({
+          providerId: currentSession.providerId,
+          cwd: wt.path,
+          providerSessionId,
+          env: launchEnv,
+          currentTurn: currentSession.providerId === "codex" && !reportedContext
+            ? { model: currentSession.model, prompt, startedAt: Date.parse(now) } : undefined,
+        });
 
         this.store.updateAgentSession(
           sessionId,
           {
-            providerSessionId: res.providerSessionId ?? currentSession.providerSessionId,
-            transcriptPath: resolvedTranscript ?? currentSession.transcriptPath,
+            providerSessionId,
+            transcriptPath: res.transcriptPath || resolved?.transcriptPath || currentSession.transcriptPath,
+            ...(resolved?.contextUsage ? { contextUsage: resolved.contextUsage } : {}),
             lastTurnCompletedAt: new Date().toISOString(),
             status: "idle",
             lastError: undefined,
@@ -389,6 +405,7 @@ export class AgentSessionService {
             status: isAborted ? "idle" : "error",
             lastError: isAborted ? undefined : errMsg,
             lastTurnCompletedAt: undefined,
+            contextUsage: undefined,
           },
           isAborted ? "session.turn.aborted" : "session.turn.failed"
         );
@@ -625,6 +642,7 @@ export class AgentSessionService {
           {
             providerSessionId: resolved.providerSessionId,
             transcriptPath: resolved.transcriptPath,
+            ...(importedCount ? { contextUsage: undefined } : {}),
           },
           importedCount > 0 ? "session.transcript.adopted" : undefined
         );

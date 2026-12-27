@@ -15,6 +15,7 @@ import { providerNames, surfaceAction, type DraftTab } from "./tabs";
 import { Action, IconButton, Popup } from "./ui";
 import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
+import { ContextUsage } from "./ContextUsage";
 import { AgentPrompt } from "./AgentPrompt";
 import { PromptQueue } from "./PromptQueue";
 import { useComposerField } from "./useComposerField";
@@ -137,6 +138,7 @@ export function Composer({ wt, chat, focused }: Props) {
   };
   const keyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (composing || e.nativeEvent.isComposing || e.keyCode === 229) return;
+    if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -221,6 +223,7 @@ export function Composer({ wt, chat, focused }: Props) {
       <button title={"复制路径 · " + wt.path} onClick={() => copyText(wt.path)}><Folder/><span>{project?.name || wt.name}</span></button>
       {project?.isGitRepo && <BranchPicker wt={wt}/>}
       <div className="spacer"/>
+      {connected && !draft && <ContextUsage session={chat}/>}
       <Popup label="当前智能体" align="end" above className="context-provider"
         trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
         <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>
