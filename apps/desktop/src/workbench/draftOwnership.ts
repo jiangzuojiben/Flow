@@ -127,7 +127,11 @@ export function withHeldDrafts(layouts: Layouts, prompts: Prompts, held: HeldDra
     // Retire an untouched welcome tab created while the owner was missing.
     // A user-edited replacement must keep both its contents and focus.
     else if (!layout.groups.length || only && only.kind === "draft" && only.placeholder && !prompts[only.id]) {
-      next[worktreeId] = openTab({ ...layout, groups: [] }, tab);
+      const origin = source.groups.find(g => g.tabs.includes(tab));
+      const restored = openTab({ ...layout, groups: [] }, tab);
+      next[worktreeId] = origin?.paneId
+        ? { ...restored, groups: restored.groups.map((g, i) => i === 0 ? { ...g, paneId: origin.paneId } : g) }
+        : restored;
     } else next[worktreeId] = { ...layout, groups: layout.groups.map((g, i) =>
       i === layout.focused ? { ...g, tabs: [...g.tabs, tab] } : g) };
   }
