@@ -66,7 +66,7 @@ async function editAgain(message: SessionMessageRecord) {
   buffers.setPrompt(message.sessionId, {
     ...draft, text: [draft?.text, message.content].filter(Boolean).join("\n"), attachments,
   });
-  document.querySelector<HTMLTextAreaElement>(".pane.focused .composer textarea")?.focus();
+  document.querySelector<HTMLElement>(".pane.focused .composer :is(textarea, .cm-content)")?.focus();
 }
 
 export type DisplayMessage = SessionMessageRecord & { author?: { name: string; bot?: RoleBotRecord } };
@@ -127,7 +127,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
     useTimelineWindow(ref, messages, conversation, find, hit);
   const closeFind = () => {
     setFind(false);
-    ref.current?.closest(".chat")?.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus({ preventScroll: true });
+    ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)")?.focus({ preventScroll: true });
   };
   useEffect(() => {
     if (!focused) return;

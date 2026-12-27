@@ -1,17 +1,18 @@
 import { session, type WebContents } from "electron";
 import { matchShortcut, readShortcuts, type ShortcutOverrides } from "../src/workbench/keybindings.js";
 import { previewPickScript } from "./previewPick.js";
+import { webPort } from "../src/previewAddress.js";
 
 // Preview pages must not share the renderer's cookies, permissions, preload,
 // websocket or command API. Partitions are ephemeral and scoped to a worktree.
 export function configureBrowserTabs(host: WebContents, serverUrl: string, devUrl?: string) {
-  const protectedPorts = new Set([new URL(serverUrl).port, devUrl && new URL(devUrl).port].filter(Boolean));
+  const protectedPorts = new Set([webPort(new URL(serverUrl)), devUrl ? webPort(new URL(devUrl)) : undefined]);
   const allowed = (value: string, mainFrame = true) => {
     try {
       const url = new URL(value);
       if (!mainFrame && ["data:", "blob:", "about:"].includes(url.protocol)) return true;
       return (mainFrame ? ["http:", "https:"] : ["http:", "https:", "ws:", "wss:"]).includes(url.protocol)
-        && !protectedPorts.has(url.port) && !url.username && !url.password;
+        && !protectedPorts.has(webPort(url)) && !url.username && !url.password;
     } catch { return false; }
   };
   const configured = new Set<string>();

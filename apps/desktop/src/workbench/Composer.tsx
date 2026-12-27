@@ -19,9 +19,11 @@ import { providerNames, surfaceAction, type DraftTab } from "./tabs";
 import { Action, IconButton, Popup } from "./ui";
 import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
+import { ContextUsage } from "./ContextUsage";
 import { AgentPrompt } from "./AgentPrompt";
 import { useNoticeTarget } from "./notifications";
 import { PromptQueue } from "./PromptQueue";
+import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
 import { matchingFiles, useFiles } from "./useFiles";
@@ -62,13 +64,14 @@ export function Composer({ wt, chat, focused }: Props) {
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
   const incomplete = prompt.attachments.some(a => a.unavailable);
   const isolated = useDraftStatus(s => s.readError) || recoveryOnly;
-  const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete;
+  const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete || prompt.pasteMissing;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
   const update = (next: Partial<typeof prompt>) => updatePrompt(chat.id, next);
   const change = (config: Parameters<typeof changeChat>[2]) => changeChat(wt.id, tab, config);
 
-  const { fieldProps, input, insert, composing, setCursor, hide, prefix } = useComposerField(text, text => update({ text }));
+  const { fieldProps, input, insert, composing, setCursor, hide, prefix } = useComposerField(text,
+    (text, pastes) => update({ text, pastes }), prompt.pastes);
   const match = prefix.match(/(?:^|\s)(@[^@\n\s]*|\/[a-z]*)$/i);
   const token = match?.[1] ?? "";
   const mention = !recoveryOnly && token.startsWith("@");
@@ -136,7 +139,8 @@ export function Composer({ wt, chat, focused }: Props) {
     let id = chat.id;
     try {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
-      const content = [formatReply(text.trim(), prompt.quote), ...prompt.attachments.filter(a => !a.image)
+      const body = prompt.pastes?.length ? text : text.trim();
+      const content = [formatReply(body, prompt.quote), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) id = await materialize(wt.id, chat, "chat");
       useBuffers.getState().setPrompt(id, blankPrompt);
@@ -153,8 +157,9 @@ export function Composer({ wt, chat, focused }: Props) {
       setSending(false);
     }
   };
-  const keyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+  const keyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (composing || inputMethodActive(e.nativeEvent)) return;
+    if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -170,7 +175,7 @@ export function Composer({ wt, chat, focused }: Props) {
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      if (!isolated && !draft && chat.queue?.paused && !hasContent && (e.ctrlKey || e.metaKey)) {
+      if (!isolated && !draft && chat.queue?.paused && !hasContent && !prompt.pasteMissing && (e.ctrlKey || e.metaKey)) {
         report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
         return;
       }
@@ -186,7 +191,9 @@ export function Composer({ wt, chat, focused }: Props) {
     <DraftWarning id={chat.id}/>
     <div className="composer">
       {attachments}
-      <textarea aria-label="恢复期间的输入" {...fieldProps}/>
+      <ComposerInput aria-label="恢复期间的输入" {...fieldProps} readOnly={false} placeholder=""
+        clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
+        onKeyDown={() => {}}/>
       <button className="underline" disabled={!text} onClick={() => copyText(text)}>复制正文</button>
     </div>
   </div>;
@@ -217,8 +224,9 @@ export function Composer({ wt, chat, focused }: Props) {
       </div>}
       {prompt.quote && <QuotePreview id={chat.id} quote={prompt.quote} input={input}/>}
       {attachments}
-      <textarea aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
-        onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); report(attach(e.clipboardData.files)); } }}
+      <ComposerInput aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
+        clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
+        onFiles={files => report(attach(files))}
         onKeyDown={keyDown}/>
       <div className="composer-tools">
         <input hidden multiple type="file" ref={upload} aria-label="选择附件" onChange={e => {
@@ -251,6 +259,7 @@ export function Composer({ wt, chat, focused }: Props) {
       <button title={"复制路径 · " + wt.path} onClick={() => copyText(wt.path)}><Folder/><span>{project?.name || wt.name}</span></button>
       {project?.isGitRepo && <BranchPicker wt={wt}/>}
       <div className="spacer"/>
+      {connected && !draft && <ContextUsage session={chat}/>}
       <Popup label="当前智能体" align="end" above className="context-provider"
         trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
         <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>

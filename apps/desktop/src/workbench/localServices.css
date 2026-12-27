@@ -1,0 +1,14 @@
+.local-services { font-size: 12px; text-align: left; }
+.inline-services { flex: none; width: min(100%, 320px); }
+.services-link, .service-row, .local-services h3, .services-unknown { display: flex; gap: 6px; align-items: center; }
+.services-link { margin: 0 auto 8px; color: var(--muted); padding: 5px 9px; border-radius: 6px; }
+.local-services h3 { padding: 8px; font-weight: 550; color: #ddd; }
+.local-services h3 small { margin-left: auto; color: var(--muted); font-size: 11px; white-space: nowrap; font-weight: 400; }
+.local-services section + section, .services-unknown { margin-top: 8px; border-top: 1px solid var(--line); }
+.services-note { padding: 6px 8px 9px; line-height: 1.65; color: var(--muted); }
+.services-unknown { padding-top: 12px; align-items: flex-start; }
+.services-unknown svg { margin-top: 3px; }
+.service-row { width: 100%; padding: 7px 8px; border-radius: 6px; color: #bbb; }
+.service-row code { margin-right: auto; font-family: var(--font-mono); color: #eee; }
+.service-status { width: 6px; height: 6px; border-radius: 50%; background: #94dbaf; margin-right: 3px; }
+.service-row:hover:not(:disabled), .services-link:hover { color: white; background: var(--hover); }
