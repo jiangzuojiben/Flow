@@ -97,6 +97,9 @@ export interface FlowUiState {
   serverUrl: string;
   connected: boolean;
   snapshot: AppStateSnapshot;
+  // The UI snapshot can also receive partial HTTP acknowledgements. Only the
+  // current socket's initial state.snapshot can establish live capabilities.
+  socketSnapshot?: AppStateSnapshot;
   activeNav: NavSection;
   selectedProjectId: string | null;
   selectedWorktreeId: string | null;
@@ -119,7 +122,7 @@ export interface FlowUiState {
   clearError: () => void;
   setSessionNotice: (notice: string | null) => void;
 
-  dispatchCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
+  dispatchCommand: <C extends FlowCommand>(cmd: C, signal?: AbortSignal) => Promise<FlowCommandResultMap[C["type"]]>;
   fetchSessionMessages: (sessionId: string) => Promise<void>;
   fetchRoomMessages: (roomId: string) => Promise<void>;
   switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode,
@@ -186,15 +189,19 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       const wsUrl = resolvedUrl.replace(/^http/, "ws") + "/ws";
       const ws = new WebSocket(wsUrl);
       activeSocket = ws;
+      if (get().connected) set({ connected: false, socketSnapshot: undefined });
 
       ws.onopen = () => {
+        if (ws !== activeSocket) return;
         set({ connected: true });
       };
 
       ws.onmessage = (ev) => {
+        if (ws !== activeSocket || ws.readyState !== WebSocket.OPEN) return;
         try {
           const msg = JSON.parse(String(ev.data)) as WsServerMessage;
           if (msg.kind === "state.snapshot" || msg.kind === "domain.event") {
+            if (msg.kind === "domain.event" && !get().socketSnapshot) return;
             const snap = msg.snapshot;
             const previous = get().snapshot;
             if (snap.agentSettings && previous.agentSettings && snap.agentSettings.revision < previous.agentSettings.revision) {
@@ -217,6 +224,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
             if (nextWt) useDesk.getState().sync(nextWt, snap);
             set({
               snapshot: snap,
+              socketSnapshot: snap,
               ...(cleanup ? {
                 messagesBySession: Object.fromEntries(Object.entries(get().messagesBySession)
                   .filter(([id]) => snap.agentSessions.some(s => s.id === id))),
@@ -278,7 +286,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       };
 
       ws.onclose = () => {
-        set({ connected: false });
+        if (ws !== activeSocket) return;
+        set({ connected: false, socketSnapshot: undefined });
         activeSocket = null;
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(connectWs, 1200);
@@ -324,18 +333,22 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   setSessionNotice: (notice) => set({ sessionNotice: notice }),
 
   dispatchCommand: async <C extends FlowCommand>(
-    cmd: C
+    cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> => {
     const { serverUrl } = get();
+    const timeout = cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined;
+    const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
     const res = await fetch(`${serverUrl}/api/command`, {
       method: "POST",
+      signal: requestSignal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
-      signal: cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined,
     }).catch(error => {
       const message = "无法连接本地运行时，请稍后重试。";
-      if (cmd.type.startsWith("worktree.history")) throw new Error(message);
-      if (cmd.type !== "files.search" && cmd.type !== "files.check") set({ lastError: message, surfaceError: null });
+      if (cmd.type.startsWith("worktree.history") && !signal?.aborted) throw new Error(message);
+      if (cmd.type !== "files.search" && cmd.type !== "files.check" && !signal?.aborted) {
+        set({ lastError: message, surfaceError: null });
+      }
       throw error;
     });
     const payload = (await res.json()) as {

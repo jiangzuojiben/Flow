@@ -5,6 +5,7 @@ import { MergeView } from "@codemirror/merge";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { ArrowDown, ArrowUp, TriangleAlert } from "lucide-react";
 import { IconButton, Modal } from "./ui";
+import { useDismissOnNotice } from "./notifications";
 import type { DiskStatus, EditorFile } from "./editorFile";
 import "./externalFileChange.css";
 
@@ -62,6 +63,7 @@ export function ExternalFileChange({ status, session, text, reload }: {
   status: DiskStatus; session: EditorFile; text: string; reload: () => void;
 }) {
   const { conflict, error, busy, comparing, revised } = status;
+  useDismissOnNotice(!!(comparing && conflict), () => session.dismiss());
   if (!conflict && !error) return null;
   const keep = () => void session.run("keep", conflict!.version);
   const compare = () => void session.run("compare");

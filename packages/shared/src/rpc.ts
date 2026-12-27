@@ -33,6 +33,16 @@ import type {
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
 
+export interface WorkspaceSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  useRegex?: boolean;
+  includePattern?: string;
+  excludePattern?: string;
+  /** Return each occurrence with editor coordinates. Older callers get one preview per line. */
+  includePositions?: boolean;
+}
+
 export type CliReturnWarning =
   | { reason: "other"; token: string }
   | { reason: "unknown"; token?: never };
@@ -86,11 +96,11 @@ export type FlowCommand =
       type: "files.list";
       worktreeId: string;
     }
-  | {
+  | ({
       type: "files.search";
       worktreeId: string;
       query: string;
-    }
+    } & WorkspaceSearchOptions)
   | {
       type: "files.create";
       worktreeId: string;
