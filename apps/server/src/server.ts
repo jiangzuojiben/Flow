@@ -338,11 +338,18 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "files.create":
       case "files.search":
       case "files.read":
+      case "files.check":
       case "files.save": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
         if (cmd.type === "files.list") return await listFiles(wt) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.search") return await searchFiles(wt, cmd.query) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.check") {
+          // Use the same path and content checks as a full read, but don't send
+          // the whole document to a polling editor when nothing changed.
+          const file = await readOrSaveFile(wt.path, cmd.path);
+          return { file: file.version === cmd.version ? null : file } as FlowCommandResultMap[C["type"]];
+        }
         const file = cmd.type === "files.create" ? await createFile(wt.path, cmd.path) :
           cmd.type === "files.read" ? await readOrSaveFile(wt.path, cmd.path) :
           await readOrSaveFile(wt.path, cmd.file.path, cmd.file);
