@@ -6,7 +6,7 @@ import { copyText, flow, notice, report, show } from "../../workbench/actions";
 import { IconButton } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import { TicketFiles } from "./TicketAttachments";
-import { setTicketStatus, TicketChecks } from "./TicketReview";
+import { setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
 import {
   enterTicket, InlineAssigneeCell, PRIORITIES, ProjectBadge, startTicket, STATUS_KEYS, STATUS_LABELS, TicketAgentField,
 } from "./ticketShared";
@@ -230,6 +230,8 @@ export function TicketDrawer({
           />
         </div>
       </div>
+
+      <TicketUiReviews ticket={ticket} disabled={busy || dirty}/>
 
       <section className="drawer-section">
         <div className="drawer-section-head">

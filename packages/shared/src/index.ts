@@ -1,5 +1,6 @@
 export type * from "./domain.js";
 export type * from "./gitHistory.js";
+export { UI_REVIEW_DECISIONS } from "./domain.ts";
 export type * from "./rpc.js";
 export * from "./agentCatalog.ts";
 export * from "./agents.ts";

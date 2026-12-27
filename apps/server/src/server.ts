@@ -637,6 +637,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return await hub.pair(cmd) as FlowCommandResultMap[C["type"]];
       case "team.hub.disconnect":
         return await hub.disconnect() as FlowCommandResultMap[C["type"]];
+      case "uiReview.create":
+        return { item: store.createUiReview(cmd) } as FlowCommandResultMap[C["type"]];
+      case "uiReview.update":
+        return { item: store.updateUiReview(cmd) } as FlowCommandResultMap[C["type"]];
+      case "uiReview.delete":
+        store.deleteUiReview(cmd.projectId, cmd.itemId);
+        return { deletedId: cmd.itemId } as FlowCommandResultMap[C["type"]];
+      case "uiReview.decide":
+        return { item: store.decideUiReview(cmd) } as FlowCommandResultMap[C["type"]];
+      case "uiReview.image.read":
+        return { image: store.readUiReviewImage(cmd) } as FlowCommandResultMap[C["type"]];
+      case "uiReview.seedDemo":
+        return { items: store.seedUiReviewDemo(cmd.projectId) } as FlowCommandResultMap[C["type"]];
       case "ticket.temp.create":
         return await tickets.createTemp(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.temp.update":

@@ -35,6 +35,8 @@ import type {
   TicketStatus,
   TicketUiVerifySlot,
   TerminalSessionRecord,
+  UiReviewDecision,
+  UiReviewItemRecord,
   WorkflowDefinitionRecord,
   WorkflowKind,
   WorkflowNodeDef,
@@ -408,6 +410,38 @@ export type FlowCommand =
     }
   | { type: "team.hub.disconnect" }
   | {
+      type: "uiReview.create";
+      projectId: string;
+      ticketId?: string;
+      title: string;
+      description?: string;
+      before: ChatImage;
+      after: ChatImage;
+    }
+  | {
+      type: "uiReview.update";
+      projectId: string;
+      itemId: string;
+      /** Omit to keep the link, pass null to detach. */
+      ticketId?: string | null;
+      title?: string;
+      description?: string;
+      before?: ChatImage;
+      after?: ChatImage;
+    }
+  | { type: "uiReview.delete"; projectId: string; itemId: string }
+  | { type: "uiReview.decide"; projectId: string; itemId: string; decision: UiReviewDecision; note?: string }
+  | {
+      type: "uiReview.image.read";
+      projectId: string;
+      itemId: string;
+      /** Must match the item's current ticket when linked. */
+      ticketId?: string;
+      imageId: string;
+    }
+  /** Replace only the built-in examples in this project. */
+  | { type: "uiReview.seedDemo"; projectId: string }
+  | {
       type: "ticket.temp.create";
       projectId: string;
       baseWorktreeId?: string;
@@ -680,6 +714,12 @@ export type FlowCommandResultMap = {
   "bot.delete": { deletedId: string };
   "team.hub.pair": { hub: TeamHubStatus };
   "team.hub.disconnect": { hub: TeamHubStatus };
+  "uiReview.create": { item: UiReviewItemRecord };
+  "uiReview.update": { item: UiReviewItemRecord };
+  "uiReview.delete": { deletedId: string };
+  "uiReview.decide": { item: UiReviewItemRecord };
+  "uiReview.image.read": { image: ChatImage };
+  "uiReview.seedDemo": { items: UiReviewItemRecord[] };
   "ticket.temp.create": { tempTicket: LocalTempTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.temp.update": { tempTicket: LocalTempTicketRecord };
   "ticket.temp.delete": { deletedId: string };

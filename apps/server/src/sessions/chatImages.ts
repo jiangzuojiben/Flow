@@ -9,9 +9,9 @@ const formats = {
   "image/webp": { ext: "webp", magic: "52494646" },
 };
 
-export function validateImages(images: ChatImage[]) {
+export function validateImages(images: ChatImage[], retainedBytes = 0) {
   if (!Array.isArray(images) || images.length > 4) throw new Error("每条消息最多添加 4 张图片。");
-  let remaining = 6 * 1024 * 1024;
+  let remaining = 6 * 1024 * 1024 - retainedBytes;
   for (const image of images) {
     if (!image || !Object.hasOwn(formats, image.mime) || typeof image.name !== "string" ||
         image.name.length > 255 || typeof image.base64 !== "string" || image.base64.length > 8 * 1024 * 1024) {

@@ -1,12 +1,15 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { GitBranch, Inbox, Loader2, Play, Plus, Settings, ShieldCheck, Trash2, Users } from "lucide-react";
 import type { RoleBotRecord, TeamReviewPipelineRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
-import { botChat, createRoom, deleteRoom, desk, newTerminal, openRoom, removeWorktree, report, show } from "../../workbench/actions";
+import { botChat, createRoom, deleteRoom, desk, newTerminal, notice, openRoom, removeWorktree, report, show } from "../../workbench/actions";
 import { Avatar, IconButton, relativeTime } from "../../workbench/ui";
 import { providerNames } from "../../workbench/tabs";
 import { TicketBoard } from "./TicketBoard";
 import { useNoticeEditor } from "../../workbench/notifications";
+import { useTicketReview } from "./TicketReview";
+import { worktreeForProject } from "./ticketShared";
+import { UiReviewHub } from "../ui-review/UiReviewHub";
 
 interface TeamWorkHubProps {
   worktree: WorktreeRecord;
@@ -34,7 +37,29 @@ export function TeamWorkHub({
   } = useFlowStore();
   const { projects, worktrees, decisionGates } = snapshot;
 
-  const [subTab, setSubTab] = useState<"tickets" | "pipeline" | "rooms" | "bots">("tickets");
+  const [activeTab, setActiveTab] = useState<"tickets" | "ui-review" | "pipeline" | "rooms" | "bots">("tickets");
+  const [ticketId, setTicketId] = useState<string>();
+  function setSubTab(tab: typeof activeTab, id?: string) {
+    setTicketId(id);
+    setActiveTab(tab);
+  }
+  // A jump can come from the workspace or from a different project in the all-tickets view.
+  // Consume it once the correct project's review hub has mounted with its initial filter.
+  const target = useTicketReview(s => s.uiTarget);
+  const reviewTarget = target?.projectId === worktree.projectId ? target : undefined;
+  const subTab = reviewTarget ? "ui-review" : activeTab;
+  useLayoutEffect(() => {
+    if (!target) return;
+    if (!reviewTarget) {
+      const wt = worktreeForProject(target.projectId);
+      if (wt) return selectWorktree(wt.id, false, true);
+      notice("找不到该单子所属项目的工作区");
+    } else {
+      setSubTab("ui-review");
+    }
+    useTicketReview.setState({ uiTarget: undefined });
+  }, [target, reviewTarget, selectWorktree]);
+  const reviews = (snapshot.uiReviewItems ?? []).filter(item => item.projectId === worktree.projectId);
   const ticketScope = useTicketScope(s => s.scope);
   const projectIds = useMemo(() => new Set(projects.map(p => p.id)), [projects]);
   const scopedTickets = useMemo(
@@ -120,6 +145,9 @@ export function TeamWorkHub({
         <button onClick={() => setSubTab("tickets")} aria-pressed={subTab === "tickets"}>
           单子 ({scopedTickets.length + scopedTemps.filter(t => t.status !== "done").length})
         </button>
+        <button onClick={() => setSubTab("ui-review")} aria-pressed={subTab === "ui-review"}>
+          UI 评审 ({reviews.length})
+        </button>
         <button onClick={() => setSubTab("pipeline")} aria-pressed={subTab === "pipeline"}>
           代码评审 ({projectPipelines.length})
         </button>
@@ -132,7 +160,9 @@ export function TeamWorkHub({
       </div>
 
       {subTab === "tickets" && <TicketBoard wt={worktree} scope={ticketScope} tickets={scopedTickets}
-        temps={scopedTemps} epics={scopedEpics}/>}
+        temps={scopedTemps} epics={scopedEpics} initialTicketId={ticketId}/>}
+      {subTab === "ui-review" && <UiReviewHub key={worktree.projectId} projectId={worktree.projectId} items={reviews}
+        initialTarget={reviewTarget} openTicket={id => setSubTab("tickets", id)}/>}
 
       {/* Supervisor + Isolated Writer + Cross-Model Read-Only Reviewer */}
       {subTab === "pipeline" && (

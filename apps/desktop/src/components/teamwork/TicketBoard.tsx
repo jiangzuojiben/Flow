@@ -37,12 +37,14 @@ export function TicketBoard({
   epics,
   tickets,
   temps,
+  initialTicketId,
 }: {
   wt: WorktreeRecord;
   scope: TicketScope;
   epics: TicketEpicRecord[];
   tickets: TeamTicketRecord[];
   temps: LocalTempTicketRecord[];
+  initialTicketId?: string;
 }) {
   const snap = useFlowStore(s => s.snapshot);
   const hub = snap.teamHub;
@@ -64,7 +66,10 @@ export function TicketBoard({
   const [tempCollapsed, setTempCollapsed] = useState(false);
 
   // Drawer selection (projectId + ticketId avoids cross-project E-01-T1 collisions)
-  const [selectedRef, setSelectedRef] = useState<{ projectId: string; ticketId: string } | null>(null);
+  const [selectedRef, setSelectedRef] = useState<{ projectId: string; ticketId: string } | null>(
+    initialTicketId ? { projectId: wt.projectId, ticketId: initialTicketId } : null
+  );
+  const selectedTemp = selectedRef && temps.find(t => t.projectId === selectedRef.projectId && t.id === selectedRef.ticketId);
 
   // Inline quick-create row state
   const [inlineOpen, setInlineOpen] = useState(false);
@@ -638,6 +643,7 @@ export function TicketBoard({
     </div>
 
     {creatingTemp && <TempTicketDialog wt={wt} close={() => setCreatingTemp(false)}/>}
+    {selectedTemp && <TempTicketDialog wt={wt} temp={selectedTemp} close={() => setSelectedRef(null)}/>}
     {quickDialogSeed && (
       <QuickTicketDialog
         wt={wt}

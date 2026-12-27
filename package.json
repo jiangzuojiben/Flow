@@ -24,10 +24,13 @@
     "test:agents": "npm run build && node scripts/agent-check.mjs"
   },
   "devDependencies": {
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
     "@types/node": "^24.0.0",
     "@types/ws": "^8.18.0",
     "electron": "^35.1.5",
     "esbuild": "^0.25.2",
+    "happy-dom": "^21.0.4",
     "playwright-core": "^1.66.1",
     "tsx": "^4.19.4",
     "typescript": "^5.8.2",
