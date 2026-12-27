@@ -57,7 +57,14 @@ it("does not assign a transcript born during overlapping launches, even after bi
   expect(restored.owns(a, "local", 225)).toBe(false);
   expect(restored.owns(a, "local", 250)).toBe(false);
   expect(restored.owns(a, "local", 251)).toBe(true);
+  expect(restored.owns(a, "local", 301)).toBe(true); // +1ms Windows NTFS clock jitter clamps to now.
+  expect(restored.owns(a, "local", 306)).toBe(false); // Beyond allowed jitter is still rejected.
   expect(restored.owns(a, "local", 400)).toBe(false); // Future creation time.
+  // An unbound competitor ending at `now` still fences a +1ms NTFS-jittered file.
+  const c = cli("c", 280);
+  restored.begin(c, true);
+  restored.end(c.activeTerminalId!);
+  expect(restored.owns(a, "local", 301)).toBe(false);
   now.mockReturnValue(450);
   expect(restored.owns(a, "ANOTHER", 400)).toBe(false);
 });
