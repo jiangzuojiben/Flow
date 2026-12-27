@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 
 // Suspend one real IndexedDB callback. Record any put or publication issued
 // when the old code resumes after consent has already been withdrawn.
-function holdDraftWrite(phase) {
+export function holdDraftWrite(phase) {
   const put = IDBObjectStore.prototype.put;
   const open = indexedDB.open.bind(indexedDB);
   const resume = () => {

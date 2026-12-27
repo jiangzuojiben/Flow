@@ -118,7 +118,8 @@ test("a failed preference commit prevents opt-out from deleting still-referenced
 test("validate owner and session identities against the first snapshot before reconciling open and closed tabs", () => {
   const saved = readWorkbench(defaults)!;
   const snapshot = {
-    worktrees: [{ id: "first" }, { id: "second" }], agentSessions: [{ id: "one", worktreeId: "first" }],
+    projects: [{ id: "project" }], worktrees: [{ id: "first", projectId: "project" }, { id: "second", projectId: "project" }],
+    agentSessions: [{ id: "one", worktreeId: "first", projectId: "project" }],
     teamRooms: [], roleBots: [],
   } as unknown as AppStateSnapshot;
   const closed = removeTab(layout, "one");

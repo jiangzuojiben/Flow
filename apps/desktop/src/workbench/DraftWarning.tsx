@@ -35,12 +35,17 @@ export function DraftReadWarning() {
   const blocked = useDraftStatus(s => s.readError);
   const legacy = useDraftStatus(s => s.legacy);
   const recovered = useDraftStatus(s => s.recovered);
+  const isolated = useDraftStatus(s => s.isolated.size);
   const ready = useFlowStore(s => s.ready);
-  if (!blocked && recovered) return <div role="status" className="composer-alert">
-    上次保存中断，已恢复最后一次完整保存的内容。
-    <button className="underline" onClick={() => useDraftStatus.setState({ recovered: false })}>知道了</button>
-  </div>;
-  if (!blocked) return null;
+  if (!blocked) return <>
+    {isolated > 0 && <div role="status" className="composer-alert">
+      有 {isolated} 份草稿暂时无法核对归属，已单独隔离。原工作区和聊天可用后会自动恢复。
+    </div>}
+    {recovered && <div role="status" className="composer-alert">
+      上次保存中断，已恢复最后一次完整保存的内容。
+      <button className="underline" onClick={() => useDraftStatus.setState({ recovered: false })}>知道了</button>
+    </div>}
+  </>;
   return <div role="alert" className="composer-alert">
     {legacy ? "旧版草稿归属或版本待核对。" : "工作台或草稿读取失败，无法核验版本或工作区。"}
     已隔离原副本，暂停保存、发送和加入待发队列。新输入暂存于当前窗口。

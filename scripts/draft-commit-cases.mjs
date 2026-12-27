@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { statfsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { checkDraftOptOut } from "./draft-opt-out-cases.mjs";
+import { checkDraftRetries, checkDraftOwners } from "./draft-lifecycle-cases.mjs";
 
 // Installed in the temporary renderer before any application code. Inspect
 // the actual serialized command, without ever dispatching a chat or queue item.
@@ -282,4 +283,6 @@ export async function checkCommittedDrafts(fixtures) {
   assert.deepEqual(queue(), initialQueue);
   console.log("Draft versions, native quota, Cancel/Discard, intercepted payloads, ownership and legacy import passed");
   await checkDraftOptOut({ ...fixtures, open, cancel, close });
+  await checkDraftRetries({ ...fixtures, open, cancel, close });
+  await checkDraftOwners({ ...fixtures, open, cancel, close });
 }

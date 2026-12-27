@@ -38,14 +38,18 @@ export async function readCopies(keys: string[]) {
 export async function stageCopies(current: Map<string, Attachment>, canWrite: () => boolean) {
   const db = await open();
   try {
-    const failed = new Set<Attachment>();
+    // A superseded batch can stop between files. Unstarted writes must not
+    // receive credit for an earlier transaction's successful completion.
+    const unwritten = new Set(current.values());
     for (const [key, file] of current) {
       // Consent can be withdrawn while opening the DB or committing a put.
       if (!canWrite()) break;
-      try { await transact(db, "readwrite", files => files.put(file, key)); }
-      catch { failed.add(file); }
+      try {
+        await transact(db, "readwrite", files => files.put(file, key));
+        unwritten.delete(file);
+      } catch { /* Keep the missing slot and try the next file. */ }
     }
-    return failed;
+    return unwritten;
   } finally { db.close(); }
 }
 

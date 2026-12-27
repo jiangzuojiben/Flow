@@ -208,10 +208,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
               null;
 
             const cleanup = msg.kind === "state.snapshot" || /\.(removed|deleted)$/.test(msg.event.type);
-            if (cleanup) {
-              reconcileRemoved(snap);
-              rememberSelection(nextWt);
-            }
+            reconcileRemoved(snap, cleanup);
+            if (cleanup) rememberSelection(nextWt);
             if (nextWt) useDesk.getState().sync(nextWt, snap);
             set({
               snapshot: snap,

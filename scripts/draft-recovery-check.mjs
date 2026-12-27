@@ -54,6 +54,7 @@ function inject(fault) {
     Storage.prototype[name] = function (key, ...args) {
       if ([workbench, text, index, checkpoint].includes(key)) window.draftWrites.push([name, key]);
       if ((fault === "blocked" && [workbench, text, index, checkpoint].includes(key)) ||
+          (fault === "prepare" && key === checkpoint && JSON.parse(args[0]).interrupted) ||
           (fault === "publish" && key === checkpoint && !JSON.parse(args[0]).interrupted) ||
           (fault === "body" && key === text) ||
           (fault === "commit" && key === index) || (fault === "preferences" && key === workbench))
@@ -276,7 +277,7 @@ try {
   assert.notEqual(code, withDialog);
   writeFileSync(main, withDialog);
   await checkCommittedDrafts({
-    launch, closed: () => { app = undefined; }, projects, png, composer, button, project, toggle,
+    launch, closed: () => { app = undefined; }, server, root, projects, png, composer, button, project, toggle,
     stored, settle, canLeave, copies, restored, queue, initialQueue,
   });
   assert.equal(server.store.getAgentSession(projects[0].session).policy, "plan_readonly");

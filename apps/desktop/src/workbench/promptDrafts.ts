@@ -3,17 +3,22 @@ import { checkLimits } from "./attachments";
 import type { Attachment, PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
 import { DraftWriteError, ownersOf, prepareDraftCommit, readDraftSnapshot, sameOwners, type DraftSnapshot } from "./draftCommit";
+import { retainedTabs, withoutRemoved, type DraftTargets } from "./draftOwnership";
 import type { Workbench } from "./workbenchStorage";
 
 type Prompts = Record<string, PromptDraft>;
 type Options = { rememberDrafts: boolean; rememberDraftAttachments: boolean };
 type Slot = { key: string; name: string; mime?: string; length: number; digest?: string };
 const slots = new WeakMap<Attachment, Slot>();
+// An index can deliberately contain a missing slot. Only a verified read or
+// an IndexedDB transaction that reached complete proves we have these bytes.
+// A number identifies the latest write attempt while it is in flight.
+const copyState = new WeakMap<Attachment, number | "saved">();
 
 export const useDraftStatus = create(() => ({
   skipped: new Set<string>(), failed: new Set<Attachment>(),
   textError: false, indexError: false, cleanupError: false, preferencesError: false, readError: false, pending: false,
-  recovered: false, legacy: false,
+  recovered: false, legacy: false, isolated: new Set<string>(),
 }));
 
 export function draftsAtRisk() {
@@ -98,6 +103,7 @@ export async function restoreCopies(initial: Prompts) {
     const next = await restoreFile(slot, copies.get(slot.key)).catch((): Attachment =>
       ({ name: file.name, text: "", unavailable: "missing" }));
     slots.set(next, slot);
+    if (!next.unavailable) copyState.set(next, "saved");
     restored.set(file, next);
   }
   // Only replace the very same slots. Text edits, moves, appends and removals
@@ -132,18 +138,16 @@ function additive(previous: DraftSnapshot, text: string | null, index: Record<st
     Array.isArray(slots) && slots.every((slot, i) => slot.key === index[id]?.[i]?.key));
 }
 
-// The text budget applies to all tabs together. If it is exceeded, change
-// only consent in the previous complete version. Never pair old text with
-// a new layout, a subset of edits or newly selected files.
-function retainVersion(previous: DraftSnapshot, keepFiles: boolean, workbench: string) {
+// Apply only consent and confirmed deletions to the last complete version.
+// Never pair old text with a new layout, partial edits or newly selected files.
+function retainVersion(previous: DraftSnapshot, keepFiles: boolean, workbench: string, targets?: DraftTargets) {
   if (!previous.text && !previous.index) return { workbench, text: null, index: null, owners: {} };
   if (!previous.workbench || !previous.owners) throw new Error("无法核验草稿归属");
   const saved = JSON.parse(previous.workbench);
   const { prefs, layouts } = saved.state as Workbench;
   const texts = read(previous.text);
   const files = read(previous.index);
-  const textIds = new Set(texts.map(([id]) => id));
-  const allIds = new Set([...textIds, ...files.map(([id]) => id)]);
+  const allIds = new Set([...texts, ...files].map(([id]) => id));
   if (saved.version !== 0 || prefs.rememberDrafts !== true ||
       (files.length > 0 && prefs.rememberDraftAttachments !== true) ||
       files.some(([, list]) => !Array.isArray(list) || !list.length ||
@@ -151,10 +155,23 @@ function retainVersion(previous: DraftSnapshot, keepFiles: boolean, workbench: s
       texts.some(([, value]) => typeof value !== "string" || !value) ||
       !sameOwners(ownersOf(layouts, allIds), previous.owners)) throw new Error("无法核验草稿版本");
   prefs.rememberDraftAttachments = keepFiles;
+  const next = targets ? withoutRemoved(layouts, targets) : layouts;
+  saved.state.layouts = next;
+  if (targets && prefs.pinned) prefs.pinned = prefs.pinned.filter(id => !targets.removedWorktrees.has(id));
+  const kept = retainedTabs(next);
+  const body = texts.filter(([id]) => kept.has(id));
+  const index = keepFiles ? files.filter(([id]) => kept.has(id)) : [];
   return {
-    workbench: JSON.stringify(saved), text: previous.text, index: keepFiles ? previous.index : null,
-    owners: keepFiles ? previous.owners : ownersOf(layouts, textIds),
+    workbench: JSON.stringify(saved),
+    text: body.length ? JSON.stringify(Object.fromEntries(body)) : null,
+    index: index.length ? JSON.stringify(Object.fromEntries(index)) : null,
+    owners: ownersOf(next, new Set([...body, ...index].map(([id]) => id))),
   };
+}
+
+function indexedSlots(index: string | null) {
+  return new Map<string, Slot>(read(index).flatMap(([, list]) =>
+    Array.isArray(list) ? list.map(slot => [slot.key, slot] as const) : []));
 }
 
 let lastAttempt: string | undefined;
@@ -162,7 +179,8 @@ let sequence = 0;
 let writes = Promise.resolve();
 let needsSweep: boolean | undefined;
 
-export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts }: Workbench, retry = false) {
+export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts }: Workbench, retry = false,
+  targets?: DraftTargets) {
   const status = useDraftStatus.getState();
   if (status.readError) return writes;
   const recent = prefs.rememberDrafts ? Object.entries(prompts).filter(([id]) => ids.has(id)).reverse() : [];
@@ -179,7 +197,7 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
   const text = !overflow && texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null;
   const files = new Map<string, Attachment>();
   const index: Record<string, Slot[]> = Object.create(null);
-  if (!overflow && prefs.rememberDraftAttachments) {
+  if (prefs.rememberDraftAttachments) {
     for (const [id, prompt] of recent.sort(([a], [b]) => a.localeCompare(b))) {
       if (!prompt.attachments.length) continue;
       index[id] = prompt.attachments.map(file => {
@@ -206,34 +224,55 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
     if (!current()) return;
     let published = false;
     let removingFiles = false;
-    let failed = new Set<Attachment>();
+    // A failed checkpoint/text write or an over-budget edit never touches
+    // the outstanding copies. Forget only removed/replaced or opted-out files.
+    const failed = new Set([...files.values()].filter(file => status.failed.has(file) && copyState.get(file) !== "saved"));
     try {
       for (const file of files.values()) {
         const slot = slots.get(file)!;
-        if (!file.unavailable && !slot.digest) {
+        if (!overflow && !file.unavailable && !slot.digest) {
           slot.digest = await fingerprint(file.image?.base64 ?? file.text);
           if (!current()) return;
         }
       }
       const commit = prepareDraftCommit(previous => {
         removingFiles = !prefs.rememberDraftAttachments && previous.index !== null;
-        if (overflow) return retainVersion(previous, prefs.rememberDraftAttachments, workbench);
+        if (overflow) return retainVersion(previous, prefs.rememberDraftAttachments, workbench, targets);
         return {
           workbench, text, index: files.size ? JSON.stringify(index) : null,
           owners: ownersOf(layouts, new Set([...texts.map(([id]) => id), ...Object.keys(index)])),
         };
       });
-      const oldKeys = new Set(read(commit.previous.index).flatMap(([, list]) =>
-        Array.isArray(list) ? list.map(slot => slot.key) : []));
-      const fresh = new Map([...files].filter(([key, file]) =>
-        !file.unavailable && (!oldKeys.has(key) || status.failed.has(file))));
+      const old = indexedSlots(commit.previous.index);
+      const kept = commit.index === commit.previous.index ? old : indexedSlots(commit.index);
+      const fresh = new Map([...files].filter(([key, file]) => {
+        if (file.unavailable) return false;
+        if (!overflow) return !old.has(key) || copyState.get(file) !== "saved";
+        // While oversized, retry only the exact bytes already referenced
+        // by the retained version, never any newly selected attachment.
+        const slot = kept.get(key);
+        return retry && failed.has(file) && !!slot?.digest && slot.digest === slots.get(file)?.digest;
+      }));
       if (fresh.size) {
-        failed = await stageCopies(fresh, current).catch(() => new Set(fresh.values()));
+        for (const file of fresh.values()) copyState.set(file, turn);
+        const refused = await stageCopies(fresh, current).catch(() => new Set(fresh.values()));
+        // A text edit can supersede this publication while a completed put's
+        // callback is pending. Credit only that file's latest transaction.
+        for (const file of fresh.values()) {
+          if (copyState.get(file) !== turn) continue;
+          if (refused.has(file)) {
+            copyState.delete(file);
+            failed.add(file);
+          } else {
+            copyState.set(file, "saved");
+            failed.delete(file);
+          }
+        }
         if (!current()) return;
       }
       // An append can record missing slots without replacing any prior data.
       // A failed replacement must keep the entire old version instead.
-      if (!failed.size || additive(commit.previous, text, index)) {
+      if (overflow || !failed.size || additive(commit.previous, text, index)) {
         commit.publish();
         published = true;
         // Closing or a newer edit can interrupt a sweep after publication.
@@ -241,8 +280,7 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
         needsSweep = (needsSweep ?? commit.previous.workbench !== null) ||
           commit.previous.index !== commit.index || retry || commit.interrupted;
         if (!failed.size && needsSweep) {
-          const keep = commit.index === commit.previous.index ? oldKeys : new Set(files.keys());
-          await pruneCopies(keep, () => current() && commit.ownsFiles());
+          await pruneCopies(new Set(kept.keys()), () => current() && commit.ownsFiles());
           if (current()) needsSweep = false;
         }
       }

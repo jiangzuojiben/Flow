@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { defaults, type Attachment, type PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
 import { readDraftSnapshot } from "./draftCommit";
+import { draftTargets, retainedTabs } from "./draftOwnership";
 import { draftsAtRisk, loadDrafts, restoreCopies, saveDrafts as persist, useDraftStatus } from "./promptDrafts";
 import { emptyLayout, openTab } from "./tabs";
 import { readWorkbench } from "./workbenchStorage";
@@ -125,6 +126,106 @@ test("when the text does not fit, do not substitute a new set of attachments und
 const limit = 512 * 1024;
 const tooLong = "大".repeat(limit + 1);
 
+async function abortAppend(file: Attachment) {
+  const initial = draft("原文", one);
+  await saveDrafts({ a: initial }, ids, all);
+  vi.mocked(stageCopies).mockResolvedValueOnce(new Set([file]));
+  const current = draft(initial.text, one, file);
+  await saveDrafts({ a: current }, ids, all);
+  expect(loadDrafts(all).a.attachments).toHaveLength(2);
+  expect([...disk.values()]).toEqual([one]);
+  expect(useDraftStatus.getState().failed).toEqual(new Set([file]));
+  vi.mocked(stageCopies).mockClear();
+  return current;
+}
+
+test.each(["prepare", "text", "publish"])("an aborted append survives a second error at %s", async phase => {
+  const a = await abortAppend(picture);
+  const deny = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+    if (phase === "text" ? key === textKey :
+        key === "flow.draft-checkpoint.v1" && JSON.parse(value).interrupted === (phase === "prepare")) {
+      throw new Error("denied");
+    }
+    data.set(key, value);
+  });
+  await saveDrafts({ a: { ...a, text: "改动" } }, ids, all);
+  expect(draftsAtRisk()).toBe(true);
+  expect(useDraftStatus.getState().failed.has(picture)).toBe(phase !== "publish");
+  expect(disk.size).toBe(phase === "publish" ? 2 : 1);
+  deny.mockRestore();
+  if (phase === "text") await saveDrafts({ a: { ...a, text: "改动" } }, ids, all, true);
+  await saveDrafts({ a }, ids, all);
+  expect(stageCopies).toHaveBeenCalledTimes(1);
+  expect(draftsAtRisk()).toBe(false);
+  const initial = loadDrafts(all);
+  expect((await restoreCopies(initial))(initial)).toEqual({ a });
+});
+
+test.each([false, true])("a late retry completion only certifies the original transaction (revoke = %s)", async revoke => {
+  const a = await abortAppend(picture);
+  let complete!: () => void;
+  vi.mocked(stageCopies).mockImplementationOnce(files => new Promise(resolve => {
+    for (const [key, file] of files) disk.set(key, file);
+    complete = () => resolve(new Set());
+  }));
+  const pending = saveDrafts({ a }, ids, all, true);
+  await vi.waitFor(() => expect(stageCopies).toHaveBeenCalledOnce());
+  if (revoke) {
+    await saveDrafts({ a }, ids, textOnly);
+    expect(disk.size).toBe(0);
+    vi.mocked(stageCopies).mockImplementationOnce(async files => {
+      for (const [key, file] of files) if (file !== picture) disk.set(key, file);
+      return new Set([picture]);
+    });
+    await saveDrafts({ a }, ids, all);
+    complete();
+    await pending;
+    expect(useDraftStatus.getState().failed.has(picture)).toBe(true);
+  }
+  const next = { a: { ...a, text: "新的正文" } };
+  const edited = saveDrafts(next, ids, all);
+  if (!revoke) complete();
+  await Promise.all([pending, edited]);
+  expect(stageCopies).toHaveBeenCalledTimes(revoke ? 3 : 1);
+  expect(draftsAtRisk()).toBe(false);
+  const saved = loadDrafts(all);
+  expect((await restoreCopies(saved))(saved)).toEqual(next);
+});
+
+test.each(["retry", "return", "replace", "delete", "off"])("an aborted text file remains tracked through overflow and %s", async action => {
+  const a = await abortAppend(two);
+  const over = { a, b: draft(tooLong, picture) };
+  await saveDrafts(over, ids, all);
+  expect(useDraftStatus.getState()).toMatchObject({ skipped: new Set(["b"]), failed: new Set([two]) });
+  expect(stageCopies).not.toHaveBeenCalled();
+  if (action === "off") {
+    await saveDrafts(over, ids, textOnly);
+    expect(useDraftStatus.getState().failed.size).toBe(0);
+    expect(disk.size).toBe(0);
+    return;
+  }
+  if (action === "retry") {
+    await saveDrafts(over, ids, all, true);
+    expect(useDraftStatus.getState().failed.size).toBe(0);
+    expect(draftsAtRisk()).toBe(true);
+    expect([...disk.values()]).toEqual([one, two]);
+  } else if (action === "return") {
+    vi.mocked(stageCopies).mockResolvedValueOnce(new Set([two]));
+    await saveDrafts({ a }, ids, all);
+    await saveDrafts(over, ids, all);
+    expect(useDraftStatus.getState().failed.has(two)).toBe(true);
+  } else {
+    a.attachments = action === "replace" ? [one, { ...two, text: "同名新内容" }] : [one];
+    await saveDrafts(over, ids, all);
+    expect(useDraftStatus.getState().failed.size).toBe(0);
+    expect(stageCopies).not.toHaveBeenCalled();
+  }
+  await saveDrafts({ a }, ids, all);
+  expect(stageCopies).toHaveBeenCalledTimes(action === "return" ? 2 : action === "delete" ? 0 : 1);
+  expect([...disk.values()]).toEqual(a.attachments);
+  expect(draftsAtRisk()).toBe(false);
+});
+
 test("attachment opt-out strips an overflowing draft and an attachment-only owner, retaining the previous text", async () => {
   await saveDrafts({ a: draft("旧正文", one), b: draft("", picture) }, ids, all);
   const edits = { a: draft(tooLong, two), b: draft("", picture) };
@@ -207,6 +308,47 @@ test("refuse overflow cleanup if the committed text no longer has verified owner
   expect(data).toEqual(corrupted);
   expect([...disk.values()]).toEqual([one]);
   expect(useDraftStatus.getState().preferencesError).toBe(true);
+});
+
+test("oversized cleanup filters only confirmed deletions and keeps every old file until publication", async () => {
+  const prefs = { ...defaults, ...all, pinned: ["first", "gone"] };
+  const first = openTab(openTab(emptyLayout(), { id: "a", kind: "session" }), { id: "room", kind: "room" });
+  const withBot = openTab(first, { id: "draft:bot", kind: "draft", providerId: "mock", policy: "plan_readonly", botId: "old-bot" });
+  const offline = openTab(emptyLayout(), { id: "b", kind: "session" });
+  const gone = openTab(emptyLayout(), { id: "c", kind: "session" });
+  const layouts = { first: withBot, offline, gone };
+  const old = { a: draft("旧正文", one), b: draft("暂缺", two), c: draft("已移除", picture),
+    room: draft("群聊"), "draft:bot": draft("Bot", { ...one, text: "不再使用" }) };
+  await persist(old, retainedTabs(layouts), { prefs, layouts }, true);
+  const before = readDraftSnapshot().snapshot;
+  const originalFiles = new Map(disk);
+  const targets = draftTargets({
+    projects: [{ id: "p" }], worktrees: [{ id: "first", projectId: "p" }],
+    agentSessions: [{ id: "a", worktreeId: "first", projectId: "p" }], teamRooms: [], roleBots: [],
+    recentEvents: [
+      { type: "project.removed", entityId: "old", payload: { projectId: "old", worktreeIds: ["gone"] } },
+      { type: "bot.deleted", entityId: "old-bot", payload: { botId: "old-bot" } },
+      { type: "team.room.deleted", entityId: "room", payload: { roomId: "room" } },
+    ],
+  } as unknown as Parameters<typeof draftTargets>[0]);
+  const edits = { a: draft(tooLong, picture), b: old.b };
+  const retry = () => persist(edits, ids, { prefs, layouts: { first, offline } }, true, targets);
+  const fail = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+    if (key === indexKey) throw new Error("denied");
+    data.set(key, value);
+  });
+  await retry();
+  expect(useDraftStatus.getState().indexError).toBe(true);
+  expect(readDraftSnapshot().snapshot).toEqual(before);
+  expect(disk).toEqual(originalFiles);
+  fail.mockRestore();
+  await retry();
+  const saved = readWorkbench(defaults)!;
+  expect(saved.prefs.pinned).toEqual(["first"]);
+  expect([...retainedTabs(saved.layouts)]).toEqual(["a", "b"]);
+  expect((await restoreCopies(saved.prompts))(saved.prompts)).toEqual({ a: old.a, b: old.b });
+  expect([...disk.values()]).toEqual([one, two]);
+  expect(useDraftStatus.getState().skipped.has("a")).toBe(true);
 });
 
 test.each(["preferences", "index", "publication"])("an interrupted %s opt-out keeps the old version until retry", async fault => {

@@ -1,6 +1,7 @@
 import { agentNames, permissionLabels, type AppStateSnapshot } from "@flow/shared";
 import type { Preferences, PromptDraft } from "./desk";
 import { ownersOf, readDraftSnapshot, sameOwners } from "./draftCommit";
+import { draftTargets } from "./draftOwnership";
 import { loadDrafts, useDraftStatus } from "./promptDrafts";
 import { getChat, openTab, type DraftTab, type Layout, type Tab } from "./tabs";
 
@@ -42,24 +43,15 @@ function tabs(layout: Layout) {
   return [...layout.closed, ...layout.groups.flatMap(g => g.tabs)];
 }
 
-export function retainedTabs(layouts: Workbench["layouts"]) {
-  return new Set(Object.values(layouts).flatMap(tabs).map(t => t.id));
-}
-
 // A structurally valid layout can still point at the wrong workspace.
 // Check before the first reconciliation removes tabs absent from that workspace.
 export function draftOwnersMatch(layouts: Workbench["layouts"], prompts: Buffers, snapshot: AppStateSnapshot) {
   const unmatched = new Set(Object.keys(prompts));
-  const worktrees = new Set(snapshot.worktrees.map(w => w.id));
-  const sessions = new Map(snapshot.agentSessions.map(s => [s.id, s.worktreeId]));
-  const rooms = new Map(snapshot.teamRooms.map(r => [r.id, r.worktreeId]));
+  const targets = draftTargets(snapshot);
   for (const [id, layout] of Object.entries(layouts)) {
     for (const tab of tabs(layout)) {
       if (!Object.hasOwn(prompts, tab.id)) continue;
-      if (!unmatched.delete(tab.id) || !worktrees.has(id) || layout.floating?.id === tab.id) return false;
-      if (tab.kind === "session" && sessions.get(tab.id) !== id) return false;
-      if (tab.kind === "room" && rooms.get(tab.id) !== id) return false;
-      if (tab.kind === "draft" && tab.botId && !snapshot.roleBots.some(bot => bot.id === tab.botId)) return false;
+      if (!unmatched.delete(tab.id) || layout.floating?.id === tab.id || !targets.available(id, tab)) return false;
     }
   }
   return !unmatched.size;
