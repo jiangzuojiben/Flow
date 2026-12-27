@@ -10,6 +10,7 @@ import { useDesk } from "./desk";
 import { IconButton } from "./ui";
 import { ChatTarget } from "./ChatTarget";
 import { ContentSearch } from "./ContentSearch";
+import { GitHistory, GitScopePicker, type GitScope } from "./GitHistory";
 import { sectionFor } from "./patchRows";
 import { Explorer } from "./Explorer";
 import { draftReview, locationLabel, removeNote, useReviews } from "./review";
@@ -36,7 +37,7 @@ function ReviewList({ wtId }: { wtId: string }) {
   </div>;
 }
 
-function GitPanel({ wt }: { wt: WorktreeRecord }) {
+function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: () => void }) {
   const diff = useFlowStore(s => s.activeDiff);
   const loading = useFlowStore(s => s.diffLoading);
   const [current, setCurrent] = useState("");
@@ -57,9 +58,9 @@ function GitPanel({ wt }: { wt: WorktreeRecord }) {
   if (wt.baseCommit === "NONE") return <div className="empty-note">此文件夹未使用 Git。</div>;
   return <>
     <div className="git-summary">
-      <GitBranch size={13}/><span className="truncate" title={wt.baseCommit + " → " + diff?.headCommit}>
+      <GitBranch size={13}/><span className="truncate" title={wt.branch + " · " + (diff?.headCommit ?? "")}>
         {wt.branch} · {diff?.headCommit === "UNBORN" ? "首次提交前" :
-          (wt.isMainCheckout ? "HEAD" : wt.baseCommit.slice(0, 7)) + " → " + (diff?.headCommit.slice(0, 7) ?? "…")}
+          (diff?.headCommit.slice(0, 7) ?? "…") + " → 工作区"}
       </span>
       <button className="commit-trigger" onClick={() => show({ type: "commit", wt })}><GitCommitHorizontal size={14}/>暂存与提交</button>
       <IconButton label="创建 Git 检查点" title="创建检查点，不改变分支和暂存区" onClick={() => report(checkpoint())}><Camera/></IconButton>
@@ -94,6 +95,8 @@ function GitPanel({ wt }: { wt: WorktreeRecord }) {
       {loading && !diff ? "正在获取变更…" : !diff ? "暂时无法读取 Git 变更" :
         diff.error || (diff.headCommit === "MISSING" ? "工作区目录不存在" : diff.headCommit === "UNBORN" ? "仓库尚未提交" :
           <><Check size={15}/> 工作区没有更改</>)}
+      {diff?.isClean && !wt.isMainCheckout && diff.headCommit !== wt.baseCommit &&
+        <button className="history-more" onClick={viewBranch}>查看工作树已提交的变更</button>}
     </div>}
   </>;
 }
@@ -119,6 +122,11 @@ const tabs = [
 export function Inspector({ wt }: { wt: WorktreeRecord }) {
   const panel = useDesk(s => s.prefs.panel);
   const [refresh, setRefresh] = useState(0);
+  const [scope, setScope] = useState<GitScope>("uncommitted");
+  const target = useDiffTarget(s => s.target);
+  useEffect(() => {
+    if (target?.wtId === wt.id) setScope("uncommitted");
+  }, [target, wt.id]);
   const label = tabs.find(t => t.id === panel)!.label;
   return <aside className="inspector" aria-label="右侧边栏">
     <div className="panel-tabs title-drag native-inset">
@@ -132,14 +140,23 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
       {panel === "files" && <IconButton label="新建文件" onClick={() => newFile()}><FilePlus/></IconButton>}
       {panel === "files" && <IconButton label="新建目录" onClick={() => show({ type: "newDirectory", wt })}><FolderPlus/></IconButton>}
       {panel !== "events" && <IconButton label={"刷新" + label} onClick={() => {
-        if (panel === "diff") void flow().refreshDiff(wt.id);
+        if (panel === "diff" && scope === "uncommitted") void flow().refreshDiff(wt.id);
         else setRefresh(n => n + 1);
       }}><RefreshCw/></IconButton>}
       <IconButton label="关闭右侧边栏" onClick={() => desk().configure({ rightOpen: false })}><X/></IconButton>
     </div>
     {panel === "files" && <Explorer wt={wt} refresh={refresh}/>}
     {panel === "search" && <ContentSearch wtId={wt.id} refresh={refresh}/>}
-    {panel === "diff" && <><ReviewList wtId={wt.id}/><GitPanel wt={wt}/></>}
+    {panel === "diff" && <>
+      {wt.baseCommit !== "NONE" && <GitScopePicker scope={scope} select={next => {
+        if (next === "uncommitted" && scope !== next) void flow().refreshDiff(wt.id);
+        setScope(next);
+      }}/>}
+      {scope === "uncommitted" || wt.baseCommit === "NONE" ? <>
+        <ReviewList wtId={wt.id}/>
+        <WorkingChanges wt={wt} viewBranch={() => setScope("branch")}/>
+      </> : <GitHistory wt={wt} scope={scope} refresh={refresh}/>}
+    </>}
     {panel === "events" && <Events/>}
   </aside>;
 }
