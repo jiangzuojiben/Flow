@@ -3,6 +3,7 @@ import { GitBranch, GitCommitHorizontal, LoaderCircle, Minus, Plus, RefreshCw } 
 import type { GitIndexSnapshot, WorktreeRecord } from "@flow/shared";
 import { assertSaved, flow, notice, show } from "./actions";
 import { IconButton, Modal } from "./ui";
+import { useNoticeEditor } from "./notifications";
 
 type Change = GitIndexSnapshot["files"][number];
 
@@ -27,6 +28,7 @@ export function GitCommit({ wt }: { wt: WorktreeRecord }) {
   const [busy, setBusy] = useState<"read" | "stage" | "commit" | null>("read");
   const sequence = useRef(0);
   const close = () => { if (!busy || busy === "read") show(null); };
+  useNoticeEditor(message ? "暂存与提交" : undefined, busy === "stage" || busy === "commit");
   const worktreeId = wt.id;
   const handleError = (error: unknown) => {
     flow().clearError();

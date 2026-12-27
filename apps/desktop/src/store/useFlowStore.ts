@@ -97,6 +97,9 @@ export interface FlowUiState {
   serverUrl: string;
   connected: boolean;
   snapshot: AppStateSnapshot;
+  // The UI snapshot can also receive partial HTTP acknowledgements. Only the
+  // current socket's initial state.snapshot can establish live capabilities.
+  socketSnapshot?: AppStateSnapshot;
   activeNav: NavSection;
   selectedProjectId: string | null;
   selectedWorktreeId: string | null;
@@ -186,15 +189,19 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       const wsUrl = resolvedUrl.replace(/^http/, "ws") + "/ws";
       const ws = new WebSocket(wsUrl);
       activeSocket = ws;
+      if (get().connected) set({ connected: false, socketSnapshot: undefined });
 
       ws.onopen = () => {
+        if (ws !== activeSocket) return;
         set({ connected: true });
       };
 
       ws.onmessage = (ev) => {
+        if (ws !== activeSocket || ws.readyState !== WebSocket.OPEN) return;
         try {
           const msg = JSON.parse(String(ev.data)) as WsServerMessage;
           if (msg.kind === "state.snapshot" || msg.kind === "domain.event") {
+            if (msg.kind === "domain.event" && !get().socketSnapshot) return;
             const snap = msg.snapshot;
             const previous = get().snapshot;
             if (snap.agentSettings && previous.agentSettings && snap.agentSettings.revision < previous.agentSettings.revision) {
@@ -217,6 +224,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
             if (nextWt) useDesk.getState().sync(nextWt, snap);
             set({
               snapshot: snap,
+              socketSnapshot: snap,
               ...(cleanup ? {
                 messagesBySession: Object.fromEntries(Object.entries(get().messagesBySession)
                   .filter(([id]) => snap.agentSessions.some(s => s.id === id))),
@@ -278,7 +286,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       };
 
       ws.onclose = () => {
-        set({ connected: false });
+        if (ws !== activeSocket) return;
+        set({ connected: false, socketSnapshot: undefined });
         activeSocket = null;
         if (reconnectTimer) clearTimeout(reconnectTimer);
         reconnectTimer = setTimeout(connectWs, 1200);

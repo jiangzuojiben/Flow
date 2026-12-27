@@ -4,6 +4,7 @@ import type { OrcaProject } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { flow, importProject, notice, show } from "./actions";
 import { Modal } from "./ui";
+import { useNoticeEditor } from "./notifications";
 
 function pathKey(path: string) {
   return window.flowDesktop?.platform === "win32" ? path.replaceAll("\\", "/").toLowerCase() : path;
@@ -32,6 +33,7 @@ export function OrcaProjects() {
   const existing = new Set(projects.map(p => pathKey(p.repoPath)));
   const choices = items.filter(item => item.available && !existing.has(pathKey(item.path)));
   const selected = choices.filter(item => checked.includes(item.path));
+  useNoticeEditor(selected.length ? "从 Orca 添加项目" : undefined, busy);
   const close = () => { if (!busy) show(null); };
   const add = async () => {
     if (busy || !selected.length) return;
