@@ -173,6 +173,8 @@ export interface AgentSessionRecord {
   effort?: string;
   botId?: string;
   lastMessage?: string;
+  /** The last inherited reply has a new local id, independent of its source. */
+  forkedFrom?: { sessionId: string; messageId: string; inheritedMessageId: string };
   queue?: { paused: boolean; items: QueuedPrompt[] };
   /** Live chat turn only. No action means the adapter can only queue input. */
   turn?: { id: string; action?: "steer" | "interrupt"; sendingId?: string };

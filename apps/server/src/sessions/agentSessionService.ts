@@ -531,6 +531,7 @@ export class AgentSessionService {
           if (!this.store.getAgentSession(sessionId)) return false;
           this.store.updateSessionMessage(assistantMessage.id, {
             content: res.outputText || accText,
+            externalId: res.providerTurnId,
             thinking: res.thinkingText || accThinking || undefined,
             toolEvents: finishTools("done"),
             status: "completed",

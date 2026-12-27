@@ -2,8 +2,9 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "rea
 import { Check, GitBranch } from "lucide-react";
 import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, importProject, notice, openFile, openRoom, show, useOverlay, type Overlay } from "./actions";
+import { desk, flow, importProject, notice, openFile, openFileInPane, openRoom, selected, show, useOverlay, type Overlay } from "./actions";
 import { renameFileEntry } from "./fileRename";
+import { originPane } from "./tabSearch";
 import { AGENT_CATALOG, canLaunch } from "@flow/shared";
 import { providerNames, tabName, worktreeName } from "./tabs";
 import { Avatar, mascotCount, Modal } from "./ui";
@@ -108,7 +109,8 @@ function FileForm(props: Extract<Overlay, { type: "newFile" | "newDirectory" }>)
   const { wt, parent } = props;
   const folder = props.type === "newDirectory";
   const markdown = !folder && props.markdown;
-  const [name, setName] = useState("");
+  const origin = folder ? undefined : props.origin;
+  const [name, setName] = useState(folder ? "" : props.initialPath ?? "");
   const path = (parent ? parent + "/" : "") + name.trim() + (markdown && !/\.(md|markdown)$/i.test(name.trim()) ? ".md" : "");
   return <Form title={folder ? "新建目录" : markdown ? "新建 Markdown" : "新建文件"}
     accept={folder ? "创建目录" : "创建文件"} disabled={!name.trim()} submit={async () => {
@@ -116,8 +118,13 @@ function FileForm(props: Extract<Overlay, { type: "newFile" | "newDirectory" }>)
         const result = await flow().dispatchCommand({ type: "files.mkdir", worktreeId: wt.id, path });
         notice("已创建目录 " + result.path);
       } else {
+        if (origin) {
+          const current = selected();
+          if (originPane(origin, current.wt, current.layout) < 0) throw new Error("原工作区或窗格已变更，请重新选择文件位置。");
+        }
         const { file } = await flow().dispatchCommand({ type: "files.create", worktreeId: wt.id, path, createParents: true });
-        openFile(wt.id, file.path);
+        if (!origin) openFile(wt.id, file.path);
+        else if (!openFileInPane(origin, file.path)) notice("文件已创建，原工作区或窗格已变更。");
       }
     }}>
     <p className="modal-sub"><span className="truncate" title={wt.path}>位置 · {parent || wt.path}</span></p>
