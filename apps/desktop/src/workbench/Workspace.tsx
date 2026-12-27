@@ -1,7 +1,8 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk } from "./desk";
+import { flushDrafts, useBuffers, useDesk } from "./desk";
+import { DraftReadWarning } from "./DraftWarning";
 import { addProject, desk, flow, report, show, useOverlay } from "./actions";
 import { IconButton, ResizeHandle } from "./ui";
 import { AppMenu, Rail, Sidebar, SideHeader } from "./Sidebar";
@@ -105,7 +106,7 @@ export function Workspace() {
     const resize = () => setWidth(innerWidth);
     const preventDrop = (e: DragEvent) => { if (e.dataTransfer?.types.includes("Files")) e.preventDefault(); };
     const checkUnsaved = (e: BeforeUnloadEvent) => {
-      if (Object.keys(useBuffers.getState().files).length || Object.keys(useWorkflowDrafts.getState().drafts).length) {
+      if (flushDrafts() || Object.keys(useBuffers.getState().files).length || Object.keys(useWorkflowDrafts.getState().drafts).length) {
         e.preventDefault();
         e.returnValue = true;
       }
@@ -154,6 +155,7 @@ export function Workspace() {
     {wt && floating?.visible && <Suspense fallback={null}>
       <FloatingTerminal wtId={wt.id} name={wt.name} id={floating.id} key={floating.id}/>
     </Suspense>}
+    {!settingsOpen && <DraftReadWarning/>}
     <StatusBar/>
     <Toast/>
     <Dialogs/>

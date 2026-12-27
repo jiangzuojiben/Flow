@@ -1,12 +1,12 @@
 import { create } from "zustand";
 import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, type AgentMutation } from "@flow/shared";
-import type { AgentProviderId, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
+import type { AgentProviderId, CliReturnWarning, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
 import type { CodeContext, ReviewNote } from "./review";
 import {
   activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, splitTab, surfaceAction, tabName, worktreeName,
-  type ChatConfig, type Direction, type DraftTab, type Tab,
+  type ChatConfig, type Direction, type DraftTab, type FileSelection, type Tab,
 } from "./tabs";
 
 export type Overlay =
@@ -33,7 +33,10 @@ export const flow = useFlowStore.getState;
 export const desk = useDesk.getState;
 
 export function fail(error: unknown) {
-  useFlowStore.setState({ lastError: error instanceof Error ? error.message : String(error) });
+  useFlowStore.setState(state => ({
+    lastError: error instanceof Error ? error.message : String(error),
+    surfaceError: state.surfaceError?.cause === error ? state.surfaceError : null,
+  }));
 }
 export function report(action: Promise<unknown>) {
   void action.catch(fail);
@@ -88,9 +91,9 @@ export function removeWorktree(wt: WorktreeRecord) {
   });
 }
 
-export function openFile(wtId: string, path: string, line?: number) {
+export function openFile(wtId: string, path: string, line?: number, selection?: FileSelection) {
   flow().selectWorktree(wtId);
-  desk().open(wtId, { kind: "file", id: "file:" + path, path, line });
+  desk().open(wtId, { kind: "file", id: "file:" + path, path, line, selection });
 }
 
 export function openDiff(wtId: string, path: string) {
@@ -305,7 +308,31 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
   }
 }
 
+function confirmCliReturn(reason: CliReturnWarning["reason"]) {
+  return new Promise<boolean>(resolve => {
+    if (useOverlay.getState().overlay) return resolve(false);
+    const dialog: Overlay = reason === "unknown" ? {
+      type: "confirm", title: "无法确认终端任务状态", neutral: true,
+      message: "原任务可能仍在写入。关闭终端可能会终止任务和子进程，导致未保存的进度丢失。为避免重复写入，新聊天不会带入原对话。取消后会保留终端并停留在 CLI。",
+      accept: "保留终端并新建聊天", run: () => resolve(true),
+    } : {
+      type: "confirm", title: "终端中有其他任务正在运行",
+      message: "返回聊天将关闭当前终端，可能会同时终止其中的任务和子进程，未保存的进度可能丢失。取消后会保留终端并停留在 CLI。",
+      accept: "关闭终端并返回聊天", run: () => resolve(true),
+    };
+    show(dialog);
+    // Escape, the backdrop and the close button all dismiss the overlay.
+    const unsubscribe = useOverlay.subscribe(({ overlay }) => {
+      if (overlay !== dialog) {
+        unsubscribe();
+        resolve(false);
+      }
+    });
+  });
+}
+
 export async function switchSurface(wtId: string, tab: Tab) {
+  if (flow().switchingSurface) return;
   if (savingAgents) await savingAgents;
   const snap = flow().snapshot;
   const chat = getChat(tab, snap);
@@ -340,7 +367,7 @@ export async function switchSurface(wtId: string, tab: Tab) {
   if (tab.kind === "draft") {
     await materialize(wtId, tab, "cli");
   } else if (tab.kind === "session") {
-    await flow().switchSessionSurface(tab.id, target);
+    await flow().switchSessionSurface(tab.id, target, confirmCliReturn);
   }
 }
 

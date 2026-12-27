@@ -9,6 +9,8 @@ import { QuotePreview } from "./SelectionReply";
 import { Action, Avatar, IconButton, Popup } from "./ui";
 import { providerNames } from "./tabs";
 import { useComposerField } from "./useComposerField";
+import { DraftWarning } from "./DraftWarning";
+import { useDraftStatus } from "./promptDrafts";
 
 export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focused: boolean }) {
   const room = useFlowStore(s => s.snapshot.teamRooms.find(r => r.id === id));
@@ -17,6 +19,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const connected = useFlowStore(s => s.connected);
   const prompt = useBuffers(s => s.prompts[id] ?? blankPrompt);
   const { text, quote } = prompt;
+  const isolated = useDraftStatus(s => s.readError);
   const { chatFont, sendWithMod } = useDesk(s => s.prefs);
   const [find, setFind] = useState(false);
   const [sending, setSending] = useState(false);
@@ -50,7 +53,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const choices = token ? members.filter(b => b.name.toLowerCase().includes(token.slice(1).toLowerCase())) : [];
   const mention = (name: string) => insert("@" + name + " ", token);
   const send = async () => {
-    if (running || sending || !text.trim() || !connected || rounds && pending) return;
+    if (isolated || running || sending || !text.trim() || !connected || rounds && pending) return;
     const last = messages?.length ?? 0;
     input.current?.focus({ preventScroll: true });
     setSending(true);
@@ -92,6 +95,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
         {pending && <button className="primary" onClick={() => flow().setActiveNav("inbox")}>处理待决事项</button>}
         <div className="spacer"/>{room.currentRound} / {room.maxRounds} 轮
       </div>
+      <DraftWarning id={id}/>
       <div className="composer">
         {!!choices.length && <div role="listbox" aria-label="提及群聊成员" className="completion-list">
           {choices.map((bot, i) => <button key={bot.id} role="option" className="menu-row"
@@ -129,7 +133,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
             <Action checked={!rounds} onClick={() => setRounds(false)}>仅发消息</Action>
           </Popup>
           {running ? <IconButton label="停止讨论" className="send-button" onClick={stop}><Square size={13} fill="currentColor"/></IconButton> :
-            <IconButton label="发送到群聊" className="send-button" disabled={!text.trim() || sending || !connected || rounds && pending}
+            <IconButton label="发送到群聊" className="send-button" disabled={isolated || !text.trim() || sending || !connected || rounds && pending}
               onClick={() => report(send())}><ArrowUp/></IconButton>}
         </div>
       </div>

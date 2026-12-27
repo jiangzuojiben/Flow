@@ -138,6 +138,10 @@
 .attachment-list { display: flex; flex-wrap: wrap; gap: 4px; max-height: 112px; overflow: auto; margin: 0 6px 8px; }
 .attachment-list button { font-size: 12px; display: flex; gap: 5px; align-items: center; border-radius: 6px; background: #333; padding: 3px 6px; max-width: 100%; }
 .attachment-list img { width: 42px; height: 34px; object-fit: cover; border-radius: 4px; }
+.attachment { display: flex; gap: 2px; max-width: 100%; min-width: 0; }
+.attachment button:first-child { min-width: 0; }
+.attachment strong, .attachment .repair { font-weight: 500; color: #efa76a; flex: none; }
+.attachment .repair:hover { background: var(--hover); text-decoration: underline; }
 .message-images { min-height: 92px; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 100%; }
 .message-images button { cursor: zoom-in; }
 .message-images img { height: 92px; max-width: min(200px, 100%); object-fit: contain; border: 1px solid #454545; border-radius: 10px; }
@@ -304,6 +308,7 @@
 .inline-find input { min-width: 0; flex: 1; font-size: 13px; padding: 0 6px; outline: none; }
 .inline-find small { font-size: 11px; color: #999; }
 .terminal-body { flex: 1; min-height: 0; padding: 29px 9px 5px; }
+.terminal-body:has(+ .terminal-ended button) { overflow: clip; }
 .terminal-body .xterm { height: 100%; }
 .back-chat { color: #b5b5b5; font-weight: 480; font-size: 11px; padding: 2px 5px; }
 .terminal-ended { padding: 6px 14px; background: #292929; color: #c4c4c4; display: flex; align-items: center; justify-content: center; gap: 8px; }
