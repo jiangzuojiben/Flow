@@ -8,6 +8,7 @@ import { ElementPicker } from "./ElementPicker";
 import { localRuntime, webPort } from "../previewAddress";
 import { usePreviews, verifiedAddress, type Preview } from "./previews";
 import { LocalServices } from "./LocalServices";
+import { useNoticeEditor } from "./notifications";
 
 export { usePreviews } from "./previews";
 function remember(id: string, partial: Preview) {
@@ -27,13 +28,26 @@ function address(value: string) {
   return url.href;
 }
 
+export function openPreview(wtId: string, value: string) {
+  const url = address(value);
+  const id = "browser:" + crypto.randomUUID();
+  remember(id, { url });
+  flow().setActiveNav("workspace");
+  desk().open(wtId, { kind: "browser", id });
+}
+
 export function BrowserTab({ wtId, id, active, focused }: {
   wtId: string; id: string; active: boolean; focused: boolean;
 }) {
   const current = usePreviews(s => s[id]);
   const [restoring, setRestoring] = useState(() => current?.service);
   const [initial, setInitial] = useState(() => restoring ? "" : current?.url ?? "");
-  const [value, setValue] = useState(initial);
+  const [committed, setCommitted] = useState(initial);
+  // Keep unsubmitted input local, even if the page updates its title or URL
+  // while a notification confirmation has focus.
+  const [draft, setDraft] = useState<string>();
+  const value = draft ?? committed;
+  useNoticeEditor(draft !== undefined ? "浏览器地址" : undefined, false, () => setDraft(undefined), wtId);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [canBack, setBack] = useState(false);
@@ -52,7 +66,8 @@ export function BrowserTab({ wtId, id, active, focused }: {
     try {
       const url = address(target);
       if (service || current?.service) remember(id, { url, service });
-      setValue(url);
+      setCommitted(url);
+      setDraft(undefined);
       setError("");
       if (!initial) setInitial(url);
       else if (guest()) {
@@ -95,7 +110,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
       if (stale) return;
       if (url) {
         setInitial(url);
-        setValue(url);
+        setCommitted(url);
       } else {
         usePreviews.setState({ [id]: {} });
         setError("无法确认原服务仍属于此工作区，请重新选择本地服务。");
@@ -130,7 +145,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
       if (!ready.current) return;
       const url = view.getURL();
       if (!/^https?:\/\//i.test(url)) return;
-      if (document.activeElement !== field.current) setValue(url);
+      if (document.activeElement !== field.current) setCommitted(url);
       setBack(view.canGoBack());
       setForward(view.canGoForward());
       remember(id, { url, title: view.getTitle() || new URL(url).host });
@@ -176,8 +191,11 @@ export function BrowserTab({ wtId, id, active, focused }: {
         {busy ? <X/> : <RotateCw/>}
       </IconButton>
       <input ref={field} placeholder="输入网址或 localhost 地址" aria-label="网址" value={value} spellCheck={false}
-        disabled={!supported || !!restoring} onFocus={e => e.currentTarget.select()} onChange={e => setValue(e.target.value)}
-        onKeyDown={e => { if (e.key === "Escape") { setValue(current?.url || ""); e.currentTarget.blur(); } }}/>
+        disabled={!supported || !!restoring} onFocus={e => e.currentTarget.select()}
+        onChange={e => setDraft(e.target.value === committed ? undefined : e.target.value)}
+        onKeyDown={e => {
+          if (e.key === "Escape") { setDraft(undefined); setCommitted(current?.url || ""); e.currentTarget.blur(); }
+        }}/>
       {window.flowDesktop?.pickPreviewElement && <IconButton label="选择页面元素" disabled={busy || !!error || !!restoring || !current?.url}
         aria-pressed={picking} onClick={() => { if (find) stopFind(); setPicking(!picking); }}>
         <SquareDashedMousePointer/>

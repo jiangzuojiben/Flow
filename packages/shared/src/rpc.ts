@@ -31,6 +31,21 @@ import type {
   WorktreeRecord,
 } from "./domain.js";
 import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
+import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
+
+export interface WorkspaceSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  useRegex?: boolean;
+  includePattern?: string;
+  excludePattern?: string;
+  /** Return each occurrence with editor coordinates. Older callers get one preview per line. */
+  includePositions?: boolean;
+}
+
+export type CliReturnWarning =
+  | { reason: "other"; token: string }
+  | { reason: "unknown"; token?: never };
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
@@ -80,16 +95,30 @@ export type FlowCommand =
   | {
       type: "files.list";
       worktreeId: string;
+      includeDirectories?: boolean;
     }
-  | {
+  | ({
       type: "files.search";
       worktreeId: string;
       query: string;
-    }
+    } & WorkspaceSearchOptions)
   | {
       type: "files.create";
       worktreeId: string;
       path: string;
+      createParents?: boolean;
+    }
+  | {
+      type: "files.mkdir";
+      worktreeId: string;
+      path: string;
+    }
+  | {
+      type: "files.rename";
+      worktreeId: string;
+      path: string;
+      name: string;
+      directory: boolean;
     }
   | {
       type: "files.read";
@@ -97,9 +126,34 @@ export type FlowCommand =
       path: string;
     }
   | {
+      type: "files.check";
+      worktreeId: string;
+      path: string;
+      version: string;
+    }
+  | {
       type: "files.save";
       worktreeId: string;
       file: WorkspaceFile;
+    }
+  | {
+      type: "worktree.history";
+      worktreeId: string;
+      offset?: number;
+      headCommit?: string;
+    }
+  | {
+      type: "worktree.historyDiff";
+      worktreeId: string;
+      scope: GitComparison;
+    }
+  | {
+      type: "worktree.historyPatch";
+      worktreeId: string;
+      scope: GitComparison;
+      baseCommit: string | null;
+      headCommit: string;
+      path: string;
     }
   | {
       type: "worktree.index";
@@ -189,6 +243,14 @@ export type FlowCommand =
       type: "session.switchSurface";
       sessionId: string;
       targetSurface: SessionSurfaceMode;
+      sourceTerminalId?: string;
+      confirmTerminalClose?: string;
+    }
+  | {
+      type: "session.cancelTerminalClose";
+      sessionId: string;
+      terminalId: string;
+      token: string;
     }
   | {
       type: "session.syncTranscript";
@@ -373,12 +435,18 @@ export type FlowCommandResultMap = {
   "worktree.update": { worktree: WorktreeRecord };
   "worktree.branches": { branches: string[]; current: string };
   "worktree.switchBranch": { worktree: WorktreeRecord };
-  "files.list": { paths: string[]; truncated: boolean };
+  "files.list": { paths: string[]; directories?: string[]; truncated: boolean };
   "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
   "files.read": { file: WorkspaceFile };
+  "files.check": { file: WorkspaceFile | null };
   "files.create": { file: WorkspaceFile };
+  "files.mkdir": { path: string };
+  "files.rename": { from: string; path: string; directory: boolean };
   "files.save": { file: WorkspaceFile };
   "worktree.remove": { removedId: string };
+  "worktree.history": GitHistoryPage;
+  "worktree.historyDiff": GitHistoryDiff;
+  "worktree.historyPatch": { patch: string; truncated: boolean };
   "worktree.index": GitIndexSnapshot;
   "worktree.stage": { path: string; staged: boolean };
   "worktree.commit": { commitSha: string; branch: string };
@@ -399,7 +467,10 @@ export type FlowCommandResultMap = {
     importedCount: number;
     resumeCommand?: string;
     preservedTerminal?: boolean;
+    terminalWarning?: CliReturnWarning;
+    detachedTerminal?: boolean;
   };
+  "session.cancelTerminalClose": { cancelled: boolean };
   "session.syncTranscript": {
     session: AgentSessionRecord;
     importedCount: number;
@@ -441,6 +512,7 @@ export type WsClientMessage =
   | { kind: "pty.attach"; terminalId: string; cols?: number; rows?: number }
   | { kind: "pty.detach"; terminalId: string }
   | { kind: "pty.input"; terminalId: string; data: string }
+  | { kind: "pty.focus"; terminalId: string; focused: boolean }
   | { kind: "pty.resize"; terminalId: string; cols: number; rows: number };
 
 // WebSocket Server -> Client Messages
