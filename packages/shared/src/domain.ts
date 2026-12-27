@@ -132,8 +132,16 @@ export interface SessionMessageRecord {
   createdAt: string;
 }
 
+/** Latest context window for one chat. Never a cumulative billing total. */
+export interface AgentContextUsage {
+  usedTokens: number;
+  windowTokens: number;
+  estimated: boolean;
+}
+
 export type AgentStreamEvent =
   | { type: "session_init"; providerSessionId: string; transcriptPath?: string }
+  | { type: "context_usage"; providerSessionId: string; usage?: AgentContextUsage }
   | { type: "thinking_delta"; text: string }
   | { type: "text_delta"; text: string }
   | { type: "tool_activity"; tool: SessionToolEvent }
@@ -164,6 +172,7 @@ export interface AgentSessionRecord {
   activeTerminalId?: string;
   cliStartedAt?: string;
   lastTurnCompletedAt?: string;
+  contextUsage?: AgentContextUsage;
   status: "idle" | "running" | "waiting_gate" | "error";
   lastError?: string;
   createdAt: string;
