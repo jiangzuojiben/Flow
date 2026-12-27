@@ -10,6 +10,10 @@ export function records(input: unknown): ObjectValue[] {
 }
 export function stringValue(value: unknown) { return typeof value === "string" ? value : ""; }
 
+// Only a negative response is a definite rejection. A broken connection may
+// have dropped the acknowledgement after the agent already took the input.
+export class AgentRpcRejection extends Error {}
+
 interface Client {
   notify: (method: string, params: ObjectValue) => void;
   request: (method: string, params: ObjectValue, signal: AbortSignal) => Promise<unknown>;
@@ -81,7 +85,7 @@ export function startAgentRpc(
     const waiting = pending.get(id);
     if (!waiting) return;
     pending.delete(id);
-    if (msg.error) waiting.reject(new Error(stringValue(record(msg.error).message).slice(0, 1500) || "智能体调用失败"));
+    if (msg.error) waiting.reject(new AgentRpcRejection(stringValue(record(msg.error).message).slice(0, 1500) || "智能体调用失败"));
     else waiting.resolve(record(msg.result));
   }
   proc.stdin.on("error", () => { /* A failed spawn also generates error/close. */ });
@@ -104,13 +108,17 @@ export function startAgentRpc(
     // Some protocols acknowledge a turn first, then complete it by notification.
     // A process dying between those two frames must also release the waiter.
     exited,
-    call(method: string, params: ObjectValue, timeout = 45_000): Promise<ObjectValue> {
+    call(method: string, params: ObjectValue, timeout = 45_000, keepAliveOnTimeout = false): Promise<ObjectValue> {
       if (closed) return Promise.reject(closed);
       const id = ++nextId;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const response = new Promise<ObjectValue>((resolve, reject) => {
         pending.set(id, { method, resolve, reject });
-        if (timeout) timer = setTimeout(() => finish(new Error(`智能体连接超时 · ${method}`), true), timeout);
+        if (timeout) timer = setTimeout(() => {
+          const error = new Error(`智能体连接超时 · ${method}`);
+          if (!keepAliveOnTimeout) finish(error, true);
+          else if (pending.delete(id)) reject(error);
+        }, timeout);
         write({ id, method, params });
       });
       return response.finally(() => clearTimeout(timer));

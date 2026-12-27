@@ -87,6 +87,7 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
       <summary>思考过程</summary><pre>{message.thinking}</pre>
     </details>}
     <ToolActivity wt={wt} tools={message.toolEvents} details={details}/>
+    {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
     {message.content && <div className={"message-body " + message.status}>
       {user ? message.content : <Suspense fallback={message.content}><Reply content={message.content} wt={wt}/></Suspense>}

@@ -49,6 +49,7 @@ export class FlowSqliteStore {
   private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals"> =
     () => ({ installedAgents: [] });
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
+  private liveTurn: (sessionId: string) => AgentSessionRecord["turn"] = () => undefined;
 
   constructor(dbPath: string) {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -162,6 +163,12 @@ export class FlowSqliteStore {
         images_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_queued_prompts ON queued_prompts (session_id, position);
+
+      CREATE TABLE IF NOT EXISTS queue_receipts (
+        session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        request_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, request_id)
+      );
 
       CREATE TABLE IF NOT EXISTS transcript_claims (
         id TEXT PRIMARY KEY,
@@ -342,6 +349,15 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
       this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'revision'").get()) {
+      this.db.exec("ALTER TABLE queued_prompts ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'unconfirmed'").get()) {
+      this.db.exec("ALTER TABLE queued_prompts ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'steered_to'").get()) {
+      this.db.exec("ALTER TABLE session_messages ADD COLUMN steered_to TEXT");
+    }
 
     // Safe additive migrations for existing Step 1/2 SQLite databases
     for (const alterSql of [
@@ -427,6 +443,10 @@ export class FlowSqliteStore {
 
   setLiveTerminalsProvider(provider: () => TerminalSessionRecord[]): void {
     this.liveTerminalsProvider = provider;
+  }
+
+  setLiveTurnProvider(provider: FlowSqliteStore["liveTurn"]): void {
+    this.liveTurn = provider;
   }
 
   subscribe(listener: StoreListener): () => void {
@@ -787,7 +807,7 @@ export class FlowSqliteStore {
   insertSessionMessage(message: import("@flow/shared").SessionMessageRecord, images?: ChatImage[], queuedId?: string): void {
     this.runInTx(() => {
       if (queuedId) {
-        const removed = this.db.prepare("DELETE FROM queued_prompts WHERE session_id = ? AND id = ? AND paused = 0")
+        const removed = this.db.prepare("DELETE FROM queued_prompts WHERE session_id = ? AND id = ? AND paused = 0 AND unconfirmed = 0")
           .run(message.sessionId, queuedId);
         if (removed.changes !== 1) throw new Error("待发消息已变更，请重新确认。");
       }
@@ -795,8 +815,8 @@ export class FlowSqliteStore {
         .prepare(
           `INSERT INTO session_messages (
              id, session_id, role, source, external_id, content, thinking,
-             tool_events_json, status, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             tool_events_json, status, created_at, steered_to
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           message.id,
@@ -808,7 +828,8 @@ export class FlowSqliteStore {
           message.thinking ?? null,
           JSON.stringify(message.toolEvents),
           message.status,
-          message.createdAt
+          message.createdAt,
+          message.steeredTo ?? null
         );
       if (images?.length) {
         const insert = this.db.prepare("INSERT INTO session_images (message_id, position, name, mime, data) VALUES (?, ?, ?, ?, ?)");
@@ -884,7 +905,9 @@ export class FlowSqliteStore {
   listSessionMessages(sessionId: string): import("@flow/shared").SessionMessageRecord[] {
     const rows = this.db
       .prepare(`SELECT m.*, (SELECT count(*) FROM session_images i WHERE i.message_id = m.id) AS image_count
-        FROM session_messages m WHERE session_id = ? ORDER BY created_at ASC, m.rowid ASC`)
+        FROM session_messages m LEFT JOIN session_messages reply ON reply.id = m.steered_to AND reply.session_id = m.session_id
+        WHERE m.session_id = ? ORDER BY coalesce(reply.created_at, m.created_at), coalesce(reply.rowid, m.rowid),
+          m.steered_to IS NULL, m.rowid`)
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSessionMessage(r));
   }
@@ -1809,8 +1832,9 @@ export class FlowSqliteStore {
       .prepare("SELECT * FROM worktrees ORDER BY is_main_checkout DESC, created_at ASC")
       .all() as Array<Record<string, unknown>>;
     const sessionRows = this.db
-      .prepare(`SELECT s.*, (SELECT substr(m.content, 1, 140) FROM session_messages m
-        WHERE m.session_id = s.id AND m.content <> '' ORDER BY m.created_at DESC LIMIT 1)
+      .prepare(`SELECT s.*, (SELECT substr(coalesce(nullif(reply.content, ''), m.content), 1, 140)
+        FROM session_messages m LEFT JOIN session_messages reply ON reply.id = m.steered_to AND reply.session_id = m.session_id
+        WHERE m.session_id = s.id AND m.content <> '' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
         AS last_message FROM agent_sessions s ORDER BY s.updated_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const planRows = this.db
@@ -1851,7 +1875,9 @@ export class FlowSqliteStore {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
       terminals: this.liveTerminalsProvider(),
-      agentSessions: sessionRows.map((r) => ({ ...this.mapSession(r), queue: queues.get(String(r.id)) })),
+      agentSessions: sessionRows.map((r) => ({
+        ...this.mapSession(r), queue: queues.get(String(r.id)), turn: r.status === "running" ? this.liveTurn(String(r.id)) : undefined,
+      })),
       plans: planRows.map((r) => this.mapPlan(r)),
       workflows: workflowRows.map((r) => this.mapWorkflowDef(r)),
       workflowRuns: workflowRunRows.map((r) => this.mapWorkflowRun(r)),
@@ -1939,6 +1965,7 @@ export class FlowSqliteStore {
       sessionId: String(r.session_id),
       role: String(r.role) as import("@flow/shared").SessionMessageRecord["role"],
       source: String(r.source) as import("@flow/shared").SessionMessageRecord["source"],
+      steeredTo: r.steered_to ? String(r.steered_to) : undefined,
       externalId: r.external_id ? String(r.external_id) : undefined,
       imageCount: Number(r.image_count) || undefined,
       content: String(r.content),

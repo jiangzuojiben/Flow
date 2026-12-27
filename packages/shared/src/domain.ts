@@ -125,6 +125,8 @@ export interface SessionMessageRecord {
   source: "chat" | "cli_imported";
   externalId?: string;
   imageCount?: number;
+  /** Assistant message of the running turn that acknowledged this input. */
+  steeredTo?: string;
   content: string;
   thinking?: string;
   toolEvents: SessionToolEvent[];
@@ -152,7 +154,14 @@ export interface QueuedPrompt {
   id: string;
   preview: string;
   imageCount: number;
+  revision?: number;
+  unconfirmed?: boolean;
 }
+
+export type SendNow =
+  | { kind: "send" }
+  | { kind: "steer"; turnId: string }
+  | { kind: "interrupt"; turnId: string; confirmed: true };
 
 export interface AgentSessionRecord {
   id: string;
@@ -165,6 +174,8 @@ export interface AgentSessionRecord {
   botId?: string;
   lastMessage?: string;
   queue?: { paused: boolean; items: QueuedPrompt[] };
+  /** Live chat turn only. No action means the adapter can only queue input. */
+  turn?: { id: string; action?: "steer" | "interrupt"; sendingId?: string };
   surface: SessionSurfaceMode; // Orca-style seamless Chat | CLI toggle
   policy: AgentPermission;
   providerSessionId?: string; // Underlying CLI session UUID for --resume
