@@ -265,6 +265,7 @@
 .inline-find input { min-width: 0; flex: 1; font-size: 13px; padding: 0 6px; outline: none; }
 .inline-find small { font-size: 11px; color: #999; }
 .terminal-body { flex: 1; min-height: 0; padding: 29px 9px 5px; }
+.terminal-body:has(+ .terminal-ended button) { overflow: clip; }
 .terminal-body .xterm { height: 100%; }
 .back-chat { color: #b5b5b5; font-weight: 480; font-size: 11px; padding: 2px 5px; }
 .terminal-ended { padding: 6px 14px; background: #292929; color: #c4c4c4; display: flex; align-items: center; justify-content: center; gap: 8px; }
