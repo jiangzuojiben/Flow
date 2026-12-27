@@ -9,6 +9,7 @@ import { _electron as electron } from "playwright-core";
 import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
 import { checkCommittedDrafts, interceptDraftCommands } from "./draft-commit-cases.mjs";
+import { observeDraftRestore } from "./draft-restore-cases.mjs";
 
 // Installed only in the temporary build. Leave unrelated storage keys alone.
 function inject(fault) {
@@ -119,8 +120,9 @@ try {
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.FLOW_RENDERER_URL;
     delete env.FLOW_SMOKE_TEST;
+    const observer = fault === "decode" || fault === "observe" ? `(${observeDraftRestore.toString()})(${fault === "decode"});` : "";
     writeFileSync(index, html.replace("<head>", () =>
-      `<head><script>(${inject.toString()})(${JSON.stringify(fault)});(${interceptDraftCommands.toString()})();</script>`));
+      `<head><script>${observer}(${inject.toString()})(${JSON.stringify(fault)});(${interceptDraftCommands.toString()})();</script>`));
     app = await electron.launch({ executablePath: electronPath, env, args: [
       join(root, "dist-electron", "main.cjs"), "--user-data-dir=" + join(root, profile),
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
@@ -129,7 +131,8 @@ try {
     page.setDefaultTimeout(15000);
     page.on("pageerror", e => errors.push(e.message));
     await composer().waitFor();
-    await page.locator(".attachment strong").filter({ hasText: "恢复中" }).first().waitFor({ state: "hidden" });
+    if (fault === "decode") await page.waitForFunction(() => !!window.releaseBitmap);
+    else await page.locator(".attachment strong").filter({ hasText: "恢复中" }).first().waitFor({ state: "hidden" });
     await app.evaluate(async ({ BrowserWindow }) => {
       await BrowserWindow.getAllWindows()[0].webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
     });

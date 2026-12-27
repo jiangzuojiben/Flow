@@ -169,7 +169,12 @@ export function reconcileRemoved(snapshot: AppStateSnapshot, cleanup = true,
 
 function restoreAttachments(prompts: Buffers["prompts"]) {
   if (Object.values(prompts).some(p => p.attachments.some(a => a.unavailable === "loading"))) {
-    void restoreCopies(prompts).then(merge => useBuffers.setState(s => ({ prompts: merge(s.prompts) })));
+    void restoreCopies(prompts).then(merge => {
+      // The owner can disappear while decoding. Keep the result private to
+      // its original slot until the next successful ownership check.
+      for (const [id, item] of held) item.prompt = merge({ [id]: item.prompt })[id];
+      useBuffers.setState(s => ({ prompts: merge(s.prompts) }));
+    });
   }
 }
 

@@ -57,7 +57,7 @@ export function DraftReadWarning() {
 }
 
 export function DraftWarning({ id }: { id?: string }) {
-  const { skipped, failed, textError, indexError, cleanupError, preferencesError, pending } = useDraftStatus();
+  const { skipped, failed, textError, indexError, cleanupError, preferencesError, pending, restoring } = useDraftStatus();
   const { rememberDrafts, rememberDraftAttachments } = useDesk(s => s.prefs);
   const clearing = !rememberDraftAttachments && (indexError || cleanupError ||
     (!rememberDrafts || skipped.size > 0) && (textError || preferencesError));
@@ -72,6 +72,9 @@ export function DraftWarning({ id }: { id?: string }) {
   </button>;
   return <>
     {reason && <div role="alert" className="composer-alert">{reason} {retry}</div>}
+    {restoring && <div role="alert" className="composer-alert">
+      草稿附件正在恢复，尚未保存。请等保存完成后再关闭窗口。
+    </div>}
     {skipped.size > 0 && <div role="alert" className="composer-alert">
       {id && skipped.has(id) ? "此草稿文字未保存" : "草稿文字未保存"}，已超出本机草稿容量。
       本次编辑仅保留在当前窗口，请缩短文字或清理其他草稿。{!reason && retry}

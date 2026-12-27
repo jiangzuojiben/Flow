@@ -18,7 +18,7 @@ const over = page => page.getByText(/已超出本机草稿容量/).first().waitF
 
 // Compare the complete renderer request, including the original image bytes.
 // interceptDraftCommands rejects it before any message can reach the server.
-async function verifyRequest(page, { button, server, projects, queue, initialQueue }, body, files, target = 0) {
+export async function verifyRequest(page, { button, server, projects, queue, initialQueue }, body, files, target = 0) {
   const prompt = [body, ...files.filter(f => f.mimeType === "text/plain")
     .map(f => "附件 " + f.name + "\n" + f.buffer.toString("utf8"))].join("\n\n");
   const images = files.filter(f => f.mimeType === "image/png")

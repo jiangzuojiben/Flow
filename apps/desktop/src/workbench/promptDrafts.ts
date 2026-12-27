@@ -10,20 +10,25 @@ type Prompts = Record<string, PromptDraft>;
 type Options = { rememberDrafts: boolean; rememberDraftAttachments: boolean };
 type Slot = { key: string; name: string; mime?: string; length: number; digest?: string };
 const slots = new WeakMap<Attachment, Slot>();
-// An index can deliberately contain a missing slot. Only a verified read or
-// an IndexedDB transaction that reached complete proves we have these bytes.
-// A number identifies the latest write attempt while it is in flight.
-const copyState = new WeakMap<Attachment, number | "saved">();
+// An indexed slot may be missing. A number identifies a write in flight.
+// Only a verified read or a completed transaction in the current consent
+// period proves that the bytes are saved.
+let copyState = new WeakMap<Attachment, number | "indexed" | "saved">();
+// Completed puts can outlive a failed publication. Reuse those exact files
+// only until a successful publication can start a new sweep.
+let staged = new WeakSet<Attachment>();
+const reading = new WeakSet<Attachment>();
 
 export const useDraftStatus = create(() => ({
   skipped: new Set<string>(), failed: new Set<Attachment>(),
   textError: false, indexError: false, cleanupError: false, preferencesError: false, readError: false, pending: false,
-  recovered: false, legacy: false, isolated: new Set<string>(),
+  restoring: false, recovered: false, legacy: false, isolated: new Set<string>(),
 }));
 
 export function draftsAtRisk() {
   const s = useDraftStatus.getState();
-  return !!(s.pending || s.skipped.size || s.failed.size || s.textError || s.indexError || s.cleanupError || s.preferencesError || s.readError);
+  return !!(s.pending || s.restoring || s.skipped.size || s.failed.size || s.textError ||
+    s.indexError || s.cleanupError || s.preferencesError || s.readError);
 }
 
 function read(raw: string | null): [string, unknown][] {
@@ -61,6 +66,7 @@ export function loadDrafts(prefs: Partial<Options>, snapshot?: DraftSnapshot): P
         slots.set(file, { key: slot.key, name, mime: slot.mime, length: slot.length, digest: slot.digest });
         if (snapshot.owners && !slot.digest) file.unavailable = "missing";
       } else file.unavailable = "missing";
+      copyState.set(file, "indexed");
       return file;
     });
   }
@@ -95,7 +101,12 @@ async function restoreFile({ name, mime, length, digest }: Slot, value: unknown)
 }
 
 export async function restoreCopies(initial: Prompts) {
-  const pending = Object.values(initial).flatMap(p => p.attachments).filter(a => a.unavailable === "loading");
+  // A second ownership check must not race the original read with another
+  // one after the database was cleared. Only the first batch merges the slot.
+  const pending = Object.values(initial).flatMap(p => p.attachments).filter(a => a.unavailable === "loading" && !reading.has(a));
+  if (!pending.length) return (current: Prompts) => current;
+  for (const file of pending) reading.add(file);
+  const evidence = copyState;
   const copies = await readCopies(pending.map(file => slots.get(file)!.key)).catch(() => new Map<string, unknown>());
   const restored = new Map<Attachment, Attachment>();
   for (const file of pending) {
@@ -103,9 +114,12 @@ export async function restoreCopies(initial: Prompts) {
     const next = await restoreFile(slot, copies.get(slot.key)).catch((): Attachment =>
       ({ name: file.name, text: "", unavailable: "missing" }));
     slots.set(next, slot);
-    if (!next.unavailable) copyState.set(next, "saved");
+    // The bytes are still useful in memory after opt-out, but neither early
+    // nor late results of this batch can certify a copy after cleanup.
+    if (evidence.has(file)) evidence.set(next, next.unavailable ? "indexed" : "saved");
     restored.set(file, next);
   }
+  for (const file of pending) reading.delete(file);
   // Only replace the very same slots. Text edits, moves, appends and removals
   // that happened while reading take precedence over the startup snapshot.
   return (current: Prompts) => mergeRestored(current, restored);
@@ -124,6 +138,7 @@ function mergeRestored(current: Prompts, restored: Map<Attachment, Attachment>) 
       catch {
         attachments[i] = { name: file.name, text: "", unavailable: "missing" };
         slots.set(attachments[i], slots.get(file)!);
+        if (copyState.has(file)) copyState.set(attachments[i], "indexed");
       }
     });
     prompts[id] = { ...prompt, attachments };
@@ -196,30 +211,42 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
   const overflow = skipped.size > 0;
   const text = !overflow && texts.length ? JSON.stringify(Object.fromEntries(texts.reverse())) : null;
   const files = new Map<string, Attachment>();
+  const isolated = new Set<Attachment>();
+  const waiting: string[] = [];
   const index: Record<string, Slot[]> = Object.create(null);
   if (prefs.rememberDraftAttachments) {
     for (const [id, prompt] of recent.sort(([a], [b]) => a.localeCompare(b))) {
-      if (!prompt.attachments.length) continue;
-      index[id] = prompt.attachments.map(file => {
+      // Keep already indexed files for absent owners, but do not recreate
+      // revoked copies until their workspace and tab can be verified again.
+      const held = status.isolated.has(id);
+      const attachments = held
+        ? prompt.attachments.filter(file => copyState.has(file) || status.failed.has(file)) : prompt.attachments;
+      if (!attachments.length) continue;
+      index[id] = attachments.map(file => {
         const slot = slots.get(file) ?? {
           key: crypto.randomUUID(), name: file.name, mime: file.image?.mime,
           length: file.image?.base64.length ?? file.text.length,
         };
         slots.set(file, slot);
         files.set(slot.key, file);
+        if (held) isolated.add(file);
+        if (file.unavailable === "loading" && !copyState.has(file)) waiting.push(slot.key);
         return slot;
       });
     }
   }
 
   const workbench = JSON.stringify({ state: { prefs, layouts }, version: 0 });
-  const order = Object.entries(index).map(([id, list]) => [id, list.map(slot => slot.key)]);
-  const signature = JSON.stringify([workbench, text, order, [...skipped]]);
+  const order = Object.entries(index).map(([id, list]) => [id, status.isolated.has(id), list.map(slot => slot.key)]);
+  // Loading and ready can have identical keys and text. Once copies have
+  // been cleared that transition must run a new save, even on pagehide.
+  const signature = JSON.stringify([workbench, text, order, [...skipped], waiting]);
   if (!retry && signature === lastAttempt) return writes;
   lastAttempt = signature;
   const turn = ++sequence;
   const current = () => turn === sequence;
-  useDraftStatus.setState({ pending: true, skipped });
+  const restoring = waiting.length > 0;
+  useDraftStatus.setState({ pending: true, skipped, restoring: restoring || status.restoring && files.size > 0 });
   const execute = async () => {
     if (!current()) return;
     let published = false;
@@ -246,14 +273,16 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
       const old = indexedSlots(commit.previous.index);
       const kept = commit.index === commit.previous.index ? old : indexedSlots(commit.index);
       const fresh = new Map([...files].filter(([key, file]) => {
-        if (file.unavailable) return false;
-        if (!overflow) return !old.has(key) || copyState.get(file) !== "saved";
-        // While oversized, retry only the exact bytes already referenced
-        // by the retained version, never any newly selected attachment.
+        if (file.unavailable || isolated.has(file)) return false;
+        if (!overflow) return copyState.get(file) !== "saved" || !old.has(key) && !staged.has(file);
+        // While oversized, write only the exact bytes already referenced by
+        // the retained version: newly decoded copies or an explicit retry.
         const slot = kept.get(key);
-        return retry && failed.has(file) && !!slot?.digest && slot.digest === slots.get(file)?.digest;
+        return (retry || !failed.has(file)) && copyState.get(file) !== "saved" &&
+          !!slot?.digest && slot.digest === slots.get(file)?.digest;
       }));
       if (fresh.size) {
+        const batch = staged;
         for (const file of fresh.values()) copyState.set(file, turn);
         const refused = await stageCopies(fresh, current).catch(() => new Set(fresh.values()));
         // A text edit can supersede this publication while a completed put's
@@ -265,6 +294,7 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
             failed.add(file);
           } else {
             copyState.set(file, "saved");
+            batch.add(file);
             failed.delete(file);
           }
         }
@@ -275,6 +305,8 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
       if (overflow || !failed.size || additive(commit.previous, text, index)) {
         commit.publish();
         published = true;
+        staged = new WeakSet();
+        if (!prefs.rememberDraftAttachments) copyState = new WeakMap();
         // Closing or a newer edit can interrupt a sweep after publication.
         // Resume it on the next successful commit, including a cold restore.
         needsSweep = (needsSweep ?? commit.previous.workbench !== null) ||
@@ -285,12 +317,12 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
         }
       }
       if (current()) useDraftStatus.setState({
-        failed, pending: false, indexError: false, textError: false, cleanupError: false, preferencesError: false,
+        failed, pending: false, restoring, indexError: false, textError: false, cleanupError: false, preferencesError: false,
       });
     } catch (error) {
       const part = error instanceof DraftWriteError ? error.part : "workbench";
       if (current()) useDraftStatus.setState({
-        pending: false, cleanupError: published || removingFiles, failed,
+        pending: false, restoring, cleanupError: published || removingFiles, failed,
         textError: !published && part === "text", indexError: !published && part === "index",
         preferencesError: !published && part === "workbench",
       });

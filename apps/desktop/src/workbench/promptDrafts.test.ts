@@ -83,6 +83,254 @@ test("late reads never overwrite edits, removals, replacements or moves", async 
     .toEqual({ newId: draft("新输入", two, one) });
 });
 
+// Hold the last decode after the text file has already been verified. Both
+// results belong to the same read, including the file before the await.
+async function pauseDecode() {
+  const old = { a: draft("原文", one, picture), b: draft("另一工作区") };
+  await saveDrafts(old, ids, all);
+  const loading = loadDrafts(all);
+  let pause!: () => void, release!: () => void;
+  const decoded = new Promise<void>(resolve => { pause = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  vi.stubGlobal("createImageBitmap", async () => {
+    pause();
+    await held;
+    return { close() {} };
+  });
+  vi.mocked(readCopies).mockImplementation(async () => new Map(disk));
+  const restored = restoreCopies(loading);
+  await decoded;
+  await saveDrafts(loading, ids, all);
+  expect(draftsAtRisk()).toBe(false);
+  vi.mocked(stageCopies).mockClear();
+  return { old, loading, resume: async () => { release(); return restored; } };
+}
+
+test.each(["before", "during", "after", "twice", "off"])("a cold decode completing %s opt-out cannot certify cleared copies", async when => {
+  const { old, loading, resume } = await pauseDecode();
+  let prompts = loading;
+  if (when === "before") prompts = (await resume())(prompts);
+  await saveDrafts(prompts, ids, textOnly);
+  expect(disk.size).toBe(0);
+  expect(data.has(indexKey)).toBe(false);
+  if (when === "during" || when === "off") {
+    prompts = (await resume())(prompts);
+    await saveDrafts(prompts, ids, textOnly);
+  }
+  expect(stageCopies).not.toHaveBeenCalled();
+  if (when === "off") {
+    expect(prompts).toEqual(old);
+    expect(draftsAtRisk()).toBe(false);
+    expect(disk.size).toBe(0);
+    return;
+  }
+  await saveDrafts(prompts, ids, all);
+  if (when === "after" || when === "twice") {
+    if (when === "twice") {
+      await saveDrafts(prompts, ids, textOnly);
+      expect(draftsAtRisk()).toBe(false);
+      await saveDrafts(prompts, ids, all);
+    }
+    expect(draftsAtRisk()).toBe(true);
+    expect(stageCopies).not.toHaveBeenCalled();
+    prompts = (await resume())(prompts);
+    await saveDrafts(prompts, ids, all);
+  }
+  expect(draftsAtRisk()).toBe(false);
+  expect([...disk.values()]).toEqual(old.a.attachments);
+  await saveDrafts(prompts, ids, all, true);
+  expect(stageCopies).toHaveBeenCalledOnce();
+  const cold = loadDrafts(all);
+  expect((await restoreCopies(cold))(cold)).toEqual(old);
+});
+
+test("a failed rewrite after restoring keeps only that file at risk and retries it once", async () => {
+  const { loading, resume } = await pauseDecode();
+  await saveDrafts(loading, ids, textOnly);
+  await saveDrafts(loading, ids, all);
+  const edited = { ...loading, a: { ...loading.a, text: "读取中编辑" } };
+  await saveDrafts(edited, ids, all);
+  const prompts = (await resume())(edited);
+  vi.mocked(stageCopies).mockImplementationOnce(async files => {
+    for (const [key, file] of files) if (!file.image) disk.set(key, file);
+    return new Set([prompts.a.attachments[1]]);
+  });
+  await saveDrafts(prompts, ids, all);
+  expect([...disk.values()]).toEqual([one]);
+  expect(useDraftStatus.getState().failed).toEqual(new Set([prompts.a.attachments[1]]));
+  expect(draftsAtRisk()).toBe(true);
+  await saveDrafts(prompts, ids, all, true);
+  expect(draftsAtRisk()).toBe(false);
+  expect(vi.mocked(stageCopies).mock.calls.map(([files]) => [...files.values()])).toEqual([[one, picture], [picture]]);
+  const cold = loadDrafts(all);
+  expect((await restoreCopies(cold))(cold)).toEqual(prompts);
+});
+
+test.each(["put", "publication"])("a %s failure during re-enable reuses only completed puts before the next sweep", async fault => {
+  const { loading, resume } = await pauseDecode();
+  await saveDrafts(loading, ids, textOnly);
+  const { a } = (await resume())(loading);
+  const edited = { a: { ...a, text: "修改正文" } };
+  const before = readDraftSnapshot().snapshot;
+  const set = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+    if (fault === "publication" && key === "flow.draft-checkpoint.v1" && !JSON.parse(value).interrupted) {
+      throw new Error("denied");
+    }
+    data.set(key, value);
+  });
+  if (fault === "put") vi.mocked(stageCopies).mockImplementationOnce(async files => {
+    for (const [key, file] of files) if (!file.image) disk.set(key, file);
+    return new Set([a.attachments[1]]);
+  });
+  await saveDrafts(edited, ids, all);
+  set.mockRestore();
+  expect(draftsAtRisk()).toBe(true);
+  expect(readDraftSnapshot().snapshot).toEqual(before);
+  expect(disk.size).toBe(fault === "put" ? 1 : 2);
+  await saveDrafts(edited, ids, all, true);
+  expect(draftsAtRisk()).toBe(false);
+  const writes = vi.mocked(stageCopies).mock.calls.flatMap(([files]) => [...files.values()]);
+  expect(writes).toEqual(fault === "put" ? [one, picture, picture] : [one, picture]);
+  expect([...disk.values()]).toEqual([one, picture]);
+  await saveDrafts({}, ids, all);
+  expect(disk.size).toBe(0);
+  await saveDrafts(edited, ids, all);
+  const cold = loadDrafts(all);
+  expect((await restoreCopies(cold))(cold)).toEqual(edited);
+});
+
+test("an interrupted opt-in cannot hide a pending rewrite or lose the previous text-only checkpoint", async () => {
+  const { old, loading, resume } = await pauseDecode();
+  await saveDrafts(loading, ids, textOnly);
+  const prior = readDraftSnapshot().snapshot;
+  const set = vi.spyOn(localStorage, "setItem").mockImplementation((key, value) => {
+    if (key === indexKey) throw new Error("denied");
+    data.set(key, value);
+  });
+  await saveDrafts(loading, ids, all);
+  expect(useDraftStatus.getState()).toMatchObject({ restoring: true, indexError: true });
+  const restored = (await resume())(loading);
+  await saveDrafts(restored, ids, all);
+  expect(draftsAtRisk()).toBe(true);
+  expect(readDraftSnapshot().snapshot).toEqual(prior);
+  expect(stageCopies).not.toHaveBeenCalled();
+  set.mockRestore();
+  await saveDrafts(restored, ids, all, true);
+  expect(draftsAtRisk()).toBe(false);
+  expect([...disk.values()]).toEqual(old.a.attachments);
+  expect(stageCopies).toHaveBeenCalledOnce();
+});
+
+test("a clear retry while decoding invalidates the whole batch even after the first sweep failed", async () => {
+  const { old, loading, resume } = await pauseDecode();
+  vi.mocked(pruneCopies).mockRejectedValueOnce(new Error("blocked"));
+  await saveDrafts(loading, ids, textOnly);
+  expect(useDraftStatus.getState().cleanupError).toBe(true);
+  expect(disk.size).toBe(2);
+  await saveDrafts(loading, ids, textOnly, true);
+  expect(disk.size).toBe(0);
+  expect(draftsAtRisk()).toBe(false);
+  await saveDrafts(loading, ids, all);
+  const restored = (await resume())(loading);
+  await saveDrafts(restored, ids, all);
+  expect([...disk.values()]).toEqual(old.a.attachments);
+  expect(stageCopies).toHaveBeenCalledOnce();
+  expect(draftsAtRisk()).toBe(false);
+});
+
+test("rechecking ownership during a revoked read keeps its results private until the owner returns", async () => {
+  const { old, loading, resume } = await pauseDecode();
+  await saveDrafts(loading, ids, textOnly);
+  await saveDrafts(loading, ids, all);
+  const duplicate = await restoreCopies(loading);
+  expect(duplicate(loading)).toBe(loading);
+  expect(readCopies).toHaveBeenCalledOnce();
+  useDraftStatus.setState({ isolated: new Set(["a"]) });
+  await saveDrafts(loading, ids, all);
+  const restored = (await resume())(loading);
+  await saveDrafts(restored, ids, all, true);
+  expect(data.has(indexKey)).toBe(false);
+  expect(disk.size).toBe(0);
+  expect(stageCopies).not.toHaveBeenCalled();
+  useDraftStatus.setState({ isolated: new Set() });
+  await saveDrafts(restored, ids, all);
+  expect([...disk.values()]).toEqual(old.a.attachments);
+  expect(stageCopies).toHaveBeenCalledOnce();
+});
+
+test("an isolated owner cannot start a rewrite of a failed copy until reverified", async () => {
+  const { loading, resume } = await pauseDecode();
+  await saveDrafts(loading, ids, textOnly);
+  await saveDrafts(loading, ids, all);
+  const prompts = (await resume())(loading);
+  vi.mocked(stageCopies).mockResolvedValueOnce(new Set(prompts.a.attachments));
+  await saveDrafts(prompts, ids, all);
+  const index = data.get(indexKey);
+  expect(JSON.parse(index!).a).toHaveLength(2);
+  useDraftStatus.setState({ isolated: new Set(["a"]) });
+  await saveDrafts(prompts, ids, all, true);
+  expect(data.get(indexKey)).toBe(index);
+  expect(stageCopies).toHaveBeenCalledOnce();
+  expect(draftsAtRisk()).toBe(true);
+  useDraftStatus.setState({ isolated: new Set() });
+  await saveDrafts(prompts, ids, all);
+  expect(draftsAtRisk()).toBe(false);
+  expect([...disk.values()]).toEqual(prompts.a.attachments);
+});
+
+test.each(["remove", "replace", "move"])("late decode after opt-in saves only retained slots after %s", async action => {
+  const { loading, resume } = await pauseDecode();
+  await saveDrafts(loading, ids, off);
+  await saveDrafts(loading, ids, all);
+  const [text, png] = loading.a.attachments;
+  const replacement = { ...one, text: "新内容" };
+  const edits: Record<string, PromptDraft> = action === "remove" ? { a: draft("只保留文字") }
+    : action === "replace" ? { a: draft("改附件", replacement, png) } : { b: draft("已转移", text) };
+  await saveDrafts(edits, ids, all);
+  expect(draftsAtRisk()).toBe(action !== "remove");
+  const restored = (await resume())(edits);
+  await saveDrafts(restored, ids, all);
+  expect(draftsAtRisk()).toBe(false);
+  const expected = action === "remove" ? [] : action === "replace" ? [replacement, picture] : [one];
+  expect([...disk.values()]).toEqual(expected);
+  expect(vi.mocked(stageCopies).mock.calls.flatMap(([files]) => [...files.values()])).toEqual(expected);
+  const cold = loadDrafts(all);
+  expect((await restoreCopies(cold))(cold)).toEqual(restored);
+});
+
+test("late decode completing while another draft exceeds the text limit still writes retained slots and retries refusals", async () => {
+  const { old, loading, resume } = await pauseDecode();
+  await saveDrafts(loading, ids, textOnly);
+  await saveDrafts(loading, ids, all);
+  const oversized = { a: loading.a, b: draft("x".repeat(524289)) };
+  await saveDrafts(oversized, ids, all);
+  expect(useDraftStatus.getState().restoring).toBe(true);
+  expect(useDraftStatus.getState().skipped).toEqual(new Set(["b"]));
+  const decoded = (await resume())(oversized);
+  const extra = { name: "extra.txt", text: "超限时新增" };
+  const withExtra = { ...decoded, a: { ...decoded.a, attachments: [...decoded.a.attachments, extra] } };
+  vi.mocked(stageCopies).mockImplementationOnce(async files => {
+    for (const [key, file] of files) if (!file.image) disk.set(key, file);
+    return new Set([decoded.a.attachments[1]]);
+  });
+  await saveDrafts(withExtra, ids, all);
+  expect([...disk.values()]).toEqual([one]);
+  expect(useDraftStatus.getState().restoring).toBe(false);
+  expect(useDraftStatus.getState().failed).toEqual(new Set([decoded.a.attachments[1]]));
+  expect(draftsAtRisk()).toBe(true);
+  // Typing again while still oversized must not spam retries or stage the new file.
+  await saveDrafts({ ...withExtra, b: draft("y".repeat(524290)) }, ids, all);
+  expect(stageCopies).toHaveBeenCalledTimes(1);
+  // Explicit retry while still oversized writes only the refused retained copy.
+  await saveDrafts(withExtra, ids, all, true);
+  expect(useDraftStatus.getState().failed.size).toBe(0);
+  expect([...disk.values()]).toEqual([one, picture]);
+  expect(vi.mocked(stageCopies).mock.calls.map(([files]) => [...files.values()])).toEqual([[one, picture], [picture]]);
+  // Discarding the oversized edit still leaves the retained version 2/2 readable.
+  const cold = loadDrafts(all);
+  expect((await restoreCopies(cold))(cold)).toEqual(old);
+});
+
 test("a same-name, same-size replacement cannot silently supply different attachment bytes", async () => {
   await saveDrafts({ a: draft("正文", one, picture) }, ids, all);
   const [first, second] = [...disk.keys()];
