@@ -340,7 +340,7 @@ export class AgentSessionService {
       this.store.insertSessionMessage(userMessage, images, queuedId);
       this.store.insertSessionMessage(assistantMessage);
       linkReviews(this.store.db, sessionId, prompt, reviewRefs, { replyId: assistantMessage.id });
-      this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined });
+      this.store.updateAgentSession(sessionId, { status: "running", lastError: undefined, contextUsage: undefined });
       return {
         releaseWriter: this.ptys.protectTurn(currentSession, assistantMessage.id),
         endClaim: this.ptys.beginTurn(currentSession, assistantMessage.id),
@@ -353,6 +353,7 @@ export class AgentSessionService {
 
     let accText = "";
     let accThinking = "";
+    let reportedContext = false;
     const toolMap = new Map<string, SessionToolEvent>();
     const finishTools = (status: "done" | "error") => Array.from(toolMap.values(), tool =>
       tool.status === "running" ? { ...tool, status } : tool);
@@ -379,7 +380,7 @@ export class AgentSessionService {
             try {
               this.store.runInTx(() => {
                 this.ptys.bindTurn(assistantMessage.id, currentSession, ev.providerSessionId);
-                if (!controller.signal.aborted && this.store.getAgentSession(sessionId)) {
+                if (!controller.signal.aborted && this.activeControllers.get(sessionId) === controller && this.store.getAgentSession(sessionId)) {
                   this.store.updateAgentSession(sessionId, {
                     providerSessionId: ev.providerSessionId,
                     transcriptPath: ev.transcriptPath ?? currentSession.transcriptPath,
@@ -390,7 +391,19 @@ export class AgentSessionService {
               this.ptys.deferTurnBind(assistantMessage.id, currentSession, ev.providerSessionId);
             }
           }
-          if (controller.signal.aborted) return;
+          if (controller.signal.aborted || this.activeControllers.get(sessionId) !== controller) return;
+          if (ev.type === "context_usage") {
+            const active = this.store.getAgentSession(sessionId);
+            if (active?.status !== "running" || active.surface !== "chat" || active.model !== currentSession.model ||
+                active.providerId !== currentSession.providerId || !ev.providerSessionId || active.providerSessionId !== ev.providerSessionId) return;
+            reportedContext = true;
+            // Project once into the session snapshot, including for clients reconnecting mid-turn.
+            const prior = active.contextUsage;
+            const { usage } = ev;
+            if (prior?.usedTokens !== usage?.usedTokens || prior?.windowTokens !== usage?.windowTokens ||
+                prior?.estimated !== usage?.estimated) this.store.updateAgentSession(sessionId, { contextUsage: usage });
+            return;
+          }
           if (ev.type === "turn_error") {
             ev.message = diagnostic(ev.message, launchEnv);
           } else if (ev.type === "text_delta") {
@@ -424,15 +437,16 @@ export class AgentSessionService {
         }
         if (controller.signal.aborted) throw new Error("回合已停止");
         if (!this.store.getAgentSession(sessionId)) return;
-        // Resolve transcript path immediately after first real turn if not set
-        const resolvedTranscript =
-          res.transcriptPath ||
-          this.transcriptResolver.resolveAndParse({
-            providerId: currentSession.providerId,
-            cwd: wt.path,
-            providerSessionId: boundNativeId,
-            env: launchEnv,
-          })?.transcriptPath;
+        // Codex exec only streams billing totals. Reuse the already validated
+        // transcript read, never a different session or an earlier prompt.
+        const resolved = res.transcriptPath ? null : this.transcriptResolver.resolveAndParse({
+          providerId: currentSession.providerId,
+          cwd: wt.path,
+          providerSessionId: boundNativeId,
+          env: launchEnv,
+          currentTurn: currentSession.providerId === "codex" && !reportedContext
+            ? { model: currentSession.model, prompt, startedAt: Date.parse(now) } : undefined,
+        });
 
         const completed = this.store.runInTx(() => {
           if (!this.store.getAgentSession(sessionId)) return false;
@@ -447,7 +461,8 @@ export class AgentSessionService {
             sessionId,
             {
               providerSessionId: boundNativeId,
-              transcriptPath: resolvedTranscript ?? currentSession.transcriptPath,
+              transcriptPath: res.transcriptPath || resolved?.transcriptPath || currentSession.transcriptPath,
+              ...(resolved?.contextUsage ? { contextUsage: resolved.contextUsage } : {}),
               lastTurnCompletedAt: new Date().toISOString(),
               status: "idle",
               lastError: undefined,
@@ -479,6 +494,7 @@ export class AgentSessionService {
             status: isAborted ? "idle" : "error",
             lastError: isAborted ? undefined : errMsg,
             lastTurnCompletedAt: undefined,
+            contextUsage: undefined,
           },
           isAborted ? "session.turn.aborted" : "session.turn.failed"
         );
@@ -769,6 +785,7 @@ export class AgentSessionService {
           {
             providerSessionId: resolved.providerSessionId,
             transcriptPath: resolved.transcriptPath,
+            ...(importedCount ? { contextUsage: undefined } : {}),
           },
           importedCount > 0 ? "session.transcript.adopted" : undefined
         );
