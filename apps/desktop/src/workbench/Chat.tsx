@@ -13,6 +13,7 @@ import { Composer } from "./Composer";
 import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
 import { activityState, ToolActivity } from "./ToolActivity";
 import { checkLimits, imageSource } from "./attachments";
+import { useDismissOnNotice } from "./notifications";
 
 const Reply = lazy(() => import("./Reply"));
 
@@ -21,6 +22,7 @@ function Images({ messageId, heights }: { messageId: string; heights: Map<string
   const [images, setImages] = useState<ChatImage[]>([]);
   const [open, setOpen] = useState<ChatImage>();
   const [failed, setFailed] = useState(false);
+  useDismissOnNotice(!!open, () => setOpen(undefined));
   useEffect(() => {
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
