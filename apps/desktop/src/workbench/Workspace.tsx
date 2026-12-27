@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
+import { TerminalShellError } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
 import { DraftReadWarning } from "./DraftWarning";
@@ -61,7 +62,10 @@ function Toast() {
   }, [notice, error]);
   if (!error && !notice) return null;
   return <div className="toast" role={error ? "alert" : "status"}>
-    {error && <CircleAlert size={15} className="danger"/>}<span>{error || notice}</span>
+    {error && <CircleAlert size={15} className="danger"/>}<span>{error instanceof Error ? error.message : error || notice}</span>
+    {error instanceof TerminalShellError && <button className="secondary" onClick={() => {
+      close(); show({ type: "settings", page: "terminal" });
+    }}>修复 Shell</button>}
     <IconButton label="关闭提示" onClick={close}><X/></IconButton>
   </div>;
 }
