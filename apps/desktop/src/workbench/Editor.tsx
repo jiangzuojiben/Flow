@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
-import { defaultKeymap, history, historyField, historyKeymap, indentWithTab } from "@codemirror/commands";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
+import { Compartment, EditorSelection, EditorState, MapMode, Transaction, type Extension } from "@codemirror/state";
+import { diff } from "@codemirror/merge";
 import { bracketMatching, foldGutter, indentOnInput } from "@codemirror/language";
 import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
-import type { WorkspaceFile, WorktreeRecord } from "@flow/shared";
+import type { WorktreeRecord } from "@flow/shared";
 import { copyText, flow, notice, report, show } from "./actions";
 import { useBuffers, useDesk } from "./desk";
 import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
 import Reply from "./Reply";
 import { contextText } from "./review";
+import { EditorFile, editorFile, readError, type DiskStatus } from "./editorFile";
+import { diskReplacement, fileHistory, historyFields } from "./editorHistory";
+import { ExternalFileChange } from "./ExternalFileChange";
 
 const wrapping = new Compartment();
 
@@ -44,8 +48,38 @@ const theme = EditorView.theme({
 
 // Keep undo/selection local to the open tab. Serialized state avoids retaining
 // destroyed views, event listeners and React closures. Never write it to disk.
-const historyFields = { history: historyField };
-const recent = new Map<string, { state: ReturnType<EditorState["toJSON"]>; x: number; y: number }>();
+const recent = new Map<string, { state: ReturnType<EditorState["toJSON"]>; scroll: ReturnType<EditorView["scrollSnapshot"]> }>();
+const saves = new Map<string, Promise<void>>();
+
+function replaceText(editor: EditorView, text: string, scroll = editor.scrollSnapshot()) {
+  const { state } = editor;
+  const previous = state.doc.toString();
+  const changes = state.changes(diff(previous, text, { scanLimit: 500, timeout: 100 }).map(c => ({
+    from: c.fromA, to: c.toA, insert: text.slice(c.fromB, c.toB),
+  })));
+  // A generated file can be rewritten as one large replacement. Positions
+  // inside a deleted block have no surviving anchor, so retain line/column.
+  const next = changes.apply(state.doc);
+  const fallback = (pos: number) => {
+    const before = state.doc.lineAt(pos);
+    const after = next.line(Math.min(before.number, next.lines));
+    return Math.min(after.to, after.from + (pos - before.from));
+  };
+  const deleted = (pos: number) => changes.mapPos(pos, 1, MapMode.TrackDel) === null;
+  const top = scroll.value.range.head;
+  // Map the snapshot's single anchor by the replacement prefix so its pixel
+  // offset and horizontal scroll survive even when the whole block changed.
+  const scrollChanges = deleted(top) ?
+    state.changes({ from: 0, to: top, insert: next.slice(0, fallback(top)) }) : changes;
+  const selection = EditorSelection.create(state.selection.ranges.map(range => {
+    const mapped = range.map(changes, 1);
+    if (!deleted(range.anchor) && !deleted(range.head)) return mapped;
+    return EditorSelection.range(deleted(range.anchor) ? fallback(range.anchor) : mapped.anchor,
+      deleted(range.head) ? fallback(range.head) : mapped.head);
+  }), state.selection.mainIndex);
+  editor.dispatch({ changes, selection, effects: scroll.map(scrollChanges) }, diskReplacement());
+}
+
 function isOpen(key: string) {
   const wt = key.slice(0, key.indexOf(":"));
   return useDesk.getState().layouts[wt]?.groups.some(g => g.tabs.some(t => wt + ":" + t.id === key));
@@ -60,7 +94,8 @@ export function Editor({ wt, tab, focused }: {
   const key = wt.id + ":" + tab.id;
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
-  const base = useRef<WorkspaceFile | null>(null);
+  const session = useRef<EditorFile | null>(null);
+  const [status, setStatus] = useState<DiskStatus>({});
   const dirty = useBuffers(s => !!s.files[key]);
   const wrap = useDesk(s => s.prefs.wrapLines);
   const markdown = /\.(md|markdown)$/i.test(tab.path);
@@ -82,37 +117,38 @@ export function Editor({ wt, tab, focused }: {
   const [reload, setReload] = useState(0);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
-  const saving = useRef(false);
   const save = async () => {
-    const file = useBuffers.getState().files[key];
-    if (!file || saving.current) return;
-    saving.current = true;
-    try {
-      const result = await flow().dispatchCommand({ type: "files.save", worktreeId: wt.id, file });
-      base.current = result.file;
-      const current = useBuffers.getState().files[key];
-      useBuffers.getState().setFile(key, current && current !== file
-        ? { ...current, version: result.file.version } : undefined);
-      notice("已保存 " + tab.path);
-    } finally {
-      saving.current = false;
-    }
+    if (!session.current || saves.has(key)) return;
+    const pending = session.current.run("save");
+    saves.set(key, pending);
+    try { await pending; } finally { saves.delete(key); }
   };
-  useEffect(() => {
+  // Capture the viewport before React detaches the scroll container on tab switches.
+  useLayoutEffect(() => {
     let stale = false;
+    const draft = () => useBuffers.getState().files[key];
+    const target = { worktreeId: wt.id, path: tab.path };
     setError("");
     setLoaded(false);
-    Promise.all([flow().dispatchCommand({ type: "files.read", worktreeId: wt.id, path: tab.path }), language(tab.path)])
-      .then(([{ file }, syntax]) => {
+    const read = async () => {
+      // Tab switching destroys the view, but a pending save owns the draft
+      // until its final version is known.
+      await saves.get(key);
+      try {
+        const { file } = await flow().dispatchCommand({ type: "files.read", ...target });
+        return { disk: editorFile(file), error: undefined };
+      } catch (error) {
+        return { disk: undefined, error: readError(error) };
+      }
+    };
+    Promise.all([read(), language(tab.path)]).then(([{ disk, error }, syntax]) => {
       if (stale || !host.current) return;
-      const buffer = useBuffers.getState().files[key];
-      const original = file.text.replace(/\r\n/g, "\n");
-      base.current = { ...file, text: original, version: buffer?.version ?? file.version };
-      const doc = buffer?.text ?? original;
+      const doc = draft()?.text ?? disk?.text;
+      if (doc === undefined) return setError(error!);
       const cached = recent.get(key);
       recent.delete(key);
       const extensions: Extension[] = [
-          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), history(),
+          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), fileHistory,
           indentOnInput(), bracketMatching(), foldGutter(), syntax, theme, oneDark,
           wrapping.of(useDesk.getState().prefs.wrapLines ? EditorView.lineWrapping : []),
           keymap.of([
@@ -120,27 +156,39 @@ export function Editor({ wt, tab, focused }: {
             ...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab,
           ]),
           EditorView.updateListener.of(update => {
-            if (!update.docChanged || !base.current) return;
-            const text = update.state.doc.toString();
-            useBuffers.getState().setFile(key, text === base.current.text.replace(/\r\n/g, "\n") ? undefined :
-              { ...base.current, text });
+            if (update.docChanged && !update.transactions.some(t => t.annotation(Transaction.remote))) {
+              session.current?.edit(update.state.doc.toString());
+            }
           }),
       ];
-      const restore = cached && cached.state.doc === doc;
-      const state = restore ? EditorState.fromJSON(cached.state, { extensions }, historyFields) :
-        EditorState.create({ doc, extensions });
-      const editor = new EditorView({ parent: host.current, state });
-      if (restore) editor.scrollDOM.scrollTo(cached.x, cached.y);
+      const restoreHistory = cached?.state.doc === doc;
+      const state = cached
+        ? EditorState.fromJSON(cached.state, { extensions }, restoreHistory ? historyFields : undefined)
+        : EditorState.create({ doc, extensions });
+      const editor = new EditorView({ parent: host.current, state, scrollTo: cached?.scroll });
+      if (cached && !restoreHistory) replaceText(editor, doc, cached.scroll);
       view.current = editor;
+      session.current = new EditorFile({
+        draft, setDraft: value => useBuffers.getState().setFile(key, value),
+        publish: setStatus, replace: text => replaceText(editor, text), composing: () => editor.compositionStarted,
+        check: async version => (await flow().dispatchCommand({ type: "files.check", ...target, version })).file,
+        save: async file => {
+          const result = await flow().dispatchCommand({ type: "files.save", worktreeId: wt.id, file });
+          if (!stale) notice("已保存 " + tab.path);
+          return result.file;
+        },
+      }, disk, error);
       setLoaded(true);
     }).catch(e => { if (!stale) setError(e.message); });
     return () => {
       stale = true;
+      session.current?.close();
+      session.current = null;
       const editor = view.current;
       if (editor && isOpen(key)) {
         recent.set(key, {
           state: editor.state.toJSON(historyFields),
-          x: editor.scrollDOM.scrollLeft, y: editor.scrollDOM.scrollTop,
+          scroll: editor.scrollSnapshot(),
         });
         if (recent.size > 12) recent.delete(recent.keys().next().value!);
       }
@@ -148,6 +196,26 @@ export function Editor({ wt, tab, focused }: {
       view.current = null;
     };
   }, [wt.id, tab.path, key, reload]);
+  useEffect(() => {
+    // Resolving a conflict removes its focused button. Keep Ctrl+S available
+    // without stealing focus from another pane or an open dialog.
+    if (status.busy === false && focused && !preview && document.activeElement === document.body) {
+      view.current?.focus();
+    }
+  }, [status.busy, focused, preview]);
+  useEffect(() => {
+    const check = () => {
+      if (!document.hidden && !view.current?.compositionStarted) void session.current?.run("poll");
+    };
+    const timer = setInterval(check, 2000);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      clearInterval(timer);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, []);
   useEffect(() => {
     view.current?.dispatch({ effects: wrapping.reconfigure(wrap ? EditorView.lineWrapping : []) });
   }, [wrap]);
@@ -190,7 +258,17 @@ export function Editor({ wt, tab, focused }: {
       window.removeEventListener("keydown", handle, true);
     };
   }, [focused, loaded, preview]);
-  const refresh = () => { useBuffers.getState().setFile(key, undefined); setReload(i => i + 1); };
+  const refresh = () => {
+    const current = session.current;
+    if (!current) return setReload(i => i + 1);
+    // The native confirmation dialog returns focus to its opener on close.
+    if (!preview) view.current?.focus();
+    if (!dirty) return void current.run("poll");
+    show({
+      type: "confirm", title: "重新加载文件？", message: "将放弃当前文件中未保存的更改。", accept: "重新加载",
+      run: () => current.run("reload", status.conflict?.version),
+    });
+  };
   return <div className="editor-pane">
     <div className="editor-header">
       <span className="truncate">{tab.path}</span>
@@ -202,12 +280,12 @@ export function Editor({ wt, tab, focused }: {
         <IconButton label="自动换行 (Alt+Z)" aria-pressed={wrap} onClick={toggleWrap}><WrapText/></IconButton>
       </>}
       <IconButton label="复制相对路径" onClick={() => copyText(tab.path)}><Copy/></IconButton>
-      <IconButton label="重新加载文件" onClick={() => dirty ? show({
-        type: "confirm", title: "重新加载文件？", message: "将放弃当前文件中未保存的更改。", accept: "重新加载", run: refresh,
-      }) : refresh()}><RefreshCw/></IconButton>
-      <IconButton label="保存文件 (Ctrl+S)" disabled={!dirty} onClick={() => report(save())}><Save/></IconButton>
+      <IconButton label="重新加载文件" disabled={status.busy} onClick={refresh}><RefreshCw/></IconButton>
+      <IconButton label="保存文件 (Ctrl+S)" disabled={!dirty || status.busy} onClick={() => report(save())}><Save/></IconButton>
     </div>
     {error && <div className="empty-note">{error}</div>}
+    {loaded && session.current && <ExternalFileChange status={status} session={session.current}
+      text={useBuffers.getState().files[key]?.text ?? ""} reload={refresh}/>}
     {preview && <article tabIndex={0} className="markdown-preview message-body">
       <Reply content={view.current?.state.doc.toString() ?? ""} wt={wt} path={tab.path}/>
     </article>}
