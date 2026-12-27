@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  Activity, Camera, Check, ChevronDown, ChevronRight, File, FilePlus, Files, Folder, FolderOpen, GitBranch,
+  Activity, Camera, Check, File, FilePlus, Files, FolderPlus, GitBranch,
   FileDiff, GitCommitHorizontal, Pencil, RefreshCw, Search, X,
 } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
@@ -10,70 +10,10 @@ import { useDesk } from "./desk";
 import { IconButton } from "./ui";
 import { ChatTarget } from "./ChatTarget";
 import { ContentSearch } from "./ContentSearch";
+import { GitHistory, GitScopePicker, type GitScope } from "./GitHistory";
 import { sectionFor } from "./patchRows";
-import { useFiles } from "./useFiles";
+import { Explorer } from "./Explorer";
 import { draftReview, locationLabel, removeNote, useReviews } from "./review";
-
-type Tree = { name: string; path: string; children: Map<string, Tree> };
-function makeTree(paths: string[]) {
-  const root = new Map<string, Tree>();
-  for (const path of paths) {
-    let level = root;
-    const parts = path.split("/");
-    let full = "";
-    for (const name of parts) {
-      full = full ? full + "/" + name : name;
-      let child = level.get(name);
-      if (!child) {
-        child = { name, path: full, children: new Map() };
-        level.set(name, child);
-      }
-      level = child.children;
-    }
-  }
-  return root;
-}
-
-function Branch({ tree, wtId, level = 0, filter }: { tree: Map<string, Tree>; wtId: string; level?: number; filter: boolean }) {
-  const [expanded, setExpanded] = useState<string[]>([]);
-  const [limit, setLimit] = useState(220);
-  const sorted = useMemo(() => [...tree.values()].sort((a, b) =>
-    Number(!!b.children.size) - Number(!!a.children.size) || a.name.localeCompare(b.name)), [tree]);
-  return <>{sorted.slice(0, limit).map(({ name, path, children }) => {
-    const dir = children.size > 0;
-    const open = filter || expanded.includes(path);
-    return <div key={path}>
-      <button className="file-row" style={{ paddingLeft: 10 + level * 13 }} title={path}
-        aria-expanded={dir ? open : undefined}
-        onClick={() => {
-          if (!dir) openFile(wtId, path);
-          else setExpanded(open ? expanded.filter(x => x !== path) : [...expanded, path]);
-        }}>
-        {dir ? open ? <><ChevronDown/><FolderOpen/></> : <><ChevronRight/><Folder/></> : <><span style={{ width: 13 }}/><File/></>}
-        <span className="truncate">{name}</span>
-      </button>
-      {dir && open && <Branch tree={children} wtId={wtId} level={level + 1} filter={filter}/>}
-    </div>;
-  })}
-    {sorted.length > limit && <button className="file-row" onClick={() => setLimit(n => n + 220)}>显示更多…</button>}
-  </>;
-}
-
-function Explorer({ wt, refresh }: { wt: WorktreeRecord; refresh: number }) {
-  const { paths, loading, error, truncated } = useFiles(wt.id, refresh);
-  const [query, setQuery] = useState("");
-  const tree = useMemo(() => makeTree(!query ? paths :
-    paths.filter(p => p.toLowerCase().includes(query.toLowerCase())).slice(0, 500)), [paths, query]);
-  return <>
-    <div className="filter-input"><Search size={14}/><input value={query} aria-label="筛选文件" placeholder="筛选文件"
-      onChange={e => setQuery(e.target.value)}/></div>
-    <div className="inspector-scroll">
-      {tree.size ? <Branch tree={tree} wtId={wt.id} filter={Boolean(query)}/> :
-        <p className="empty-note">{loading ? "正在读取…" : error || "没有匹配的文件"}</p>}
-      {truncated && <p className="empty-note">仅列出前 20,000 个文件</p>}
-    </div>
-  </>;
-}
 
 function ReviewList({ wtId }: { wtId: string }) {
   const notes = useReviews(s => s.notes).filter(n => n.wtId === wtId);
@@ -97,7 +37,7 @@ function ReviewList({ wtId }: { wtId: string }) {
   </div>;
 }
 
-function GitPanel({ wt }: { wt: WorktreeRecord }) {
+function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: () => void }) {
   const diff = useFlowStore(s => s.activeDiff);
   const loading = useFlowStore(s => s.diffLoading);
   const [current, setCurrent] = useState("");
@@ -118,9 +58,9 @@ function GitPanel({ wt }: { wt: WorktreeRecord }) {
   if (wt.baseCommit === "NONE") return <div className="empty-note">此文件夹未使用 Git。</div>;
   return <>
     <div className="git-summary">
-      <GitBranch size={13}/><span className="truncate" title={wt.baseCommit + " → " + diff?.headCommit}>
+      <GitBranch size={13}/><span className="truncate" title={wt.branch + " · " + (diff?.headCommit ?? "")}>
         {wt.branch} · {diff?.headCommit === "UNBORN" ? "首次提交前" :
-          (wt.isMainCheckout ? "HEAD" : wt.baseCommit.slice(0, 7)) + " → " + (diff?.headCommit.slice(0, 7) ?? "…")}
+          (diff?.headCommit.slice(0, 7) ?? "…") + " → 工作区"}
       </span>
       <button className="commit-trigger" onClick={() => show({ type: "commit", wt })}><GitCommitHorizontal size={14}/>暂存与提交</button>
       <IconButton label="创建 Git 检查点" title="创建检查点，不改变分支和暂存区" onClick={() => report(checkpoint())}><Camera/></IconButton>
@@ -155,6 +95,8 @@ function GitPanel({ wt }: { wt: WorktreeRecord }) {
       {loading && !diff ? "正在获取变更…" : !diff ? "暂时无法读取 Git 变更" :
         diff.error || (diff.headCommit === "MISSING" ? "工作区目录不存在" : diff.headCommit === "UNBORN" ? "仓库尚未提交" :
           <><Check size={15}/> 工作区没有更改</>)}
+      {diff?.isClean && !wt.isMainCheckout && diff.headCommit !== wt.baseCommit &&
+        <button className="history-more" onClick={viewBranch}>查看工作树已提交的变更</button>}
     </div>}
   </>;
 }
@@ -180,6 +122,11 @@ const tabs = [
 export function Inspector({ wt }: { wt: WorktreeRecord }) {
   const panel = useDesk(s => s.prefs.panel);
   const [refresh, setRefresh] = useState(0);
+  const [scope, setScope] = useState<GitScope>("uncommitted");
+  const target = useDiffTarget(s => s.target);
+  useEffect(() => {
+    if (target?.wtId === wt.id) setScope("uncommitted");
+  }, [target, wt.id]);
   const label = tabs.find(t => t.id === panel)!.label;
   return <aside className="inspector" aria-label="右侧边栏">
     <div className="panel-tabs title-drag native-inset">
@@ -191,15 +138,25 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
     <div className="inspector-title">
       <strong>{label}</strong>
       {panel === "files" && <IconButton label="新建文件" onClick={() => newFile()}><FilePlus/></IconButton>}
+      {panel === "files" && <IconButton label="新建目录" onClick={() => show({ type: "newDirectory", wt })}><FolderPlus/></IconButton>}
       {panel !== "events" && <IconButton label={"刷新" + label} onClick={() => {
-        if (panel === "diff") void flow().refreshDiff(wt.id);
+        if (panel === "diff" && scope === "uncommitted") void flow().refreshDiff(wt.id);
         else setRefresh(n => n + 1);
       }}><RefreshCw/></IconButton>}
       <IconButton label="关闭右侧边栏" onClick={() => desk().configure({ rightOpen: false })}><X/></IconButton>
     </div>
     {panel === "files" && <Explorer wt={wt} refresh={refresh}/>}
     {panel === "search" && <ContentSearch wtId={wt.id} refresh={refresh}/>}
-    {panel === "diff" && <><ReviewList wtId={wt.id}/><GitPanel wt={wt}/></>}
+    {panel === "diff" && <>
+      {wt.baseCommit !== "NONE" && <GitScopePicker scope={scope} select={next => {
+        if (next === "uncommitted" && scope !== next) void flow().refreshDiff(wt.id);
+        setScope(next);
+      }}/>}
+      {scope === "uncommitted" || wt.baseCommit === "NONE" ? <>
+        <ReviewList wtId={wt.id}/>
+        <WorkingChanges wt={wt} viewBranch={() => setScope("branch")}/>
+      </> : <GitHistory wt={wt} scope={scope} refresh={refresh}/>}
+    </>}
     {panel === "events" && <Events/>}
   </aside>;
 }
