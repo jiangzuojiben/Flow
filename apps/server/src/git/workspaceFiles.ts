@@ -1,6 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -71,6 +72,23 @@ async function filePath(root: string, path: string, maxSize: number) {
   if (!stat.isFile() || stat.nlink > 1) throw new Error("只能打开常规文件");
   if (stat.size > maxSize) throw new Error("文件过大，请用外部编辑器打开");
   return actual;
+}
+
+// Discovery needs just the metadata prefix, with the same workspace boundary
+// as the editor. Never allocate a buffer based on an untrusted file's size.
+export async function readWorkspaceHeader(root: string, path: string) {
+  const full = await filePath(root, path, FILE_LIMIT);
+  const handle = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > FILE_LIMIT) throw new Error("无法读取文件头");
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(4096), 0, 4096, 0);
+    const bytes = buffer.subarray(0, bytesRead);
+    if (bytes.includes(0)) throw new Error("不支持二进制文件");
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: bytesRead < stat.size });
+  } finally {
+    await handle.close();
+  }
 }
 
 function version(text: string) {

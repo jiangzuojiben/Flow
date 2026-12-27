@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
-  ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Square, SquareTerminal,
+  ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
 } from "lucide-react";
 import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
@@ -27,14 +27,11 @@ import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
+import { completionToken, slashChoices, type ComposerChoice } from "./composerChoices";
+import { useComposerCatalog } from "./useComposerCatalog";
 import { matchingFiles, useFiles } from "./useFiles";
 
 type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean };
-const actions = [
-  ["/new", "新建聊天"], ["/terminal", "在工作区打开终端"], ["/diff", "查看 Git 变更"],
-  ["/files", "打开资源管理器"], ["/plan", "设为只读规划"], ["/write", "允许修改工作区"],
-  ["/help", "显示快捷键"],
-];
 
 export function Composer({ wt, chat, focused }: Props) {
   const snapshot = useFlowStore(s => s.snapshot);
@@ -73,16 +70,16 @@ export function Composer({ wt, chat, focused }: Props) {
 
   const { fieldProps, input, insert, composing, setCursor, hide, prefix } = useComposerField(text,
     (text, pastes) => update({ text, pastes }), prompt.pastes);
-  const match = prefix.match(/(?:^|\s)(@[^@\n\s]*|\/[a-z]*)$/i);
-  const token = match?.[1] ?? "";
+  const token = completionToken(prefix);
   const mention = !recoveryOnly && token.startsWith("@");
   const files = useFiles(mention ? wt.id : undefined);
-  const choices = mention
-    ? matchingFiles(files.paths, token.slice(1), 10).map(path => [path, ""])
-    : actions.filter(([cmd]) => cmd.startsWith(token.toLowerCase()) &&
-      (cmd !== "/plan" || permissions.includes("plan_readonly")) &&
-      (cmd !== "/write" || permissions.includes("worktree_write")));
-  const showHints = Boolean(token) && (mention || choices.length > 0);
+  const catalog = useComposerCatalog(!recoveryOnly && token.startsWith("/") && connected && !unavailable, wt,
+    chat.providerId, draft ? undefined : chat.id, snapshot.agentSettings?.revision);
+  const choices: ComposerChoice[] = mention
+    ? matchingFiles(files.paths, token.slice(1), 10).map(token => ({ kind: "file", token, source: "" }))
+    : slashChoices(token, permissions, catalog.entries);
+  const showHints = Boolean(token);
+  const selected = choices[index] ? index : 0;
 
   useEffect(() => {
     if (window.flowDesktop?.getHostname) void window.flowDesktop.getHostname().then(setHost).catch(() => {});
@@ -98,10 +95,10 @@ export function Composer({ wt, chat, focused }: Props) {
     });
     return () => cancelAnimationFrame(frame);
   }, [focused, target, approval?.id]);
-  useEffect(() => { setIndex(0); }, [token]);
+  useEffect(() => { setIndex(0); }, [token, wt.id, chat.id, chat.providerId]);
   useEffect(() => {
     suggestions.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
-  }, [index]);
+  }, [selected, token]);
 
   const attach = async (list: FileList, replace?: Attachment) => {
     setReading(n => n + 1);
@@ -116,13 +113,17 @@ export function Composer({ wt, chat, focused }: Props) {
     } finally { setReading(n => n - 1); }
   };
 
-  const choose = (choice: string) => {
-    if (mention) {
-      insert((/\s/.test(choice) ? '@"' + choice + '"' : "@" + choice) + " ", token);
+  const choose = (choice: ComposerChoice) => {
+    if (choice.kind === "file") {
+      insert((/\s/.test(choice.token) ? '@"' + choice.token + '"' : "@" + choice.token) + " ", token);
+      return;
+    }
+    if (choice.kind !== "builtin") {
+      insert(choice.token + " ", token);
       return;
     }
     insert("", token);
-    switch (choice) {
+    switch (choice.token) {
       case "/terminal": report(newTerminal()); break;
       case "/new": newChat(chat.providerId); break;
       case "/diff": desk().showPanel("diff", false); break;
@@ -134,7 +135,8 @@ export function Composer({ wt, chat, focused }: Props) {
   };
   const send = async () => {
     if (disabled) return;
-    if (choices.some(([cmd]) => cmd === text.trim()) && token === text.trim() && !mention) return choose(token);
+    const builtin = choices.find(choice => choice.kind === "builtin" && choice.token === token && token === text);
+    if (builtin) return choose(builtin);
     input.current?.focus({ preventScroll: true });
     setSending(true);
     let id = chat.id;
@@ -170,15 +172,16 @@ export function Composer({ wt, chat, focused }: Props) {
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
-        setIndex(i => (i + (e.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length);
+        setIndex((selected + (e.key === "ArrowDown" ? 1 : -1) + choices.length) % choices.length);
         return;
       }
-      if ((e.key === "Enter" || e.key === "Tab") && choices[index]) {
+      if ((e.key === "Enter" || e.key === "Tab") && choices[selected]) {
         e.preventDefault();
-        choose(choices[index][0]);
+        choose(choices[selected]);
         return;
       }
     }
+    if (catalog.loading && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       if (!isolated && !draft && chat.queue?.paused && !hasContent && !prompt.pasteMissing && (e.ctrlKey || e.metaKey)) {
@@ -220,13 +223,24 @@ export function Composer({ wt, chat, focused }: Props) {
       onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
       onDragLeave={e => { if (!e.currentTarget.contains(e.relatedTarget as Node)) setDragging(false); }}
       onDrop={e => { e.preventDefault(); setDragging(false); if (e.dataTransfer.files.length) report(attach(e.dataTransfer.files)); }}>
-      {showHints && <div role="listbox" className="completion-list" ref={suggestions}>
-        <div className="menu-title">{mention ? "引用工作区文件" : "快捷命令"}</div>
-        {choices.map(([choice, hint], i) => <button key={choice} role="option" className="menu-row"
-          aria-selected={i === index} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
-          {mention ? <File/> : <Slash/>}<span className="truncate">{choice}</span><small>{hint}</small>
-        </button>)}
-        {!choices.length && <div className="empty-note">{files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件"}</div>}
+      {showHints && <div role="listbox" aria-label={mention ? "引用工作区文件" : "快捷命令"}
+        className={"completion-list" + (mention ? "" : " slash-list")} ref={suggestions}>
+        <div className="menu-title">{mention ? "引用工作区文件" : "快捷命令"}
+          {!mention && <span role="status">{catalog.note}</span>}
+        </div>
+        {choices.map((choice, i) => {
+          const origin = choice.kind === "builtin" ? "Flow 内置" :
+            providerNames[chat.providerId] + (choice.kind === "skill" ? " 技能" : " 命令");
+          return <button key={choice.kind + ":" + choice.token} role="option" className="menu-row"
+            title={mention ? choice.token : [choice.token, origin, choice.source].join(" · ")}
+            aria-selected={i === selected} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
+            {mention ? <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
+            <span className="truncate">{choice.token}</span>
+            {!mention && <><small className="truncate">{choice.source}</small><small className="choice-origin">{origin}</small></>}
+          </button>;
+        })}
+        {!choices.length && !catalog.loading && <div className="empty-note">{mention
+          ? files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件" : "未找到匹配的命令或技能"}</div>}
       </div>}
       {prompt.quote && <QuotePreview id={chat.id} quote={prompt.quote} input={input}/>}
       {attachments}
