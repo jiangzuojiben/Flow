@@ -91,6 +91,20 @@ export function isForkReply(message: SessionMessageRecord) {
     message.status === "completed" && !!message.content.trim();
 }
 
+/** Only Flow-generated values travel with a fork warning. Never echo CLI errors or thread IDs. */
+export class ForkReviewRequired extends Error {
+  readonly review: { requestId: string; startedAt: number; retryToken?: string; changed?: boolean };
+  constructor(review: ForkReviewRequired["review"]) {
+    const when = new Date(review.startedAt).toLocaleString("zh-CN");
+    const reason = review.retryToken
+      ? (review.changed ? "原回答、工作区或智能体设置已变更。" : "Flow 无法核验分叉结果。") +
+        "Codex 可能已创建原生副本，其中可能包含所选回答之后的消息。再次创建可能产生重复副本。"
+      : "Codex 已创建原生副本，Flow 尚未保存分叉。恢复时会重新核验该副本，不会再次创建。";
+    super(reason + "请在 Codex 会话历史中找到 " + when + " 前后的记录，核对原问题和最后一轮回答。");
+    this.review = review;
+  }
+}
+
 // Native CLI resume syntax. Providers not listed must keep the old tab and
 // open a separate terminal instead of silently starting with empty context.
 export const resumeFlags: Readonly<Partial<Record<AgentProviderId, string>>> = {

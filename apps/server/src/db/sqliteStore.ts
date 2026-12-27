@@ -137,6 +137,19 @@ export class FlowSqliteStore {
         inherited_message_id TEXT NOT NULL
       );
 
+      -- A missing verified ID means that the request may have reached Codex.
+      -- Also guard by boundary when the renderer loses its request ID on restart.
+      CREATE TABLE IF NOT EXISTS codex_fork_attempts (
+        request_id TEXT PRIMARY KEY,
+        source_session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        source_message_id TEXT NOT NULL,
+        token TEXT NOT NULL UNIQUE,
+        started_at INTEGER NOT NULL,
+        binding TEXT NOT NULL,
+        verified_id TEXT COLLATE NOCASE UNIQUE,
+        UNIQUE (source_session_id, source_message_id)
+      );
+
       CREATE TABLE IF NOT EXISTS session_images (
         message_id TEXT NOT NULL REFERENCES session_messages(id) ON DELETE CASCADE,
         position INTEGER NOT NULL,

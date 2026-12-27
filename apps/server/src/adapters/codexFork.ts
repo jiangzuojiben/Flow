@@ -40,7 +40,7 @@ async function* turns(rpc: AgentRpc, threadId: string, full: boolean) {
   } while (cursor);
 }
 
-export async function forkCodex({ source, cwd, history, signal }: ForkRequest, settings: AgentSettingsService) {
+export async function forkCodex({ source, cwd, history, signal, verifiedId, beforeCreate }: ForkRequest, settings: AgentSettingsService) {
   if (history.some(m => m.source !== "chat" || m.status !== "completed"))
     throw new Error("Codex 暂不支持分叉含有未完成回合或 CLI 导入消息的记录。");
   const { file, base, env, custom } = resolveProgram("codex", source.policy, "chat", settings);
@@ -51,6 +51,7 @@ export async function forkCodex({ source, cwd, history, signal }: ForkRequest, s
     notify() {},
     async request() { throw new Error("Forking cannot approve or execute tools"); },
   }, AbortSignal.any([signal, AbortSignal.timeout(60_000)]), "codex");
+  let recording = false;
   try {
     await rpc.call("initialize", {
       clientInfo: { name: "flow", title: "Flow", version: "0.1.0" }, capabilities: { experimentalApi: true },
@@ -76,15 +77,25 @@ export async function forkCodex({ source, cwd, history, signal }: ForkRequest, s
     // Copying history never needs workspace writes, tool approvals or a model turn.
     // The regular resume path applies the session's policy when the user sends.
     const permission = { sandbox: "read-only", approvalPolicy: "never", approvalsReviewer: "user" };
-    const fork = await rpc.call("thread/fork", {
-      threadId, lastTurnId: ids.at(-1), excludeTurns: true, cwd, model: source.model, ...permission,
-    });
+    // Recovery only reads the child whose original fork response already
+    // passed the permission checks. Never resume or modify an uncertain ID.
+    if (!verifiedId) {
+      recording = true;
+      beforeCreate();
+      recording = false;
+    }
+    const fork = verifiedId
+      ? await rpc.call("thread/read", { threadId: verifiedId, includeTurns: false })
+      : await rpc.call("thread/fork", {
+        threadId, lastTurnId: ids.at(-1), excludeTurns: true, cwd, model: source.model, ...permission,
+      });
     const child = record(fork.thread);
     const id = stringValue(child.id);
     const sandbox = record(fork.sandbox).type ?? fork.sandbox;
     requireMatch(/^[a-zA-Z0-9][\w.-]{0,200}$/.test(id) && id.toLowerCase() !== threadId.toLowerCase() && child.forkedFromId === threadId &&
-      child.ephemeral === false && sameDir(child.cwd) && child.modelProvider === parent.modelProvider &&
-      (sandbox === permission.sandbox || sandbox === "readOnly") &&
+      child.ephemeral === false && sameDir(child.cwd) && child.modelProvider === parent.modelProvider);
+    if (verifiedId) requireMatch(id === verifiedId);
+    else requireMatch((sandbox === permission.sandbox || sandbox === "readOnly") &&
       fork.approvalPolicy === permission.approvalPolicy && fork.approvalsReviewer === permission.approvalsReviewer);
     let count = 0;
     for await (const turn of turns(rpc, id, false)) {
@@ -95,6 +106,7 @@ export async function forkCodex({ source, cwd, history, signal }: ForkRequest, s
     return { providerSessionId: id };
   } catch {
     // Never return raw CLI diagnostics (they may echo launch secrets or paths).
+    if (recording) throw new Error("原回答、工作区或智能体设置已变更，或无法保存分叉请求。未向 Codex 发起分叉。");
     throw new Error("Codex 无法核验分叉的回合或权限。请确认 CLI 支持按回合分叉，且本地聊天记录完整。");
   } finally {
     await rpc.close();

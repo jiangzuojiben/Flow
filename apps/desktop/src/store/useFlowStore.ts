@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { ForkReviewRequired } from "@flow/shared";
 import { reconcileRemoved, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
@@ -322,6 +323,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cmd),
     }).catch(error => {
+      if (cmd.type === "session.fork" && get().snapshot.agentSessions.some(s => s.id === cmd.sessionId && s.providerId === "codex"))
+        throw new Error("未收到分叉结果。Codex 可能已创建副本，请先核对会话历史中的最后一轮回答。重新点击分叉会先检查上次请求。");
       if (cmd.type !== "files.search") set({ lastError: "无法连接本地运行时，请稍后重试。" });
       throw error;
     });
@@ -329,8 +332,10 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       ok: boolean;
       result?: FlowCommandResultMap[C["type"]];
       error?: string;
+      forkReview?: ForkReviewRequired["review"];
     };
     if (!res.ok || !payload.ok || payload.result === undefined) {
+      if (cmd.type === "session.fork" && payload.forkReview) throw new ForkReviewRequired(payload.forkReview);
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
       if (!cmd.type.startsWith("files.")) set({ lastError: errMsg });
       throw new Error(errMsg);

@@ -1,9 +1,9 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronRight, GitFork, LoaderCircle } from "lucide-react";
-import { canLaunch, isForkReply, supportsSessionFork, type AgentSessionRecord, type SessionMessageRecord } from "@flow/shared";
+import { canLaunch, ForkReviewRequired, isForkReply, supportsSessionFork, type AgentSessionRecord, type SessionMessageRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { flow, openChat, report, selected, useMessageTarget } from "./actions";
-import { IconButton } from "./ui";
+import { IconButton, Modal } from "./ui";
 
 type ForkControls = {
   fork?: (messageId: string) => Promise<void>;
@@ -18,21 +18,30 @@ const ForkContext = createContext<ForkControls>({});
 export function ChatForks({ session, children }: { session?: AgentSessionRecord; children: ReactNode }) {
   const sessionId = session?.id;
   const [pending, setPending] = useState<string>();
+  const [review, setReview] = useState<{ messageId: string; error: ForkReviewRequired }>();
   const request = useRef<{ messageId: string; requestId: string; busy: boolean } | undefined>(undefined);
   const available = useFlowStore(s => s.connected && s.snapshot.installedAgents.some(a =>
     a.providerId === session?.providerId && canLaunch(a, "chat")));
-  const fork = useCallback(async (messageId: string) => {
+  const fork = useCallback(async (messageId: string, confirmed?: ForkReviewRequired["review"]) => {
     if (!sessionId || request.current?.busy) return;
     // Retrying after a lost HTTP response must reopen the already committed child.
-    const requestId = request.current?.messageId === messageId ? request.current.requestId : crypto.randomUUID();
+    const requestId = confirmed?.requestId ??
+      (request.current?.messageId === messageId ? request.current.requestId : crypto.randomUUID());
+    setReview(undefined);
     request.current = { messageId, requestId, busy: true };
     setPending(messageId);
     try {
-      const result = await flow().dispatchCommand({ type: "session.fork", sessionId, messageId, requestId });
+      const result = await flow().dispatchCommand({
+        type: "session.fork", sessionId, messageId, requestId, retryToken: confirmed?.retryToken,
+      });
       request.current = undefined;
       // A native fork can take a while. Don't steal focus back from another tab.
       if (flow().activeNav === "workspace" && selected().tab?.id === sessionId)
         openChat(result.session.worktreeId, result.session.id);
+    } catch (error) {
+      if (!(error instanceof ForkReviewRequired) || flow().activeNav !== "workspace" || selected().tab?.id !== sessionId)
+        throw error;
+      setReview({ messageId, error });
     } finally {
       if (request.current) request.current.busy = false;
       setPending(undefined);
@@ -43,7 +52,22 @@ export function ChatForks({ session, children }: { session?: AgentSessionRecord;
   const controls = useMemo(() => ({
     fork: enabled ? fork : undefined, pending, from, worktreeId: session?.worktreeId,
   }), [enabled, fork, pending, from, session?.worktreeId]);
-  return <ForkContext.Provider value={controls}>{children}</ForkContext.Provider>;
+  const retry = !!review?.error.review.retryToken;
+  return <ForkContext.Provider value={controls}>
+    {children}
+    {review && <Modal title={retry ? "再次创建分叉？" : "恢复已有分叉？"} close={() => setReview(undefined)}>
+      <div className="form-body">
+        <p className="confirm-copy">{review.error.message}</p>
+        <footer>
+          <button type="button" data-autofocus className="secondary" onClick={() => setReview(undefined)}>取消</button>
+          <button type="button" className={retry ? "destructive" : "primary"}
+            onClick={() => report(fork(review.messageId, review.error.review))}>
+            {retry ? "仍要创建新副本" : "核验并恢复"}
+          </button>
+        </footer>
+      </div>
+    </Modal>}
+  </ForkContext.Provider>;
 }
 
 export function ForkAction({ message }: { message: SessionMessageRecord }) {

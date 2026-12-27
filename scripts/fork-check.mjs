@@ -1,6 +1,6 @@
-// Run after npm run build. Use a private Electron profile and only the built-in mock.
+// Run after npm run build. Use private Electron profiles and offline fixtures only.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -29,20 +29,24 @@ async function until(test, message) {
     await pause(40);
   }
 }
-async function start() {
+async function start(offlineCodex) {
   const reservation = createServer();
   const port = await bindTestPort(reservation);
   await new Promise(resolve => reservation.close(resolve));
-  server = await createFlowServer({ dataDir, port });
+  server = await createFlowServer({ dataDir: offlineCodex ? join(root, "recovery") : dataDir, port });
   const send = server.sessions.sendMessage.bind(server.sessions);
   server.sessions.sendMessage = (id, ...args) => {
-    assert.equal(server.store.getAgentSession(id)?.providerId, "mock");
+    assert.equal(server.store.getAgentSession(id)?.providerId, offlineCodex ? "codex" : "mock");
+    if (offlineCodex) {
+      const agent = server.store.getSnapshot().installedAgents.find(a => a.providerId === "codex");
+      assert.equal(agent.chatBinaryPath || agent.binaryPath, offlineCodex);
+    }
     return send(id, ...args);
   };
 }
-async function launch() {
+async function launch(userData = profile) {
   app = await electron.launch({
-    executablePath: electronPath, args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + profile,
+    executablePath: electronPath, args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + userData,
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
     env: { ...process.env, FLOW_SERVER_URL: "http://127.0.0.1:" + server.port },
     timeout: 20000,
@@ -57,6 +61,66 @@ async function stop() {
   app = undefined;
   await server?.close();
   server = undefined;
+}
+
+async function checkRecovery() {
+  const win = process.platform === "win32", home = process.env.CODEX_HOME;
+  const offline = join(root, win ? "fixture.cmd" : "fixture");
+  const script = resolve("scripts/fixtures/codex-fork.mjs");
+  mkdirSync(home, { recursive: true });
+  writeFileSync(offline, win
+    ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${process.execPath}" "${script}" %*\r\n`
+    : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+  const mode = name => writeFileSync(join(home, "fork-fixture-mode"), name);
+  const saved = () => readFileSync(join(home, "calls.jsonl"), "utf8").trim().split("\n")
+    .map(line => JSON.parse(line)).filter(c => c.method === "fork.saved");
+  mode("normal");
+  await start(offline);
+  await command({ type: "agents.update", change: { kind: "profile", id: "codex", patch: { command: offline } } });
+  const { mainWorktree } = await command({ type: "project.import", repoPath: project });
+  const { session } = await command({ type: "session.create", providerId: "codex", surface: "chat",
+    worktreeId: mainWorktree.id, title: "离线分叉", policy: "ask" });
+  for (const prompt of ["第一轮", "第二轮", "仅原会话"]) {
+    await command({ type: "session.send", sessionId: session.id, prompt });
+    await until(() => server.store.getAgentSession(session.id).status === "idle", "Fixture turn failed");
+  }
+  const history = server.store.listSessionMessages(session.id);
+  await launch(join(root, "recovery-profile"));
+  mode("no-ack");
+  await button("从此回答分叉").nth(1).click();
+  const warning = page.getByRole("dialog", { name: "再次创建分叉？" });
+  await warning.waitFor();
+  assert.match(await warning.innerText(), /Codex 会话历史/);
+  assert.ok(!(await warning.innerText()).includes(root));
+  assert.ok(await warning.getByText("取消").evaluate(el => document.activeElement === el));
+  await warning.getByText("取消").click();
+  await stop();
+  mode("normal");
+  await start(offline);
+  await launch(join(root, "recovery-profile"));
+  const fork = button("从此回答分叉"), origin = page.locator(".fork-origin button");
+  await fork.nth(1).click();
+  await page.getByRole("dialog", { name: "再次创建分叉？" }).waitFor();
+  assert.equal(saved().length, 1);
+  assert.equal(server.store.getSnapshot().agentSessions.length, 1);
+  await button("仍要创建新副本").click();
+  await origin.waitFor();
+  assert.equal(saved().length, 2);
+  assert.equal(await page.locator(".message").count(), 4);
+  await origin.click();
+  await button("关闭查找").click();
+  server.store.db.exec(`CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON session_forks
+    BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
+  await fork.first().click();
+  await button("核验并恢复").waitFor();
+  assert.equal(saved().length, 3);
+  server.store.db.exec("DROP TRIGGER fail_receipt");
+  await button("核验并恢复").click();
+  await origin.waitFor();
+  assert.equal(saved().length, 3);
+  assert.equal(await page.locator(".message").count(), 2);
+  assert.deepEqual(server.store.listSessionMessages(session.id), history);
+  console.log("Fork recovery UI passed · cancel, restart, explicit retry, verified copy reuse");
 }
 
 try {
@@ -191,6 +255,9 @@ try {
   assert.equal(await page.locator(".prompt-queue").count(), 0);
   assert.deepEqual(errors, []);
   console.log("Fork UI passed · retry, boundary, independent turns, queues and drafts, restart, offscreen source and deletion");
+  await stop();
+  await checkRecovery();
+  assert.deepEqual(errors, []);
 } finally {
   await stop();
   rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 120 });

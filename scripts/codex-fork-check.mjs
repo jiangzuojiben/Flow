@@ -93,7 +93,19 @@ trust_level = "trusted"
     await send(session.id, "only_parent");
     const later = runtime.sessions.listMessages(session.id).at(-1).content;
     const count = inputs.length;
-    const { session: child } = await cmd({ type: "session.fork", sessionId: session.id, messageId, requestId: crypto.randomUUID() });
+    const request = { type: "session.fork", sessionId: session.id, messageId, requestId: crypto.randomUUID() };
+    let verifiedId;
+    if (policy === "ask") {
+      runtime.store.db.exec(`CREATE TEMP TRIGGER fail_receipt BEFORE INSERT ON session_forks
+        BEGIN SELECT RAISE(ABORT, 'test rollback'); END`);
+      await assert.rejects(cmd(request), /重新核验该副本/);
+      runtime.store.db.exec("DROP TRIGGER fail_receipt");
+      verifiedId = runtime.store.db.prepare("SELECT verified_id FROM codex_fork_attempts WHERE request_id = ?")
+        .get(request.requestId)?.verified_id;
+      assert.ok(verifiedId);
+    }
+    const { session: child } = await cmd(request);
+    if (verifiedId) assert.equal(child.providerSessionId, verifiedId);
     assert.equal(inputs.length, count, "Forking should not send a model request");
     assert.notEqual(child.providerSessionId, runtime.store.getAgentSession(session.id).providerSessionId);
     assert.equal(runtime.sessions.syncTranscriptFromDisk(child.id).importedCount, 0);

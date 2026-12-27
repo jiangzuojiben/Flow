@@ -5,6 +5,7 @@ import {
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
+import { CodexForkAttempt } from "./codexForkAttempt.js";
 
 type Fork = Extract<FlowCommand, { type: "session.fork" }>;
 type HistoryRow = SessionMessageRecord & { steeredTo?: string };
@@ -110,26 +111,49 @@ export class SessionForks {
     const settings = adapters.settings.settings;
     const agent = adapters.settings.assertAvailable(source.providerId, "chat", source.policy);
     const history = readHistory(store, cmd);
-    const native = await adapter.forkSession({ source, cwd: wt.path, history, signal: this.lifetime.signal });
+    const attempt = source.providerId === "codex" ? new CodexForkAttempt(store.db, cmd, [
+      source.projectId, wt.id, wt.path, source.providerSessionId, source.policy, source.model, source.effort, source.botId,
+      settings.revision, agent.binaryPath, agent.chatBinaryPath, history,
+    ]) : undefined;
+    // Recheck before dispatch as well as before attaching the result, since
+    // either preflight or the provider can race changes in another window.
+    const currentSource = () => {
+      const current = store.getAgentSession(source.id);
+      const currentAgent = adapters.settings.getAgent(source.providerId);
+      if (this.lifetime.signal.aborted || !current || !supportsSessionFork(current) ||
+          current.providerId !== source.providerId || current.providerSessionId !== source.providerSessionId ||
+          current.worktreeId !== wt.id || store.getWorktree(wt.id)?.path !== wt.path ||
+          current.policy !== source.policy || current.model !== source.model || current.effort !== source.effort ||
+          current.botId !== source.botId || (current.botId && !store.getRoleBot(current.botId)) ||
+          adapters.settings.settings !== settings || currentAgent.binaryPath !== agent.binaryPath ||
+          currentAgent.chatBinaryPath !== agent.chatBinaryPath ||
+          !isDeepStrictEqual(readHistory(store, cmd), history)) {
+        throw new Error("原回答、工作区或智能体设置已变更，请重新分叉。");
+      }
+      return current;
+    };
     const id = randomUUID();
+    let onFailure: "retry" | "changed" | "recover" | undefined = attempt?.verifiedId ? "retry" : undefined;
+    let discard: (() => void) | undefined;
     try {
+      const native = await adapter.forkSession({
+        source, cwd: wt.path, history, signal: this.lifetime.signal, verifiedId: attempt?.verifiedId,
+        beforeCreate: () => {
+          currentSource();
+          attempt?.begin();
+          onFailure = "retry";
+        },
+      });
+      discard = native.discard;
+      attempt?.verify(native.providerSessionId);
+      onFailure = "recover";
       return store.runInTx(() => {
-        // Later turns, queued messages and renames are independent. Revalidate the
-        // selected prefix and the launch binding after waiting for the provider.
-        const current = store.getAgentSession(source.id);
-        const currentAgent = adapters.settings.getAgent(source.providerId);
-        if (this.lifetime.signal.aborted || !current || !supportsSessionFork(current) ||
-            current.providerId !== source.providerId || current.providerSessionId !== source.providerSessionId ||
-            current.worktreeId !== wt.id || store.getWorktree(wt.id)?.path !== wt.path ||
-            current.policy !== source.policy || current.model !== source.model || current.effort !== source.effort ||
-            current.botId !== source.botId || (current.botId && !store.getRoleBot(current.botId)) ||
-            adapters.settings.settings !== settings || currentAgent.binaryPath !== agent.binaryPath ||
-            currentAgent.chatBinaryPath !== agent.chatBinaryPath ||
-            !isDeepStrictEqual(readHistory(store, cmd), history)) {
-          throw new Error("原回答、工作区或智能体设置已变更，请重新分叉。");
-        }
+        onFailure = "changed";
+        const current = currentSource();
+        onFailure = "recover";
         if (!native.providerSessionId || store.db.prepare(`SELECT 1 FROM agent_sessions
           WHERE provider_id = ? AND provider_session_id = ? COLLATE NOCASE`).get(source.providerId, native.providerSessionId)) {
+          onFailure = "retry";
           throw new Error("智能体未创建独立的会话。");
         }
         const now = new Date().toISOString();
@@ -140,10 +164,12 @@ export class SessionForks {
           surface: "chat", status: "idle", createdAt: now, updatedAt: now,
         });
         installHistory(store, cmd, id, history);
+        attempt?.finish();
         return store.getAgentSession(id)!;
       });
     } catch (error) {
-      if (!store.getAgentSession(id)) native.discard?.();
+      if (attempt && onFailure) throw attempt.review(onFailure);
+      if (discard && !store.getAgentSession(id)) discard();
       throw error;
     }
   }

@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as pause } from "node:timers/promises";
 
 const home = process.env.CODEX_HOME;
 const mode = readFileSync(join(home, "fork-fixture-mode"), "utf8");
@@ -93,11 +94,17 @@ if (args.includes("exec")) {
         item: { ...turn.items[1], id: "reply" } } });
       write({ method: "turn/completed", params: { threadId: thread.id, turn } });
     } else if (method === "thread/read") {
+      if (mode === "read-error") {
+        write({ id, error: { message: "untrusted-provider-output " + home } });
+        continue;
+      }
       const parent = load(params.threadId);
+      if (parent.forkedFromId) audit({ method, threadId: parent.id });
       if (mode === "wrong-workspace") parent.cwd = home;
       respond({ thread: { ...parent, turns: [] } });
     } else if (method === "thread/turns/list") {
       const current = load(params.threadId);
+      if (mode === "changed-child" && current.forkedFromId) current.turns.push(load(current.forkedFromId).turns.at(-1));
       assert.equal(params.sortDirection, "asc");
       const start = Number(params.cursor || 0);
       const data = current.turns.slice(start, start + 1);
@@ -119,7 +126,22 @@ if (args.includes("exec")) {
       if (mode === "short") child.turns.pop();
       if (mode === "wrong-origin") child.forkedFromId = randomUUID();
       save(child);
+      audit({ method: "fork.saved", id: child.id, parentId: parent.id, turns: child.turns.map(t => t.id) });
+      if (mode === "no-ack") {
+        console.error("untrusted-provider-output " + home);
+        process.exit(1);
+      }
+      if (mode === "delay") {
+        const deadline = Date.now() + 10000;
+        while (readFileSync(join(home, "fork-fixture-mode"), "utf8") !== "normal") {
+          assert.ok(Date.now() < deadline);
+          await pause(20);
+        }
+      }
       open(mode === "same-id" ? { ...child, id: parent.id } : child);
-    } else throw new Error("Unexpected fixture call");
+    } else {
+      audit({ method: "unexpected", attempted: method });
+      throw new Error("Unexpected fixture call");
+    }
   }
 }

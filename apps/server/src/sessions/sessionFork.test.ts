@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { isForkReply, supportsSessionFork, type AgentPermission, type ChatImage, type SessionMessageRecord } from "@flow/shared";
+import { ForkReviewRequired, isForkReply, supportsSessionFork, type AgentPermission, type ChatImage, type SessionMessageRecord } from "@flow/shared";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 import { throughReply } from "./sessionFork.js";
 
@@ -26,7 +26,9 @@ async function setup(providerId: "codex" | "mock" = "mock", policy: AgentPermiss
   mkdirSync(home);
   vi.stubEnv("CODEX_HOME", home);
   const mode = (name: string) => writeFileSync(join(home, "fork-fixture-mode"), name);
-  const calls = () => readFileSync(join(home, "calls.jsonl"), "utf8").trim().split("\n").map(row => JSON.parse(row));
+  const calls = () => readFileSync(join(home, "calls.jsonl"), "utf8").split("\n").slice(0, -1).map(row => JSON.parse(row));
+  const saved = () => calls().filter(c => c.method === "fork.saved");
+  const native = (id: string) => readFileSync(join(home, id + ".jsonl"), "utf8");
   mode("normal");
   const server = runtime = await createFlowServer({ dataDir, port: 0 });
   const cmd = server.executeCommand;
@@ -45,7 +47,7 @@ async function setup(providerId: "codex" | "mock" = "mock", policy: AgentPermiss
     type: "session.create", worktreeId: mainWorktree.id, providerId, policy, surface: "chat",
     title: "原聊天", model: "offline", effort: "high",
   });
-  return { server, cmd, session, store: server.store, calls, mode, dataDir };
+  return { server, cmd, session, store: server.store, calls, mode, dataDir, saved, native };
 }
 
 async function send(sessionId: string, prompt: string, images?: ChatImage[]) {
@@ -61,6 +63,18 @@ async function send(sessionId: string, prompt: string, images?: ChatImage[]) {
 const fork = (reply: SessionMessageRecord) => ({
   type: "session.fork" as const, sessionId: reply.sessionId, messageId: reply.id, requestId: randomUUID(),
 });
+
+async function review(result: Promise<unknown>, action: "recover" | "retry") {
+  const error: unknown = await result.then(() => undefined, e => e);
+  expect(error).toBeInstanceOf(ForkReviewRequired);
+  const warning = error as ForkReviewRequired;
+  expect(warning.message).toContain("Codex 会话历史");
+  expect(warning.message).toContain("最后一轮回答");
+  expect(JSON.stringify(warning) + warning.message).not.toContain("untrusted-provider-output");
+  expect(warning.message).not.toContain(root);
+  expect(!!warning.review.retryToken).toBe(action === "retry");
+  return warning.review;
+}
 
 describe("session.fork", () => {
   it("copies a committed prefix including images and tools, keeping both independent across restart and deletion", async () => {
@@ -257,7 +271,7 @@ describe("session.fork", () => {
     await send(session.id, "三");
     await server.close();
     const legacy = new DatabaseSync(join(dataDir, "state.sqlite"));
-    legacy.exec("DROP TABLE session_forks; UPDATE session_messages SET external_id = NULL");
+    legacy.exec("DROP TABLE session_forks; DROP TABLE codex_fork_attempts; UPDATE session_messages SET external_id = NULL");
     legacy.close();
     runtime = await createFlowServer({ port: 0, dataDir });
     const { store, executeCommand } = runtime;
@@ -280,13 +294,12 @@ describe("session.fork", () => {
     expect(store.listSessionMessages(session.id)).toHaveLength(2);
   });
 
-  it("rejects unsupported or unverifiable copies and redacts provider errors before a successful retry", async () => {
-    const { session, cmd, store, mode } = await setup("codex");
+  it("allows preflight retries and never dispatches without a durable intent", async () => {
+    const { session, cmd, store, mode, calls, saved } = await setup("codex");
     await send(session.id, "第一轮");
     const request = fork(await send(session.id, "第二轮"));
     await send(session.id, "后续轮次");
-    for (const scenario of ["wrong-workspace", "unsupported", "same-id", "overrun", "short", "altered", "loop",
-      "unsafe", "wrong-origin", "mismatch"]) {
+    for (const scenario of ["wrong-workspace", "read-error", "mismatch"]) {
       mode(scenario);
       const error = await cmd(request).then(() => "", err => err.message);
       expect(error, scenario).toContain("无法核验");
@@ -295,8 +308,166 @@ describe("session.fork", () => {
       expect(store.getSnapshot().agentSessions).toHaveLength(1);
     }
     mode("normal");
+    store.db.exec(`CREATE TEMP TRIGGER fail_intent BEFORE INSERT ON codex_fork_attempts
+      BEGIN SELECT RAISE(ABORT, 'untrusted-provider-output'); END`);
+    await expect(cmd(request)).rejects.toThrow("未向 Codex 发起");
+    store.db.exec("DROP TRIGGER fail_intent");
+    expect(calls().filter(c => c.method === "thread/fork")).toHaveLength(0);
+    expect(store.db.prepare("SELECT * FROM codex_fork_attempts").all()).toHaveLength(0);
     const { session: child } = await cmd(request);
     expect(store.listSessionMessages(child.id)).toHaveLength(4);
+    expect(saved()).toHaveLength(1);
+  });
+
+  it.each(["overrun", "no-ack", "unsafe"])("persists %s uncertainty and requires fresh consent after restart", async modeName => {
+    const { session, cmd, store, mode, saved, native, calls, server, dataDir } = await setup("codex");
+    const first = await send(session.id, "开头");
+    const selected = await send(session.id, "分叉点");
+    const later = await send(session.id, "只留在原会话");
+    const sourceId = store.getAgentSession(session.id)!.providerSessionId!;
+    const original = native(sourceId), history = store.listSessionMessages(session.id);
+    const request = fork(selected);
+    mode(modeName);
+    const prior = await review(cmd(request), "retry");
+    expect(saved()).toHaveLength(1);
+    const [unverified] = saved();
+    const prefix = [first.externalId, selected.externalId];
+    expect(unverified.turns).toEqual(modeName === "overrun" ? [...prefix, later.externalId] : prefix);
+    const untouched = native(unverified.id);
+    expect((await review(cmd(request), "retry")).retryToken).toBe(prior.retryToken);
+    expect(store.getSnapshot().agentSessions).toHaveLength(1);
+    expect(store.db.prepare("SELECT verified_id FROM codex_fork_attempts").get()?.verified_id).toBeNull();
+    await server.close();
+    runtime = await createFlowServer({ port: 0, dataDir });
+    const after = runtime.executeCommand;
+    mode("normal");
+    expect(await review(after(fork(selected)), "retry")).toEqual(prior);
+    expect(await review(after(request), "retry")).toEqual(prior);
+    await expect(after({ ...request, retryToken: randomUUID() })).rejects.toThrow("已失效");
+    await expect(after({ ...request, messageId: first.id, retryToken: prior.retryToken })).rejects.toThrow("不匹配");
+    expect(calls().filter(c => c.method === "thread/fork")).toHaveLength(1);
+    expect(runtime.store.getSnapshot().agentSessions).toHaveLength(1);
+    const confirm = { ...request, retryToken: prior.retryToken };
+    const [{ session: child }, duplicate] = await Promise.all([after(confirm), after(confirm)]);
+    expect(duplicate.session.id).toBe(child.id);
+    expect((await after(confirm)).session.id).toBe(child.id);
+    expect((await after(request)).session.id).toBe(child.id);
+    expect(saved()).toHaveLength(2);
+    expect(saved()[1]).toMatchObject({ id: child.providerSessionId, parentId: sourceId, turns: prefix });
+    expect(child.providerSessionId).not.toBe(unverified.id);
+    expect(native(unverified.id)).toBe(untouched);
+    expect(native(sourceId)).toBe(original);
+    expect(runtime.store.listSessionMessages(session.id)).toEqual(history);
+    expect(runtime.store.listSessionMessages(child.id)).toHaveLength(4);
+    expect(calls().some(c => c.method === "unexpected")).toBe(false);
+    expect(runtime.store.db.prepare("SELECT * FROM codex_fork_attempts").all()).toHaveLength(0);
+  });
+
+  it("rotates confirmation once per dispatch and never attaches an invalid or unrelated id", async () => {
+    const { session, cmd, store, mode, saved, calls } = await setup("codex");
+    await send(session.id, "第一轮");
+    const request = fork(await send(session.id, "第二轮"));
+    await send(session.id, "后续轮次");
+    let retryToken: string | undefined;
+    const failures = ["unsupported", "same-id", "short", "altered", "loop", "wrong-origin"];
+    for (const scenario of failures) {
+      mode(scenario);
+      const warning = await review(cmd({ ...request, retryToken }), "retry");
+      expect(warning.retryToken).not.toBe(retryToken);
+      if (retryToken) await expect(cmd({ ...request, retryToken })).rejects.toThrow("已失效");
+      expect(await review(cmd(request), "retry")).toEqual(warning);
+      retryToken = warning.retryToken;
+      expect(store.getSnapshot().agentSessions).toHaveLength(1);
+    }
+    expect(calls().filter(c => c.method === "thread/fork")).toHaveLength(failures.length);
+    expect(saved()).toHaveLength(failures.length - 1);
+  });
+
+  it("recovers the exact verified native copy after a database rollback and restart without reforking", async () => {
+    const { session, cmd, store, saved, calls, native, server, dataDir } = await setup("codex", "ask");
+    const first = await send(session.id, "第一轮");
+    const selected = await send(session.id, "第二轮");
+    await send(session.id, "后续");
+    const request = fork(selected);
+    const before = store.listSessionMessages(session.id);
+    const parent = store.getAgentSession(session.id)!.providerSessionId!;
+    const original = native(parent);
+    store.db.exec(`CREATE TEMP TRIGGER fail_copy BEFORE INSERT ON session_forks
+      BEGIN SELECT RAISE(ABORT, 'untrusted-provider-output'); END`);
+    const warning = await review(cmd(request), "recover");
+    expect(await review(cmd(request), "recover")).toEqual(warning);
+    expect(saved()).toHaveLength(1);
+    const [copy] = saved();
+    expect(copy.turns).toEqual([first.externalId, selected.externalId]);
+    expect(store.getSnapshot().agentSessions).toHaveLength(1);
+    expect(store.db.prepare("SELECT * FROM session_forks").all()).toHaveLength(0);
+    expect(store.db.prepare("SELECT verified_id FROM codex_fork_attempts").get()?.verified_id).toBe(copy.id);
+    await server.close();
+    runtime = await createFlowServer({ port: 0, dataDir });
+    const after = runtime.executeCommand;
+    expect(await review(after(fork(selected)), "recover")).toEqual(warning);
+    const { session: child } = await after(request);
+    expect(child.providerSessionId).toBe(copy.id);
+    expect((await after(request)).session.id).toBe(child.id);
+    expect(runtime.store.getSnapshot().agentSessions).toHaveLength(2);
+    expect(runtime.store.listSessionMessages(child.id)).toHaveLength(4);
+    expect(runtime.store.listSessionMessages(session.id)).toEqual(before);
+    expect(native(parent)).toBe(original);
+    expect(calls().filter(c => c.method === "thread/read" && c.threadId === copy.id)).toHaveLength(2);
+    expect(calls().filter(c => c.method === "thread/fork")).toHaveLength(1);
+    await send(child.id, "仅分叉续聊");
+    expect(calls().at(-1)).toMatchObject({ threadId: copy.id, before: ["第一轮", "第二轮"] });
+  });
+
+  it("keeps the intent if the verified id cannot be saved, without trusting an id supplied on retry", async () => {
+    const { session, cmd, store, saved } = await setup("codex");
+    const request = fork(await send(session.id, "分叉边界"));
+    store.db.exec(`CREATE TEMP TRIGGER reject_checkpoint BEFORE UPDATE OF verified_id ON codex_fork_attempts
+      BEGIN SELECT RAISE(ABORT, 'untrusted-provider-output'); END`);
+    const warning = await review(cmd(request), "retry");
+    store.db.exec("DROP TRIGGER reject_checkpoint");
+    const spoofed = { ...request, verifiedId: saved()[0].id, confirmed: true };
+    expect(await review(cmd(spoofed), "retry")).toEqual(warning);
+    expect(store.db.prepare("SELECT verified_id FROM codex_fork_attempts").get()?.verified_id).toBeNull();
+    expect(saved()).toHaveLength(1);
+    expect(store.getSnapshot().agentSessions).toHaveLength(1);
+  });
+
+  it("rechecks a verified copy and refuses a later suffix or an identity already in use", async () => {
+    const { session, cmd, store, mode, saved, native } = await setup("codex");
+    const request = fork(await send(session.id, "原始"));
+    await send(session.id, "不可继承");
+    store.db.exec(`CREATE TEMP TRIGGER fail_copy BEFORE INSERT ON agent_sessions
+      BEGIN SELECT RAISE(ABORT, 'write failed'); END`);
+    await review(cmd(request), "recover");
+    store.db.exec("DROP TRIGGER fail_copy");
+    const [copy] = saved(), original = native(copy.id);
+    mode("changed-child");
+    await review(cmd(request), "retry");
+    mode("normal");
+    const { session: other } = await cmd({ type: "session.create", providerId: "codex", worktreeId: session.worktreeId, surface: "chat" });
+    store.updateAgentSession(other.id, { providerSessionId: copy.id });
+    await review(cmd(request), "retry");
+    expect(saved()).toHaveLength(1);
+    expect(store.getAgentSession(other.id)?.providerSessionId).toBe(copy.id);
+    expect(store.getSnapshot().agentSessions).toHaveLength(2);
+    expect(store.db.prepare("SELECT * FROM session_forks").all()).toHaveLength(0);
+    expect(native(copy.id)).toBe(original);
+  });
+
+  it("records a settings change after native creation and will not silently create or adopt a second copy", async () => {
+    const { session, cmd, store, mode, saved } = await setup("codex", "ask");
+    const request = fork(await send(session.id, "第一轮"));
+    mode("delay");
+    const result = review(cmd(request), "retry");
+    await vi.waitFor(() => expect(saved()).toHaveLength(1), { timeout: 6000 });
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: { model: "different" } } });
+    mode("normal");
+    const warning = await result;
+    expect(warning.changed).toBe(true);
+    expect(await review(cmd(request), "retry")).toEqual(warning);
+    expect(saved()).toHaveLength(1);
+    expect(store.getSnapshot().agentSessions).toHaveLength(1);
   });
 
   it("refuses races on the selected prefix, permission, settings and source existence", async () => {

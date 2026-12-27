@@ -153,6 +153,8 @@ export type FlowCommand =
       sessionId: string;
       messageId: string;
       requestId: string;
+      /** One-use acknowledgement of a previous, possibly orphaned native copy. */
+      retryToken?: string;
     }
   | {
       type: "session.update";

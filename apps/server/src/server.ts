@@ -2,6 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
+import { ForkReviewRequired } from "@flow/shared";
 import type {
   FlowCommand,
   FlowCommandResultMap,
@@ -654,7 +655,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       sendJson(res, 404, { ok: false, error: `Route not found: ${url.pathname}` });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      sendJson(res, 400, { ok: false, error: message });
+      sendJson(res, 400, { ok: false, error: message,
+        forkReview: err instanceof ForkReviewRequired ? err.review : undefined });
     }
   });
 

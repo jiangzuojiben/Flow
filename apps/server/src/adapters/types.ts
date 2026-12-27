@@ -46,6 +46,9 @@ export interface ForkRequest {
   cwd: string;
   history: SessionMessageRecord[];
   signal: AbortSignal;
+  /** Persist the attempt synchronously, immediately before the native side effect. */
+  beforeCreate: () => void;
+  verifiedId?: string;
 }
 
 export interface ForkResult {
