@@ -19,6 +19,8 @@ import { useDesktopNotifications } from "./notifications";
 import { NoticeConfirmation } from "./NoticeConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import { useReviewSync } from "./review";
+import { useWorkbenchAppearance } from "./useAppearance";
+import { useSettingsFocus } from "./settings/useSettingsFocus";
 
 const FloatingTerminal = lazy(() => import("./TerminalView").then(m => ({ default: m.FloatingTerminal })));
 
@@ -89,6 +91,8 @@ export function Workspace() {
   useConversationActivity();
   useReviewSync(selected);
   useDesktopNotifications();
+  useSettingsFocus(settingsOpen);
+  useWorkbenchAppearance(settingsOpen || Boolean(right && !compact));
 
   useEffect(() => {
     if (!watchChanges || !selected) return;

@@ -1,4 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import { fontStack } from "./appearance";
+import { useDesk } from "./desk";
 import type { EditorView } from "@codemirror/view";
 import type { PasteRange } from "./pastedText";
 
@@ -11,13 +13,15 @@ export function useComposerField(text: string, update: (text: string, pastes?: P
   const [composing, setComposing] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [hideHints, setHideHints] = useState(false);
+  const fontSize = useDesk(s => s.prefs.chatFont);
+  const fontFamily = fontStack(useDesk(s => s.prefs.chatFontFamily || s.prefs.uiFontFamily));
 
   useLayoutEffect(() => {
     const field = input.current;
     if (!(field instanceof HTMLTextAreaElement)) return;
     field.style.height = "0";
     field.style.height = field.scrollHeight + "px";
-  }, [text]);
+  }, [text, fontFamily, fontSize]);
   useLayoutEffect(() => {
     const field = input.current;
     if (!(field instanceof HTMLTextAreaElement) || caret.current === null) return;
@@ -52,7 +56,7 @@ export function useComposerField(text: string, update: (text: string, pastes?: P
     update(text.slice(0, start) + prefix + value + text.slice(end));
   };
   const fieldProps = {
-    input, editor, text, pastes, setCursor, selection,
+    input, editor, text, pastes, setCursor, selection, style: { fontFamily, fontSize },
     onCompositionStart: () => setComposing(true),
     onCompositionEnd: () => setComposing(false),
     onChange: (value: string, position: number, ranges?: PasteRange[]) => {

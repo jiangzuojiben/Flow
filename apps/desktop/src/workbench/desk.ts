@@ -5,6 +5,7 @@ import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, typ
 import { defaultWorkspaceView, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
+import { restoreAppearance, type Appearance } from "./appearance";
 import type { ShortcutOverrides } from "./keybindings";
 import { assignQueueRequest, queueRequest, type PasteDraft } from "./pastedText";
 import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
@@ -12,7 +13,7 @@ import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, 
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
 
 export type Panel = "files" | "search" | "diff" | "events" | "services";
-export type Preferences = {
+export type Preferences = Appearance & {
   leftOpen: boolean;
   leftWidth: number;
   rightWidth: number;
@@ -26,8 +27,6 @@ export type Preferences = {
   preferred: AgentProviderId;
   policy: PermissionPolicy;
   zoom: number;
-  chatFont: number;
-  terminalFont: number;
   terminalShell?: TerminalShellId;
   wrapLines: boolean;
   floatingHeight: number;
@@ -49,7 +48,8 @@ export type Preferences = {
 export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, avatars: {}, preferred: "codex", policy: "worktree_write",
-  zoom: 1, chatFont: 14, terminalFont: 13, sendWithMod: false, rail: true, rememberDrafts: true,
+  ...restoreAppearance(),
+  zoom: 1, sendWithMod: false, rail: true, rememberDrafts: true,
   rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350, shortcuts: {},
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
   notifyCompletion: false, notifyInput: false, muteFocused: true,

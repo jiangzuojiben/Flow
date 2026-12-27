@@ -2,16 +2,17 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { EditorState } from "@codemirror/state";
 import { EditorView, highlightActiveLine, lineNumbers } from "@codemirror/view";
 import { MergeView } from "@codemirror/merge";
-import { oneDark } from "@codemirror/theme-one-dark";
 import { ArrowDown, ArrowUp, TriangleAlert } from "lucide-react";
 import { IconButton, Modal } from "./ui";
 import { useDismissOnNotice } from "./notifications";
+import { useColorScheme } from "./useAppearance";
 import type { DiskStatus, EditorFile } from "./editorFile";
 import "./externalFileChange.css";
 
 function Comparison({ disk, local }: { disk: string; local: string }) {
   const host = useRef<HTMLDivElement>(null);
   const merge = useRef<MergeView | null>(null);
+  const scheme = useColorScheme();
   const [index, setIndex] = useState(0);
   const [count, setCount] = useState(0);
   const reveal = (index: number) => {
@@ -27,7 +28,7 @@ function Comparison({ disk, local }: { disk: string; local: string }) {
   useLayoutEffect(() => {
     const side = (doc: string, name: string) => ({
       doc, extensions: [
-        lineNumbers(), highlightActiveLine(), oneDark, EditorView.lineWrapping,
+        lineNumbers(), highlightActiveLine(), EditorView.darkTheme.of(scheme === "dark"), EditorView.lineWrapping,
         EditorState.readOnly.of(true), EditorView.editable.of(false),
         EditorView.contentAttributes.of({ "aria-label": name, tabindex: "0" }),
         EditorState.phrases.of({ "$ unchanged lines": "展开 $ 行相同内容" }),
@@ -42,7 +43,7 @@ function Comparison({ disk, local }: { disk: string; local: string }) {
     setCount(view.chunks.length);
     reveal(0);
     return () => { view.destroy(); merge.current = null; };
-  }, [disk, local]);
+  }, [disk, local, scheme]);
   return <>
     <div className="file-compare-head">
       <span>磁盘版本</span>

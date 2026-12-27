@@ -619,7 +619,7 @@ export function MultiPlanArena({ worktree, plans, installedAgents }: MultiPlanAr
                             <summary className="cursor-pointer text-[11px] text-cyan-400 select-none">
                               查看验收命令输出 ({plan.raceVerifyCommand})
                             </summary>
-                            <pre className="mt-1.5 max-h-36 overflow-auto rounded bg-black/50 p-2 font-mono text-[10px] text-slate-300">
+                            <pre className="mt-1.5 max-h-36 overflow-auto rounded bg-slate-950/60 p-2 font-mono text-[10px] text-slate-300">
                               {plan.raceVerifyOutput}
                             </pre>
                           </details>

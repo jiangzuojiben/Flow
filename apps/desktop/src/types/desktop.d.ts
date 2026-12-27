@@ -33,7 +33,7 @@ export interface FlowDesktopBridge {
   getServerUrl: () => Promise<string>;
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;
-  setSettingsChrome: (open: boolean) => Promise<void>;
+  setSettingsChrome: (frame: boolean, scheme?: "dark" | "light") => Promise<void>;
   listOrcaProjects: () => Promise<OrcaProject[]>;
   pickPreviewElement: (id: number, x: number, y: number, detail: boolean) => Promise<PreviewElement | null>;
   openInExplorer: (targetPath: string) => Promise<void>;

@@ -14,7 +14,7 @@ type Props = ReturnType<typeof useComposerField>["fieldProps"] & {
 };
 
 export function ComposerInput(props: Props) {
-  const { input, editor, text, pastes, readOnly, onKeyDown, onFiles, clearMissing, setCursor, onChange } = props;
+  const { input, editor, text, pastes, readOnly, style, onKeyDown, onFiles, clearMissing, setCursor, onChange } = props;
   const host = useRef<HTMLDivElement>(null);
   const first = useRef<InitialPaste | null>(null);
   const refocus = useRef(false);
@@ -80,6 +80,9 @@ export function ComposerInput(props: Props) {
     first.current = null;
     refocus.current = false;
   }, [driver, rich, editing, text, pastes, readOnly]);
+  useLayoutEffect(() => {
+    editor.current?.requestMeasure();
+  }, [style.fontFamily, style.fontSize]);
   useLayoutEffect(() => () => {
     editor.current?.destroy();
     editor.current = null;
@@ -150,8 +153,8 @@ export function ComposerInput(props: Props) {
         if (editor.current && driver.undo(editor.current)) editor.current.focus();
       }}>撤销移除</button>
     </div>}
-    {rich ? <div className="paste-editor" ref={host} {...events}/> :
-      <textarea {...events} rows={1} ref={el => { input.current = el; }} value={text} readOnly={readOnly || needed && driver === undefined}
+    {rich ? <div className="paste-editor" style={style} ref={host} {...events}/> :
+      <textarea {...events} style={style} rows={1} ref={el => { input.current = el; }} value={text} readOnly={readOnly || needed && driver === undefined}
         aria-label={props["aria-label"]} spellCheck={false} placeholder={props.placeholder}
         onSelect={e => setCursor(e.currentTarget.selectionStart)}
         onChange={e => { setError(""); onChange(e.target.value, e.target.selectionStart); }}/>}

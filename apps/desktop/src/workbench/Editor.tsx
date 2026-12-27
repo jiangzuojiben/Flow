@@ -3,9 +3,9 @@ import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lin
 import { defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { Compartment, EditorSelection, EditorState, MapMode, Transaction, type Extension } from "@codemirror/state";
 import { diff } from "@codemirror/merge";
-import { bracketMatching, foldGutter, indentOnInput } from "@codemirror/language";
+import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { openSearchPanel, searchKeymap } from "@codemirror/search";
-import { oneDark } from "@codemirror/theme-one-dark";
+import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { copyText, flow, notice, overlayOpen, report, selected, show } from "./actions";
@@ -16,6 +16,7 @@ import { type Tab } from "./tabs";
 import { IconButton } from "./ui";
 import Reply from "./Reply";
 import { contextText } from "./review";
+import { useColorScheme } from "./useAppearance";
 import { activeEditors, recentEditors as recent, savingFiles as saves } from "./fileRename";
 import { searchRequests } from "./searchSelection";
 import { searchPosition, trackEdits, verifyLine } from "./searchPosition";
@@ -24,6 +25,11 @@ import { diskReplacement, fileHistory, historyFields } from "./editorHistory";
 import { ExternalFileChange } from "./ExternalFileChange";
 
 const wrapping = new Compartment();
+const highlighting = new Compartment();
+const highlights = {
+  dark: [EditorView.darkTheme.of(true), syntaxHighlighting(oneDarkHighlightStyle)],
+  light: [EditorView.darkTheme.of(false), syntaxHighlighting(defaultHighlightStyle)],
+};
 
 async function language(path: string) {
   const ext = path.toLowerCase().split(".").at(-1)!;
@@ -42,14 +48,16 @@ async function language(path: string) {
 }
 
 const theme = EditorView.theme({
-  "&": { height: "100%", backgroundColor: "#151515", fontSize: "13px" },
+  "&": { height: "100%", color: "var(--text)", backgroundColor: "var(--canvas)", fontSize: "var(--editor-font-size)" },
   "&.cm-focused": { outline: "none" },
-  ".cm-scroller": { fontFamily: '"Cascadia Mono", Consolas, monospace', lineHeight: "1.6" },
-  ".cm-content": { padding: "12px 0" },
-  ".cm-gutters": { backgroundColor: "#151515", color: "#797979", border: "none" },
-  ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "#ffffff08" },
-  ".cm-panels": { backgroundColor: "#252525" },
-}, { dark: true });
+  ".cm-scroller": { fontFamily: "var(--font-mono)", lineHeight: "1.6" },
+  ".cm-content": { padding: "12px 0", caretColor: "var(--text)" },
+  ".cm-content ::selection, .cm-content::selection": { backgroundColor: "var(--selection)", color: "var(--selection-text)" },
+  ".cm-gutters": { backgroundColor: "var(--canvas)", color: "var(--muted)", border: "none" },
+  ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "var(--hover)" },
+  ".cm-panels, .cm-tooltip": { backgroundColor: "var(--surface)", color: "var(--text)" },
+  ".cm-searchMatch": { backgroundColor: "var(--match-bg)", outline: "1px solid var(--warning)" },
+});
 
 // Keep undo/selection local to the open tab. Serialized state avoids retaining
 // destroyed views, event listeners and React closures. Never write it to disk.
@@ -99,6 +107,9 @@ export function Editor({ wt, tab, focused }: {
   const [status, setStatus] = useState<DiskStatus>({});
   const dirty = useBuffers(s => !!s.files[key]);
   const wrap = useDesk(s => s.prefs.wrapLines);
+  const scheme = useColorScheme();
+  const font = useDesk(s => s.prefs.codeFontFamily);
+  const size = useDesk(s => s.prefs.editorFont);
   const markdown = /\.(md|markdown)$/i.test(tab.path);
   const [preview, setPreview] = useState(false);
   const toggleWrap = () => useDesk.getState().configure({ wrapLines: !useDesk.getState().prefs.wrapLines });
@@ -150,7 +161,7 @@ export function Editor({ wt, tab, focused }: {
       recent.delete(key);
       const extensions: Extension[] = [
           lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), fileHistory,
-          indentOnInput(), bracketMatching(), foldGutter(), syntax, theme, oneDark,
+          indentOnInput(), bracketMatching(), foldGutter(), syntax, theme, highlighting.of(highlights[scheme]),
           wrapping.of(useDesk.getState().prefs.wrapLines ? EditorView.lineWrapping : []),
           keymap.of([
             ...defaultKeymap, ...historyKeymap, ...searchKeymap.filter(binding => binding.run !== openSearchPanel), indentWithTab,
@@ -202,6 +213,13 @@ export function Editor({ wt, tab, focused }: {
       view.current = null;
     };
   }, [wt.id, tab.path, key, reload]);
+  useLayoutEffect(() => {
+    const editor = view.current;
+    if (loaded && editor && highlighting.get(editor.state) !== highlights[scheme]) {
+      editor.dispatch({ effects: highlighting.reconfigure(highlights[scheme]) });
+    }
+  }, [scheme, loaded]);
+  useLayoutEffect(() => { view.current?.requestMeasure(); }, [font, size]);
   useEffect(() => {
     // Resolving a conflict removes its focused button. Keep Ctrl+S available
     // without stealing focus from another pane or an open dialog.

@@ -143,7 +143,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
             popup.current?.querySelector("button")?.click();
           }}>
           {t.pinned && <Pin size={12} aria-label="已置顶"/>}
-          {pending ? <Hand size={13} color="#edbd61" aria-label="等待审批"/> :
+          {pending ? <Hand size={13} color="var(--warning)" aria-label="等待审批"/> :
             running ? <LoaderCircle size={13} className="animate-spin"/> :
             t.kind === "file" ? <FileText size={13}/> :
             t.kind === "diff" ? <FileDiff size={13}/> :

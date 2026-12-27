@@ -1,20 +1,20 @@
-.paste-editor .cm-editor { color: #e8e8e8; font-size: 14px; font-weight: 410; user-select: text; }
+.paste-editor .cm-editor { color: var(--text); font-size: inherit; font-weight: 410; user-select: text; }
 .paste-editor .cm-editor.cm-focused { outline: none; }
 .paste-editor .cm-editor .cm-scroller {
   font-family: inherit;
-  line-height: 21px;
+  line-height: 1.5;
   max-height: min(240px, 24vh);
   overflow: auto;
 }
-.paste-editor .cm-editor .cm-content { padding: 0 7px; min-height: 42px; caret-color: #ddd; }
+.paste-editor .cm-editor .cm-content { padding: 0 7px; min-height: 3em; caret-color: var(--body); }
 .paste-editor .cm-editor .cm-line { padding: 0; }
-.paste-editor .cm-editor .cm-placeholder { color: #717171; }
+.paste-editor .cm-editor .cm-placeholder { color: var(--subtle); }
 .paste-chip {
   display: inline-flex;
   vertical-align: middle;
   max-width: calc(100% - 4px);
-  background: #283849;
-  color: #bad9ff;
+  background: light-dark(#dfeafa, #283849);
+  color: light-dark(#15467d, #bad9ff);
   border-radius: 6px;
   margin: 1px 2px;
   font-size: 12px;
@@ -23,10 +23,10 @@
 }
 .paste-chip button { border-radius: 6px; padding: 0 6px; white-space: nowrap; }
 .paste-chip button:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.paste-chip button:last-child { font-size: 16px; color: #b0c4d9; }
-.paste-chip button:hover, .paste-chip button:focus-visible { background: #3c526b; color: white; }
-.paste-content { background: #28384988; font-family: var(--font-mono); font-size: 13px; }
-.paste-undo { color: #aaa; font-size: 12px; margin: 0 7px 6px; }
-.paste-undo button { margin-left: 8px; color: #bad9ff; }
+.paste-chip button:last-child { font-size: 16px; color: light-dark(#2c5a8f, #b0c4d9); }
+.paste-chip button:hover, .paste-chip button:focus-visible { background: light-dark(#c7dcf7, #3c526b); color: var(--strong); }
+.paste-content { background: light-dark(#dfeafa88, #28384988); font-family: var(--font-mono); font-size: 13px; }
+.paste-undo { color: var(--muted); font-size: 12px; margin: 0 7px 6px; }
+.paste-undo button { margin-left: 8px; color: var(--link); }
 .paste-undo button:hover { text-decoration: underline; }
 @media (max-height: 560px) { .paste-editor .cm-editor .cm-content { min-height: 27px; } }

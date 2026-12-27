@@ -1,4 +1,5 @@
 import { agentNames, permissionLabels, type AppStateSnapshot } from "@flow/shared";
+import { restoreAppearance, type Appearance } from "./appearance";
 import type { Preferences, PromptDraft } from "./desk";
 import { ownersOf, readDraftSnapshot, sameOwners } from "./draftCommit";
 import { draftTargets } from "./draftOwnership";
@@ -75,6 +76,7 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
     if (state.prefs.shortcuts !== undefined && !record(state.prefs.shortcuts)) throw new Error("偏好设置无效");
     const prefs = {
       ...defaults, ...state.prefs,
+      ...restoreAppearance(state.prefs as Partial<Appearance>),
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
       shortcuts: readShortcuts(state.prefs.shortcuts),
     };

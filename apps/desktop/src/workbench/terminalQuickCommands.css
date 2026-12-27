@@ -17,10 +17,10 @@
 .quick-description { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .quick-description strong { font-weight: 540; }
 .quick-description small { margin-left: 8px; font-size: 11px; }
-.quick-description code { display: block; white-space: pre-wrap; color: #bcbcbc; font-size: 12px; user-select: text; }
+.quick-description code { display: block; white-space: pre-wrap; color: var(--secondary); font-size: 12px; user-select: text; }
 .quick-row .secondary { width: 102px; padding: 5px 8px; }
-.quick-run { color: #f1c789; }
+.quick-run { color: var(--warning); }
 .quick-commands label.quick-enter, .quick-commands footer .danger { display: flex; flex-direction: row; align-items: center; gap: 7px; cursor: pointer; }
-.quick-enter input { accent-color: white; }
+.quick-enter input { accent-color: var(--text); }
 .quick-enter span { margin-left: auto; }
-.quick-enter:has(:checked) span { color: #f1c789; }
+.quick-enter:has(:checked) span { color: var(--warning); }
