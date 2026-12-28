@@ -18,7 +18,10 @@
     "build": "npm run build -w @flow/shared && npm run build -w @flow/server && npm run build -w @flow/desktop",
     "start": "npm run build && node scripts/start.mjs",
     "typecheck": "tsc -b packages/shared apps/server apps/desktop",
+    "typecheck:electron": "tsc -p apps/desktop/tsconfig.electron.json --noEmit",
     "test": "vitest run",
+    "test:unit": "vitest run --exclude \"**/node_modules/**\" --exclude \"**/dist/**\" --exclude \"apps/server/src/sessions/cli*Windows*.test.ts\"",
+    "test:conpty": "vitest run apps/server/src/sessions/cliOwnershipWindows apps/server/src/sessions/cliReturnWindows apps/server/src/sessions/cliWriterWindows",
     "test:startup": "npm run build && node scripts/start-check.mjs",
     "test:desktop": "npm run build && node scripts/desktop-check.mjs",
     "test:agents": "npm run build && node scripts/agent-check.mjs"

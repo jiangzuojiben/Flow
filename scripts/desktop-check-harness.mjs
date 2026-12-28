@@ -144,6 +144,7 @@ export async function withDesktopHarness({ failureName = "failure" } = {}, run) 
       await button("输入路径").click();
       await page.getByPlaceholder("输入绝对路径").fill(project);
       await button("添加项目", page.getByRole("dialog")).click();
+      await dialog.waitFor({ state: "hidden" });
       await composer.waitFor();
     };
 
