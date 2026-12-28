@@ -4,19 +4,49 @@ on:
   push:
     tags:
       - 'v*.*.*'
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Target SemVer tag (e.g. v0.1.2 or v0.2.0-rc.1)'
+        required: true
+        type: string
+      sha:
+        description: 'Target commit SHA on main'
+        required: true
+        type: string
+      create_tag:
+        description: 'Create annotated git tag after build & package smoke pass'
+        required: false
+        type: boolean
+        default: false
+      publish:
+        description: 'Publish GitHub Release immediately instead of keeping as Draft'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Force mark release as pre-release (tags containing "-" are always pre-release)'
+        required: false
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       mode:
-        description: 'dry-run (build & upload artifacts only) or publish-draft (create/update Draft Release for an existing tag)'
+        description: 'dry-run (artifacts only), ship-from-main (tag & release current main version), or publish-draft (build/update existing tag)'
         type: choice
         default: dry-run
         options:
           - dry-run
+          - ship-from-main
           - publish-draft
       tag:
-        description: 'Existing vX.Y.Z tag (required when mode=publish-draft; ignored in dry-run)'
+        description: 'Existing vX.Y.Z tag (required only when mode=publish-draft)'
         type: string
         required: false
+      publish:
+        description: 'Publish GitHub Release immediately instead of Draft (ignored in dry-run)'
+        type: boolean
+        default: false
       prerelease:
         description: 'Force mark release as pre-release (tags containing "-" are always pre-release)'
         type: boolean
@@ -26,7 +56,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: flow-release-${{ github.event_name == 'workflow_dispatch' && (inputs.tag || github.ref) || github.ref }}
+  group: flow-release-${{ inputs.tag || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -41,15 +71,20 @@ jobs:
       mode: ${{ steps.resolve.outputs.mode }}
       tag: ${{ steps.resolve.outputs.tag }}
       sha: ${{ steps.resolve.outputs.sha }}
+      create_tag: ${{ steps.resolve.outputs.create_tag }}
+      publish_live: ${{ steps.resolve.outputs.publish_live }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       should_publish: ${{ steps.resolve.outputs.should_publish }}
     steps:
-      - name: Resolve revision and enforce main + regression gate
+      - name: Resolve target revision and release mode
         id: resolve
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_SHA: ${{ inputs.sha }}
+          INPUT_CREATE_TAG: ${{ inputs.create_tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         with:
           script: |
@@ -57,7 +92,9 @@ jobs:
             let mode = 'tag-release';
             let tag = '';
             let sha = context.sha;
+            let createTag = false;
             let shouldPublish = false;
+            let publishLive = false;
 
             if (context.eventName === 'push') {
               tag = context.ref.replace(/^refs\/tags\//, '');
@@ -65,10 +102,38 @@ jobs:
                 return core.setFailed(`Tag "${tag}" is not valid SemVer (expected vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N).`);
               }
               shouldPublish = true;
+              publishLive = false;
+            } else if (context.eventName === 'workflow_call') {
+              mode = 'auto-ship';
+              tag = (process.env.INPUT_TAG || '').trim();
+              sha = (process.env.INPUT_SHA || context.sha).trim();
+              if (!semverTagRe.test(tag)) {
+                return core.setFailed(`Invalid workflow_call tag "${tag}".`);
+              }
+              createTag = process.env.INPUT_CREATE_TAG === 'true';
+              shouldPublish = true;
+              publishLive = process.env.INPUT_PUBLISH === 'true';
             } else {
               mode = process.env.INPUT_MODE || 'dry-run';
               if (mode === 'dry-run') {
                 shouldPublish = false;
+              } else if (mode === 'ship-from-main') {
+                if (context.ref !== 'refs/heads/main') {
+                  return core.setFailed('mode=ship-from-main must be run from branch main.');
+                }
+                const { data: pkgFile } = await github.rest.repos.getContent({
+                  ...context.repo,
+                  path: 'package.json',
+                  ref: sha,
+                });
+                const pkg = JSON.parse(Buffer.from(pkgFile.content, 'base64').toString('utf8'));
+                tag = `v${pkg.version}`;
+                if (!semverTagRe.test(tag)) {
+                  return core.setFailed(`package.json version "${pkg.version}" is not valid SemVer.`);
+                }
+                createTag = true;
+                shouldPublish = true;
+                publishLive = process.env.INPUT_PUBLISH === 'true';
               } else if (mode === 'publish-draft') {
                 tag = (process.env.INPUT_TAG || '').trim();
                 if (!semverTagRe.test(tag)) {
@@ -87,23 +152,81 @@ jobs:
                   sha = tagObj.object.sha;
                 }
                 shouldPublish = true;
+                publishLive = process.env.INPUT_PUBLISH === 'true';
               } else {
                 return core.setFailed(`Unsupported mode: ${mode}`);
               }
             }
 
             const prerelease = process.env.INPUT_PRERELEASE === 'true' || tag.includes('-');
-            let regressionUrl = '(skipped in dry-run)';
+            core.setOutput('mode', mode);
+            core.setOutput('tag', tag);
+            core.setOutput('sha', sha);
+            core.setOutput('create_tag', String(createTag));
+            core.setOutput('publish_live', String(publishLive));
+            core.setOutput('prerelease', String(prerelease));
+            core.setOutput('should_publish', String(shouldPublish));
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Verify all workspace manifests and detect pure version-bump parent
+        id: version_verify
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+          SHOULD_PUBLISH: ${{ steps.resolve.outputs.should_publish }}
+        run: |
+          if [ "$SHOULD_PUBLISH" = "true" ] && [ -n "$RELEASE_TAG" ]; then
+            node scripts/release-prepare.mjs --check --tag "$RELEASE_TAG"
+          else
+            node scripts/release-prepare.mjs --check
+          fi
+
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            PARENT_SHA=$(git rev-parse HEAD^1)
+            if node scripts/release-prepare.mjs --check-bump-only --base "$PARENT_SHA" --head HEAD; then
+              echo "pure_bump_parent=$PARENT_SHA" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "pure_bump_parent=" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce main ancestry, release immutability & Windows regression gate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MODE: ${{ steps.resolve.outputs.mode }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+          SHA: ${{ steps.resolve.outputs.sha }}
+          SHOULD_PUBLISH: ${{ steps.resolve.outputs.should_publish }}
+          PUBLISH_LIVE: ${{ steps.resolve.outputs.publish_live }}
+          PRERELEASE: ${{ steps.resolve.outputs.prerelease }}
+          CREATE_TAG: ${{ steps.resolve.outputs.create_tag }}
+          PURE_BUMP_PARENT: ${{ steps.version_verify.outputs.pure_bump_parent }}
+        with:
+          script: |
+            const mode = process.env.MODE;
+            const tag = process.env.TAG;
+            const sha = process.env.SHA;
+            const shouldPublish = process.env.SHOULD_PUBLISH === 'true';
+            const pureBumpParent = (process.env.PURE_BUMP_PARENT || '').trim();
+            let regressionSummary = '(skipped in dry-run)';
 
             if (shouldPublish) {
-              // 1. Verify commit is on main (behind_by === 0 when comparing tag_sha...main)
+              // 1. Verify commit is on main (behind_by === 0 when comparing sha...main)
               const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
                 ...context.repo,
                 basehead: `${sha}...main`,
               });
               if (cmp.behind_by !== 0) {
                 return core.setFailed(
-                  `Tag ${tag} (${sha.slice(0, 12)}) is not reachable from main (behind_by=${cmp.behind_by}). Only commits merged into main can be released.`
+                  `Commit ${sha.slice(0, 12)} for ${tag} is not reachable from main (behind_by=${cmp.behind_by}). Only commits merged into main can be released.`
                 );
               }
 
@@ -122,49 +245,74 @@ jobs:
                 if (err.status !== 404) throw err;
               }
 
-              // 3. Verify Windows regression passed for this exact commit SHA on main
+              // 3. Verify Windows regression passed for sha (or inherited parent if strict pure version-bump)
+              const candidateShas = pureBumpParent ? [sha, pureBumpParent] : [sha];
               const maxAttempts = 36; // 36 * 20s = 12 minutes
               let passedRun = null;
+              let passedSha = '';
+
               for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-                const { data: runsData } = await github.rest.actions.listWorkflowRuns({
-                  ...context.repo,
-                  workflow_id: 'regression.yml',
-                  head_sha: sha,
-                  event: 'push',
-                  per_page: 10,
-                });
-                const runs = runsData.workflow_runs || [];
-                passedRun = runs.find(r => r.status === 'completed' && r.conclusion === 'success');
+                const results = [];
+                for (const targetSha of candidateShas) {
+                  const { data: runsData } = await github.rest.actions.listWorkflowRuns({
+                    ...context.repo,
+                    workflow_id: 'regression.yml',
+                    head_sha: targetSha,
+                    event: 'push',
+                    per_page: 10,
+                  });
+                  const runs = runsData.workflow_runs || [];
+                  const ok = runs.find(r => r.status === 'completed' && r.conclusion === 'success');
+                  if (ok) {
+                    passedRun = ok;
+                    passedSha = targetSha;
+                    break;
+                  }
+                  results.push({ targetSha, runs });
+                }
                 if (passedRun) break;
 
-                const activeRun = runs.find(r => ['queued', 'in_progress', 'waiting'].includes(r.status));
-                if (activeRun && attempt < maxAttempts) {
-                  core.info(`Windows regression is ${activeRun.status} (${activeRun.html_url}); waiting 20s (${attempt}/${maxAttempts})...`);
+                const activeEntry = results
+                  .map(item => ({
+                    targetSha: item.targetSha,
+                    run: item.runs.find(r => ['queued', 'in_progress', 'waiting'].includes(r.status)),
+                  }))
+                  .find(item => item.run);
+
+                if (activeEntry && attempt < maxAttempts) {
+                  core.info(
+                    `Windows regression for ${activeEntry.targetSha.slice(0, 12)} is ${activeEntry.run.status} (${activeEntry.run.html_url}); waiting 20s (${attempt}/${maxAttempts})...`
+                  );
                   await new Promise(resolve => setTimeout(resolve, 20000));
                   continue;
                 }
-                if (activeRun) {
-                  return core.setFailed(`Timed out waiting for Windows regression on ${sha.slice(0, 12)}: ${activeRun.html_url}`);
+                if (activeEntry) {
+                  return core.setFailed(
+                    `Timed out waiting for Windows regression on ${activeEntry.targetSha.slice(0, 12)}: ${activeEntry.run.html_url}`
+                  );
                 }
 
-                const completedRun = runs.find(r => r.status === 'completed');
-                if (completedRun) {
+                const completedEntry = results
+                  .map(item => ({
+                    targetSha: item.targetSha,
+                    run: item.runs.find(r => r.status === 'completed'),
+                  }))
+                  .find(item => item.run);
+
+                if (completedEntry) {
                   return core.setFailed(
-                    `Windows regression for ${sha.slice(0, 12)} finished with "${completedRun.conclusion}": ${completedRun.html_url}`
+                    `Windows regression for ${completedEntry.targetSha.slice(0, 12)} finished with "${completedEntry.run.conclusion}": ${completedEntry.run.html_url}`
                   );
                 }
                 return core.setFailed(
-                  `No push-triggered Windows regression run found for ${sha.slice(0, 12)} on main. Run Windows regression first.`
+                  `No push-triggered Windows regression run found for ${sha.slice(0, 12)}${pureBumpParent ? ` or parent ${pureBumpParent.slice(0, 12)}` : ''} on main.`
                 );
               }
-              regressionUrl = passedRun.html_url;
-            }
 
-            core.setOutput('mode', mode);
-            core.setOutput('tag', tag);
-            core.setOutput('sha', sha);
-            core.setOutput('prerelease', String(prerelease));
-            core.setOutput('should_publish', String(shouldPublish));
+              regressionSummary = passedSha !== sha
+                ? `Inherited from parent \`${passedSha.slice(0, 12)}\` (${passedRun.html_url})`
+                : passedRun.html_url;
+            }
 
             await core.summary
               .addHeading('Release Gate')
@@ -172,29 +320,12 @@ jobs:
                 ['Mode', mode],
                 ['Tag', tag || '(none - dry-run)'],
                 ['Commit SHA', sha],
-                ['Pre-release', String(prerelease)],
-                ['Windows regression', regressionUrl],
+                ['Create tag after build', process.env.CREATE_TAG],
+                ['Publish mode', process.env.PUBLISH_LIVE === 'true' ? 'public (live)' : 'draft'],
+                ['Pre-release', process.env.PRERELEASE],
+                ['Windows regression', regressionSummary],
               ])
               .write();
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ steps.resolve.outputs.sha }}
-          persist-credentials: false
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-
-      - name: Verify all workspace manifests and lockfile match version/tag
-        env:
-          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
-        run: |
-          if [ -n "$RELEASE_TAG" ]; then
-            node scripts/release-prepare.mjs --check --tag "$RELEASE_TAG"
-          else
-            node scripts/release-prepare.mjs --check
-          fi
 
   build_windows:
     name: Build & Verify Windows Packages
@@ -217,16 +348,11 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Typecheck & Unit tests
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
+      - name: Verify versions & TypeScript types
         run: |
           npm run version:check
           npm run typecheck
           npm run typecheck:electron
-          npm run test:unit
-          npm run test:conpty
 
       - name: Build Windows NSIS installer and portable ZIP
         env:
@@ -275,16 +401,69 @@ jobs:
             release/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Create or update Draft GitHub Release
+      - name: Create annotated release tag after verified build
+        if: needs.release_gate.outputs.should_publish == 'true' && needs.release_gate.outputs.create_tag == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          RELEASE_TAG: ${{ needs.release_gate.outputs.tag }}
+          TARGET_SHA: ${{ needs.release_gate.outputs.sha }}
+        with:
+          script: |
+            const tag = process.env.RELEASE_TAG;
+            const sha = process.env.TARGET_SHA;
+            try {
+              const { data: existingRef } = await github.rest.git.getRef({
+                ...context.repo,
+                ref: `tags/${tag}`,
+              });
+              let existingSha = existingRef.object.sha;
+              if (existingRef.object.type === 'tag') {
+                const { data: tagObj } = await github.rest.git.getTag({
+                  ...context.repo,
+                  tag_sha: existingSha,
+                });
+                existingSha = tagObj.object.sha;
+              }
+              if (existingSha !== sha) {
+                return core.setFailed(`Tag ${tag} already exists at ${existingSha.slice(0, 12)} (expected ${sha.slice(0, 12)}).`);
+              }
+              core.info(`Tag ${tag} already exists at ${sha.slice(0, 12)}; reusing idempotently.`);
+              return;
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }
+
+            const { data: tagObj } = await github.rest.git.createTag({
+              ...context.repo,
+              tag,
+              message: `Flow ${tag}`,
+              object: sha,
+              type: 'commit',
+              tagger: {
+                name: 'github-actions[bot]',
+                email: '41898282+github-actions[bot]@users.noreply.github.com',
+                date: new Date().toISOString(),
+              },
+            });
+            await github.rest.git.createRef({
+              ...context.repo,
+              ref: `refs/tags/${tag}`,
+              sha: tagObj.sha,
+            });
+            core.info(`Created annotated tag ${tag} -> ${sha.slice(0, 12)}.`);
+
+      - name: Create or update GitHub Release
         if: needs.release_gate.outputs.should_publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.release_gate.outputs.tag }}
           IS_PRERELEASE: ${{ needs.release_gate.outputs.prerelease }}
+          PUBLISH_LIVE: ${{ needs.release_gate.outputs.publish_live }}
         run: |
           $tag = $env:RELEASE_TAG
           $isPre = $env:IS_PRERELEASE -eq 'true'
+          $publishLive = $env:PUBLISH_LIVE -eq 'true'
           $assets = Get-ChildItem -Path release -File | Where-Object {
             $_.Name -match '(^Flow-Setup-.*\.exe(\.blockmap)?$|^Flow-.*-win-x64\.zip$|^(latest|alpha|beta|rc)\.yml$|^SHA256SUMS\.txt$)'
           } | Sort-Object Name | ForEach-Object { $_.FullName }
@@ -302,25 +481,41 @@ jobs:
             }
             Write-Host "Draft release $tag already exists ($($existing.url)); updating assets idempotently."
             gh release upload $tag @assets --clobber
-            if ($isPre) {
-              gh release edit $tag --draft --prerelease
+            $editFlags = @()
+            if ($publishLive) {
+              $editFlags += "--draft=false"
+              if ($isPre) { $editFlags += "--latest=false" } else { $editFlags += "--latest" }
             } else {
-              gh release edit $tag --draft --prerelease=false
+              $editFlags += "--draft"
             }
+            if ($isPre) { $editFlags += "--prerelease" } else { $editFlags += "--prerelease=false" }
+            gh release edit $tag @editFlags
             $releaseUrl = $existing.url
           } else {
-            $flags = @("--draft", "--generate-notes", "--title", "Flow $tag")
+            $flags = @("--generate-notes", "--title", "Flow $tag")
+            if (-not $publishLive) {
+              $flags += "--draft"
+            } elseif ($isPre) {
+              $flags += "--latest=false"
+            } else {
+              $flags += "--latest"
+            }
             if ($isPre) {
               $flags += "--prerelease"
             }
             $releaseUrl = (gh release create $tag @assets @flags).Trim()
           }
 
+          $statusLine = if ($publishLive) {
+            "Published live（已正式公开发布）"
+          } else {
+            "Draft（需负责人核验安装包、\`SHA256SUMS.txt\` 与中文分类 Release Notes 后手动点击 **Publish release**）"
+          }
           @(
-            "## Draft Release Ready: Flow $tag"
+            "## Release Ready: Flow $tag"
             ""
             "- **Release URL**: $releaseUrl"
-            "- **Draft**: true（需负责人核验安装包、\`SHA256SUMS.txt\` 与中文分类 Release Notes 后手动点击 **Publish release**）"
+            "- **State**: $statusLine"
             "- **Pre-release**: $isPre"
             "- **Assets**: $($assets.Count) files uploaded"
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8

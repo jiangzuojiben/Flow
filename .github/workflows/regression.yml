@@ -16,15 +16,17 @@ permissions:
 jobs:
   target:
     name: Resolve the tested revision
-    runs-on: windows-2025
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
       pr: ${{ steps.resolve.outputs.pr }}
       author: ${{ steps.resolve.outputs.author }}
+      skip_redundant: ${{ steps.inherit.outputs.skip_redundant || 'false' }}
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         id: resolve
@@ -61,9 +63,66 @@ jobs:
             core.setOutput('author', pr?.user?.login || '');
             await core.summary.addHeading(input ? 'PR #' + input : 'main').addCodeBlock(sha).write();
 
+      - name: Checkout main commit & first parent for pure version-bump check
+        if: github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Set up Node.js for version-bump check
+        if: github.event_name == 'push'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Check whether push commit is a strict pure version-bump
+        id: bump
+        if: github.event_name == 'push'
+        run: |
+          if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            PARENT_SHA=$(git rev-parse HEAD^1)
+            if node scripts/release-prepare.mjs --check-bump-only --base "$PARENT_SHA" --head HEAD; then
+              echo "is_pure_bump=true" >> "$GITHUB_OUTPUT"
+              echo "parent_sha=$PARENT_SHA" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "is_pure_bump=false" >> "$GITHUB_OUTPUT"
+
+      - name: Check parent regression for pure version-bump inheritance
+        id: inherit
+        if: github.event_name == 'push' && steps.bump.outputs.is_pure_bump == 'true'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PARENT_SHA: ${{ steps.bump.outputs.parent_sha }}
+        with:
+          script: |
+            const parentSha = process.env.PARENT_SHA;
+            const { data } = await github.rest.actions.listWorkflowRuns({
+              ...context.repo,
+              workflow_id: 'regression.yml',
+              head_sha: parentSha,
+              event: 'push',
+              per_page: 10,
+            });
+            const passed = (data.workflow_runs || []).find(
+              r => r.status === 'completed' && r.conclusion === 'success'
+            );
+            if (passed) {
+              core.setOutput('skip_redundant', 'true');
+              await core.summary
+                .addRaw(`Pure version-bump commit detected — inherited green Windows regression from parent \`${parentSha.slice(0, 12)}\`: ${passed.html_url}`, true)
+                .write();
+            } else {
+              core.setOutput('skip_redundant', 'false');
+            }
+
   desktop_core:
     name: Windows desktop (core)
     needs: target
+    if: needs.target.outputs.skip_redundant != 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     outputs:
@@ -132,6 +191,7 @@ jobs:
   desktop_editor_git:
     name: Windows desktop (editor-git)
     needs: target
+    if: needs.target.outputs.skip_redundant != 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     outputs:
@@ -193,6 +253,7 @@ jobs:
   desktop_collab_workspaces:
     name: Windows desktop (collab-workspaces)
     needs: target
+    if: needs.target.outputs.skip_redundant != 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     outputs:
@@ -254,6 +315,7 @@ jobs:
   agents:
     name: Windows agents regression
     needs: target
+    if: needs.target.outputs.skip_redundant != 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     outputs:
@@ -315,7 +377,7 @@ jobs:
   report:
     name: Track regression failures
     needs: [target, desktop_core, desktop_editor_git, desktop_collab_workspaces, agents]
-    if: "!cancelled() && needs.target.result == 'success' && needs.desktop_core.result != 'cancelled' && needs.desktop_editor_git.result != 'cancelled' && needs.desktop_collab_workspaces.result != 'cancelled' && needs.agents.result != 'cancelled'"
+    if: "!cancelled() && needs.target.result == 'success' && needs.target.outputs.skip_redundant != 'true' && needs.desktop_core.result != 'cancelled' && needs.desktop_editor_git.result != 'cancelled' && needs.desktop_collab_workspaces.result != 'cancelled' && needs.agents.result != 'cancelled'"
     runs-on: windows-2025
     timeout-minutes: 8
     concurrency:

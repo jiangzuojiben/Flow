@@ -44,6 +44,7 @@ PR 合并绑定两项必需检查：
 - **`Flow PR Title`**（[pr-title.yml](.github/workflows/pr-title.yml)）：在 Ubuntu 上秒级校验 PR 标题格式并自动同步 `type:*` 标签；仅编辑 PR 标题即可重检，不会取消或重跑 Windows 检查。
 - **`Flow PR Windows`**（[pr-ci.yml](.github/workflows/pr-ci.yml)）：先由 `detect_changes` 识别改动范围，再按需在 Windows 2025 上并行运行：
   - **纯文档改动**（仅 `.md`、PR 模板、`.github/release.yml`、`LICENSE`）：跳过重量级 Windows 构建与测试，快速通过 `Flow PR Windows`。
+  - **严格纯版本递增 PR**（仅修改 4 个 workspace `package.json` 与 `package-lock.json` 中的 `version` 字段，经 `deepStrictEqual` 深层 JSON 校验确认零代码/脚本/依赖改动）：走 ~20 秒快速通道，校验全部 9 处版本一致后即通过 `Flow PR Windows`（任何非版本改动会自动回退全量 CI）。
   - **常规代码改动**：并行运行「版本同步 + 构建 + 类型检查 + 启停与首屏 UI 冒烟」、「常规单测（`npm run test:unit`）」与「Windows ConPTY 测试（`npm run test:conpty`）」。
   - **触及 Electron / 打包 / 依赖 / 首次引导 / CI 发版工作流**：额外并行加跑 `package_and_onboarding`（首次引导向导检查 + `dist:win:nsis` + 打包后 `Flow.exe` 冒烟、`app-update.yml` 与缺 Node 引导页校验）。
 
@@ -75,30 +76,27 @@ CI 使用 `node scripts/agent-check.mjs --require-first-setup` 验证 [Antigravi
 - 根 `package.json`、`apps/desktop/package.json`、`apps/server/package.json`、`packages/shared/package.json` 与 `package-lock.json` 必须保持完全一致，由 `npm run version:check` 强制校验。
 - 带 `-rc.N` 等预发布后缀的标签会自动标记为 GitHub **Pre-release**，并产出对应的 `rc.yml` 更新清单；已安装正式版客户端的 `electron-updater` 不会自动拉取 Pre-release。
 
-### 标准发版步骤
+### 标准发版步骤（端到端约 4–5 分钟）
 
-1. **生成 Release PR（推荐本地一键执行）**：
+1. **推荐主路径 —— 本地一键发版 CLI（支持脏工作区自动隔离）**：
    ```powershell
-   npm run release:prepare -- patch --pr        # 补丁版，如 0.1.0 -> 0.1.1
-   npm run release:prepare -- minor --pr        # 次版本，如 0.1.0 -> 0.2.0
-   npm run release:prepare -- rc --pr           # 预发布，如 0.1.0 -> 0.2.0-rc.1 -> 0.2.0-rc.2
-   npm run release:prepare -- stable --pr       # 预发布转正，如 0.2.0-rc.2 -> 0.2.0
+   npm run release:ship -- patch              # 补丁版，产出 Draft Release 待核验
+   npm run release:ship -- minor --publish    # 次版本，构建验证通过后直接 Publish 公开
+   npm run release:ship -- rc                 # 预发布通道，如 0.1.1 -> 0.2.0-rc.1 -> 0.2.0-rc.2
+   npm run release:ship -- stable --publish   # 预发布转正，如 0.2.0-rc.2 -> 0.2.0
    ```
-   脚本会自动校验工作区干净、从最新 `origin/main` 切出 `release/vX.Y.Z` 分支、同步 4 个 `package.json` 与 `package-lock.json`，并创建 `chore(release): vX.Y.Z` PR（自动触发 `Flow PR Title` 与含打包冒烟的 `Flow PR Windows`）。
-   - Web 端备选：也可在 **Actions → Prepare Release PR** 手动触发（受 GitHub `GITHUB_TOKEN` 防递归限制，创建后需关闭并重新打开该 PR 才能触发 PR 检查）。
-2. **合并 Release PR 并等待主干回归通过**：
-   - 审核通过后 Squash 合并至 `main`，等待该提交的 `Windows regression` 全量通过。
-3. **打标并触发构建**：
-   ```powershell
-   git switch main && git pull --ff-only origin main
-   npm run release:tag -- --wait
-   ```
-   `release:tag` 会在推送前检查当前在 `main`、与 `origin/main` 一致、版本同步、Tag 不重复且 `Windows regression` 已通过（`--wait` 可自动等待运行中的回归完成），随后推送附注标签 `vX.Y.Z` 触发 [Release Desktop Build](.github/workflows/release.yml)。
-4. **门禁验证与 Draft Release 核验**：
-   - `Release Desktop Build` 会先执行 `release_gate`（强制核验 Tag 位于 `main`、5 个版本文件匹配 Tag、对应 SHA 的 `Windows regression` 已成功），再构建 NSIS 安装包、便携 ZIP、更新元数据（`latest.yml` / `rc.yml`）与 `SHA256SUMS.txt`，并以 **Draft Release** 形式幂等上传（附带由 [.github/release.yml](.github/release.yml) 生成的中文分类说明）。
-   - 负责人在 GitHub Releases 页面下载核验安装包与说明无误后，手动点击 **Publish release** 正式生效（此时正式版客户端 `electron-updater` 才可见新版本）。
-5. **预演构建（Dry-run）**：
-   - 可随时在 **Actions → Release Desktop Build → Run workflow** 选择 `mode=dry-run` 验证打包与冒烟，不会创建 GitHub Release。
+   `release:ship` 会自动：
+   - 预检 `origin/main` 最新提交的 `Windows regression` 状态（若已失败则直接拦停，避免空跑）；
+   - 在隔离临时克隆中切出 `release/vX.Y.Z`、原位更新 5 个版本清单并提 `chore(release): vX.Y.Z` PR（**不触碰当前本地工作区的任何未提交代码**）；
+   - 等待 ~20 秒纯版本 PR 快速通道与 `pr-auto-merge` 自动 Squash 合并至 `main`；
+   - 跟踪云端 [Auto-ship Release PR](.github/workflows/release-auto-ship.yml) → [Release Desktop Build](.github/workflows/release.yml)（继承父提交主干回归绿灯 → 构建 NSIS 与便携 ZIP → `test:package` 冒烟 → 校验通过后自动创建附注 Tag → 幂等生成 Draft Release）；
+   - 输出中文分类 Release Notes 与资产清单；若显式传入 `--publish` 则立即公开生效。
+2. **全云端 Web UI 发版**：
+   - 在 **Actions → Prepare Release PR → Run workflow** 选择 `bump`（如 `patch` / `minor` / `rc`）创建 Release PR；合入 `main` 后由 `release-auto-ship.yml` 通过 `workflow_call` 自动接力完成打包、先验包后打标与生成 Draft Release。
+   - 若在仓库 Secrets 配置了仅限本仓 `Contents + Pull requests` 权限的可选 Fine-Grained PAT `RELEASE_BOT_TOKEN`，Web UI 可实现 0 额外点击全云端直达 Draft Release；未配置时仅需将新建的 Release PR Close 再 Reopen 一次即可触发后续全自动链路。
+   - 也可在 **Actions → Release Desktop Build → Run workflow** 选择 `mode=ship-from-main` 直接针对 `main` 现有版本构建与发布，或选择 `mode=dry-run` 仅预演打包与冒烟。
+3. **手工分步备选**：
+   - 仍保留 `npm run release:prepare -- <bump> --pr`（脏工作区自动隔离）与 `npm run release:tag -- --wait`（支持纯版本提交继承父提交回归）作为分步控制入口。
 
 ### 热修与回滚策略
 
@@ -127,6 +125,7 @@ CI 使用 `node scripts/agent-check.mjs --require-first-setup` 验证 [Antigravi
 - 合并策略锁定 **Squash and merge**（`PR_TITLE` + `BLANK`），开启 **Automatically delete head branches**、**Always suggest updating pull request branches** 与 **Allow auto-merge**。
 - [PR auto-merge](.github/workflows/pr-auto-merge.yml) 对 `Write`/`Admin` 成员提交的非 Draft 同仓 PR 自动开启 Squash Auto-merge；添加 `no-auto-merge` 标签可显式阻止自动合并。
 - `Flow · PR and Windows checks` 不设豁免，禁止直推、强推与删除 `main`，要求 PR、Squash 合并、解决讨论、同步最新主分支，并绑定 GitHub Actions 的 `Flow PR Windows` 与 `Flow PR Title`。
-- `Flow · Protect release tags` 保护所有 `refs/tags/v*` 标签（禁止创建、更新、删除与强推），仅仓库管理员角色可绕过以执行发版打标。
+- `Flow · Protect release tags` 保护所有 `refs/tags/v*` 标签的不可变性（禁止更新、删除与强推），仅仓库管理员角色可绕过。
+- `Flow · Create release tags` 保护 `refs/tags/v*` 标签的创建，仅允许仓库管理员与 GitHub Actions（`Integration: 15368`，用于在构建与冒烟全部通过后自动打标）绕过。
 - 若必需任务更名，先让新旧任务并行成功，再切换规则，最后移除旧任务。规则异常时暂停普通合并，核对触发事件、检查名和来源，恢复最近可用的配置后复测。
 - 默认令牌只读。报告任务在独立运行器上写入 Issues，不检出被测代码。仅使用固定完整提交 SHA 的 Action，更新前核对官方发布版本。

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 export const WORKSPACE_MANIFESTS = [
   "package.json",
@@ -15,11 +16,16 @@ export const LOCKFILE_PACKAGE_KEYS = [
   "packages/shared",
 ];
 
+export const VERSION_ONLY_FILES = [...WORKSPACE_MANIFESTS, "package-lock.json"];
+
 const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-(alpha|beta|rc)\.(\d+))?$/;
 const PRERELEASE_RANK = { alpha: 1, beta: 2, rc: 3 };
 
 export const CONVENTIONAL_TITLE_RE =
   /^(feat|fix|perf|refactor|docs|test|ci|build|chore|revert)(?:\(([a-zA-Z0-9][a-zA-Z0-9._/-]*)\))?(!)?:\s+(\S.{1,119})$/;
+
+export const RELEASE_COMMIT_RE =
+  /^chore\(release\):\s+v(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?)(?:\s+\(#\d+\))?$/;
 
 export const TYPE_LABELS = [
   "type:feat",
@@ -52,6 +58,18 @@ export function parseSemver(raw) {
 export function isPrereleaseVersion(raw) {
   const parsed = parseSemver(raw);
   return Boolean(parsed?.preTag);
+}
+
+export function parseReleaseCommitSubject(subject) {
+  const trimmed = String(subject ?? "").trim();
+  const match = RELEASE_COMMIT_RE.exec(trimmed);
+  if (!match) return null;
+  const version = match[1];
+  return {
+    version,
+    tag: `v${version}`,
+    prerelease: isPrereleaseVersion(version),
+  };
 }
 
 export function compareSemver(aRaw, bRaw) {
@@ -133,25 +151,22 @@ export function computeNextVersion(currentRaw, targetRaw) {
   return next;
 }
 
-export function checkRepoVersions(rootDir, expectedTag = "") {
+export function checkManifestObjects(manifests, lockObj, expectedTag = "") {
   const entries = [];
   for (const relPath of WORKSPACE_MANIFESTS) {
-    const absPath = join(rootDir, relPath);
-    if (!existsSync(absPath)) {
-      entries.push({ file: relPath, version: null, error: "missing file" });
+    const pkg = manifests?.[relPath];
+    if (!pkg || typeof pkg !== "object") {
+      entries.push({ file: relPath, version: null, error: "missing manifest" });
       continue;
     }
-    const pkg = JSON.parse(readFileSync(absPath, "utf8"));
     entries.push({ file: relPath, version: pkg.version ?? null });
   }
 
-  const lockPath = join(rootDir, "package-lock.json");
-  if (existsSync(lockPath)) {
-    const lock = JSON.parse(readFileSync(lockPath, "utf8"));
-    entries.push({ file: "package-lock.json (root)", version: lock.version ?? null });
+  if (lockObj && typeof lockObj === "object") {
+    entries.push({ file: "package-lock.json (root)", version: lockObj.version ?? null });
     for (const key of LOCKFILE_PACKAGE_KEYS) {
       const label = key === "" ? 'package-lock.json (packages[""])' : `package-lock.json (packages["${key}"])`;
-      entries.push({ file: label, version: lock.packages?.[key]?.version ?? null });
+      entries.push({ file: label, version: lockObj.packages?.[key]?.version ?? null });
     }
   }
 
@@ -192,6 +207,97 @@ export function checkRepoVersions(rootDir, expectedTag = "") {
   };
 }
 
+export function checkRepoVersions(rootDir, expectedTag = "") {
+  const manifests = {};
+  for (const relPath of WORKSPACE_MANIFESTS) {
+    const absPath = join(rootDir, relPath);
+    if (existsSync(absPath)) {
+      manifests[relPath] = JSON.parse(readFileSync(absPath, "utf8"));
+    }
+  }
+  const lockPath = join(rootDir, "package-lock.json");
+  const lockObj = existsSync(lockPath) ? JSON.parse(readFileSync(lockPath, "utf8")) : null;
+  return checkManifestObjects(manifests, lockObj, expectedTag);
+}
+
+/**
+ * Verifies with mathematical precision (deep JSON structural equality) that a diff
+ * between base and head ONLY increments the repository SemVer version fields across
+ * the 4 workspace package.json files and package-lock.json, with zero code, script,
+ * or dependency mutations.
+ */
+export function isStrictVersionBumpPair({ changedFiles, baseManifests, headManifests, baseLock, headLock }) {
+  const normalized = [...new Set((changedFiles ?? []).map((f) => String(f).replaceAll("\\", "/")).filter(Boolean))];
+  if (normalized.length === 0) {
+    return { ok: false, reason: "No changed files detected." };
+  }
+
+  const allowedSet = new Set(VERSION_ONLY_FILES);
+  const disallowed = normalized.filter((f) => !allowedSet.has(f));
+  if (disallowed.length > 0) {
+    return {
+      ok: false,
+      reason: `Non-version files modified: ${disallowed.slice(0, 5).join(", ")}`,
+    };
+  }
+
+  const baseCheck = checkManifestObjects(baseManifests, baseLock);
+  if (!baseCheck.ok) {
+    return { ok: false, reason: `Base versions invalid: ${baseCheck.errors.join("; ")}` };
+  }
+  const headCheck = checkManifestObjects(headManifests, headLock);
+  if (!headCheck.ok) {
+    return { ok: false, reason: `Head versions invalid: ${headCheck.errors.join("; ")}` };
+  }
+
+  const baseVersion = baseCheck.version;
+  const nextVersion = headCheck.version;
+  if (compareSemver(nextVersion, baseVersion) <= 0) {
+    return {
+      ok: false,
+      reason: `Head version (${nextVersion}) must be strictly greater than base version (${baseVersion}).`,
+    };
+  }
+
+  for (const relPath of WORKSPACE_MANIFESTS) {
+    const baseClone = structuredClone(baseManifests[relPath]);
+    baseClone.version = nextVersion;
+    if (!isDeepStrictEqual(baseClone, headManifests[relPath])) {
+      return {
+        ok: false,
+        reason: `${relPath} contains non-version JSON changes.`,
+      };
+    }
+  }
+
+  if (!baseLock || !headLock) {
+    return { ok: false, reason: "Missing package-lock.json in base or head." };
+  }
+  const baseLockClone = structuredClone(baseLock);
+  baseLockClone.version = nextVersion;
+  for (const key of LOCKFILE_PACKAGE_KEYS) {
+    if (!baseLockClone.packages?.[key]) {
+      return { ok: false, reason: `package-lock.json missing packages["${key}"] in base.` };
+    }
+    baseLockClone.packages[key].version = nextVersion;
+  }
+  if (!isDeepStrictEqual(baseLockClone, headLock)) {
+    return {
+      ok: false,
+      reason: "package-lock.json contains non-version dependency or metadata changes.",
+    };
+  }
+
+  return {
+    ok: true,
+    baseVersion,
+    nextVersion,
+    tag: `v${nextVersion}`,
+    prerelease: isPrereleaseVersion(nextVersion),
+    reason: `Strict version-only bump: ${baseVersion} -> ${nextVersion}`,
+  };
+}
+
 export function validateConventionalTitle(title) {
   const trimmed = String(title ?? "").trim();
   const match = CONVENTIONAL_TITLE_RE.exec(trimmed);
@@ -227,12 +333,12 @@ const PACKAGING_PATTERNS = [
   /^package\.json$/i,
   /^package-lock\.json$/i,
   /^(apps|packages)\/[^/]+\/package\.json$/i,
-  /^scripts\/(prepare-package|package-check|onboarding-check|release-prepare|release-tag|release-scripts\.test)\.mjs$/i,
+  /^scripts\/(prepare-package|package-check|onboarding-check|release-prepare|release-tag|release-ship|release-scripts\.test)\.mjs$/i,
   /^scripts\/lib\/release-utils\.mjs$/i,
   /^apps\/desktop\/(electron|scripts)\//i,
   /^apps\/desktop\/public\/flow\.png$/i,
   /onboarding/i,
-  /^\.github\/workflows\/(pr-ci|release)\.yml$/i,
+  /^\.github\/workflows\/(pr-ci|release|release-auto-ship)\.yml$/i,
 ];
 
 export function isDocsOnlyFile(filePath) {

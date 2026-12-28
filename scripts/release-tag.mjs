@@ -17,7 +17,7 @@ Pre-flight checks before creating and pushing an annotated release tag v<version
   3. All 4 workspace package.json files and package-lock.json match a valid SemVer version
   4. Tag v<version> does not already exist locally or on origin
   5. GitHub Actions "Windows regression" (regression.yml) succeeded for HEAD
-     (pass --wait to poll while a regression run is still queued/in_progress)
+     (or for HEAD^1 when HEAD is a strict pure version-bump commit)
 `);
 }
 
@@ -52,49 +52,81 @@ function resolveRepoNameWithOwner() {
   return gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]).trim();
 }
 
-async function ensureRegressionPassed(repo, sha, wait) {
-  const maxAttempts = wait ? 45 : 1; // 45 * 20s = 15 minutes
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    const raw = gh([
-      "api",
-      `repos/${repo}/actions/workflows/regression.yml/runs?head_sha=${sha}&event=push&per_page=10`,
-    ]);
-    const data = JSON.parse(raw);
-    const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+function getStrictBumpParentSha(headSha) {
+  try {
+    const parentSha = git(["rev-parse", `${headSha}^1`]).trim();
+    execFileSync(
+      process.execPath,
+      [resolve(root, "scripts/release-prepare.mjs"), "--check-bump-only", "--base", parentSha, "--head", headSha],
+      { cwd: root, stdio: "ignore" }
+    );
+    return parentSha;
+  } catch {
+    return null;
+  }
+}
 
-    const passed = runs.find((r) => r.status === "completed" && r.conclusion === "success");
-    if (passed) {
-      console.log(`[release-tag] Windows regression passed: ${passed.html_url}`);
-      return;
+function listRegressionRuns(repo, sha) {
+  const raw = gh([
+    "api",
+    `repos/${repo}/actions/workflows/regression.yml/runs?head_sha=${sha}&event=push&per_page=10`,
+  ]);
+  const data = JSON.parse(raw);
+  return Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+}
+
+async function ensureRegressionPassed(repo, headSha, parentSha, wait) {
+  const targets = parentSha ? [headSha, parentSha] : [headSha];
+  const maxAttempts = wait ? 45 : 1; // 45 * 20s = 15 minutes
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    const allRuns = [];
+    for (const sha of targets) {
+      const runs = listRegressionRuns(repo, sha);
+      const passed = runs.find((r) => r.status === "completed" && r.conclusion === "success");
+      if (passed) {
+        const inherited = sha !== headSha ? ` (inherited from parent ${sha.slice(0, 12)})` : "";
+        console.log(`[release-tag] Windows regression passed${inherited}: ${passed.html_url}`);
+        return;
+      }
+      allRuns.push({ sha, runs });
     }
 
-    const active = runs.find((r) => r.status === "queued" || r.status === "in_progress" || r.status === "waiting");
-    if (active && wait && attempt < maxAttempts) {
+    const activeEntry = allRuns
+      .map(({ sha, runs }) => ({
+        sha,
+        run: runs.find((r) => ["queued", "in_progress", "waiting"].includes(r.status)),
+      }))
+      .find((entry) => entry.run);
+
+    if (activeEntry && wait && attempt < maxAttempts) {
       console.log(
-        `[release-tag] Windows regression is ${active.status} (${active.html_url}); waiting 20s (${attempt}/${maxAttempts})...`
+        `[release-tag] Windows regression for ${activeEntry.sha.slice(0, 12)} is ${activeEntry.run.status} (${activeEntry.run.html_url}); waiting 20s (${attempt}/${maxAttempts})...`
       );
       await pause(20_000);
       continue;
     }
 
-    if (active) {
+    if (activeEntry) {
       throw new Error(
-        `Windows regression for ${sha.slice(0, 12)} is still ${active.status}: ${active.html_url}. Re-run with --wait or wait until it completes.`
+        `Windows regression for ${activeEntry.sha.slice(0, 12)} is still ${activeEntry.run.status}: ${activeEntry.run.html_url}. Re-run with --wait or wait until it completes.`
       );
     }
 
-    const failed = runs.find((r) => r.status === "completed");
-    if (failed) {
+    const failedEntry = allRuns
+      .map(({ sha, runs }) => ({ sha, run: runs.find((r) => r.status === "completed") }))
+      .find((entry) => entry.run);
+    if (failedEntry) {
       throw new Error(
-        `Windows regression for ${sha.slice(0, 12)} ended with "${failed.conclusion}": ${failed.html_url}`
+        `Windows regression for ${failedEntry.sha.slice(0, 12)} ended with "${failedEntry.run.conclusion}": ${failedEntry.run.html_url}`
       );
     }
 
     throw new Error(
-      `No push-triggered Windows regression run found for ${sha.slice(0, 12)}. Ensure main regression has completed before tagging.`
+      `No push-triggered Windows regression run found for ${headSha.slice(0, 12)}${parentSha ? ` or parent ${parentSha.slice(0, 12)}` : ""}. Ensure main regression has completed before tagging.`
     );
   }
-  throw new Error(`Timed out waiting for Windows regression on ${sha.slice(0, 12)}.`);
+  throw new Error(`Timed out waiting for Windows regression on ${headSha.slice(0, 12)}.`);
 }
 
 const opts = parseArgs(process.argv.slice(2));
@@ -141,7 +173,11 @@ if (remoteTag) {
 }
 
 const repo = resolveRepoNameWithOwner();
-await ensureRegressionPassed(repo, headSha, opts.wait);
+const parentSha = getStrictBumpParentSha(headSha);
+if (parentSha) {
+  console.log(`[release-tag] Detected strict pure version-bump commit; eligible to inherit Windows regression from parent ${parentSha.slice(0, 12)}.`);
+}
+await ensureRegressionPassed(repo, headSha, parentSha, opts.wait);
 
 const channel = isPrereleaseVersion(version) ? "pre-release (Draft + Pre-release)" : "stable (Draft)";
 console.log(`[release-tag] Ready to tag ${tag} at ${headSha.slice(0, 12)} [${channel}]`);

@@ -43,6 +43,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -84,22 +85,27 @@ jobs:
         env:
           TAG: ${{ steps.bump.outputs.tag }}
           BRANCH: ${{ steps.bump.outputs.branch }}
+          HAS_BOT_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
         with:
+          github-token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
           script: |
             const tag = process.env.TAG;
             const branch = process.env.BRANCH;
+            const hasBotToken = process.env.HAS_BOT_TOKEN === 'true';
             const title = `chore(release): ${tag}`;
             const isPre = tag.includes('-');
             const body = [
               '## 目标与范围',
               '',
-              `准备发布 **Flow ${tag}**${isPre ? '（预发布通道 Pre-release）' : ''}，同步更新 4 个 \`package.json\` 与 \`package-lock.json\` 版本号。`,
+              `准备发布 **Flow ${tag}**${isPre ? '（预发布通道 Pre-release）' : ''}，仅同步更新 4 个 workspace \`package.json\` 与 \`package-lock.json\` 中的 \`version\` 字段。`,
               '',
-              '## 合并后发版步骤',
+              '## 自动化发版流程',
               '',
-              '1. 若本 PR 由默认 `GITHUB_TOKEN` 创建且未自动触发 PR 检查，请先 **Close 再 Reopen** 本 PR（或优先在本地执行 `npm run release:prepare -- <bump> --pr`）。',
-              '2. 合并本 PR 到 `main`，等待该提交的 `Windows regression` 全量回归通过。',
-              '3. 在本地最新的 `main` 执行 `npm run release:tag -- --wait` 推送标签，核验生成的 **Draft Release** 后点击 **Publish release**。',
+              hasBotToken
+                ? '1. 已通过 `RELEASE_BOT_TOKEN` 触发纯版本 PR 20 秒快速通道并自动开启 Squash Auto-merge。'
+                : '1. 若本 PR 由默认 `GITHUB_TOKEN` 创建且未自动启动检查，请先 **Close 再 Reopen** 本 PR 触发快速通道（或配置仓库 Secret `RELEASE_BOT_TOKEN` / 改用本地 `npm run release:ship` 实现零点击）。',
+              '2. 本 PR 自动合并进 `main` 后，`release-auto-ship.yml` 会自动继承父提交主干回归、构建 Windows 安装包、验证后自动打标并生成 **Draft Release**。',
+              '3. 核验 Draft Release 的安装包、`SHA256SUMS.txt` 与中文分类说明后点击 **Publish release**。',
             ].join('\n');
 
             const { data: existing } = await github.rest.pulls.list({
@@ -137,5 +143,10 @@ jobs:
               .addHeading(`Release PR Ready: ${tag}`)
               .addLink(`#${pr.number} ${title}`, pr.html_url)
               .addEOL()
-              .addRaw('提示：受 GitHub `GITHUB_TOKEN` 防递归机制限制，如 PR 检查未自动启动，请关闭后重新打开该 PR 以触发检查。', true)
+              .addRaw(
+                hasBotToken
+                  ? '已使用 `RELEASE_BOT_TOKEN` 创建 PR，纯版本快速检查、自动合并与云端 Draft Release 构建已全自动衔接启动。'
+                  : '提示：未配置 `RELEASE_BOT_TOKEN` 时受 GitHub `GITHUB_TOKEN` 防递归限制，请关闭后重新打开该 PR 以触发后续全自动发版链路。',
+                true
+              )
               .write();
