@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
   CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, GitMerge, House, Layers,
-  Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Plus, Search, Settings,
-  Sparkles, SquareTerminal, Trash2, Users, X,
+  Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Play, Plus, RefreshCw, RotateCcw,
+  Search, Settings, Sparkles, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
@@ -16,6 +16,9 @@ import { useWorkflowDrafts } from "./workflowDrafts";
 import {
   addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openIntegration, openRoom, removeWorktree, report, show, toggleWorkspacePin,
 } from "./actions";
+import {
+  findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview, startMainPreview, stopMainPreview,
+} from "./mainPreview";
 import { worktreeName, type DraftTab } from "./tabs";
 import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
 import { FilterSummary, WorkspaceControls } from "./WorkspaceControls";
@@ -213,6 +216,14 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
   const selected = useFlowStore(s => s.selectedWorktreeId === wt.id);
   const layout = useDesk(s => s.layouts[wt.id]);
   const drafts = layout?.groups.flatMap(g => g.tabs).filter((t): t is DraftTab => t.kind === "draft") ?? [];
+  const snap = useFlowStore(s => s.snapshot);
+  const project = row.project;
+  const activePreview = findProjectPreview(snap, wt.projectId);
+  const previewSource = activePreview ? previewSourceInfo(snap, activePreview) : undefined;
+  const restoreTarget = activePreview ? previewRestoreTargetLabel(activePreview) : "main";
+  const isMainPreviewing = wt.isMainCheckout && Boolean(activePreview);
+  const isPreviewSource = !wt.isMainCheckout && activePreview?.sourceWorktreeId === wt.id;
+  const isSwitchingPreview = !wt.isMainCheckout && Boolean(activePreview && activePreview.sourceWorktreeId !== wt.id);
   const name = worktreeName(wt);
   const browse = () => show({ type: "sessionCenter", worktreeId: wt.id });
   const ref = useRef<HTMLDivElement>(null);
@@ -222,9 +233,11 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     flow().selectWorktree(wt.id, false, keep);
     return keep;
   };
-  return <div id={"wt-" + wt.id} ref={ref} className={"wt-card hover-row" + (selected ? " selected" : "")}
+  return <div id={"wt-" + wt.id} ref={ref} className={"wt-card hover-row" + (selected ? " selected" : "") + (isMainPreviewing ? " is-previewing" : "")}
     onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
-    <button className="wt-top" title={wt.path + "\n" + wt.branch} aria-current={selected ? "page" : undefined}
+    <button className="wt-top" title={isMainPreviewing && previewSource
+      ? `${wt.path}\n主工程试玩中：${previewSource.label} (${previewSource.branch} @ ${previewSource.shortSha})`
+      : wt.path + "\n" + wt.branch} aria-current={selected ? "page" : undefined}
       data-worktree={wt.id} onKeyDown={event => {
         if (event.ctrlKey || event.metaKey || event.altKey || inputMethodActive(event.nativeEvent)) return;
         if (event.key === "Escape") { event.preventDefault(); focusActiveSurface(); return; }
@@ -244,6 +257,16 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
       onClick={() => { selectRow(); }}>
       <span className="truncate">{name}</span>
       {wt.isMainCheckout && <House/>}
+      {isMainPreviewing && previewSource && (
+        <span className="main-preview-badge" title={`正在试玩 ${previewSource.label} (${previewSource.shortSha})`}>
+          试玩中
+        </span>
+      )}
+      {isPreviewSource && (
+        <span className="main-preview-source-pill" title="当前正在主工程临时试玩此工作区">
+          <Play size={9}/>主工程试玩源
+        </span>
+      )}
       {pinned && <Pin/>}
       {row.pending && <Bell className="workspace-pending" aria-label="待审批"/>}
       {row.unread && <span className="message-dot" title="有未读消息"/>}
@@ -283,6 +306,20 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <Action icon={<SquareTerminal/>} onClick={() => { flow().selectWorktree(wt.id); report(newTerminal()); }}>新建终端</Action>
         <Action icon={<MessagesSquare/>} onClick={browse}>查看工作区会话</Action>
         {row.project.isGitRepo && <Action icon={<GitMerge/>} onClick={() => openIntegration(wt)}>工作树与合并</Action>}
+        {!wt.isMainCheckout && project?.isGitRepo && <>
+          <hr/>
+          {isPreviewSource ? <>
+            <Action icon={<RefreshCw/>} hint="当前试玩中" onClick={() => report(refreshMainPreview(wt.projectId))}>刷新主工程试玩</Action>
+            <Action icon={<RotateCcw/>} onClick={() => report(stopMainPreview(wt.projectId))}>结束试玩 · 还原 {restoreTarget}</Action>
+          </> : (
+            <Action icon={<Play/>} hint={isSwitchingPreview ? "切换试玩" : undefined} onClick={() => report(startMainPreview(wt))}>在主工程试玩</Action>
+          )}
+        </>}
+        {isMainPreviewing && activePreview && <>
+          <hr/>
+          <Action icon={<RefreshCw/>} disabled={!previewSource?.worktree} onClick={() => report(refreshMainPreview(wt.projectId))}>刷新试玩</Action>
+          <Action icon={<RotateCcw/>} onClick={() => report(stopMainPreview(wt.projectId))}>结束试玩 · 还原 {restoreTarget}</Action>
+        </>}
         <hr/>
         <Action icon={<Pencil/>} onClick={() => show({ type: "editWorktree", wt })}>编辑名称和备注</Action>
         <Action icon={<Pin/>} onClick={() => toggleWorkspacePin(wt.id)}>{pinned ? "取消置顶" : "置顶工作区"}</Action>

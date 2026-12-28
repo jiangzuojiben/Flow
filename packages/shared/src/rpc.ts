@@ -11,6 +11,7 @@ import type {
   EpicAutoRunRecord,
   EpicDeliveryState,
   EpicLandPolicy,
+  MainPreviewRecord,
   PermissionPolicy,
   PlanDecisionAction,
   PlanDecisionsExport,
@@ -247,6 +248,21 @@ export type FlowCommand =
       label?: string;
     }
   | { type: "terminal.shells" }
+  | {
+      type: "worktree.preview.start";
+      worktreeId: string;
+      force?: boolean;
+    }
+  | {
+      type: "worktree.preview.refresh";
+      projectId: string;
+      force?: boolean;
+    }
+  | {
+      type: "worktree.preview.stop";
+      projectId: string;
+      force?: boolean;
+    }
   | {
       type: "terminal.create";
       worktreeId: string;
@@ -710,6 +726,18 @@ export interface LocalServiceScan {
   unassignedPorts: number;
 }
 
+export type MainPreviewStartResult =
+  | { status: "started"; preview: MainPreviewRecord }
+  | { status: "dirty"; dirtyFiles: string[]; message: string; preview?: MainPreviewRecord };
+
+export type MainPreviewRefreshResult =
+  | { status: "refreshed"; preview: MainPreviewRecord }
+  | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
+
+export type MainPreviewStopResult =
+  | { status: "stopped"; projectId: string; restoredBranch?: string; restoredHead: string }
+  | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
+
 export type FlowCommandResultMap = IntegrationResults & {
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
@@ -748,6 +776,9 @@ export type FlowCommandResultMap = IntegrationResults & {
   "worktree.stage": { path: string; staged: boolean };
   "worktree.commit": { commitSha: string; branch: string };
   "worktree.checkpoint": { checkpointRef: string; commitSha: string };
+  "worktree.preview.start": MainPreviewStartResult;
+  "worktree.preview.refresh": MainPreviewRefreshResult;
+  "worktree.preview.stop": MainPreviewStopResult;
   "terminal.shells": { shells: TerminalShellOption[] };
   "system.preflight": SystemPreflightResult;
   "terminal.create": { terminal: TerminalSessionRecord };
