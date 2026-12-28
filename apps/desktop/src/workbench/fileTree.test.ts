@@ -4,11 +4,11 @@ import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useDiffTarget } from "./actions";
 import { useBuffers, useDesk } from "./desk";
-import { activeEditors, recentEditors, renameFileEntry, savingFiles, type EditorSnapshot } from "./fileRename";
+import { activeEditors, recentEditors, renameFileEntry, renameLayout, savingFiles, type EditorSnapshot } from "./fileRename";
 import { absolutePath, makeTree, visibleEntries } from "./fileTree";
 import { useReviews } from "./review";
 import { searchPosition, trackEdits } from "./searchPosition";
-import { emptyLayout, type FileSelection, type Tab } from "./tabs";
+import { emptyLayout, recentTabs, type FileSelection, type Tab } from "./tabs";
 
 const storage = vi.hoisted(() => {
   const data = new Map<string, string>();
@@ -177,5 +177,62 @@ describe("explorer actions", () => {
       moved,
     );
     expect(pos).toMatchObject({ anchor: 13, head: 17 });
+  });
+
+  it("remaps and deduplicates group.recent on single-file and directory renames and keeps Ctrl+Tab order intact", async () => {
+    const layout = {
+      ...emptyLayout(),
+      groups: [
+        {
+          active: "file:src/a.md",
+          previous: "diff:src/b.ts",
+          recent: ["file:src/a.md", "diff:src/b.ts", "session-1", "file:next/a.md", "file:src/a.md", "file:src-old/c"],
+          tabs: [file("src/a.md"), diff("src/b.ts"), { kind: "session", id: "session-1" } as Tab, file("src-old/c")],
+        },
+      ],
+    };
+    const renamedDir = renameLayout(layout, path => path.startsWith("src/") ? "next/" + path.slice(4) : path);
+    expect(renamedDir.groups[0].recent).toEqual(["file:next/a.md", "diff:next/b.ts", "session-1", "file:src-old/c"]);
+    expect(recentTabs(renamedDir.groups[0]).map(t => t.id)).toEqual([
+      "file:next/a.md", "diff:next/b.ts", "session-1", "file:src-old/c",
+    ]);
+
+    const renamedFile = renameLayout(renamedDir, path => path === "next/a.md" ? "next/renamed.md" : path);
+    expect(renamedFile.groups[0].recent).toEqual(["file:next/renamed.md", "diff:next/b.ts", "session-1", "file:src-old/c"]);
+    expect(recentTabs(renamedFile.groups[0]).map(t => t.id)).toEqual([
+      "file:next/renamed.md", "diff:next/b.ts", "session-1", "file:src-old/c",
+    ]);
+
+    useDesk.setState({ layouts: {
+      tree: {
+        ...emptyLayout(),
+        groups: [{
+          active: "file:src/a.md",
+          previous: "file:src/nested/b.ts",
+          recent: ["file:src/a.md", "file:src/nested/b.ts", "file:src-old/c"],
+          tabs: [file("src/a.md"), file("src/nested/b.ts"), file("src-old/c")],
+        }],
+      },
+    } });
+    useReviews.setState({ notes: [
+      { wtId: wt.id, id: "draftable", revision: 1, path: "src/a.md", from: 1, to: 1, text: "草稿", excerpt: "a" },
+      { wtId: wt.id, id: "failed", revision: 1, path: "src/a.md", from: 2, to: 2, text: "失败", excerpt: "b", delivery: { sessionId: "s", status: "failed" } },
+      { wtId: wt.id, id: "queued", revision: 1, path: "src/a.md", from: 3, to: 3, text: "已排队", excerpt: "c", delivery: { sessionId: "s", status: "queued" } },
+      { wtId: wt.id, id: "sending", revision: 1, path: "src/a.md", from: 4, to: 4, text: "发送中", excerpt: "d", delivery: { sessionId: "s", status: "sending" } },
+      { wtId: wt.id, id: "delivered", revision: 1, path: "src/a.md", from: 5, to: 5, text: "已送达", excerpt: "e", delivery: { sessionId: "s", status: "delivered" } },
+    ] });
+    dispatch.mockResolvedValue({ from: "src", path: "next", directory: true });
+    await renameFileEntry(wt, "src", "next", true);
+    expect(useDesk.getState().layouts.tree.groups[0].recent).toEqual([
+      "file:next/a.md", "file:next/nested/b.ts", "file:src-old/c",
+    ]);
+    expect(storage.get("flow.workbench.v1")).not.toContain("file:src/");
+    expect(useReviews.getState().notes.map(n => [n.id, n.path])).toEqual([
+      ["draftable", "next/a.md"],
+      ["failed", "next/a.md"],
+      ["queued", "src/a.md"],
+      ["sending", "src/a.md"],
+      ["delivered", "src/a.md"],
+    ]);
   });
 });

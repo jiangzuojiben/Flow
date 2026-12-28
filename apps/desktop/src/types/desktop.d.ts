@@ -7,6 +7,32 @@ export type PreviewShortcut = {
 
 export type OrcaProject = { name: string; path: string; available: boolean };
 
+export type StartupContext = {
+  skipAutoOnboarding: boolean;
+  forceOnboarding: boolean;
+  pendingProjectPath?: string;
+};
+
+export type AppUpdateStatus =
+  | "idle"
+  | "unsupported"
+  | "checking"
+  | "available"
+  | "not-available"
+  | "downloading"
+  | "downloaded"
+  | "error";
+
+export type AppUpdateState = {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  availableVersion?: string;
+  releaseNotes?: string;
+  progress?: number;
+  detail?: string;
+  error?: string;
+};
+
 // Only opaque routing keys cross the bridge. The main process owns the system copy.
 export type ConversationNotice = { worktreeId: string; id: string } & (
   | { kind: "session" | "room"; failed: boolean }
@@ -31,6 +57,14 @@ export interface FlowDesktopBridge {
   setZoom: (factor: number) => Promise<void>;
   getWindowZoom: () => number;
   getServerUrl: () => Promise<string>;
+  getStartupContext: () => Promise<StartupContext>;
+  onOpenProjectPath: (callback: (dirPath: string) => void) => () => void;
+  getAppVersion: () => Promise<string>;
+  getUpdateState: () => Promise<AppUpdateState>;
+  checkForUpdates: () => Promise<AppUpdateState>;
+  downloadUpdate: () => Promise<AppUpdateState>;
+  installUpdate: () => Promise<boolean>;
+  onUpdateState: (callback: (state: AppUpdateState) => void) => () => void;
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;
   setSettingsChrome: (frame: boolean, scheme?: "dark" | "light") => Promise<void>;

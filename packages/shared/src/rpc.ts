@@ -62,12 +62,24 @@ export interface WorkspaceSearchOptions {
   includePositions?: boolean;
 }
 
+export interface SystemPreflightResult {
+  nodeVersion: string;
+  platform: string;
+  gitAvailable: boolean;
+  gitVersion?: string;
+  dataDir: string;
+  port: number;
+  installedAgentCount: number;
+  shells: TerminalShellOption[];
+}
+
 export type CliReturnWarning =
   | { reason: "other"; token: string }
   | { reason: "unknown"; token?: never };
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | { type: "system.preflight" }
   | { type: "review.notes"; worktreeId: string; operation: ReviewOperation }
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
   | { type: "agents.refresh" }
@@ -669,6 +681,7 @@ export type FlowCommandResultMap = {
   "worktree.commit": { commitSha: string; branch: string };
   "worktree.checkpoint": { checkpointRef: string; commitSha: string };
   "terminal.shells": { shells: TerminalShellOption[] };
+  "system.preflight": SystemPreflightResult;
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
   "services.list": LocalServiceScan;

@@ -1,0 +1,94 @@
+name: PR title & labels
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, edited, reopened, synchronize, ready_for_review]
+  merge_group:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: flow-pr-title-${{ github.event_name == 'merge_group' && github.sha || github.event.pull_request.number }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
+
+jobs:
+  title_check:
+    name: Flow PR Title
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reject external fork PRs
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "Only branches in this repository are accepted." >&2
+          exit 1
+
+      - name: Validate Conventional Commits title and sync type label
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            if (context.eventName === 'merge_group') {
+              await core.summary
+                .addHeading('Flow PR Title')
+                .addRaw('Merge group verified (all queued PRs already passed title validation).', true)
+                .write();
+              return;
+            }
+
+            const pr = context.payload.pull_request;
+            const title = String(pr?.title ?? '').trim();
+            const re = /^(feat|fix|perf|refactor|docs|test|ci|build|chore|revert)(?:\(([a-zA-Z0-9][a-zA-Z0-9._/-]*)\))?(!)?:\s+(\S.{1,119})$/;
+            const match = re.exec(title);
+
+            if (!match) {
+              await core.summary
+                .addHeading('Flow PR Title 校验失败')
+                .addRaw(`当前标题：\`${title}\``, true)
+                .addRaw('要求格式：`<type>(<可选scope>): <简明描述>`（与 Squash 提交及中文 Release Notes 联动）。', true)
+                .addRaw('允许类型：`feat`、`fix`、`perf`、`refactor`、`docs`、`test`、`ci`、`build`、`chore`、`revert`。', true)
+                .addRaw('示例：`feat(desktop): 支持工作区快速切换`、`fix(server): 修复启动端口冲突`、`chore(release): v0.2.0`。', true)
+                .write();
+              core.setFailed(`Invalid PR title "${title}". Expected Conventional Commits format "<type>(<scope>): <summary>".`);
+              return;
+            }
+
+            const [, type, scope = ''] = match;
+            const targetLabel = type === 'chore' && scope.toLowerCase() === 'release'
+              ? 'type:release'
+              : `type:${type}`;
+
+            const existingLabels = (pr.labels || []).map(l => l.name);
+            const staleTypeLabels = existingLabels.filter(name => name.startsWith('type:') && name !== targetLabel);
+
+            for (const stale of staleTypeLabels) {
+              try {
+                await github.rest.issues.removeLabel({
+                  ...context.repo,
+                  issue_number: pr.number,
+                  name: stale,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+            if (!existingLabels.includes(targetLabel)) {
+              await github.rest.issues.addLabels({
+                ...context.repo,
+                issue_number: pr.number,
+                labels: [targetLabel],
+              });
+            }
+
+            await core.summary
+              .addHeading('Flow PR Title')
+              .addTable([
+                ['标题', title],
+                ['类型', type],
+                ['作用域', scope || '(none)'],
+                ['自动分类标签', targetLabel],
+              ])
+              .write();

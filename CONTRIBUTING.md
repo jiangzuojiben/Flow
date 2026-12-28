@@ -1,30 +1,53 @@
-# Flow 团队开发与验证
+# Flow 团队开发、验证与发版指南
 
-Flow 公开可读，代码协作仅限受邀成员。请在本仓库创建开发分支。外部 PR 和 Fork 提交不进入团队流程。所有改动，包括文档、修复、回滚和负责人自己的提交，均通过 PR 进入 `main`。
+Flow 公开可读，代码协作仅限受邀成员。请在本仓库创建开发分支。外部 PR 和 Fork 提交不进入团队流程。所有改动，包括文档、修复、版本递增、回滚和负责人自己的提交，均通过 PR 进入 `main`。
 
 ## 从任务到合并
 
 1. 在 Issue 上认领任务，说明目标、影响范围和验收方式。小修复可以直接写在 PR 中。不要在公开仓库发布私有数据。
 2. 从最新的 `origin/main` 创建一个短期分支，例如 `git fetch origin` 后执行 `git switch -c feat/42-terminal origin/main`。修复可用 `fix/57-startup`。一个分支聚焦一个任务。
 3. 在 Windows 上使用 Git、Node.js 24 和 npm。执行下方检查后，推送自己的分支，按模板创建面向 `main` 的 PR。未完成时可用 Draft。
-4. 作者处理检查失败和评审意见。若其他 PR 先合并，在自己的分支上执行 `git fetch origin`、`git merge origin/main`，解决冲突并提交，再执行 `git push`。等待最新合并版本重新通过检查。
-5. 负责人审核最新差异、测试证据和未解决的讨论。涉及工作流、测试入口或依赖时，额外检查令牌权限、执行代码和日志内容。仅负责人可以合并，建议使用 Squash and merge。负责人自己的 PR 也必须通过检查，无需第二人批准。
-6. 每次合并触发该次提交的完整回归。确认无需继续使用分支后，由作者清理自己的分支。
+4. **PR 标题必须遵循 Conventional Commits 规范**：`<type>(<可选scope>): <简明描述>`（例如 `feat(desktop): UX-26 统一主题与字体偏好`、`fix(server): 修复启动端口竞争`、`chore(release): v0.2.0`）。
+   - 允许类型：`feat`、`fix`、`perf`、`refactor`、`docs`、`test`、`ci`、`build`、`chore`、`revert`。
+   - 常用 scope：`desktop`、`server`、`shared`、`teamwork`、`chat`、`terminal`、`release`。
+   - [PR title & labels](.github/workflows/pr-title.yml) 会在 PR 打开与标题编辑时即时校验，并自动同步 `type:*` 标签（驱动中文分类 Release Notes）。
+5. 作者处理检查失败和评审意见。若其他 PR 先合并，可在 GitHub PR 页面直接点击 **Update branch**，或在本地执行 `git fetch origin && git merge origin/main && git push`，等待最新合并版本重新通过检查。
+6. 负责人审核最新差异、测试证据和未解决的讨论。涉及工作流、测试入口、打包脚本或依赖时，额外检查令牌权限、执行代码和日志内容。仅负责人可以合并，仓库已锁定 **Squash and merge**（使用 PR 标题作为单行提交标题，不拼接冗长提交正文），支持开启 **Auto-merge**（审核完成后等待必需检查全绿自动合入）。负责人自己的 PR 也必须通过检查，无需第二人批准。
+7. 每次合并会自动删除源分支，并触发该次提交的完整回归。
+
+> 注：因仓库当前归属个人账号（`User`），GitHub 平台暂不支持原生 Merge Queue，因此采用 **Squash-only + Update branch + Auto-merge**。所有 PR 必需检查工作流已提前兼容 `merge_group` 事件，未来若迁移至 GitHub Organization 可直接开启 Merge Queue。
 
 ## Windows 必需检查
 
-在仓库根目录依次执行以下命令。任何一步失败都要先排查。最后一条直接复用构建产物。
+在仓库根目录依次执行以下命令。任何一步失败都要先排查。最后两条直接复用构建产物。
 
 ```powershell
 npm ci
+npm run version:check
 npm run typecheck
-npm run typecheck -w @flow/desktop
+npm run typecheck:electron
 npm test
 npm run build
 node scripts/start-check.mjs
+node scripts/desktop-check.mjs --suite=smoke
 ```
 
-[PR 工作流](.github/workflows/pr-ci.yml) 在 Windows 2025 上检查 PR 和目标分支的合并版本。运行摘要会标明源提交和合并版本。只有同一 PR 的旧运行可被新运行取代。冲突、落后于主分支、未解决的评审讨论或必需检查未通过都会阻止合并。不要通过跳过测试来消除失败。
+若改动涉及 Electron 主进程、打包配置（`electron-builder.yml`、`scripts/prepare-package.mjs`）、依赖（`package.json` / `package-lock.json`）或首次引导流程，请额外执行：
+
+```powershell
+npm run test:onboarding
+npm run dist:win:nsis
+npm run test:package
+```
+
+PR 合并绑定两项必需检查：
+- **`Flow PR Title`**（[pr-title.yml](.github/workflows/pr-title.yml)）：在 Ubuntu 上秒级校验 PR 标题格式并自动同步 `type:*` 标签；仅编辑 PR 标题即可重检，不会取消或重跑 Windows 检查。
+- **`Flow PR Windows`**（[pr-ci.yml](.github/workflows/pr-ci.yml)）：先由 `detect_changes` 识别改动范围，再按需在 Windows 2025 上并行运行：
+  - **纯文档改动**（仅 `.md`、PR 模板、`.github/release.yml`、`LICENSE`）：跳过重量级 Windows 构建与测试，快速通过 `Flow PR Windows`。
+  - **常规代码改动**：并行运行「版本同步 + 构建 + 类型检查 + 启停与首屏 UI 冒烟」、「常规单测（`npm run test:unit`）」与「Windows ConPTY 测试（`npm run test:conpty`）」。
+  - **触及 Electron / 打包 / 依赖 / 首次引导 / CI 发版工作流**：额外并行加跑 `package_and_onboarding`（首次引导向导检查 + `dist:win:nsis` + 打包后 `Flow.exe` 冒烟、`app-update.yml` 与缺 Node 引导页校验）。
+
+冲突、落后于主分支、未解决的评审讨论或任一必需检查未通过都会阻止合并。不要通过跳过测试来消除失败。
 
 ## 完整回归
 
@@ -44,11 +67,52 @@ CI 使用 `node scripts/agent-check.mjs --require-first-setup` 验证 [Antigravi
 
 各桌面切片和智能体回归在首次失败时会自动重试 1 次：若重试通过，运行摘要会显式标示 `⚠️ flaky (passed on retry)` 并保留首轮截图（不自动创建回归失败单）；连续两次失败才判定为回归失败并自动建单。工作流仅尝试保存临时测试环境生成的失败截图（`failure.png`、`agents-failure.png` 及首轮副本），保留 7 天。公开产物可能被其他人查看。不要在测试夹具、日志或截图中放入密钥、真实对话或私人配置。
 
+## 发版流程与版本策略（Release SOP）
+
+### 版本号与通道约定
+
+- 统一遵循 SemVer：`X.Y.Z`（正式版）或 `X.Y.Z-rc.N` / `-beta.N` / `-alpha.N`（预发布通道）。
+- 根 `package.json`、`apps/desktop/package.json`、`apps/server/package.json`、`packages/shared/package.json` 与 `package-lock.json` 必须保持完全一致，由 `npm run version:check` 强制校验。
+- 带 `-rc.N` 等预发布后缀的标签会自动标记为 GitHub **Pre-release**，并产出对应的 `rc.yml` 更新清单；已安装正式版客户端的 `electron-updater` 不会自动拉取 Pre-release。
+
+### 标准发版步骤
+
+1. **生成 Release PR（推荐本地一键执行）**：
+   ```powershell
+   npm run release:prepare -- patch --pr        # 补丁版，如 0.1.0 -> 0.1.1
+   npm run release:prepare -- minor --pr        # 次版本，如 0.1.0 -> 0.2.0
+   npm run release:prepare -- rc --pr           # 预发布，如 0.1.0 -> 0.2.0-rc.1 -> 0.2.0-rc.2
+   npm run release:prepare -- stable --pr       # 预发布转正，如 0.2.0-rc.2 -> 0.2.0
+   ```
+   脚本会自动校验工作区干净、从最新 `origin/main` 切出 `release/vX.Y.Z` 分支、同步 4 个 `package.json` 与 `package-lock.json`，并创建 `chore(release): vX.Y.Z` PR（自动触发 `Flow PR Title` 与含打包冒烟的 `Flow PR Windows`）。
+   - Web 端备选：也可在 **Actions → Prepare Release PR** 手动触发（受 GitHub `GITHUB_TOKEN` 防递归限制，创建后需关闭并重新打开该 PR 才能触发 PR 检查）。
+2. **合并 Release PR 并等待主干回归通过**：
+   - 审核通过后 Squash 合并至 `main`，等待该提交的 `Windows regression` 全量通过。
+3. **打标并触发构建**：
+   ```powershell
+   git switch main && git pull --ff-only origin main
+   npm run release:tag -- --wait
+   ```
+   `release:tag` 会在推送前检查当前在 `main`、与 `origin/main` 一致、版本同步、Tag 不重复且 `Windows regression` 已通过（`--wait` 可自动等待运行中的回归完成），随后推送附注标签 `vX.Y.Z` 触发 [Release Desktop Build](.github/workflows/release.yml)。
+4. **门禁验证与 Draft Release 核验**：
+   - `Release Desktop Build` 会先执行 `release_gate`（强制核验 Tag 位于 `main`、5 个版本文件匹配 Tag、对应 SHA 的 `Windows regression` 已成功），再构建 NSIS 安装包、便携 ZIP、更新元数据（`latest.yml` / `rc.yml`）与 `SHA256SUMS.txt`，并以 **Draft Release** 形式幂等上传（附带由 [.github/release.yml](.github/release.yml) 生成的中文分类说明）。
+   - 负责人在 GitHub Releases 页面下载核验安装包与说明无误后，手动点击 **Publish release** 正式生效（此时正式版客户端 `electron-updater` 才可见新版本）。
+5. **预演构建（Dry-run）**：
+   - 可随时在 **Actions → Release Desktop Build → Run workflow** 选择 `mode=dry-run` 验证打包与冒烟，不会创建 GitHub Release。
+
+### 热修与回滚策略
+
+- **严禁覆盖或删除已公开发布的 `v*` 标签与 Release 资产**（`release.yml` 与 Tag Ruleset 双重阻止）。
+- 若已发布版本发现严重缺陷：
+  1. 立即通过正常 PR 修复或 `git revert` 合入 `main`，等待 `Windows regression` 通过；
+  2. 执行 `npm run release:prepare -- patch --pr` 与 `npm run release:tag` 发布新补丁版 `vX.Y.(Z+1)`；
+  3. 必要时在 GitHub Releases 页面为问题版本补充已知问题警示说明。
+
 ## 失败归属与恢复
 
 | 情况 | 动作 |
 | --- | --- |
-| PR 必需检查失败 | 作者在原分支修复并推送。该检查本身不自动建单。 |
+| PR 必需检查失败 | 作者在原分支修复并推送（仅标题不规范时直接改 PR 标题即可重检）。该检查本身不自动建单。 |
 | 完整回归失败 | 自动创建 Issue，关联提交、原 PR、失败项和运行记录，尽量指派原作者。手动 PR 的报告与主分支回归分开标明。 |
 | 同一 SHA 的同一项再失败 | 更新同一条 Issue。可直接重跑对应的工作流。取消和输入校验失败不建单。 |
 | 无法定位原作者或自动建单失败 | 负责人检查运行摘要，核对已有 Issue，手动分派或补建。 |
@@ -59,8 +123,10 @@ CI 使用 `node scripts/agent-check.mjs --require-first-setup` 验证 [Antigravi
 
 ## 维护仓库设置
 
-- 保持 Pull requests 为 Collaborators only，自动合并关闭，受邀协作者仅限团队成员。公开阅读及评论仍可用。
+- 保持 Pull requests 为 Collaborators only，受邀协作者仅限团队成员。公开阅读及评论仍可用。
+- 合并策略锁定 **Squash and merge**（`PR_TITLE` + `BLANK`），开启 **Automatically delete head branches**、**Always suggest updating pull request branches** 与 **Allow auto-merge**。
 - `Flow · Owner merges only` 仅给管理员角色通过 PR 更新 `main` 的权限。增加管理员前必须重新核对唯一负责人的约束。
-- `Flow · PR and Windows checks` 不设豁免，禁止强推与删除，要求 PR、解决讨论、同步最新主分支，并绑定 GitHub Actions 的 `Flow PR Windows`。所需批准数为 0，由唯一合并者履行审核职责。
+- `Flow · PR and Windows checks` 不设豁免，禁止强推与删除，要求 PR、Squash 合并、解决讨论、同步最新主分支，并绑定 GitHub Actions 的 `Flow PR Windows` 与 `Flow PR Title`。所需批准数为 0，由唯一合并者履行审核职责。
+- `Flow · Protect release tags` 保护所有 `refs/tags/v*` 标签（禁止创建、更新、删除与强推），仅仓库管理员角色可绕过以执行发版打标。
 - 若必需任务更名，先让新旧任务并行成功，再切换规则，最后移除旧任务。规则异常时暂停普通合并，核对触发事件、检查名和来源，恢复最近可用的配置后复测。
 - 默认令牌只读。报告任务在独立运行器上写入 Issues，不检出被测代码。仅使用固定完整提交 SHA 的 Action，更新前核对官方发布版本。

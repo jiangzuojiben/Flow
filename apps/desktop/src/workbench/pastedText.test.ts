@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { EditorState, type Transaction, type TransactionSpec } from "@codemirror/state";
 import { redo, undo } from "@codemirror/commands";
 import { insertPaste, pasteExtensions, pasteRanges } from "./pasteEditor";
-import { clipboardText, draftTextLimit, loadPromptTexts, longPaste, savePromptTexts, type PasteDraft } from "./pastedText";
+import { clipboardText, draftTextLimit, loadPromptTexts, longPaste, savePromptTexts, shouldResetPasteEditor, type PasteDraft } from "./pastedText";
 
 const log = Array.from({ length: 16 }, (_, i) => "日志行 " + i).join("\n");
 
@@ -89,6 +89,24 @@ describe("粘贴文本", () => {
     expect(f.ranges).toEqual([]);
     f.undo();
     expect(f.blocks).toEqual([log, log]);
+  });
+
+  it("resets back to native textarea on external/batched clears while keeping in-editor empty undo alive", () => {
+    expect(shouldResetPasteEditor({ editing: false, text: "", readOnly: false, editorText: "old" })).toBe(false);
+    expect(shouldResetPasteEditor({ editing: true, text: "still here", readOnly: false, editorText: "old" })).toBe(false);
+    expect(shouldResetPasteEditor({
+      editing: true, text: "", pastes: [{ from: 0, to: 1 }], readOnly: false, editorText: "old",
+    })).toBe(false);
+    // User deleted the final block directly inside CodeMirror: keep editor mounted for Ctrl+Z.
+    expect(shouldResetPasteEditor({ editing: true, text: "", pastes: [], readOnly: false, editorText: "" })).toBe(false);
+    // Batched Composer send/queue/follow-up clear (setPrompt(blank) + setSending(false)).
+    expect(shouldResetPasteEditor({ editing: true, text: "", readOnly: false, editorText: log })).toBe(true);
+    // Room send clear while readOnly is true.
+    expect(shouldResetPasteEditor({ editing: true, text: "", readOnly: true, editorText: log })).toBe(true);
+    // Attachment-only send after manually deleting all text in CodeMirror.
+    expect(shouldResetPasteEditor({ editing: true, text: "", pastes: [], readOnly: true, editorText: "" })).toBe(true);
+    // Programmatic clear before CodeMirror finished mounting.
+    expect(shouldResetPasteEditor({ editing: true, text: "", readOnly: false, editorText: undefined })).toBe(true);
   });
 });
 

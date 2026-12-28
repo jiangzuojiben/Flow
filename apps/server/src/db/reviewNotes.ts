@@ -95,6 +95,39 @@ export function reviewNotes(store: FlowSqliteStore, wtId: string, op: ReviewOper
   });
 }
 
+// Keep queued, in-flight and delivered notes bound to the path already written
+// into their queue item or prompt so linkReviews/hasReviewSource and duplicate
+// delivery guards stay intact. Only draftable notes follow file/folder renames.
+export function renameReviewNotes(
+  store: FlowSqliteStore,
+  wtId: string,
+  wtPath: string,
+  change: { from: string; path: string; directory: boolean },
+) {
+  const from = change.from.replaceAll("\\", "/");
+  const to = change.path.replaceAll("\\", "/");
+  if (!from) return 0;
+  const ignoreCase = process.platform === "win32" || /^(?:[a-z]:|\\\\)/i.test(wtPath);
+  const before = ignoreCase ? from.toLowerCase() : from;
+  return store.runInTx(() => {
+    const update = store.db.prepare("UPDATE review_notes SET path = ? WHERE worktree_id = ? AND id = ?");
+    let changed = 0;
+    for (const note of readNotes(store.db, wtId)) {
+      if (note.delivery && note.delivery.status !== "failed" && note.delivery.status !== "aborted") continue;
+      const normalized = note.path.replaceAll("\\", "/");
+      const candidate = ignoreCase ? normalized.toLowerCase() : normalized;
+      const matched = change.directory ? candidate.startsWith(before + "/") : candidate === before;
+      if (!matched) continue;
+      const next = to + normalized.slice(from.length);
+      if (next === note.path) continue;
+      update.run(next, wtId, note.id);
+      changed++;
+    }
+    if (changed) store.appendEvent("review.changed", wtId, { action: "rename" });
+    return changed;
+  });
+}
+
 export function queuedReviews(db: DatabaseSync, queuedId: string): ReviewRef[] {
   return db.prepare("SELECT worktree_id, id, revision FROM review_notes WHERE queued_id = ?").all(queuedId)
     .map(r => ({ wtId: String(r.worktree_id), id: String(r.id), revision: Number(r.revision) }));

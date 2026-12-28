@@ -431,6 +431,14 @@ export class FlowSqliteStore {
         PRIMARY KEY (item_id, side)
       );
 
+      CREATE TABLE IF NOT EXISTS epic_auto_runs (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        epic_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, epic_id)
+      );
       CREATE TABLE IF NOT EXISTS team_pipelines (
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -1563,6 +1571,31 @@ export class FlowSqliteStore {
         UPDATE agent_sessions SET status = 'idle', context_usage_json = NULL WHERE status = 'running';
         UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
       `);
+      const interruptedRuns = this.db
+        .prepare("SELECT project_id, epic_id, record_json FROM epic_auto_runs WHERE status = 'running'")
+        .all() as Array<{ project_id: string; epic_id: string; record_json: string }>;
+      const interruptedAt = new Date().toISOString();
+      for (const row of interruptedRuns) {
+        try {
+          const parsed = JSON.parse(row.record_json) as EpicAutoRunRecord;
+          const next: EpicAutoRunRecord = {
+            ...parsed,
+            status: "paused",
+            lastError: "服务重启，连跑已中断，请点击继续连跑",
+            updatedAt: interruptedAt,
+          };
+          this.db
+            .prepare(
+              `UPDATE epic_auto_runs SET record_json = ?, status = ?, updated_at = ?
+               WHERE project_id = ? AND epic_id = ?`
+            )
+            .run(JSON.stringify(next), next.status, next.updatedAt, row.project_id, row.epic_id);
+        } catch {
+          this.db
+            .prepare("DELETE FROM epic_auto_runs WHERE project_id = ? AND epic_id = ?")
+            .run(row.project_id, row.epic_id);
+        }
+      }
       for (const row of this.db.prepare("SELECT id FROM team_pipelines WHERE status = 'running'").all()) {
         this.updateTeamPipeline(String(row.id), {
           status: "failed", error: "服务中断，评审已停止。请检查工作树中的改动后重新发起评审。",
@@ -2296,6 +2329,33 @@ export class FlowSqliteStore {
     };
   }
 
+  listEpicAutoRuns(): EpicAutoRunRecord[] {
+    const rows = this.db
+      .prepare("SELECT record_json FROM epic_auto_runs ORDER BY updated_at DESC")
+      .all() as Array<{ record_json: string }>;
+    const items: EpicAutoRunRecord[] = [];
+    for (const row of rows) {
+      try {
+        items.push(JSON.parse(row.record_json) as EpicAutoRunRecord);
+      } catch {
+        // Ignore corrupted records
+      }
+    }
+    return items;
+  }
+
+  upsertEpicAutoRun(record: EpicAutoRunRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO epic_auto_runs (project_id, epic_id, record_json, status, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, epic_id) DO UPDATE SET
+           record_json = excluded.record_json,
+           status = excluded.status,
+           updated_at = excluded.updated_at`
+      )
+      .run(record.projectId, record.epicId, JSON.stringify(record), record.status, record.updatedAt);
+  }
   getSnapshot(): AppStateSnapshot {
     const projectRows = this.db
       .prepare("SELECT * FROM projects ORDER BY created_at ASC")
@@ -2307,7 +2367,10 @@ export class FlowSqliteStore {
       .prepare(`SELECT s.*, (SELECT substr(coalesce(nullif(reply.content, ''), m.content), 1, 140)
         FROM session_messages m LEFT JOIN session_messages reply ON reply.id = m.steered_to AND reply.session_id = m.session_id
         WHERE m.session_id = s.id AND m.content <> '' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
-        AS last_message, f.source_session_id, f.source_message_id, f.inherited_message_id
+        AS last_message,
+        (SELECT m.status FROM session_messages m
+          WHERE m.session_id = s.id AND m.role = 'assistant' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
+        AS last_message_status, f.source_session_id, f.source_message_id, f.inherited_message_id
         FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id ORDER BY s.updated_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const planRows = this.db
@@ -2446,6 +2509,9 @@ export class FlowSqliteStore {
         sessionId: String(r.source_session_id), messageId: String(r.source_message_id),
         inheritedMessageId: String(r.inherited_message_id),
       } : undefined,
+      lastMessageStatus: r.last_message_status
+        ? (String(r.last_message_status) as import("@flow/shared").SessionMessageRecord["status"])
+        : undefined,
       surface: String(r.surface) as AgentSessionRecord["surface"],
       policy: String(r.policy) as AgentSessionRecord["policy"],
       providerSessionId: r.provider_session_id ? String(r.provider_session_id) : undefined,

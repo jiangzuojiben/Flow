@@ -21,6 +21,7 @@ import { scopeNames, shortcutIds, shortcutListLabel, shortcuts, shortcutScopes }
 import { useNoticeEditor } from "./notifications";
 
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
+const OnboardingWizard = lazy(() => import("./onboarding/OnboardingWizard").then(m => ({ default: m.OnboardingWizard })));
 const close = () => show(null);
 function Form({ title, children, accept, submit, danger = false, disabled, width }: {
   title: string; children: ReactNode; accept: string; submit: () => void | Promise<void>;
@@ -316,6 +317,8 @@ export function Dialogs() {
     case "renameEntry": return <RenameEntry {...overlay}/>;
     case "commit": return <GitCommit wt={overlay.wt}/>;
     case "review": return <ReviewForm scope={overlay.scope} edit={overlay.edit}/>;
+    case "onboarding": return <Suspense fallback={null}><OnboardingWizard key={overlay.step ?? "start"}
+      initialStep={overlay.step} replay={overlay.replay}/></Suspense>;
     case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent ?? overlay.page}
       target={overlay.agent} initialPage={overlay.page}/></Suspense>;
     case "newWorktree": return <WorktreeForm project={overlay.project} initialBase={overlay.baseRef}/>;

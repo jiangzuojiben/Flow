@@ -1,0 +1,141 @@
+name: Prepare Release PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version bump type (select custom to specify an exact SemVer below)'
+        type: choice
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - rc
+          - stable
+          - custom
+      custom_version:
+        description: 'Exact SemVer (only used when bump=custom, e.g. 0.2.0 or 0.2.0-rc.1)'
+        type: string
+        required: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: flow-release-prepare
+  cancel-in-progress: false
+
+jobs:
+  prepare_pr:
+    name: Create or Update Release PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Ensure run from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "Run this workflow from branch main." >&2
+          exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Bump workspace versions and push release branch
+        id: bump
+        env:
+          BUMP: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          TARGET="$BUMP"
+          if [ "$BUMP" = "custom" ]; then
+            TARGET="$CUSTOM_VERSION"
+          fi
+          if [ -z "$TARGET" ]; then
+            echo "custom_version is required when bump=custom." >&2
+            exit 1
+          fi
+
+          node scripts/release-prepare.mjs "$TARGET"
+          NEXT_VERSION=$(node -p "JSON.parse(require('fs').readFileSync('package.json','utf8')).version")
+          TAG="v${NEXT_VERSION}"
+          BRANCH="release/${TAG}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C "$BRANCH"
+          git add package.json apps/desktop/package.json apps/server/package.json packages/shared/package.json package-lock.json
+          git commit -m "chore(release): ${TAG}"
+          git push --force-with-lease -u origin "$BRANCH"
+
+          echo "version=$NEXT_VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update Release PR
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TAG: ${{ steps.bump.outputs.tag }}
+          BRANCH: ${{ steps.bump.outputs.branch }}
+        with:
+          script: |
+            const tag = process.env.TAG;
+            const branch = process.env.BRANCH;
+            const title = `chore(release): ${tag}`;
+            const isPre = tag.includes('-');
+            const body = [
+              '## 目标与范围',
+              '',
+              `准备发布 **Flow ${tag}**${isPre ? '（预发布通道 Pre-release）' : ''}，同步更新 4 个 \`package.json\` 与 \`package-lock.json\` 版本号。`,
+              '',
+              '## 合并后发版步骤',
+              '',
+              '1. 若本 PR 由默认 `GITHUB_TOKEN` 创建且未自动触发 PR 检查，请先 **Close 再 Reopen** 本 PR（或优先在本地执行 `npm run release:prepare -- <bump> --pr`）。',
+              '2. 合并本 PR 到 `main`，等待该提交的 `Windows regression` 全量回归通过。',
+              '3. 在本地最新的 `main` 执行 `npm run release:tag -- --wait` 推送标签，核验生成的 **Draft Release** 后点击 **Publish release**。',
+            ].join('\n');
+
+            const { data: existing } = await github.rest.pulls.list({
+              ...context.repo,
+              state: 'open',
+              head: `${context.repo.owner}:${branch}`,
+              base: 'main',
+            });
+
+            let pr;
+            if (existing.length > 0) {
+              pr = (await github.rest.pulls.update({
+                ...context.repo,
+                pull_number: existing[0].number,
+                title,
+                body,
+              })).data;
+            } else {
+              pr = (await github.rest.pulls.create({
+                ...context.repo,
+                title,
+                head: branch,
+                base: 'main',
+                body,
+              })).data;
+            }
+
+            await github.rest.issues.addLabels({
+              ...context.repo,
+              issue_number: pr.number,
+              labels: ['type:release'],
+            });
+
+            await core.summary
+              .addHeading(`Release PR Ready: ${tag}`)
+              .addLink(`#${pr.number} ${title}`, pr.html_url)
+              .addEOL()
+              .addRaw('提示：受 GitHub `GITHUB_TOKEN` 防递归机制限制，如 PR 检查未自动启动，请关闭后重新打开该 PR 以触发检查。', true)
+              .write();
