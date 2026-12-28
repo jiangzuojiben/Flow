@@ -7,6 +7,7 @@ import { previewAddress } from "./browserPreview";
 import { usePreviews } from "./previews";
 import { originPane, tabOrigin, type TabOrigin } from "./tabSearch";
 import type { CodeContext, ReviewNote } from "./review";
+import type { OnboardingStep } from "./onboarding";
 import {
   activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, replaceTab, splitTab, surfaceAction, tabName, worktreeName,
   type ChatConfig, type Direction, type DraftTab, type FileSelection, type Layout, type Tab,
@@ -15,7 +16,8 @@ import { cyclePane, expandPane } from "./paneLayout";
 
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" | "teamHub" }
-  | { type: "settings"; agent?: AgentProviderId; page?: "terminal" | "shortcuts" }
+  | { type: "onboarding"; step?: OnboardingStep; replay?: boolean }
+  | { type: "settings"; agent?: AgentProviderId; page?: "general" | "appearance" | "agents" | "terminal" | "shortcuts" | "checklist" }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string; initialPath?: string; origin?: TabOrigin }
   | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }
