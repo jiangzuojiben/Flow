@@ -281,6 +281,7 @@
         </details>
         <div class="actions">
           <button class="btn" id="copyBtn" type="button">复制诊断信息</button>
+          <button class="btn" id="actionUrlBtn" type="button" style="display:none"></button>
           <span class="spacer"></span>
           <button class="btn" id="quitBtn" type="button">退出 Flow</button>
           <button class="btn primary" id="retryBtn" type="button">重试启动</button>
@@ -304,8 +305,10 @@
     const logContent = document.getElementById("logContent");
     const retryBtn = document.getElementById("retryBtn");
     const copyBtn = document.getElementById("copyBtn");
+    const actionUrlBtn = document.getElementById("actionUrlBtn");
     const quitBtn = document.getElementById("quitBtn");
     const closeBtn = document.getElementById("closeBtn");
+    let currentActionUrl = "";
 
     function render(state) {
       if (!state) return;
@@ -328,6 +331,14 @@
         const logs = Array.isArray(state.logs) ? state.logs : [];
         logCount.textContent = String(logs.length);
         logContent.textContent = logs.length ? logs.join("\n") : "（暂无日志输出）";
+        if (state.error.actionUrl && state.error.actionUrl.url) {
+          currentActionUrl = state.error.actionUrl.url;
+          actionUrlBtn.textContent = state.error.actionUrl.label || "打开下载页";
+          actionUrlBtn.style.display = "inline-flex";
+        } else {
+          currentActionUrl = "";
+          actionUrlBtn.style.display = "none";
+        }
         retryBtn.disabled = false;
       }
     }
@@ -342,6 +353,9 @@
         copyBtn.textContent = "已复制诊断信息";
         setTimeout(() => { copyBtn.textContent = "复制诊断信息"; }, 1800);
       }
+    });
+    actionUrlBtn.addEventListener("click", () => {
+      if (currentActionUrl) void window.flowSplash?.openDownloadUrl(currentActionUrl);
     });
     const quit = () => window.flowSplash?.quit();
     quitBtn.addEventListener("click", quit);

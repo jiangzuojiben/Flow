@@ -11,7 +11,7 @@ const shared = {
   platform: "node",
   target: "node22",
   format: "cjs",
-  external: ["electron"],
+  external: ["electron", "electron-updater"],
   sourcemap: true,
 };
 

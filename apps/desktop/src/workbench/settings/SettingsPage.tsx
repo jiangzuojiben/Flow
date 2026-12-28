@@ -5,6 +5,7 @@ import {
   Network, Palette, PanelLeft, Search, Server, Settings2, Sparkles, SquareTerminal, UserRoundCog, X,
 } from "lucide-react";
 import { AGENT_CATALOG, agentNames, type AgentProviderId } from "@flow/shared";
+import type { AppUpdateState } from "../../types/desktop";
 import { useFlowStore } from "../../store/useFlowStore";
 import { addProject, desk, flow, newBrowser, newTerminal, report, show } from "../actions";
 import { useDesk, defaults } from "../desk";
@@ -21,7 +22,7 @@ import { useDraftStatus } from "../promptDrafts";
 import "./settings.css";
 
 const pages = [
-  { id: "general", title: "通用", icon: House, group: "", keywords: "本机 运行时 布局 项目 引导 向导 首次" },
+  { id: "general", title: "通用", icon: House, group: "", keywords: "本机 运行时 布局 项目 引导 向导 首次 版本 更新 升级" },
   { id: "appearance", title: "外观", icon: Palette, group: "", keywords: "主题 浅色 深色 跟随系统 明暗 窗口 缩放 字号 字体 界面字体 聊天字体 代码字体 终端字体 编辑器字号 导航栏 自动换行" },
   { id: "plugins", title: "插件", icon: LayoutGrid, group: "", keywords: "扩展 本机集成 ACP 适配器 接口" },
   { id: "agents", title: "智能体", icon: Bot, group: "智能体", keywords: "打开方式 默认 权限 命令 参数 环境变量 聊天 终端 检测 安装 CLI 自动审批 休眠 模型" },
@@ -253,7 +254,16 @@ function Preferences({ page, go, projectId }: {
   const connected = useFlowStore(s => s.connected);
   const wt = useFlowStore(s => s.selectedWorktreeId);
   const [host, setHost] = useState("本机");
+  const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   useEffect(() => { void window.flowDesktop?.getHostname().then(setHost).catch(() => {}); }, []);
+  useEffect(() => {
+    const bridge = window.flowDesktop;
+    if (!bridge?.getUpdateState) return;
+    let active = true;
+    void bridge.getUpdateState().then(s => { if (active) setUpdateState(s); }).catch(() => {});
+    const off = bridge.onUpdateState?.(s => { if (active) setUpdateState(s); });
+    return () => { active = false; off?.(); };
+  }, []);
   const installed = snap.installedAgents.filter(a => a.installed && a.providerId !== "mock");
   const drafts = useDraftStatus(s => s.readError) ? <DraftReadWarning/> : <>
     <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
@@ -270,6 +280,23 @@ function Preferences({ page, go, projectId }: {
   return <div className="pref-card">
     {page === "general" && <>
       <LinkRow icon={<Sparkles/>} name="运行首次设置引导" detail="重新配置外观、智能体、终端和项目" onClick={() => show({ type: "onboarding", replay: true })}/>
+      {updateState && <div className="pref-row">
+        <div>
+          <h3>Flow v{updateState.currentVersion}</h3>
+          <p>{updateState.error ? `${updateState.detail || "更新出错"}：${updateState.error}` : updateState.detail || "应用内更新"}</p>
+        </div>
+        {updateState.status === "available" && <button className="primary" onClick={() => void window.flowDesktop?.downloadUpdate()}>
+          下载 v{updateState.availableVersion}
+        </button>}
+        {updateState.status === "downloaded" && <button className="primary" onClick={() => void window.flowDesktop?.installUpdate()}>
+          重启并安装
+        </button>}
+        {updateState.status !== "unsupported" && updateState.status !== "available" && updateState.status !== "downloaded" &&
+          <button className="secondary" disabled={updateState.status === "checking" || updateState.status === "downloading"}
+            onClick={() => void window.flowDesktop?.checkForUpdates()}>
+            {updateState.status === "checking" ? "检查中…" : updateState.status === "downloading" ? `下载中 ${updateState.progress ?? 0}%` : "检查更新"}
+          </button>}
+      </div>}
       <LinkRow icon={<Bot/>} name="智能体" detail={installed.length + " 个已检测"} onClick={() => go("agents")}/>
       <LinkRow icon={<Server/>} name={host} detail={connected ? "运行时已连接" : "连接中"} onClick={() => go("runtime")}/>
       <LinkRow icon={<Folder/>} name="添加项目" onClick={() => leave(() => report(addProject()))}/>

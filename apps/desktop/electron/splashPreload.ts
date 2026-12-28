@@ -6,6 +6,7 @@ export interface FlowSplashBridge {
   onState: (callback: (state: StartupState) => void) => () => void;
   retry: () => Promise<void>;
   copyDiagnostics: () => Promise<boolean>;
+  openDownloadUrl: (url: string) => Promise<boolean>;
   quit: () => void;
 }
 
@@ -20,6 +21,7 @@ const bridge: FlowSplashBridge = {
   },
   retry: () => ipcRenderer.invoke("flow:splash-retry"),
   copyDiagnostics: () => ipcRenderer.invoke("flow:splash-copy-diagnostics"),
+  openDownloadUrl: (url) => ipcRenderer.invoke("flow:splash-open-url", url),
   quit: () => ipcRenderer.send("flow:splash-quit"),
 };
 

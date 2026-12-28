@@ -4,11 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  checkNodeRuntime,
   classifyStartupFailure,
   extractLaunchDirectory,
   formatDiagnosticsReport,
+  isAllowedStartupUrl,
+  parseNodeMajorVersion,
   probeServerEndpoint,
   redactDiagnosticLine,
+  resolveNodeCandidatePaths,
   StartupLogBuffer,
   type StartupState,
 } from "./startup.js";
@@ -122,5 +126,42 @@ describe("electron startup diagnostics and helpers", () => {
     expect(report).toContain("PORT_IN_USE");
     expect(report).toContain("attempt 2");
     expect(report).toContain("Probing http://127.0.0.1:4317/api/health");
+  });
+
+  it("validates allowed download URLs, parses Node versions, and checks Node 24+ runtime", async () => {
+    expect(isAllowedStartupUrl("https://nodejs.org/")).toBe(true);
+    expect(isAllowedStartupUrl("https://nodejs.org/en/download")).toBe(true);
+    expect(isAllowedStartupUrl("http://nodejs.org/")).toBe(false);
+    expect(isAllowedStartupUrl("https://example.com/")).toBe(false);
+
+    expect(parseNodeMajorVersion("v24.13.1\n")).toBe(24);
+    expect(parseNodeMajorVersion("22.14.0")).toBe(22);
+    expect(parseNodeMajorVersion("not-a-version")).toBeNull();
+
+    expect(resolveNodeCandidatePaths({ FLOW_NODE_BINARY: "C:\\custom\\node.exe" }, "win32")).toEqual([
+      "C:\\custom\\node.exe",
+    ]);
+
+    const current = await checkNodeRuntime({ minMajor: 24, env: { FLOW_NODE_BINARY: process.execPath } });
+    expect(current.ok).toBe(true);
+
+    const missing = await checkNodeRuntime({
+      minMajor: 24,
+      env: { FLOW_NODE_BINARY: join(makeTempDir(), "missing-node.exe") },
+    });
+    expect(missing.ok).toBe(false);
+    if (!missing.ok) expect(missing.code).toBe("NODE_MISSING");
+
+    const tooOld = await checkNodeRuntime({ minMajor: 99, env: { FLOW_NODE_BINARY: process.execPath } });
+    expect(tooOld.ok).toBe(false);
+    if (!tooOld.ok) {
+      expect(tooOld.code).toBe("NODE_VERSION_UNSUPPORTED");
+      expect(tooOld.version).toBe(process.version);
+    }
+
+    const missingDiag = classifyStartupFailure({ code: "NODE_MISSING", serverUrl: "http://127.0.0.1:4317" });
+    expect(missingDiag.actionUrl?.url).toBe("https://nodejs.org/");
+    const oldDiag = classifyStartupFailure({ code: "NODE_VERSION_UNSUPPORTED", serverUrl: "http://127.0.0.1:4317" });
+    expect(oldDiag.actionUrl?.url).toBe("https://nodejs.org/");
   });
 });

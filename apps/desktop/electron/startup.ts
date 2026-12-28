@@ -1,6 +1,13 @@
+import { execFile } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { createConnection } from "node:net";
-import { resolve } from "node:path";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export const NODE_DOWNLOAD_URL = "https://nodejs.org/";
+export const MIN_REQUIRED_NODE_MAJOR = 24;
 
 export type StartupPhase =
   | "initializing"
@@ -12,6 +19,8 @@ export type StartupPhase =
   | "error";
 
 export type StartupErrorCode =
+  | "NODE_MISSING"
+  | "NODE_VERSION_UNSUPPORTED"
   | "MISSING_BUILD"
   | "PORT_IN_USE"
   | "SPAWN_FAILED"
@@ -25,8 +34,19 @@ export interface StartupDiagnosticError {
   title: string;
   detail: string;
   suggestions: string[];
+  actionUrl?: { label: string; url: string };
   exitCode?: number | null;
 }
+
+export type NodeRuntimeCheckResult =
+  | { ok: true; binary: string; version: string; major: number }
+  | {
+      ok: false;
+      code: "NODE_MISSING" | "NODE_VERSION_UNSUPPORTED";
+      binary?: string;
+      version?: string;
+      detail: string;
+    };
 
 export interface StartupState {
   phase: StartupPhase;
@@ -177,6 +197,95 @@ export async function probeServerEndpoint(baseUrl: string, timeoutMs = 900): Pro
   }
 }
 
+export function isAllowedStartupUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.hostname === "nodejs.org";
+  } catch {
+    return false;
+  }
+}
+
+export function parseNodeMajorVersion(output: string): number | null {
+  const match = /^\s*v?(\d+)\.\d+\.\d+/i.exec(output.trim());
+  if (!match) return null;
+  const major = Number(match[1]);
+  return Number.isInteger(major) ? major : null;
+}
+
+export function resolveNodeCandidatePaths(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform
+): string[] {
+  const explicit = env.FLOW_NODE_BINARY?.trim();
+  if (explicit) return [explicit];
+
+  const candidates = ["node"];
+  if (platform === "win32") {
+    const fallbacks = [
+      env.ProgramFiles ? join(env.ProgramFiles, "nodejs", "node.exe") : "",
+      env.LOCALAPPDATA ? join(env.LOCALAPPDATA, "Programs", "nodejs", "node.exe") : "",
+      env.NVM_SYMLINK ? join(env.NVM_SYMLINK, "node.exe") : "",
+    ];
+    for (const item of fallbacks) {
+      if (item && existsSync(item) && !candidates.includes(item)) {
+        candidates.push(item);
+      }
+    }
+  }
+  return candidates;
+}
+
+export async function checkNodeRuntime(options?: {
+  minMajor?: number;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+}): Promise<NodeRuntimeCheckResult> {
+  const minMajor = options?.minMajor ?? MIN_REQUIRED_NODE_MAJOR;
+  const env = options?.env ?? process.env;
+  const platform = options?.platform ?? process.platform;
+  const candidates = resolveNodeCandidatePaths(env, platform);
+  let bestUnsupported: { binary: string; version: string; major: number } | null = null;
+
+  for (const binary of candidates) {
+    try {
+      const { stdout } = await execFileAsync(binary, ["-v"], {
+        timeout: 2500,
+        windowsHide: true,
+        maxBuffer: 32 * 1024,
+      });
+      const version = String(stdout ?? "").trim();
+      const major = parseNodeMajorVersion(version);
+      if (major !== null && major >= minMajor) {
+        return { ok: true, binary, version, major };
+      }
+      if (major !== null && (!bestUnsupported || major > bestUnsupported.major)) {
+        bestUnsupported = { binary, version, major };
+      }
+    } catch {
+      // Candidate not found or failed to execute; try next candidate.
+    }
+  }
+
+  if (bestUnsupported) {
+    return {
+      ok: false,
+      code: "NODE_VERSION_UNSUPPORTED",
+      binary: bestUnsupported.binary,
+      version: bestUnsupported.version,
+      detail: `检测到本机 Node.js 版本为 ${bestUnsupported.version}（${bestUnsupported.binary}），但 Flow 本地运行时需要 Node.js ${minMajor} 或更高版本。`,
+    };
+  }
+
+  return {
+    ok: false,
+    code: "NODE_MISSING",
+    detail: env.FLOW_NODE_BINARY?.trim()
+      ? `指定的 FLOW_NODE_BINARY 不可用：${env.FLOW_NODE_BINARY.trim()}`
+      : `未在系统 PATH 或常见安装路径中找到 Node.js ${minMajor}+ 运行时。`,
+  };
+}
+
 export function classifyStartupFailure(input: {
   code?: StartupErrorCode;
   serverUrl: string;
@@ -196,6 +305,30 @@ export function classifyStartupFailure(input: {
   const code: StartupErrorCode = hasAddrInUse ? "PORT_IN_USE" : input.code ?? "UNKNOWN";
 
   switch (code) {
+    case "NODE_MISSING":
+      return {
+        code,
+        title: `未检测到 Node.js ${MIN_REQUIRED_NODE_MAJOR}+ 运行环境`,
+        detail: input.message || `Flow 本地运行时依赖 Node.js ${MIN_REQUIRED_NODE_MAJOR} 或更高版本（内置 SQLite 与原生终端引擎）。`,
+        actionUrl: { label: `下载 Node.js ${MIN_REQUIRED_NODE_MAJOR}`, url: NODE_DOWNLOAD_URL },
+        suggestions: [
+          `点击下方「下载 Node.js ${MIN_REQUIRED_NODE_MAJOR}」或在终端执行 winget install OpenJS.NodeJS.LTS 安装最新 Node.js ${MIN_REQUIRED_NODE_MAJOR}+。`,
+          "安装完成后点击「重试启动」（若刚修改系统 PATH，建议重新打开 Flow）。",
+          "也可以设置环境变量 FLOW_NODE_BINARY 指向本机 node.exe 路径。",
+        ],
+      };
+    case "NODE_VERSION_UNSUPPORTED":
+      return {
+        code,
+        title: `当前 Node.js 版本低于 v${MIN_REQUIRED_NODE_MAJOR}`,
+        detail: input.message || `Flow 本地运行时需要 Node.js ${MIN_REQUIRED_NODE_MAJOR} 或更高版本。`,
+        actionUrl: { label: `升级到 Node.js ${MIN_REQUIRED_NODE_MAJOR}`, url: NODE_DOWNLOAD_URL },
+        suggestions: [
+          `请将本机 Node.js 升级至 v${MIN_REQUIRED_NODE_MAJOR}+（或使用 nvm / fnm 切换到 v${MIN_REQUIRED_NODE_MAJOR} 后设置默认版本）。`,
+          "若本机已安装多个版本，可通过环境变量 FLOW_NODE_BINARY 指定 Node 24 的 node.exe 路径。",
+          "完成后点击「重试启动」。",
+        ],
+      };
     case "MISSING_BUILD":
       return {
         code,

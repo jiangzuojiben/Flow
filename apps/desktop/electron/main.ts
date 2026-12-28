@@ -8,14 +8,18 @@ import { listLocalOrcaProjects } from "./orca.js";
 import { palettes } from "../src/workbench/appearance.js";
 import { registerNotifications } from "./notifications.js";
 import {
+  checkNodeRuntime,
   classifyStartupFailure,
   extractLaunchDirectory,
   formatDiagnosticsReport,
+  isAllowedStartupUrl,
+  MIN_REQUIRED_NODE_MAJOR,
   probeServerEndpoint,
   StartupLogBuffer,
   type StartupErrorCode,
   type StartupState,
 } from "./startup.js";
+import { registerAppUpdater } from "./updater.js";
 
 let mainWindow: BrowserWindow | null = null;
 let splashWindow: BrowserWindow | null = null;
@@ -150,11 +154,26 @@ function stopManagedServerNow(): Promise<void> {
   });
 }
 
+function resolveRuntimePaths() {
+  if (app.isPackaged) {
+    return {
+      serverEntry: join(process.resourcesPath, "server", "dist", "index.js"),
+      icon: join(app.getAppPath(), "dist", "flow.png"),
+      indexHtml: join(app.getAppPath(), "dist", "index.html"),
+    };
+  }
+  return {
+    serverEntry: resolve(__dirname, "../../server/dist/index.js"),
+    icon: join(__dirname, process.env.FLOW_RENDERER_URL ? "../public" : "../dist", "flow.png"),
+    indexHtml: resolve(__dirname, "../dist/index.html"),
+  };
+}
+
 async function createSplashWindow(): Promise<void> {
   if (!shouldShowSplash || (splashWindow && !splashWindow.isDestroyed())) return;
   const preloadPath = join(__dirname, "splash-preload.cjs");
   const splashFile = join(__dirname, "splash.html");
-  const icon = join(__dirname, process.env.FLOW_RENDERER_URL ? "../public" : "../dist", "flow.png");
+  const { icon } = resolveRuntimePaths();
   const scheme = nativeTheme.shouldUseDarkColors ? "dark" : "light";
 
   splashWindow = new BrowserWindow({
@@ -207,7 +226,7 @@ async function ensureBackendServer(): Promise<void> {
   }
 
   // Spawn supervised Node v24 Core Runtime process (T3 Code / Orca backend-owner pattern)
-  const serverEntry = resolve(__dirname, "../../server/dist/index.js");
+  const { serverEntry } = resolveRuntimePaths();
   if (!existsSync(serverEntry)) {
     startupLogs.push("startup", `Built server entry not found at ${serverEntry}`);
     if (process.env.FLOW_RENDERER_URL) {
@@ -225,14 +244,23 @@ async function ensureBackendServer(): Promise<void> {
     throw new StartupFailureError("MISSING_BUILD", "未能连接 Flow 服务，且未找到构建产物，请先运行 npm run build。");
   }
 
+  updateStartupState({ phase: "checking_env", progress: 34, stepLabel: `正在检查 Node.js ${MIN_REQUIRED_NODE_MAJOR}+ 运行环境…` });
+  const nodeCheck = await checkNodeRuntime({ minMajor: MIN_REQUIRED_NODE_MAJOR });
+  if (!nodeCheck.ok) {
+    startupLogs.push("startup:err", nodeCheck.detail);
+    throw new StartupFailureError(nodeCheck.code, nodeCheck.detail);
+  }
+  startupLogs.push("startup", `Using Node runtime ${nodeCheck.version} (${nodeCheck.binary})`);
+
   const port = new URL(serverUrl).port || "4317";
   serverUrl = `http://127.0.0.1:${port}`;
-  updateStartupState({ phase: "starting_server", progress: 45, stepLabel: "正在启动本地运行时…" });
-  startupLogs.push("startup", `Spawning ${process.env.FLOW_NODE_BINARY || "node"} ${serverEntry} on port ${port}`);
+  updateStartupState({ phase: "starting_server", progress: 48, stepLabel: "正在启动本地运行时…" });
+  startupLogs.push("startup", `Spawning ${nodeCheck.binary} ${serverEntry} on port ${port}`);
 
-  const child = spawn(process.env.FLOW_NODE_BINARY || "node", [serverEntry], {
+  const child = spawn(nodeCheck.binary, [serverEntry], {
     env: {
       ...process.env,
+      FLOW_NODE_BINARY: nodeCheck.binary,
       FLOW_SERVER_PORT: port,
       FLOW_MANAGED_SERVER: "1",
     },
@@ -340,11 +368,19 @@ function registerIpcHandlers(): void {
     clipboard.writeText(report);
     return true;
   });
+  ipcMain.handle("flow:splash-open-url", async (event, targetUrl: string) => {
+    if (!splashWindow || event.sender !== splashWindow.webContents) return false;
+    if (typeof targetUrl !== "string" || !isAllowedStartupUrl(targetUrl)) return false;
+    await shell.openExternal(targetUrl);
+    return true;
+  });
   ipcMain.on("flow:splash-quit", (event) => {
     if (!splashWindow || event.sender !== splashWindow.webContents) return;
     startupFailed = true;
     app.quit();
   });
+
+  registerAppUpdater(() => mainWindow);
 
   ipcMain.handle("flow:list-orca-projects", event => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
@@ -411,7 +447,7 @@ function registerIpcHandlers(): void {
 async function createMainWindow(): Promise<void> {
   updateStartupState({ phase: "loading_window", progress: 88, stepLabel: "正在加载工作台界面…" });
   const preloadPath = join(__dirname, "preload.cjs");
-  const icon = join(__dirname, process.env.FLOW_RENDERER_URL ? "../public" : "../dist", "flow.png");
+  const { icon, indexHtml } = resolveRuntimePaths();
   const boundsFile = join(app.getPath("userData"), "flow-window.json");
   const state = { width: 1460, height: 920, maximized: false };
   if (!isSmokeTest && !isWindowTest) {
@@ -492,7 +528,6 @@ async function createMainWindow(): Promise<void> {
     if (rendererDevUrl) {
       await mainWindow.loadURL(rendererDevUrl);
     } else {
-      const indexHtml = resolve(__dirname, "../dist/index.html");
       await mainWindow.loadFile(indexHtml);
     }
     mainWindowLoaded = true;

@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webFrame } from "electron";
-import type { ConversationNotice, FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
+import type { AppUpdateState, ConversationNotice, FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
 
 const bridge: FlowDesktopBridge = {
   isElectron: true,
@@ -26,6 +26,16 @@ const bridge: FlowDesktopBridge = {
     const handle = (_event: unknown, dirPath: string) => callback(dirPath);
     ipcRenderer.on("flow:open-project-path", handle);
     return () => { ipcRenderer.off("flow:open-project-path", handle); };
+  },
+  getAppVersion: () => ipcRenderer.invoke("flow:get-app-version"),
+  getUpdateState: () => ipcRenderer.invoke("flow:updater-state"),
+  checkForUpdates: () => ipcRenderer.invoke("flow:updater-check"),
+  downloadUpdate: () => ipcRenderer.invoke("flow:updater-download"),
+  installUpdate: () => ipcRenderer.invoke("flow:updater-install"),
+  onUpdateState: callback => {
+    const handle = (_event: unknown, state: AppUpdateState) => callback(state);
+    ipcRenderer.on("flow:updater-event", handle);
+    return () => { ipcRenderer.off("flow:updater-event", handle); };
   },
   pickDirectory: () => ipcRenderer.invoke("flow:pick-directory"),
   pickAgentExecutable: () => ipcRenderer.invoke("flow:pick-agent-executable"),
