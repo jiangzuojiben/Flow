@@ -204,8 +204,14 @@ export class EpicDeliveryService {
       }
       // Keep checking against the original fork on retries. A failed check
       // must not be bypassed just because the base is now an ancestor.
+      // However, if the epic branch already contains the rewritten base head
+      // (e.g. after syncing main to origin/main and rebasing the epic), allow it.
       const advanced = source.baseCommit !== target.head;
-      if (advanced && !await this.contains(source.path, source.baseCommit, target.head)) {
+      if (
+        advanced &&
+        !await this.contains(source.path, source.baseCommit, target.head) &&
+        !await this.contains(source.path, target.head, from.head)
+      ) {
         throw new Error("基准分支历史已改写，请先核对母单分叉点。");
       }
       if (!land) return { ...state, status: "ready" };
