@@ -2,7 +2,7 @@ import { create } from "zustand";
 import { DEFAULT_AGENTS, type AgentSettings, type TerminalShellId } from "@flow/shared";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
-import { defaultWorkspaceView, statusGroups, type WorkspaceView } from "./workspaceList";
+import { defaultWorkspaceView, stageGroups, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import { restoreAppearance, type Appearance } from "./appearance";
@@ -23,6 +23,7 @@ export type Preferences = Appearance & {
   collapsed: string[];
   pinned: string[];
   workspaceView: WorkspaceView;
+  roomModes: Record<string, "all" | "single" | "message">;
   avatars: Record<string, number>;
   preferred: AgentProviderId;
   policy: PermissionPolicy;
@@ -48,7 +49,7 @@ export type Preferences = Appearance & {
 
 export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
-  collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, avatars: {}, preferred: "codex", policy: "worktree_write",
+  collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, roomModes: {}, avatars: {}, preferred: "codex", policy: "worktree_write",
   ...restoreAppearance(),
   zoom: 1, sendWithMod: false, rail: true, rememberDrafts: true,
   rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350, shortcuts: {},
@@ -116,6 +117,24 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
 export type PromptDraft = PasteDraft & { attachments: Attachment[]; quote?: MessageQuote; reviewRefs?: ReviewRef[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
+// An in-flight submit may outlive the pane. A handoff or a surface change
+// must not duplicate the text while the receipt is still outstanding.
+export const useSending = create<{ ids: Set<string>; reading: Record<string, number> }>(() => ({ ids: new Set(), reading: {} }));
+export function markReading(id: string, reading: boolean) {
+  useSending.setState(state => {
+    const next = { ...state.reading, [id]: (state.reading[id] ?? 0) + (reading ? 1 : -1) };
+    if (!next[id]) delete next[id];
+    return { reading: next };
+  });
+}
+export function markSending(id: string, sending: boolean) {
+  useSending.setState(state => {
+    const ids = new Set(state.ids);
+    if (sending) ids.add(id);
+    else ids.delete(id);
+    return { ids };
+  });
+}
 interface Buffers {
   prompts: Record<string, PromptDraft>;
   files: Record<string, WorkspaceFile>;
@@ -179,11 +198,13 @@ export function reconcileRemoved(snapshot: AppStateSnapshot, cleanup = true,
   const bots = new Set(snapshot.roleBots.map(b => b.id));
   const projects = new Set(snapshot.projects.map(p => p.id));
   const projectIds = prefs.workspaceView.projectIds.filter(id => projects.has(id));
-  const collapsible = new Set(["projects", "bots", ...bots, ...projects, ...statusGroups.map(g => g.id)]);
+  const collapsible = new Set(["projects", "bots", ...bots, ...projects, ...[...statusGroups, ...stageGroups].map(g => g.id)]);
   const next = Object.fromEntries(Object.entries(verified.layouts).filter(([id]) => worktrees.has(id)));
   const pinned = prefs.pinned.filter(id => worktrees.has(id));
   const collapsed = prefs.collapsed.filter(id => collapsible.has(id));
   const avatars = Object.fromEntries(Object.entries(prefs.avatars).filter(([id]) => bots.has(id)));
+  const rooms = new Set(snapshot.teamRooms.map(room => room.id));
+  const roomModes = Object.fromEntries(Object.entries(prefs.roomModes).filter(([id]) => rooms.has(id)));
   const workspaceView = projectIds.length === prefs.workspaceView.projectIds.length
     ? prefs.workspaceView : { ...prefs.workspaceView, projectIds };
   // No subscription may publish a half-installed layout, prune a held file,
@@ -193,7 +214,7 @@ export function reconcileRemoved(snapshot: AppStateSnapshot, cleanup = true,
     held = verified.held;
     useDraftStatus.setState({ isolated: new Set(held.keys()) });
     useBuffers.setState({ prompts: verified.prompts });
-    useDesk.setState({ layouts: next, prefs: { ...prefs, pinned, collapsed, avatars, workspaceView } });
+    useDesk.setState({ layouts: next, prefs: { ...prefs, pinned, collapsed, avatars, workspaceView, roomModes } });
     for (const id of Object.keys(next)) useDesk.getState().sync(id, snapshot);
   } finally { checkingOwners = false; }
   restoreAttachments(verified.prompts);

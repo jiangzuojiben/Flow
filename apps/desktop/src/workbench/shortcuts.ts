@@ -38,6 +38,8 @@ export function useShortcuts() {
       if (action === "settings") return claim(() => show({ type: "settings" }));
       if (action === "floating") return claim(() => report(toggleFloating()));
       if (action === "search") return claim(() => show({ type: "search" }));
+      if (action === "workspaceBoard") return claim(() => show({ type: "workspaceBoard" }));
+      if (action === "sessionCenter") return claim(() => show({ type: "sessionCenter" }));
       if (action === "newTerminal") return claim(() => report(newTerminal()));
       if (wt && floating) {
         if (action === "closeTab") return claim(() => closeTab(wt.id, { kind: "terminal", id: floating.id }));

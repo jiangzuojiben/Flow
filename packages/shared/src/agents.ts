@@ -11,6 +11,7 @@ export interface AgentDefaults {
   preferred: DefaultAgent;
   permission: AgentPermission;
   withoutAuto: "own" | "ask" | "full-access";
+  isolatedAutoFullAccess: boolean;
   codexTerminalIsolation: boolean;
   codexSharedServerWarning: boolean;
   checkCliUpdates: boolean;
@@ -66,7 +67,7 @@ export interface AgentApproval {
 
 export const DEFAULT_AGENTS: AgentSettings = {
   revision: 0, surface: "chat", preferred: "codex", permission: "worktree_write",
-  withoutAuto: "ask", codexTerminalIsolation: true, codexSharedServerWarning: true, checkCliUpdates: false, profiles: {},
+  withoutAuto: "ask", isolatedAutoFullAccess: false, codexTerminalIsolation: true, codexSharedServerWarning: true, checkCliUpdates: false, profiles: {},
 };
 
 export function supportsImages(id: AgentProviderId, agent?: AgentCliHealth) {

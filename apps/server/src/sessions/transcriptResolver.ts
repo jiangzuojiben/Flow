@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { contextUsage, type AgentContextUsage, type AgentProviderId, type SessionToolEvent } from "@flow/shared";
 import { resolveCatalogTranscript } from "./catalogTranscripts.js";
+import { nativeUserText } from "./nativePrompt.js";
 
 export interface ParsedTranscriptTurn {
   externalId: string;
@@ -226,6 +227,7 @@ function parseCodexJsonl(filePath: string, currentTurn?: CurrentTurn) {
             text += (text ? "\n" : "") + b.text;
           }
         }
+        if (role === "user") text = nativeUserText(text.trim());
         if (role === "assistant") {
           // app-server emits just the plan body. Its rollout stores the
           // enclosing tags too, including when this was already shown in Chat.
@@ -293,7 +295,8 @@ function parseGeminiSessionJson(filePath: string): { sessionId?: string; turns: 
       const m = raw as Record<string, unknown>;
       const role = m.type === "user" ? "user" : m.type === "gemini" ? "assistant" : null;
       if (!role) return;
-      const content = (role === "user" && geminiText(m.displayContent)) || geminiText(m.content);
+      const content = role === "user"
+        ? nativeUserText(geminiText(m.displayContent) || geminiText(m.content)) : geminiText(m.content);
       const toolEvents: SessionToolEvent[] = [];
       if (role === "assistant" && Array.isArray(m.toolCalls)) {
         for (const tool of m.toolCalls) {

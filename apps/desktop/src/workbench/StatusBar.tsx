@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Activity, Coffee, GitBranch, Hand, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { Activity, Coffee, GitBranch, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
@@ -25,6 +25,8 @@ export function StatusBar() {
   };
   const terminals = snap.terminals.filter(t => t.status === "running");
   return <footer className="status-bar" data-connected={connected}>
+    <IconButton label="会话中心" shortcut="sessionCenter" className="session-center-trigger"
+      onClick={() => show({ type: "sessionCenter" })}><MessagesSquare/><span>会话中心</span></IconButton>
     <Popup label="本机智能体" className="status-item" above trigger={<span>本机</span>} width={265}>
       <div className="menu-title">本机智能体</div>
       {snap.installedAgents.filter(a => a.installed).map(agent =>
@@ -33,8 +35,9 @@ export function StatusBar() {
       <hr/><Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
     </Popup>
     {snap.installedAgents.filter(a => a.installed && a.enabled !== false && a.providerId !== "mock").map(a => {
-      const count = snap.agentSessions.filter(s => s.providerId === a.providerId && s.status === "running").length;
-      return <button className="status-item" key={a.providerId} onClick={() => show({ type: "search", scope: "chats" })}
+      const count = snap.agentSessions.filter(s => s.providerId === a.providerId && s.surface === "chat" &&
+        s.status === "running" && !snap.agentApprovals?.some(p => p.sessionId === s.id)).length;
+      return <button className="status-item agent-status" key={a.providerId} onClick={() => show({ type: "sessionCenter", provider: a.providerId })}
         title={`${providerNames[a.providerId]} · ${count} 个聊天回合运行中`}>
         <AgentIcon id={a.providerId} size={12}/>{count}
       </button>;

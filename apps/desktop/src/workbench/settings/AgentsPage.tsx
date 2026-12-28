@@ -167,6 +167,15 @@ export function AgentsPage({ focus }: { focus?: AgentFocus }) {
       });
       return false;
     }
+    if (change.kind === "defaults" && change.patch.isolatedAutoFullAccess === true) {
+      setConfirm({
+        title: "允许隔离工作树连跑使用完全访问？",
+        message: "开启后，仅母单自动连跑创建的独立隔离工作树会以完全访问权限运行智能体（可绕开 Windows 下 Codex 沙箱导致的 Vitest / Git / Playwright 子进程 spawn EPERM 限制）。普通主分支聊天仍沿用原有权限。" + fullAccessWarning,
+        action: "启用完全访问",
+        change,
+      });
+      return false;
+    }
     if ((change.kind === "profile" || change.kind === "defaults") &&
         (change.patch.permission === "full-access" || change.kind === "defaults" && change.patch.withoutAuto === "full-access")) {
       const target = change.kind === "profile" ? agentNames[change.id] : change.patch.withoutAuto ? "其他智能体" : "新智能体";
@@ -237,6 +246,10 @@ export function AgentsPage({ focus }: { focus?: AgentFocus }) {
       <section className="pref-section" data-setting="behavior">
         <h2>智能体行为</h2>
         <div className="pref-card">
+          <ToggleRow title="隔离工作树连跑使用完全访问权限"
+            description="仅作用于母单自动连跑的独立 Git 工作树分支。在 Windows 上开启后可绕开 Codex 沙箱，避免 Vitest / Git / Playwright 触发子进程 spawn EPERM 报错。"
+            value={settings.isolatedAutoFullAccess} onChange={isolatedAutoFullAccess =>
+              void save({ kind: "defaults", patch: { isolatedAutoFullAccess } })}/>
           <ToggleRow title="隔离 Codex 终端" description="新终端使用独立的 Codex 进程，避免不同工作区共享后台服务。需要 CLI 支持 --no-daemon。"
             value={settings.codexTerminalIsolation} onChange={codexTerminalIsolation =>
               void save({ kind: "defaults", patch: { codexTerminalIsolation } })}/>

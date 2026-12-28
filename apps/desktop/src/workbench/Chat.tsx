@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, BookOpen, Columns2, Copy, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
-  RefreshCw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
+  ArrowDown, ArrowUp, BookOpen, Columns2, Copy, Forward, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
+  RefreshCw, Search, Settings, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import type { AgentSessionRecord, ChatImage, RoleBotRecord, SessionMessageRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
@@ -9,8 +9,9 @@ import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/team
 import { setTicketStatus } from "../components/teamwork/TicketReview";
 import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
-import { copyText, deleteChat, flow, newChat, notice, report, show, split, splitFromChat, switchSurface, useMessageTarget } from "./actions";
-import { type DraftTab, providerNames, surfaceAction } from "./tabs";
+import { copyText, deleteChat, flow, newChat, notice, report, show, split, splitFromChat, useMessageTarget } from "./actions";
+import { type DraftTab, providerNames } from "./tabs";
+import { SurfaceSwitch } from "./SurfaceSwitch";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
 import { ChatForks, ForkAction, ForkOrigin } from "./ChatFork";
@@ -104,8 +105,12 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
       {message.source === "cli_imported" && <span>来自 CLI</span>}
       <time>{new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
       <IconButton label="复制消息" onClick={() => copyText(message.content)}><Copy/></IconButton>
+      {message.status === "completed" && message.content.trim() && <IconButton label="交接给智能体"
+        className="message-handoff" onClick={() => show({ type: "handoff", source: { id: message.sessionId, messageId: message.id } })}>
+        <Forward/>交接
+      </IconButton>}
       {!user && <ForkAction message={message}/>}
-      {user && <IconButton label="再次编辑" onClick={() => report(editAgain(message))}><RefreshCw/></IconButton>}
+      {user && wt && <IconButton label="再次编辑" onClick={() => report(editAgain(message))}><RefreshCw/></IconButton>}
     </div>
     {!user && <ForkOrigin message={message}/>}
   </article>;
@@ -135,7 +140,9 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
     useTimelineWindow(ref, messages, conversation, find, hit);
   const closeFind = () => {
     setFind(false);
-    ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)")?.focus({ preventScroll: true });
+    const target = ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)") ??
+      ref.current?.closest<HTMLElement>(".history-body");
+    target?.focus({ preventScroll: true });
   };
   useEffect(() => {
     if (!focused) return;
@@ -172,7 +179,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
       <Search size={13}/><input ref={field} autoFocus value={query} placeholder="在聊天中查找" onChange={e => setSearch({ query: e.target.value, index: 0 })}
         onKeyDown={e => {
           if (inputMethodActive(e.nativeEvent)) return;
-          if (e.key === "Escape") closeFind();
+          if (e.key === "Escape") { e.preventDefault(); closeFind(); }
           if (e.key === "Enter") next(e.shiftKey ? -1 : 1);
         }}/>
       <small>{matches.length ? (index % matches.length + 1) + "/" : ""}{matches.length}</small>
@@ -325,7 +332,6 @@ export function Chat({ wt, chat, focused }: {
   const draft = "kind" in chat;
   const tab = draft ? chat : { id: chat.id, kind: "session" as const };
   const agent = providerNames[chat.providerId];
-  const health = useFlowStore(s => s.snapshot.installedAgents.find(a => a.providerId === chat.providerId));
   const bot = useFlowStore(s => s.snapshot.roleBots.find(b => b.id === chat.botId));
   const connected = useFlowStore(s => s.connected);
   const messages = useFlowStore(s => s.messagesBySession[chat.id]);
@@ -338,13 +344,13 @@ export function Chat({ wt, chat, focused }: {
     <div className="pane-actions">
       {!draft && chat.providerId === "claude" && chat.status === "idle" && chat.lastTurnCompletedAt &&
         <PromptCacheTimer completed={chat.lastTurnCompletedAt}/>}
+      <SurfaceSwitch chat={chat} wtId={wt.id}/>
       <IconButton label="拆单" className="split-ticket" onClick={() => splitFromChat(wt, chat)}><Tickets/>拆单</IconButton>
       <IconButton label="新建聊天" onClick={() => newChat(chat.providerId, bot)}><MessageSquarePlus/></IconButton>
       <IconButton label="向右拆分" shortcut="splitRight" onClick={() => split("right")}><Columns2/></IconButton>
       <Popup label="聊天设置" align="end" trigger={<Settings/>} width={246}>
         <div className="menu-title">{bot?.name ?? agent}</div>
-        <Action icon={<SquareTerminal/>} disabled={running || !health?.supportsInteractiveCli} shortcut="switchSurface"
-          onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, health).label}</Action>
+        <SurfaceSwitch chat={chat} wtId={wt.id} menu/>
         {!draft && <>
           <Action icon={<RefreshCw/>} disabled={running} onClick={() => report(flow().syncSessionTranscript(chat.id))}>同步本地会话记录</Action>
           <Action icon={<Search/>} disabled={!messages?.length} shortcut="find" onClick={() => setFind(true)}>在聊天中查找</Action>

@@ -70,8 +70,30 @@ export async function checkNativeTerminal(runtime, sessionId, expectedText) {
     }
     await pause(100);
   }
-  const back = await cmd({ type: "session.switchSurface", sessionId, targetSurface: "chat" });
   assert.ok(restored, "The native terminal did not display the previous conversation");
+  const request = { type: "session.switchSurface", sessionId, targetSurface: "chat", sourceTerminalId: tid };
+  // CLI startup can still be launching short-lived helpers when the first
+  // frame appears. Allow them to settle before checking the process tree.
+  if (process.platform === "win32") await pause(1500);
+  let back = await cmd(request);
+  for (let i = 0; i < 4 && back.terminalWarning?.reason === "unknown"; i++) {
+    assert.equal(back.session.surface, "cli");
+    assert.equal(back.session.activeTerminalId, tid);
+    assert.equal(back.terminalWarning.token, undefined);
+    await pause(500);
+    back = await cmd(request);
+  }
+  // Native launchers may keep extra helper processes in this disposable
+  // PTY. Exercise the same single-use confirmation a user sees in Chat.
+  if (back.terminalWarning) {
+    assert.equal(back.session.surface, "cli");
+    assert.equal(back.session.activeTerminalId, tid);
+    assert.equal(back.terminalWarning.reason, "other");
+    assert.ok(back.terminalWarning.token);
+    assert.ok(runtime.ptys.listSessions().some(t => t.id === tid && t.linkedAgentSessionId === sessionId));
+    back = await cmd({ ...request, confirmTerminalClose: back.terminalWarning.token });
+    console.log(prior.providerId, "· verified confirmation for the fixture's own terminal");
+  }
   assert.equal(back.session.surface, "chat");
   assert.equal(back.session.providerSessionId, prior.providerSessionId);
   assert.equal(back.importedCount, 0);

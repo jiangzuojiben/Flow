@@ -1,13 +1,18 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { create } from "zustand";
+import type { AppStateSnapshot } from "@flow/shared";
 import type { ConversationNotice } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, notice, openChat, openRoom, selected, show, useOverlay } from "./actions";
+import { useBuffers } from "./desk";
 import { isLiveNotice, noticeCollector } from "./notificationEvents";
 import { retainPendingDrafts } from "./pendingDrafts";
 
 type Editor = { title: string; busy: boolean; discard?: () => void; retainedIn?: string };
-type Confirmation = { target: ConversationNotice; registered: Editor[]; editors: Editor[]; expired?: boolean };
+// Local drafts are navigation targets only, never system notifications.
+type DraftTarget = { kind: "draft"; id: string; worktreeId: string };
+type Destination = ConversationNotice | DraftTarget;
+type Confirmation = { target: Destination; registered: Editor[]; editors: Editor[]; expired?: boolean; fromList: boolean };
 export const useNoticeTarget = create<{
   target?: ConversationNotice;
   editors: Editor[];
@@ -43,23 +48,39 @@ export function useNoticeEditor(title: string | undefined, busy = false, discard
   }, [title, overlay, busy, retainedIn]);
 }
 
-export function expiredNotice(target: ConversationNotice) {
+function findDraft({ id, worktreeId }: DraftTarget) {
+  const layout = desk().layouts[worktreeId];
+  if (!layout || !useBuffers.getState().prompts[id]) return;
+  return [...layout.groups.flatMap(g => g.tabs), ...layout.closed].find(t => t.id === id && t.kind === "draft" && !t.recoveryOnly);
+}
+
+export function isLiveDestination(snapshot: AppStateSnapshot, target: Destination) {
+  if (target.kind !== "draft") return isLiveNotice(snapshot, target);
+  return snapshot.worktrees.some(w => w.id === target.worktreeId) && !!findDraft(target);
+}
+
+export function expiredNotice(target: Destination) {
+  if (target.kind === "draft") return "该草稿已发送或移除。";
   return target.kind === "session" || target.kind === "room" ? "原会话或工作区已移除。" : "该请求已处理或已撤回。";
 }
 
-export function openNotice(target: ConversationNotice, confirmed?: Confirmation) {
+export function openFromList(target: Destination) {
+  openNotice(target, undefined, true);
+}
+
+export function openNotice(target: Destination, confirmed?: Confirmation, fromList = false) {
   const { socketSnapshot: snapshot } = flow();
   const { confirmation, editors: registered } = useNoticeTarget.getState();
   if (!snapshot || confirmation !== confirmed) return;
   if (confirmed && (confirmed.expired || confirmed.registered !== registered || confirmed.target !== target)) return;
   const { id, worktreeId, kind } = target;
-  if (!isLiveNotice(snapshot, target)) return notice(expiredNotice(target));
+  if (!isLiveDestination(snapshot, target)) return notice(expiredNotice(target));
   // Browser tabs stay mounted when switching chats within their workspace.
   // Opening the inbox or switching workspaces unmounts the whole pane.
   const editors = registered.filter(e => kind === "gate" || e.retainedIn !== worktreeId);
-  if (editors.some(e => e.busy)) return notice("当前操作尚未完成，请稍后查看通知。");
+  if (editors.some(e => e.busy)) return notice("当前操作尚未完成，请稍后再试。");
   if (editors.length && !confirmed) {
-    useNoticeTarget.setState({ confirmation: { registered, editors, target } });
+    useNoticeTarget.setState({ confirmation: { registered, editors, target, fromList } });
     return;
   }
   if (confirmed) {
@@ -76,10 +97,15 @@ export function openNotice(target: ConversationNotice, confirmed?: Confirmation)
     flow().setActiveNav("inbox");
   } else if (kind === "room") {
     openRoom(snapshot.teamRooms.find(r => r.id === id)!);
+  } else if (kind === "draft") {
+    const tab = findDraft(target);
+    if (!tab) return notice(expiredNotice(target));
+    flow().selectWorktree(worktreeId);
+    desk().open(worktreeId, tab);
   } else {
     openChat(worktreeId, "sessionId" in target ? target.sessionId : id);
   }
-  useNoticeTarget.setState({ target: kind === "session" || kind === "room" ? undefined : target });
+  useNoticeTarget.setState({ target: kind === "session" || kind === "room" || kind === "draft" ? undefined : target });
 }
 
 export function useDesktopNotifications() {
@@ -103,7 +129,7 @@ export function useDesktopNotifications() {
         }
       }
       const { target, confirmation } = useNoticeTarget.getState();
-      if (confirmation && !confirmation.expired && !isLiveNotice(snapshot, confirmation.target)) {
+      if (confirmation && !confirmation.expired && !isLiveDestination(snapshot, confirmation.target)) {
         useNoticeTarget.setState({ confirmation: { ...confirmation, expired: true } });
       }
       if (target && !isLiveNotice(snapshot, target)) {

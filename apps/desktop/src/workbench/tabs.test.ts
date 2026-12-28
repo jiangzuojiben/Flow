@@ -3,7 +3,7 @@ import type { AgentCliHealth, AppStateSnapshot } from "@flow/shared";
 import { fileQuery, matchingFiles } from "./fileSearch";
 import {
   activeTab, emptyLayout, mergeGroups, moveTab, openTab, reconcile, removeTab,
-  replaceDraft, splitTab, surfaceAction, tabName, workspaceShortcuts, type DraftTab, type Layout,
+  renameLocalTab, replaceDraft, splitTab, surfaceAction, tabName, workspaceShortcuts, type DraftTab, type Layout,
 } from "./tabs";
 
 const draft = (id = "draft"): DraftTab => ({ kind: "draft", id, policy: "worktree_write", providerId: "codex" });
@@ -15,6 +15,17 @@ const snapshot = (...ids: string[]) => ({
 const ids = (l: Layout) => l.groups.map(g => g.tabs.map(t => t.id));
 
 describe("workbench tabs", () => {
+  test("renames open and closed drafts without moving them or replacing current settings", () => {
+    const group = openTab(openTab(emptyLayout(), { ...draft("draft1"), pinned: true, model: "current" }), session("s"));
+    const open = renameLocalTab(group, "draft1", " 检查 ");
+    expect(open.groups[0].active).toBe("s");
+    expect(open.groups[0].tabs[0]).toMatchObject({ title: "检查", model: "current", pinned: true });
+    const closed = renameLocalTab(removeTab(open, "draft1"), "draft1", "待检查");
+    expect(closed.closed[0]).toMatchObject({ title: "待检查", model: "current", pinned: true });
+    expect(closed.groups[0].active).toBe("s");
+    expect(ids(closed)).toEqual([["s"]]);
+  });
+
   test("distinguishes a native resume from a separate tab when switching agent surfaces", () => {
     const agent: AgentCliHealth = {
       providerId: "codex", displayName: "Codex", installed: true,

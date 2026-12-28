@@ -7,6 +7,7 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { record, records, startAgentRpc, stringValue, type AgentRpc, type ObjectValue } from "./agentRpc.js";
 import { geminiAcpFlag } from "./cliProbe.js";
+import { nativePrompt } from "../sessions/nativePrompt.js";
 import { reportedCatalog } from "./composerCatalog.js";
 import { setTimeout as pause } from "node:timers/promises";
 
@@ -303,7 +304,7 @@ export class CatalogAdapter implements AgentAdapter {
       // requested mode or model failed and the CLI wrote no transcript.
       if (sessionId !== req.providerSessionId) emit({ type: "session_init", providerSessionId: sessionId });
       accepting = true;
-      const text = req.systemPrompt ? req.systemPrompt + "\n\n" + req.prompt : req.prompt;
+      const text = nativePrompt(req);
       const result = await rpc.call("session/prompt", { sessionId, prompt: [
         { type: "text", text }, ...(req.images ?? []).map(img => ({ type: "image", mimeType: img.mime, data: img.base64 })),
       ] }, 0);

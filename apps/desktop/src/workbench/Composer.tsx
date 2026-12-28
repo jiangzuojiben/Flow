@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type SendNow, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk, blankPrompt, queueRequest, reserveQueueRequest, updatePrompt, type Attachment } from "./desk";
+import { useBuffers, useDesk, blankPrompt, markReading, markSending, queueRequest, reserveQueueRequest, updatePrompt, useSending, type Attachment } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
@@ -13,9 +13,10 @@ import { DraftAttachment } from "./DraftAttachment";
 import { checkLimits, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
-  notice, report, show, splitFromChat, switchSurface,
+  notice, report, show, splitFromChat,
 } from "./actions";
-import { providerNames, surfaceAction, type DraftTab } from "./tabs";
+import { providerNames, type DraftTab } from "./tabs";
+import { SurfaceSwitch } from "./SurfaceSwitch";
 import { Action, IconButton, Popup } from "./ui";
 import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
@@ -41,9 +42,10 @@ export function Composer({ wt, chat, focused }: Props) {
   const connected = useFlowStore(s => s.connected);
   const prompt = useBuffers(s => s.prompts[chat.id] ?? blankPrompt);
   const sendWithMod = useDesk(s => s.prefs.sendWithMod);
-  const [sending, setSending] = useState(false);
+  const switching = useFlowStore(s => s.switchingSessionId === chat.id);
+  const sending = useSending(s => s.ids.has(chat.id)) || switching;
   const submitting = useRef(false);
-  const [reading, setReading] = useState(0);
+  const reading = useSending(s => s.reading[chat.id] ?? 0);
   const [index, setIndex] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [host, setHost] = useState("本机");
@@ -105,7 +107,8 @@ export function Composer({ wt, chat, focused }: Props) {
   }, [selected, token]);
 
   const attach = async (list: FileList, replace?: Attachment) => {
-    setReading(n => n + 1);
+    if (useFlowStore.getState().switchingSessionId === chat.id) return;
+    markReading(chat.id, true);
     try {
       const next = await readAttachments([...list], allowImages);
       const current = useBuffers.getState().prompts[chat.id]?.attachments ?? [];
@@ -114,7 +117,7 @@ export function Composer({ wt, chat, focused }: Props) {
       checkLimits(attachments);
       update({ attachments });
       input.current?.focus();
-    } finally { setReading(n => n - 1); }
+    } finally { markReading(chat.id, false); }
   };
 
   const choose = (choice: ComposerChoice) => {
@@ -148,7 +151,7 @@ export function Composer({ wt, chat, focused }: Props) {
     if (builtin) return choose(builtin);
     input.current?.focus({ preventScroll: true });
     submitting.current = true;
-    setSending(true);
+    markSending(chat.id, true);
     let id = chat.id;
     try {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
@@ -156,7 +159,10 @@ export function Composer({ wt, chat, focused }: Props) {
       const body = prompt.pastes?.length ? text : text.trim();
       const content = [formatReply(body, prompt.quote), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
-      if (draft) id = await materialize(wt.id, chat, "chat");
+      if (draft) {
+        id = await materialize(wt.id, chat, "chat");
+        markSending(id, true);
+      }
       if (useBuffers.getState().prompts[id] !== prompt) {
         if (sendNow?.kind === "interrupt") throw new Error("草稿已更新，请检查后再发送。");
         notice("草稿已更新，请检查后再发送。");
@@ -186,7 +192,8 @@ export function Composer({ wt, chat, focused }: Props) {
       fail(failure);
     } finally {
       submitting.current = false;
-      setSending(false);
+      markSending(chat.id, false);
+      if (id !== chat.id) markSending(id, false);
     }
   };
   const stop = () => {
@@ -195,6 +202,7 @@ export function Composer({ wt, chat, focused }: Props) {
   };
   const keyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (composing || inputMethodActive(e.nativeEvent)) return;
+    if (useFlowStore.getState().switchingSessionId === chat.id) return;
     if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
     if (showHints && choices.length && !e.shiftKey) {
@@ -312,10 +320,9 @@ export function Composer({ wt, chat, focused }: Props) {
       <div className="spacer"/>
       {connected && !draft && <ContextUsage session={chat}/>}
       <Popup label="当前智能体" align="end" above className="context-provider"
-        trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
+        trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} Chat</span><ChevronDown/></>}>
         <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>
-        <Action icon={<SquareTerminal/>} shortcut="switchSurface" disabled={running || sending || unavailable || !agent?.supportsInteractiveCli}
-          onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, agent).label}</Action>
+        <SurfaceSwitch chat={chat} wtId={wt.id} menu/>
         <Action icon={<LockKeyhole/>} onClick={() => show({ type: "settings", agent: chat.providerId })}>智能体设置</Action>
         <Action icon={<CircleHelp/>} shortcut="help" onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
       </Popup>

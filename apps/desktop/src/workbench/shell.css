@@ -231,6 +231,11 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .status-bar .icon-btn, .status-item { height: 20px; padding: 0 4px; gap: 4px; display: flex; align-items: center; justify-content: center; border-radius: 5px; }
 .status-bar svg, .status-bar .icon-btn svg { width: 12px; height: 12px; }
 .status-item:hover, .status-item[aria-expanded=true] { color: var(--text); background: var(--hover); }
+.status-bar .session-center-trigger { width: auto; white-space: nowrap; font-size: 11px; }
+@media (max-width: 960px) {
+  .status-bar { gap: 3px; padding-inline: 8px; }
+  .status-bar .agent-status { display: none; }
+}
 .resize { position: absolute; z-index: 5; touch-action: none; }
 .resize-x { cursor: col-resize; width: 7px; right: -3px; top: 0; bottom: 0; }
 .resize-y { cursor: row-resize; height: 7px; bottom: -3px; left: 0; right: 0; }

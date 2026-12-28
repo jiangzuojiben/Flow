@@ -169,13 +169,13 @@ export function Popup({ label, trigger, context, className = "icon-btn", align =
   </>;
 }
 
-export function Action({ icon, children, hint, shortcut, checked, danger, disabled, onClick }: {
+export function Action({ icon, children, hint, shortcut, checked, danger, disabled, onClick, title }: {
   icon?: ReactNode; children: ReactNode; hint?: string; shortcut?: ShortcutId; checked?: boolean;
-  danger?: boolean; disabled?: boolean; onClick: () => unknown;
+  danger?: boolean; disabled?: boolean; onClick: () => unknown; title?: string;
 }) {
   const keys = useDesk(s => shortcut ? shortcutLabel(shortcut, s.prefs.shortcuts, true) : hint);
   return <button type="button" role="menuitem" data-close className={"menu-row" + (danger ? " danger" : "")}
-    disabled={disabled} onClick={() => void onClick()}>
+    disabled={disabled} title={title} onClick={() => void onClick()}>
     {icon}<span className="truncate">{children}</span>
     {keys && <kbd>{keys}</kbd>}{checked && <Check size={14}/>}
   </button>;

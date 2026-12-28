@@ -12,6 +12,8 @@ export const shortcuts = {
   search: define("global", "搜索所有内容", "Ctrl+KeyK"),
   openFile: define("global", "按名称打开文件", "Ctrl+KeyP"),
   newWorkspace: define("global", "新建工作区", "Ctrl+KeyN", "Ctrl+Shift+KeyN"),
+  workspaceBoard: define("global", "切换工作区看板"),
+  sessionCenter: define("global", "切换会话中心"),
   workspaceByIndex: define("global", "按序切换工作区", "Ctrl+Digit1"),
   previousWorkspace: define("global", "上一个工作区", "Ctrl+Shift+ArrowUp"),
   nextWorkspace: define("global", "下一个工作区", "Ctrl+Shift+ArrowDown"),

@@ -28,6 +28,7 @@ writeFileSync(join(geminiHome, "settings.json"), JSON.stringify({
   privacy: { usageStatisticsEnabled: false }, telemetry: { enabled: false },
 }));
 let counter = 0, requestedWrite = false, offeredWrite = false;
+const instructions = new Set();
 const endpoint = createServer(async (req, res) => {
   const path = new URL(req.url || "/", "http://localhost").pathname;
   if (path.endsWith(":countTokens")) {
@@ -44,6 +45,7 @@ const endpoint = createServer(async (req, res) => {
   const request = JSON.parse(Buffer.concat(chunks));
   const last = JSON.stringify(request.contents?.at(-1));
   const prompt = /Flow fixture ([12345])/.exec(last);
+  if (prompt && last.includes("[Flow 单子驱动工作流（软约束）]")) instructions.add(prompt[1]);
   const check = stream && !requestedWrite && prompt?.[1] === "3";
   if (check) {
     offeredWrite = JSON.stringify(request.tools || []).includes("write_file");
@@ -115,6 +117,7 @@ try {
     console.log("Installed Gemini CLI · local turn", i, get().policy, "passed");
   }
   assert.equal(existsSync(target), false);
+  assert.ok(instructions.has("1") && instructions.has("5"), "Both ACP and stream-json must receive project instructions");
   assert.ok(offeredWrite, "Expected write_file to be available for testing consent");
   assert.ok(denied, "Expected a write_file approval");
   console.log("Installed Gemini CLI · denied write_file, no file created");

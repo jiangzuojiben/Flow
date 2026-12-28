@@ -12,6 +12,16 @@ function press(key: string, scope: ShortcutScope = "global", overrides: Shortcut
 }
 
 describe("workbench shortcuts", () => {
+  test.each(["workspaceBoard", "sessionCenter"] as const)("%s is opt-in, works across surfaces and cannot take an existing binding", id => {
+    expect(shortcutLabel(id, {})).toBe("");
+    expect(editShortcut({}, id, "Ctrl+KeyK").error).toContain("搜索所有内容");
+    const keys = readShortcuts(editShortcut({}, id, "Ctrl+Shift+KeyK").next);
+    for (const scope of ["terminal", "browser", "editor", "global"] as const) {
+      expect(press("Ctrl+Shift+KeyK", scope, keys)).toBe(id);
+    }
+    expect(editShortcut(keys, id, undefined).next).toEqual({});
+  });
+
   test("all defaults, aliases and reset targets agree with the dispatcher", () => {
     for (const id of shortcutIds) {
       const { scope, keys } = shortcuts[id];

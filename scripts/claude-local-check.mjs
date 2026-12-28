@@ -26,6 +26,7 @@ writeFileSync(join(claudeHome, ".claude.json"), JSON.stringify({
 }));
 const target = join(cwd, "denied.txt");
 let counter = 0, requestedWrite = false, offeredWrite = false;
+let receivedFlowInstructions = false;
 let requestedQuestion = false, answered = false, sawAnswer = false;
 const question = { header: "Scope", question: "Which fixture should we use?", multiSelect: false,
   options: [{ label: "Apple", description: "The first fixture" }, { label: "Pear", description: "The second fixture" }] };
@@ -38,6 +39,7 @@ const endpoint = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const request = JSON.parse(Buffer.concat(chunks));
+  if (JSON.stringify(request.system ?? "").includes("[Flow 单子驱动工作流（软约束）]")) receivedFlowInstructions = true;
   // Plan mode can append a system reminder after the last user message.
   const latest = JSON.stringify(request.messages?.findLast(m => m.role === "user"));
   const prompt = /Flow fixture ([1234])/.exec(latest);
@@ -122,6 +124,7 @@ try {
     console.log("Installed Claude Code · local turn", i, "passed");
   }
   assert.equal(existsSync(target), false);
+  assert.ok(receivedFlowInstructions, "Claude must receive the multiline project instructions in its system prompt");
   assert.ok(offeredWrite, "Expected Write to be available for testing consent");
   assert.equal(denied, true, "Expected a Write approval");
   assert.ok(answered && sawAnswer, "Expected Claude to deliver the chosen answer to the local fixture");

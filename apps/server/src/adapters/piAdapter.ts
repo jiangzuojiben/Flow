@@ -5,6 +5,7 @@ import { record, records, startAgentRpc, stringValue, type ObjectValue } from ".
 import type { AgentSettingsService } from "./agentSettings.js";
 import { requirePiLimitedTools } from "./cliProbe.js";
 import { piContext } from "./contextUsage.js";
+import { nativePrompt } from "../sessions/nativePrompt.js";
 import type { AgentAdapter, AgentTurnRequest, InteractiveParams } from "./types.js";
 
 function modelKey(m: ObjectValue) {
@@ -128,7 +129,7 @@ export class PiAdapter implements AgentAdapter {
       if (req.effort) await rpc.call("set_thinking_level", { level: req.effort });
       accepting = true;
       await rpc.call("prompt", {
-        message: req.systemPrompt ? req.systemPrompt + "\n\n" + req.prompt : req.prompt,
+        message: nativePrompt(req),
         images: req.images?.map(image => ({ type: "image", mimeType: image.mime, data: image.base64 })),
       }, 0);
       await Promise.race([complete, rpc.exited.then(err => { throw err; })]);

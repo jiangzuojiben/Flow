@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AGENT_CATALOG, agentSurface, canLaunch, type MessageMatch } from "@flow/shared";
-import { CornerDownLeft, FileText, FolderOpen, GitBranch, Globe, House, MessageSquare, Plus, Search as SearchIcon, Settings, SquareTerminal, Users } from "lucide-react";
+import { AGENT_CATALOG, agentSurface, canLaunch, defaultWorkspaceStage, type MessageMatch } from "@flow/shared";
+import { CornerDownLeft, FileText, FolderOpen, GitBranch, Globe, House, Kanban, MessageSquare, MessagesSquare, Plus, Search as SearchIcon, Settings, SquareTerminal, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { addProject, botChat, createRoom, createWorktree, desk, flow, newAgent, newBrowser, newChat, newTerminal, openChat, openFile, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
 import { agentPreferences, useDesk } from "./desk";
 import { shortcutLabel } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { worktreeName } from "./tabs";
+import { stageLabels } from "./workspaceList";
 import { matchingFiles, useFiles } from "./useFiles";
 import { fileQuery } from "./fileSearch";
 import { AgentIcon, Avatar, Modal } from "./ui";
@@ -40,9 +41,9 @@ function Highlight({ preview, query }: { preview: string; query: string }) {
   return at < 0 ? preview : <>{preview.slice(0, at)}<mark>{preview.slice(at, at + query.length)}</mark>{preview.slice(at + query.length)}</>;
 }
 
-export function Search({ scope: start }: { scope?: SearchScope }) {
+export function Search({ scope: start, initialQuery = "" }: { scope?: SearchScope; initialQuery?: string }) {
   const [scope, setScope] = useState<SearchScope>(start);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(initialQuery);
   const [index, setIndex] = useState(0);
   const snap = useFlowStore(s => s.snapshot);
   const overrides = useDesk(s => s.prefs.shortcuts);
@@ -59,7 +60,8 @@ export function Search({ scope: start }: { scope?: SearchScope }) {
       const project = snap.projects.find(p => p.id === wt.projectId);
       rows.push({
         label: project?.name + " / " + worktreeName(wt), icon: wt.isMainCheckout ? <House/> : <GitBranch/>,
-        hint: wt.branch, keywords: wt.path + " " + (wt.comment || ""), run: () => flow().selectWorktree(wt.id),
+        hint: [project?.isGitRepo && wt.branch, stageLabels[wt.stage ?? defaultWorkspaceStage]].filter(Boolean).join(" · "),
+        keywords: wt.path + " " + (wt.comment || ""), run: () => flow().selectWorktree(wt.id),
       });
     }
   }
@@ -91,6 +93,10 @@ export function Search({ scope: start }: { scope?: SearchScope }) {
   if (!scope) rows.push(
     { label: "添加本地项目", hint: "项目", icon: <FolderOpen/>, run: () => report(addProject()) },
     { label: "新建工作区", hint: shortcutLabel("newWorkspace", overrides, true), icon: <GitBranch/>, run: () => createWorktree() },
+    { label: "工作区看板", hint: shortcutLabel("workspaceBoard", overrides, true), icon: <Kanban/>,
+      keywords: "进度 workspace board kanban", run: () => show({ type: "workspaceBoard" }) },
+    { label: "会话中心", hint: shortcutLabel("sessionCenter", overrides, true), icon: <MessagesSquare/>,
+      keywords: "智能体 协作 群聊 草稿 未读 队列 待处理 agent sessions chat cli", run: () => show({ type: "sessionCenter" }) },
     { label: "新建智能体", hint: shortcutLabel("newAgent", overrides, true), icon: <Plus/>, run: () => newAgent() },
     { label: "新建聊天", hint: "智能体", icon: <Plus/>, run: () => newChat() },
     { label: "新建群聊", hint: "Bots", icon: <Users/>, run: createRoom },

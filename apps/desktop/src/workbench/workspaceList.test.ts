@@ -1,4 +1,5 @@
 import { describe, expect, test } from "vitest";
+import { boardColumns, filterBoard } from "./boardColumns";
 import type {
   AgentSessionRecord, AppStateSnapshot, DecisionGateRecord, ProjectRecord, TeamRoomRecord, WorktreeRecord,
 } from "@flow/shared";
@@ -43,6 +44,61 @@ const ids = (settings: ReturnType<typeof prefs>, unread: string[] = []) =>
   workspaceShortcuts(snapshot, settings, unread).map(w => w.id);
 
 describe("workspace list", () => {
+  test("progress grouping, collapsed rows and shortcuts stay independent from attention and running filters", () => {
+    const snap = {
+      ...snapshot,
+      worktrees: snapshot.worktrees.map(w => w.id === "alpha" ? { ...w, stage: "completed" as const } : w),
+      agentSessions: [{ ...session("chat", "alpha", 10), status: "running" as const }],
+      teamRooms: [{ ...room, status: "running" as const }],
+    };
+    const view = readWorkspaceView({ groupBy: "stage", status: "running" });
+    const settings = prefs(view, ["stage:completed"]);
+    expect(workspaceShortcuts(snap, settings).map(w => w.id)).toEqual(["topic"]);
+    const groups = workspaceGroups(snap, settings, ["chat"]);
+    expect(groups.map(g => g.label)).toEqual(["进行中", "已完成"]);
+    expect(groups[0].rows[0].decision).toMatchObject({ kind: "gate", id: "gate-room", worktreeId: "topic" });
+    expect(groups[1].rows[0]).toMatchObject({
+      unread: true, pending: true, running: true, decision: { kind: "approval", sessionId: "chat", worktreeId: "alpha" },
+    });
+    expect(revealWorkspace(snap, settings, [], "alpha")).toMatchObject({ collapsed: [], workspaceView: view });
+  });
+
+  test("board searches across fields, preserves empty drop targets, lane totals, pin order and project identity", () => {
+    const snap = {
+      ...snapshot,
+      worktrees: snapshot.worktrees.map(w => w.id === "alpha"
+        ? { ...w, path: "D:\\work\\alpha", stage: "in-review" as const, comment: "核对 ＵＩ" } : w),
+    };
+    const before = structuredClone(snap);
+    const columns = boardColumns(snap, ["beta"], ["room"]);
+    const search = (q = "", projectId = "", filter: Parameters<typeof filterBoard>[3] = "all") =>
+      filterBoard(columns, q, projectId, filter).map(col => col.rows.map(row => row.wt.id));
+    expect(columns.map(c => c.rows.length)).toEqual([0, 5, 1, 0]);
+    expect(search()[1][0]).toBe("beta");
+    expect(search("D:/work UI 同名 核对 ALP")).toEqual([[], [], ["alpha"], []]);
+    expect(search("同名", "b", "pending")).toEqual([[], ["topic"], [], []]);
+    expect(search("topic", "a").flat()).toEqual([]);
+    expect(search(" ", "", "unread").flat()).toEqual(["topic"]);
+    expect(filterBoard(columns, "不存在", "", "all").map(c => c.total)).toEqual([0, 5, 1, 0]);
+    expect(snap).toEqual(before);
+  });
+
+  test("opens the matched conversation, including running sessions behind an unread one", () => {
+    const snap = { ...snapshot, agentSessions: [
+      { ...session("draft", "alpha", 5), title: "整理文档", providerId: "claude" as const },
+      { ...session("live", "alpha", 3), title: "构建检查", status: "running" as const, providerId: "codex" as const },
+    ] };
+    const columns = boardColumns(snap, [], ["draft"]);
+    const match = (q: string, filter: Parameters<typeof filterBoard>[3] = "all") =>
+      filterBoard(columns, q, "", filter).flatMap(col => col.rows)[0]?.conversation?.item.id;
+    expect(match("alpha")).toBe("draft");
+    expect(match("alpha", "running")).toBe("live");
+    expect(match("alpha codex 检查")).toBe("live");
+    expect(match("文档 检查")).toBeUndefined();
+    expect(match("codex", "unread")).toBeUndefined();
+    expect(match("群聊")).toBe("room");
+  });
+
   test("old preferences retain the original project, fold and pin order, ignoring removed project IDs", () => {
     expect(readWorkspaceView()).toEqual(defaultWorkspaceView);
     expect(readWorkspaceView(JSON.parse('{"projectIds":[1,"a","a"],"status":"old","groupBy":null,"hideDefaultBranch":"false"}')))

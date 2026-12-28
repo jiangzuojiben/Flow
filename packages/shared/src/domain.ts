@@ -46,6 +46,15 @@ export interface ProjectRecord {
   updatedAt: string;
 }
 
+// A manual planning decision, independent of Git state, running agents and tickets.
+export const workspaceStages = ["todo", "in-progress", "in-review", "completed"] as const;
+export type WorkspaceStage = typeof workspaceStages[number];
+export const defaultWorkspaceStage = "in-progress";
+
+export function isWorkspaceStage(value: unknown): value is WorkspaceStage {
+  return workspaceStages.some(stage => stage === value);
+}
+
 export interface WorktreeRecord {
   id: string;
   projectId: string;
@@ -57,6 +66,7 @@ export interface WorktreeRecord {
   isMainCheckout: boolean;
   parentWorktreeId?: string;
   status: "ready" | "busy" | "dirty" | "archived";
+  stage?: WorkspaceStage;
   comment?: string;
   createdAt: string;
   updatedAt: string;

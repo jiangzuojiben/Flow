@@ -103,7 +103,7 @@ export function ShortcutSettings({ openChat }: { openChat: () => void }) {
         <div className="pref-card">{rows.map(id => {
           const { label } = shortcuts[id];
           const key = shortcutLabel(id, overrides);
-          const defaults = shortcutListLabel(id, {});
+          const defaults = shortcutListLabel(id, {}) || "未设置";
           const active = recording === id;
           const modified = overrides[id] !== undefined;
           const message = error?.id === id ? error.text : undefined;

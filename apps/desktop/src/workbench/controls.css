@@ -139,7 +139,10 @@ svg { flex: none; }
 .search-results .menu-row { height: 35px; padding: 5px 10px; }
 .search-results .menu-row small { max-width: 45%; flex: initial; }
 .search-results mark { color: var(--warning); background: var(--match-bg); border-radius: 2px; }
-.history-preview { display: flex; height: min(66vh, 620px); background: var(--surface); }
+.history-tools { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 12px; padding: 9px 16px; }
+.history-tools button, .history-tools span:not(.truncate) { white-space: nowrap; flex: none; }
+.history-preview { display: flex; height: min(66vh, 620px, 100vh - 168px); background: var(--surface); }
+.history-preview > .empty-note { margin: auto; }
 .search-foot { padding: 9px 15px; color: var(--subtle); border-top: 1px solid var(--line); font-size: 11px; }
 .toast { position: fixed; display: flex; gap: 9px; align-items: center; bottom: 35px; right: 15px; max-width: min(520px,85vw); border-radius: 10px; padding: 7px 9px 7px 13px; z-index: 80; }
 .toast span { max-height: 30vh; overflow: auto; user-select: text; white-space: pre-line; overflow-wrap: anywhere; }

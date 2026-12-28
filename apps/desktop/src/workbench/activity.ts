@@ -3,6 +3,7 @@ import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import type { AppStateSnapshot } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
+import { useOverlay } from "./actions";
 import { useDesk } from "./desk";
 import { completionKinds } from "./notificationEvents";
 
@@ -34,8 +35,14 @@ export function markRead(id?: string) {
   useActivity.setState({ unread: id ? state.unread.filter(item => item !== id) : [] });
 }
 
+export function markSessionsRead(ids: string[]) {
+  const selected = new Set(ids);
+  useActivity.setState(s => ({ unread: s.unread.filter(id => !selected.has(id)) }));
+}
+
 export function useConversationActivity() {
   const ready = useFlowStore(s => s.ready);
+  const covered = useOverlay(s => !!s.overlay);
   const snapshot = useFlowStore(s => s.snapshot);
   const worktree = useFlowStore(s => s.activeNav === "workspace" ? s.selectedWorktreeId : null);
   const current = useDesk(s => {
@@ -45,11 +52,11 @@ export function useConversationActivity() {
   useEffect(() => {
     if (!ready) return;
     const prior = useActivity.getState();
-    const next = collectActivity(prior, snapshot, document.hasFocus() ? current : undefined);
+    const next = collectActivity(prior, snapshot, !covered && document.hasFocus() ? current : undefined);
     if (prior !== next) useActivity.setState(next);
-  }, [snapshot, ready, current]);
+  }, [snapshot, ready, current, covered]);
   useEffect(() => {
-    if (!current) return;
+    if (!current || covered) return;
     const read = () => markRead(current);
     read();
     window.addEventListener("focus", read);
@@ -58,5 +65,5 @@ export function useConversationActivity() {
       window.removeEventListener("focus", read);
       window.removeEventListener("pointerdown", read);
     };
-  }, [current]);
+  }, [current, covered]);
 }

@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
-import type { WorktreeRecord } from "@flow/shared";
+import { roomParticipants, type WorktreeRecord } from "@flow/shared";
 import { ArrowUp, AtSign, Ellipsis, LoaderCircle, Plus, Search, Square, Trash2, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { createRoom, deleteRoom, flow, overlayOpen, report, show } from "./actions";
+import { createRoom, deleteRoom, desk, flow, overlayOpen, report, show } from "./actions";
 import { Timeline, type DisplayMessage } from "./Chat";
-import { blankPrompt, updatePrompt, useBuffers, useDesk } from "./desk";
+import { blankPrompt, markSending, updatePrompt, useBuffers, useDesk, useSending } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { QuotePreview } from "./SelectionReply";
 import { Action, Avatar, IconButton, Popup } from "./ui";
@@ -24,8 +24,10 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const isolated = useDraftStatus(s => s.readError);
   const { chatFont, sendWithMod } = useDesk(s => s.prefs);
   const [find, setFind] = useState(false);
-  const [sending, setSending] = useState(false);
-  const [rounds, setRounds] = useState(true);
+  const sending = useSending(s => s.ids.has(id));
+  const mode = useDesk(s => s.prefs.roomModes[id] ?? "all");
+  const setMode = (next: typeof mode) => desk().configure({ roomModes: { ...desk().prefs.roomModes, [id]: next } });
+  const rounds = mode !== "message";
   const update = (next: Partial<typeof prompt>) => updatePrompt(id, next);
   const { fieldProps, input, composing, prefix, hide, insert } = useComposerField(text,
     (text, pastes) => update({ text, pastes }), prompt.pastes);
@@ -52,17 +54,23 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const running = room.status === "running";
   const members = room.memberBotIds.map(member => agents.find(bot => bot.id === member)).filter(b => !!b);
   const pending = room.status === "escalated_gate";
+  const moderator = agents.find(bot => bot.id === room.moderatorBotId);
+  const plan = moderator && !running && !pending && rounds && text.trim()
+    ? roomParticipants(room, members, moderator, text, mode === "single") : undefined;
+  const participants = plan && (plan.rounds ? (plan.mentioned.length ? "指定 " : "") +
+    plan.speakers.map(b => b.name).join("、") + " · " + plan.rounds + " 轮" : "");
+  const preview = plan && (participants + (plan.summarize ? (participants ? " · " : "") + moderator!.name + " 总结" : ""));
   const choices = token ? members.filter(b => b.name.toLowerCase().includes(token.slice(1).toLowerCase())) : [];
   const mention = (name: string) => insert("@" + name + " ", token);
   const send = async () => {
     if (isolated || running || sending || !text.trim() || !connected || rounds && pending || prompt.pasteMissing) return;
     const last = messages?.length ?? 0;
     input.current?.focus({ preventScroll: true });
-    setSending(true);
+    markSending(id, true);
     useBuffers.getState().setPrompt(id, blankPrompt);
     try {
       const result = await flow().dispatchCommand({
-        type: "team.room.send", roomId: id, message: text, triggerRounds: rounds,
+        type: "team.room.send", roomId: id, message: text, triggerRounds: rounds, singleRound: mode === "single",
         quote: quote && { messageId: quote.messageId, text: quote.text },
       });
       useFlowStore.setState(s => ({ roomMessagesByRoom: { ...s.roomMessagesByRoom, [id]: result.messages } }));
@@ -71,7 +79,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
         useBuffers.getState().setPrompt(id, prompt);
       }
       throw err;
-    } finally { setSending(false); }
+    } finally { markSending(id, false); }
   };
   const stop = () => report(flow().dispatchCommand({ type: "team.room.stop", roomId: id }));
   return <div className="chat" style={{ fontSize: chatFont }}>
@@ -85,6 +93,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
       </Popup>
       <Popup label="群聊操作" trigger={<Ellipsis/>} align="end">
         <Action icon={<Search/>} shortcut="find" onClick={() => setFind(true)}>在群聊中查找</Action>
+        {room.deliverableSummary && <Action icon={<Users/>} onClick={() => show({ type: "handoff", source: { id } })}>交接群聊总结</Action>}
         <Action icon={<Plus/>} onClick={createRoom}>新建群聊</Action>
         <Action icon={<Trash2/>} disabled={running} danger onClick={() => deleteRoom(room)}>删除群聊</Action>
       </Popup>
@@ -93,6 +102,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
     <div className="composer-wrap">
       <div className="room-progress">
         {running && <><LoaderCircle size={13} className="animate-spin"/>正在讨论</>}
+        {preview && <span className="truncate" title={preview} aria-label="本次讨论安排">{preview}</span>}
         {room.deliverablePlanId && <button className="secondary" onClick={() => flow().setActiveNav("plans")}>查看计划</button>}
         {pending && <button className="primary" onClick={() => flow().setActiveNav("inbox")}>处理待决事项</button>}
         <div className="spacer"/>{room.currentRound} / {room.maxRounds} 轮
@@ -106,7 +116,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
           </button>)}
         </div>}
         {quote && <QuotePreview id={id} quote={quote} input={input}/>}
-        <ComposerInput aria-label="群聊输入框" {...fieldProps} readOnly={sending}
+        <ComposerInput aria-label="群聊输入框" {...fieldProps} readOnly={sending && !running}
           clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
           placeholder={rounds ? "向群聊发送消息，可 @ 指定成员" : "发一条消息，不触发讨论"} onKeyDown={e => {
             if (composing || inputMethodActive(e.nativeEvent)) return;
@@ -131,9 +141,12 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
             {members.map(bot => <Action key={bot.id} icon={<Avatar bot={bot} size={19}/>} onClick={() => mention(bot.name)}>{bot.name}</Action>)}
           </Popup>
           <div className="spacer"/>
-          <Popup label="讨论模式" className="model-trigger" above align="end" trigger={rounds ? "发送并讨论" : "仅发消息"}>
-            <Action checked={rounds} onClick={() => setRounds(true)}>发送并讨论</Action>
-            <Action checked={!rounds} onClick={() => setRounds(false)}>仅发消息</Action>
+          <Popup label="讨论模式" className="model-trigger" above align="end"
+            trigger={mode === "single" ? "只讨论一轮" : rounds ? "发送并讨论" : "仅发消息"}>
+            <Action checked={mode === "all"} onClick={() => setMode("all")}>发送并讨论</Action>
+            <Action checked={mode === "single"} onClick={() => setMode("single")}>只讨论一轮</Action>
+            <Action checked={!rounds} onClick={() => setMode("message")}>仅发消息</Action>
+            <div className="menu-note">点名时只由指定成员讨论一轮。达到上限后，由主持人总结。</div>
           </Popup>
           {running ? <IconButton label="停止讨论" className="send-button" onClick={stop}><Square size={13} fill="currentColor"/></IconButton> :
             <IconButton label="发送到群聊" className="send-button" disabled={isolated || !text.trim() || sending || !connected || rounds && pending || prompt.pasteMissing}

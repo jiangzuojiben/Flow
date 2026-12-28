@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
-import { ForkReviewRequired, TerminalShellError, terminalShellNames } from "@flow/shared";
+import { defaultWorkspaceStage, ForkReviewRequired, isWorkspaceStage, TerminalShellError, terminalShellNames } from "@flow/shared";
 import type {
   FlowCommand,
   FlowCommandResultMap,
@@ -289,6 +289,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           projectId,
           name: existingMain?.name ?? `${project.name} (main)`,
           comment: existingMain?.comment,
+          stage: existingMain?.stage ?? defaultWorkspaceStage,
           branch: info.defaultBranch,
           path: info.normalizedPath,
           baseRef: info.defaultBranch,
@@ -330,6 +331,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "worktree.create": {
+        // Reject invalid input before creating a Git branch or directory.
+        if (cmd.stage !== undefined && !isWorkspaceStage(cmd.stage)) throw new Error("无效的工作区进度");
         const project = store.getProject(cmd.projectId);
         if (!project) {
           throw new Error(`Project not found: ${cmd.projectId}`);
@@ -341,6 +344,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           parentWorktreeId: cmd.parentWorktreeId,
           comment: cmd.comment,
         });
+        wt.stage = cmd.stage ?? defaultWorkspaceStage;
         store.insertWorktree(wt);
         return { worktree: wt } as FlowCommandResultMap[C["type"]];
       }
@@ -398,7 +402,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         }
       }
       case "worktree.update": {
-        const worktree = store.updateWorktree(cmd.worktreeId, cmd.name, cmd.comment);
+        const worktree = store.updateWorktree(cmd);
         return { worktree } as FlowCommandResultMap[C["type"]];
       }
 

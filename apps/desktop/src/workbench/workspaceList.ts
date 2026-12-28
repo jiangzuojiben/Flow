@@ -1,12 +1,20 @@
+import { defaultWorkspaceStage, workspaceStages } from "@flow/shared";
 import type {
-  AgentSessionRecord, AppStateSnapshot, DecisionGateRecord, ProjectRecord, TerminalSessionRecord, WorktreeRecord,
+  AgentSessionRecord, AppStateSnapshot, DecisionGateRecord, ProjectRecord, TeamRoomRecord, TerminalSessionRecord,
+  WorkspaceStage, WorktreeRecord,
 } from "@flow/shared";
+import type { ConversationNotice } from "../types/desktop";
+
+export const stageLabels: Record<WorkspaceStage, string> = {
+  todo: "待办", "in-progress": "进行中", "in-review": "评审中", completed: "已完成",
+};
+export const stageGroups = workspaceStages.map(stage => ({ id: "stage:" + stage, label: stageLabels[stage], stage }));
 
 export type WorkspaceView = {
   projectIds: string[];
   hideDefaultBranch: boolean;
-  status: "all" | "unread" | "pending";
-  groupBy: "project" | "status" | "none";
+  status: "all" | "unread" | "pending" | "running";
+  groupBy: "project" | "status" | "stage" | "none";
   sortBy: "default" | "recent";
 };
 
@@ -18,8 +26,8 @@ export function readWorkspaceView(saved?: Partial<WorkspaceView>): WorkspaceView
   return {
     projectIds: Array.isArray(saved?.projectIds) ? [...new Set(saved.projectIds.filter(id => typeof id === "string"))] : [],
     hideDefaultBranch: saved?.hideDefaultBranch === true,
-    status: saved?.status === "unread" || saved?.status === "pending" ? saved.status : "all",
-    groupBy: saved?.groupBy === "status" || saved?.groupBy === "none" ? saved.groupBy : "project",
+    status: saved?.status === "unread" || saved?.status === "pending" || saved?.status === "running" ? saved.status : "all",
+    groupBy: saved?.groupBy === "status" || saved?.groupBy === "stage" || saved?.groupBy === "none" ? saved.groupBy : "project",
     sortBy: saved?.sortBy === "recent" ? "recent" : "default",
   };
 }
@@ -34,7 +42,10 @@ export type WorkspaceItem = {
   wt: WorktreeRecord;
   project: ProjectRecord;
   sessions: AgentSessionRecord[];
+  rooms: TeamRoomRecord[];
   terminals: TerminalSessionRecord[];
+  running: boolean;
+  decision?: ConversationNotice;
   unread: boolean;
   pending: boolean;
   pinned: boolean;
@@ -61,16 +72,16 @@ function timestamp(value?: string) {
 function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) {
   const pins = new Set(pinned);
   const messages = new Set(unread);
-  const approvals = new Set(snap.agentApprovals?.map(a => a.sessionId));
-  const gates = new Set(snap.decisionGates?.filter(g => g.status === "needs_you")
-    .map(g => [g.projectId, g.sourceType, g.sourceId].join("/")));
+  const approvals = new Map(snap.agentApprovals?.map(a => [a.sessionId, a]));
+  const gates = new Map(snap.decisionGates?.filter(g => g.status === "needs_you")
+    .map(g => [[g.projectId, g.sourceType, g.sourceId].join("/"), g.id]));
   const projects = new Map(snap.projects.map(project => [project.id, project]));
   const items = new Map<string, WorkspaceItem>();
   for (const wt of snap.worktrees) {
     const project = projects.get(wt.projectId);
     if (!project) continue;
     items.set(wt.id, {
-      wt, project, sessions: [], terminals: [], pinned: pins.has(wt.id), unread: false, pending: false,
+      wt, project, sessions: [], rooms: [], terminals: [], pinned: pins.has(wt.id), unread: false, pending: false, running: false,
       activity: timestamp(wt.updatedAt) || timestamp(wt.createdAt),
     });
   }
@@ -79,20 +90,33 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     const row = items.get(source.worktreeId);
     if (!row || source.projectId !== row.project.id) return;
     row.activity = Math.max(row.activity, timestamp(source.updatedAt));
-    const needsDecision = (id: string) => gates.has([row.project.id, type, id].join("/"));
-    row.pending ||= needsDecision(source.id) || !!arenaGroupId && needsDecision(arenaGroupId);
+    const gate = (id: string) => gates.get([row.project.id, type, id].join("/"));
+    const id = gate(source.id) ?? (arenaGroupId && gate(arenaGroupId));
+    if (id) {
+      row.pending = true;
+      row.decision ??= { kind: "gate", id, worktreeId: row.wt.id };
+    }
     return row;
   }
   for (const session of snap.agentSessions ?? []) {
     const row = addActivity("session", session);
     if (!row) continue;
     row.sessions.push(session);
+    row.running ||= session.status === "running";
     row.unread ||= messages.has(session.id);
-    row.pending ||= approvals.has(session.id);
+    const approval = approvals.get(session.id);
+    if (approval) {
+      row.pending = true;
+      row.decision = { kind: approval.questions ? "question" : "approval", id: approval.id,
+        sessionId: session.id, worktreeId: row.wt.id };
+    }
   }
   for (const room of snap.teamRooms ?? []) {
     const row = addActivity("teamwork", room);
-    if (row) row.unread ||= messages.has(room.id);
+    if (!row) continue;
+    row.rooms.push(room);
+    row.running ||= room.status === "running";
+    row.unread ||= messages.has(room.id);
   }
   for (const pipeline of snap.teamPipelines ?? []) addActivity("teamwork", pipeline);
   for (const plan of snap.plans ?? []) addActivity("plan", plan, plan.arenaGroupId);
@@ -118,8 +142,8 @@ export function workspaceGroups(snap: ListSnapshot, prefs: ListPrefs, unread: st
   }
   if (view.groupBy === "project") {
     for (const project of snap.projects) group(project.id, project.name, project);
-  } else if (view.groupBy === "status") {
-    for (const status of statusGroups) group(status.id, status.label);
+  } else if (view.groupBy === "status" || view.groupBy === "stage") {
+    for (const status of view.groupBy === "stage" ? stageGroups : statusGroups) group(status.id, status.label);
   } else group("projects", "工作区");
 
   for (const row of workspaceItems(snap, prefs.pinned, unread).values()) {
@@ -128,6 +152,7 @@ export function workspaceGroups(snap: ListSnapshot, prefs: ListPrefs, unread: st
     if (view.hideDefaultBranch && project.isGitRepo && project.defaultBranch && wt.branch === project.defaultBranch) continue;
     if (view.status !== "all" && !row[view.status]) continue;
     const id = view.groupBy === "project" ? project.id : view.groupBy === "none" ? "projects" :
+      view.groupBy === "stage" ? "stage:" + (wt.stage ?? defaultWorkspaceStage) :
       row.pending ? "status:pending" : row.unread ? "status:unread" : "status:other";
     groups.get(id)!.rows.push(row);
   }

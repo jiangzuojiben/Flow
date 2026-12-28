@@ -1,6 +1,6 @@
 export type * from "./domain.js";
 export type * from "./gitHistory.js";
-export { UI_REVIEW_DECISIONS } from "./domain.ts";
+export { defaultWorkspaceStage, isWorkspaceStage, UI_REVIEW_DECISIONS, workspaceStages } from "./domain.ts";
 export type * from "./rpc.js";
 export * from "./agentCatalog.ts";
 export * from "./agents.ts";
@@ -8,4 +8,5 @@ export * from "./terminalShells.ts";
 export * from "./reviewNotes.ts";
 export * from "./contextUsage.ts";
 export * from "./messageQuote.ts";
+export * from "./roomParticipants.ts";
 export * from "./workspaceSearch.ts";

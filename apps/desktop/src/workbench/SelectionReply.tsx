@@ -1,7 +1,8 @@
 import { useEffect, useState, type RefObject } from "react";
-import { Quote, X } from "lucide-react";
+import { Forward, Quote, X } from "lucide-react";
 import type { MessageQuote } from "@flow/shared";
 import type { DisplayMessage } from "./Chat";
+import { show } from "./actions";
 import { updatePrompt } from "./desk";
 import { IconButton } from "./ui";
 
@@ -62,10 +63,18 @@ export function SelectionReply({ timeline, messages, assistantName }: {
     window.getSelection()?.removeAllRanges();
     input.focus({ preventScroll: true });
   };
-  return <button type="button" className="selection-reply" onMouseDown={e => e.preventDefault()} onClick={reply}
-    style={{ left: `clamp(51px, ${offer.left}px, 100% - 51px)`, top: offer.top }}>
-    <Quote size={13}/>引用回复
-  </button>;
+  const message = messages.find(m => m.id === offer.messageId);
+  const handoff = () => {
+    if (!message) return;
+    setOffer(undefined);
+    window.getSelection()?.removeAllRanges();
+    show({ type: "handoff", source: { id: message.sessionId, messageId: message.id, selection: offer.text } });
+  };
+  return <div className="selection-reply" onMouseDown={e => e.preventDefault()}
+    style={{ left: `clamp(84px, ${offer.left}px, 100% - 84px)`, top: offer.top }}>
+    <button type="button" onClick={reply}><Quote size={13}/>引用回复</button>
+    {message?.status === "completed" && <button type="button" onClick={handoff}><Forward size={13}/>交接选段</button>}
+  </div>;
 }
 
 export function QuotePreview({ id, quote, input }: {

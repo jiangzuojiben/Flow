@@ -78,6 +78,8 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
       ...defaults, ...state.prefs,
       ...restoreAppearance(state.prefs as Partial<Appearance>),
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
+      roomModes: (record(state.prefs.roomModes) ? Object.fromEntries(Object.entries(state.prefs.roomModes)
+        .filter(([, mode]) => mode === "single" || mode === "message" || mode === "all")) : {}) as Preferences["roomModes"],
       shortcuts: readShortcuts(state.prefs.shortcuts),
     };
     if (!validPreferences(prefs, defaults)) throw new Error("偏好设置无效");

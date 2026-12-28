@@ -43,6 +43,7 @@ import type {
   WorkflowRunRecord,
   WorkspaceFile,
   WorkspaceMatch,
+  WorkspaceStage,
   GitIndexSnapshot,
   WorktreeDiffSnapshot,
   WorktreeRecord,
@@ -106,6 +107,7 @@ export type FlowCommand =
   | {
       type: "worktree.create";
       projectId: string;
+      stage?: WorkspaceStage;
       name: string;
       baseRef?: string;
       parentWorktreeId?: string;
@@ -128,6 +130,8 @@ export type FlowCommand =
   | {
       type: "worktree.update";
       worktreeId: string;
+      stage?: WorkspaceStage;
+      expectedStage?: WorkspaceStage;
       name?: string;
       comment?: string;
     }
@@ -599,6 +603,8 @@ export type FlowCommand =
       message: string;
       quote?: { messageId: string; text: string };
       triggerRounds?: boolean;
+      /** Stop after the next round, even when no member was mentioned. */
+      singleRound?: boolean;
     }
   | {
       type: "team.room.stop";

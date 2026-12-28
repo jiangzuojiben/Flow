@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { contextUsage, UI_REVIEW_DECISIONS } from "@flow/shared";
+import { contextUsage, defaultWorkspaceStage, isWorkspaceStage, UI_REVIEW_DECISIONS } from "@flow/shared";
 import type {
   AgentSessionRecord,
   AppStateSnapshot,
@@ -498,6 +498,9 @@ export class FlowSqliteStore {
     `);
 
     initReviewNotes(this.db);
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('worktrees') WHERE name = 'stage'").get()) {
+      this.db.exec("ALTER TABLE worktrees ADD COLUMN stage TEXT NOT NULL DEFAULT 'in-progress'");
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
       this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
     }
@@ -717,8 +720,8 @@ export class FlowSqliteStore {
           .prepare(
             `INSERT INTO worktrees (
                id, project_id, name, branch, path, base_ref, base_commit,
-               is_main_checkout, parent_worktree_id, status, comment, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               is_main_checkout, parent_worktree_id, status, comment, stage, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(path) DO UPDATE SET
                branch = excluded.branch,
                base_commit = excluded.base_commit,
@@ -736,6 +739,7 @@ export class FlowSqliteStore {
             null,
             mainWorktree.status,
             mainWorktree.comment ?? null,
+            mainWorktree.stage ?? defaultWorkspaceStage,
             mainWorktree.createdAt,
             mainWorktree.updatedAt
           );
@@ -782,14 +786,15 @@ export class FlowSqliteStore {
         name: worktree.name,
         branch: worktree.branch,
         path: worktree.path,
+        stage: worktree.stage ?? defaultWorkspaceStage,
       },
       () => {
         this.db
           .prepare(
             `INSERT INTO worktrees (
                id, project_id, name, branch, path, base_ref, base_commit,
-               is_main_checkout, parent_worktree_id, status, comment, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+               is_main_checkout, parent_worktree_id, status, comment, stage, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             worktree.id,
@@ -803,6 +808,7 @@ export class FlowSqliteStore {
             worktree.parentWorktreeId ?? null,
             worktree.status,
             worktree.comment ?? null,
+            worktree.stage ?? defaultWorkspaceStage,
             worktree.createdAt,
             worktree.updatedAt
           );
@@ -810,16 +816,22 @@ export class FlowSqliteStore {
     );
   }
 
-  updateWorktree(worktreeId: string, name?: string, comment?: string): WorktreeRecord {
+  updateWorktree({ worktreeId, name, comment, stage, expectedStage }: Command<"worktree.update">): WorktreeRecord {
     const current = this.getWorktree(worktreeId);
     if (!current) throw new Error("找不到这个工作区");
+    if (stage !== undefined && !isWorkspaceStage(stage)) throw new Error("无效的工作区进度");
+    if (expectedStage !== undefined && expectedStage !== current.stage) {
+      throw new Error("工作区进度已变化，请核对最新进度后再操作。");
+    }
     const next = {
       name: name?.trim() || current.name,
-      comment: comment === undefined ? current.comment : comment.trim(),
+      comment: comment === undefined ? current.comment : comment.trim() || undefined,
+      stage: stage ?? current.stage ?? defaultWorkspaceStage,
     };
+    if (next.name === current.name && next.comment === current.comment && next.stage === current.stage) return current;
     this.appendEvent("worktree.updated", worktreeId, next, () => {
-      this.db.prepare("UPDATE worktrees SET name = ?, comment = ?, updated_at = ? WHERE id = ?")
-        .run(next.name, next.comment || null, new Date().toISOString(), worktreeId);
+      this.db.prepare("UPDATE worktrees SET name = ?, comment = ?, stage = ?, updated_at = ? WHERE id = ?")
+        .run(next.name, next.comment ?? null, next.stage, new Date().toISOString(), worktreeId);
     });
     return this.getWorktree(worktreeId)!;
   }
@@ -2487,6 +2499,7 @@ export class FlowSqliteStore {
       isMainCheckout: Boolean(r.is_main_checkout),
       parentWorktreeId: r.parent_worktree_id ? String(r.parent_worktree_id) : undefined,
       status: String(r.status) as WorktreeRecord["status"],
+      stage: isWorkspaceStage(r.stage) ? r.stage : defaultWorkspaceStage,
       comment: r.comment ? String(r.comment) : undefined,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),

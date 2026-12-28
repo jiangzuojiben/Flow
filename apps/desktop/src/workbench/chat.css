@@ -261,8 +261,8 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  width: 92px;
+  padding: 2px;
+  white-space: nowrap;
   height: 30px;
   font-size: 12px;
   border-radius: 8px;
@@ -271,7 +271,8 @@
   color: var(--text);
   box-shadow: var(--shadow);
 }
-.selection-reply:hover { background: var(--active); }
+.selection-reply button { display: flex; gap: 4px; align-items: center; height: 100%; padding: 0 6px; border-radius: 6px; }
+.selection-reply button:hover { background: var(--active); }
 .quote-preview {
   display: flex;
   align-items: flex-start;
@@ -349,6 +350,7 @@
 .message-actions { opacity: 0; font-size: 11px; }
 .message:is(:hover,:focus-within,:last-child) .message-actions { opacity: 1; }
 .message-actions .icon-btn { width: 20px; height: 20px; }
+.message-actions .message-handoff { width: auto; gap: 4px; padding: 0 4px; font-size: 11px; }
 .message-actions svg { width: 13px; height: 13px; }
 .fork-origin {
   display: flex; align-items: center; gap: 10px; width: 100%; margin: 6px 0;
@@ -381,6 +383,16 @@
 .terminal-body:has(+ .terminal-ended button) { overflow: clip; }
 .terminal-body .xterm { height: 100%; }
 .back-chat { color: var(--muted); font-weight: 480; font-size: 11px; padding: 2px 5px; }
+.surface-switch, .cli-history { height: 21px; white-space: nowrap; }
+.surface-switch:not(:disabled) { color: var(--secondary); }
+.surface-arrows { color: var(--subtle); }
+.cli-history small { color: var(--link); font-size: 10.5px; }
+@container (max-width: 380px) {
+  .surface-arrows, .cli-history span { display: none; }
+}
+@container (max-width: 280px) {
+  .surface-switch span, .cli-history small { display: none; }
+}
 .terminal-ended { padding: 6px 14px; background: var(--field); color: var(--secondary); display: flex; align-items: center; justify-content: center; gap: 8px; }
 
 /* Phase 4: Lightweight Chat Ticket Status Bar & Inline Flow Ticket Proposal Card */

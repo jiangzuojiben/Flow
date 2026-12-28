@@ -55,7 +55,7 @@ const agentSections = [
   ["installed", "已安装", "刷新 检测 发现 启用 停用"],
   ["available", "可安装", "安装说明 下载"],
   ["updates", "智能体 CLI 更新", "更新提醒 检查更新 npm 版本 升级"],
-  ["behavior", "智能体行为", "标签页 标题 休眠 屏幕 常亮 隔离 Codex 终端 共享服务 提醒 --no-daemon"],
+  ["behavior", "智能体行为", "标签页 标题 休眠 屏幕 常亮 隔离 工作树 连跑 完全访问 EPERM 子进程 Codex 终端 共享服务 提醒 --no-daemon"],
   ["cache", "提示缓存计时器", "缓存 倒计时 时长 cache"],
 ] as const;
 const agentFields = [

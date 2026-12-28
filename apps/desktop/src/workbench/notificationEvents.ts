@@ -3,7 +3,7 @@ import type { ConversationNotice } from "../types/desktop";
 
 export const completionKinds = new Map<string, "session" | "room">([
   ["session.turn.completed", "session"], ["session.turn.failed", "session"],
-  ["team.room.converged", "room"], ["team.room.failed", "room"],
+  ["team.room.round.completed", "room"], ["team.room.converged", "room"], ["team.room.failed", "room"],
 ]);
 
 function sourceWorktree(snap: AppStateSnapshot, gate: DecisionGateRecord) {

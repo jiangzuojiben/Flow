@@ -251,6 +251,7 @@ export async function checkNoticeSafety(context) {
     },
     team: async () => {
       await button("团队协作").click();
+      await page.locator(".team-navigation").getByRole("button", { name: /^代码评审/ }).click();
       return [[page.getByPlaceholder("简要描述要完成的任务"), draft], [page.getByPlaceholder("说明要解决的问题、改动范围和验收条件"), draft]];
     },
     env: async () => {

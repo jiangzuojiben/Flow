@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { formatReply, type FlowCommand } from "@flow/shared";
+import { formatReply, roomParticipants, type FlowCommand } from "@flow/shared";
 import type {
   AgentProviderId,
   BotRoleType,
@@ -638,6 +638,8 @@ export class TeamWorkEngine {
 
   async sendRoomMessage(params: RoomSend): Promise<{ room: TeamRoomRecord; messages: TeamRoomMessageRecord[] }> {
     if (!params.message.trim()) throw new Error("消息不能为空。");
+    if ([params.triggerRounds, params.singleRound].some(flag => flag !== undefined && typeof flag !== "boolean"))
+      throw new Error("无效的讨论模式。");
     if (this.discussions.has(params.roomId)) throw new Error("此群聊正在讨论中。");
     const controller = new AbortController();
     const done = this.discuss(params, controller.signal);
@@ -693,15 +695,7 @@ export class TeamWorkEngine {
       }, "team.room.reopened"));
     }
 
-    // Resolve @mentions strictly within registered room members (Orca group session boundary!)
-    const mentioned = members.filter((b) => {
-      const lower = params.message.toLowerCase();
-      return (
-        lower.includes(`@${b.name.toLowerCase()}`) ||
-        lower.includes(`@${b.role.toLowerCase()}`) ||
-        lower.includes(`@${b.id.toLowerCase()}`)
-      );
-    });
+    const { mentioned, speakers, rounds: roundsToRun } = roomParticipants(room, members, moderator, params.message, params.singleRound);
 
     const humanMsg: TeamRoomMessageRecord = {
       id: randomUUID(),
@@ -723,15 +717,7 @@ export class TeamWorkEngine {
     this.store.updateTeamRoom(room.id, { status: "running" });
 
     // Execute bounded discussion rounds up to `room.maxRounds`
-    const speakers =
-      mentioned.length > 0
-        ? mentioned
-        : members.filter((m) => m.id !== moderator.id).length > 0
-          ? members.filter((m) => m.id !== moderator.id)
-          : [moderator];
-
     let roundCounter = room.currentRound;
-    const roundsToRun = mentioned.length > 0 ? 1 : Math.max(1, room.maxRounds - room.currentRound);
 
     for (let step = 0; step < roundsToRun && roundCounter < room.maxRounds; step++) {
       roundCounter += 1;
@@ -947,7 +933,7 @@ export class TeamWorkEngine {
       });
       this.events.onRoomMessagesUpdated(room.id, this.store.listTeamRoomMessages(room.id));
     } else {
-      updatedRoom = this.store.updateTeamRoom(room.id, { status: "idle" });
+      updatedRoom = this.store.updateTeamRoom(room.id, { status: "idle" }, "team.room.round.completed");
     }
 
     return {

@@ -1,4 +1,5 @@
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -134,10 +135,15 @@ function prunePackageFilter(pkgName) {
     }
 
     if (pkgName === "koffi") {
+      // koffi/index.cjs requires ./src/koffi/index.cjs at runtime; keep JS/CJS entry
+      // files under src/koffi and prune only docs, native C/C++ sources, and build headers.
       if (
         lower === "doc" || lower.startsWith("doc/") ||
-        lower === "src" || lower.startsWith("src/") ||
-        lower === "vendor" || lower.startsWith("vendor/")
+        lower === "lib" || lower.startsWith("lib/") ||
+        lower === "vendor" || lower.startsWith("vendor/") ||
+        lower === "src/koffi/src/abi" || lower.startsWith("src/koffi/src/abi/") ||
+        lower.endsWith("cmakelists.txt") ||
+        /\.(?:c|cc|cpp|h|hh|inc|def|asm|s)$/.test(lower)
       ) {
         return false;
       }
@@ -238,12 +244,22 @@ if (platformArch === "win32-x64") {
     join(serverStage, "dist/index.js"),
     join(serverStage, "node_modules/@flow/shared/dist/index.js"),
     join(serverStage, "node_modules/node-pty/prebuilds/win32-x64/conpty.node"),
+    join(serverStage, "node_modules/koffi/index.cjs"),
+    join(serverStage, "node_modules/koffi/src/koffi/index.cjs"),
     join(serverStage, "node_modules/@koromix/koffi-win32-x64/package.json"),
   ];
   for (const file of mustExist) {
     if (!existsSync(file)) {
       throw new Error(`Staged server missing required file: ${relative(root, file)}`);
     }
+  }
+  if (process.platform === "win32" && process.arch === "x64") {
+    const stagedRequire = createRequire(join(serverStage, "package.json"));
+    const koffi = stagedRequire("koffi");
+    if (!koffi || typeof koffi.load !== "function") {
+      throw new Error("Staged koffi module failed to export load()");
+    }
+    koffi.load("kernel32.dll");
   }
 }
 

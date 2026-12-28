@@ -137,6 +137,11 @@ function mutate(settings: AgentSettings, env: PrivateEnvironment, change: AgentM
           check(typeof value === "boolean");
           settings[key] = value;
           break;
+        case "isolatedAutoFullAccess":
+          check(typeof value === "boolean");
+          if (value) check(confirmed, "完全访问需要单独确认");
+          settings.isolatedAutoFullAccess = value;
+          break;
         case "surface":
           check(value === "cli" || value === "chat");
           settings.surface = value;

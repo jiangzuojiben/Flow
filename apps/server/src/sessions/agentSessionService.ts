@@ -31,6 +31,7 @@ import { discoverComposerCatalog } from "../adapters/composerCatalog.js";
 import { quoteArg } from "../adapters/agentLaunch.js";
 import type { InteractiveCliLaunchSpec } from "../adapters/types.js";
 import { TranscriptResolver } from "./transcriptResolver.js";
+import { legacyChatText } from "./nativePrompt.js";
 import {
   liveTurn, prepareImmediate, steerPrompt, userInput, validatePrompt, type ImmediateOperation, type RunningTurn,
 } from "./followUp.js";
@@ -175,6 +176,9 @@ function diagnostic(message: string, env: Record<string, string>) {
 export function resolveIsolatedAutoPolicy(settings: AgentSettings, providerId: AgentProviderId): AgentPermission {
   const defaultPolicy = agentPolicy(settings, providerId, "chat");
   const choices = agentPermissions(providerId, "chat");
+  if (settings.isolatedAutoFullAccess && choices.includes("full-access")) {
+    return "full-access";
+  }
   if (
     (defaultPolicy === "auto" ||
       defaultPolicy === "worktree_write" ||
@@ -1041,12 +1045,9 @@ export class AgentSessionService {
         // another for its reply. Structured chat already owns these tool IDs.
         if (!turn.content.trim() && turn.toolEvents.length && turn.toolEvents.every(t => tools.has(t.id))) continue;
         let content = turn.content.trim();
-        if (turn.role === "user") {
-          if (session.providerId === "codex") {
-            content = content.replace(/^\[System Instructions\]\n[\s\S]*?\n\n\[User Request\]\n/, "");
-          } else if (bot && session.providerId === "gemini" && context && content.startsWith(context + "\n\n")) {
-            content = content.slice(context.length + 2);
-          }
+        const provider = session.providerId;
+        if (turn.role === "user" && (provider === "codex" || provider === "gemini" || provider === "pi" || AGENT_CATALOG[provider]?.acp)) {
+          content = legacyChatText(content, local, context, provider === "codex");
         }
         const key = turn.role + "::" + content;
         const count = local.get(key) ?? 0;

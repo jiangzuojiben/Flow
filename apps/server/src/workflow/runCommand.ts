@@ -21,7 +21,7 @@ export function runCommand(
       cwd,
       shell: true,
       windowsHide: true,
-      detached: true,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
