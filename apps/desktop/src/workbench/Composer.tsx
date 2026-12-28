@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
@@ -30,7 +30,7 @@ import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
-import { completionToken, slashChoices, type ComposerChoice } from "./composerChoices";
+import { agentDeclares, choiceGroup, completionToken, slashChoices, type ComposerChoice } from "./composerChoices";
 import { useComposerCatalog } from "./useComposerCatalog";
 import { matchingFiles, useFiles } from "./useFiles";
 
@@ -79,7 +79,8 @@ export function Composer({ wt, chat, focused }: Props) {
   const token = completionToken(prefix);
   const mention = !recoveryOnly && token.startsWith("@");
   const files = useFiles(mention ? wt.id : undefined);
-  const catalog = useComposerCatalog(!recoveryOnly && token.startsWith("/") && connected && !unavailable, wt,
+  const split = /^\/split(?:\s|$)/i.test(text.trimStart());
+  const catalog = useComposerCatalog(!recoveryOnly && (token.startsWith("/") || split) && connected && !unavailable, wt,
     chat.providerId, draft ? undefined : chat.id, snapshot.agentSettings?.revision);
   const choices: ComposerChoice[] = mention
     ? matchingFiles(files.paths, token.slice(1), 10).map(token => ({ kind: "file", token, source: "" }))
@@ -142,13 +143,15 @@ export function Composer({ wt, chat, focused }: Props) {
     }
   };
   const send = async (sendNow?: SendNow) => {
-    if (!sendNow && /^\/split(?:\s|$)/i.test(text.trim())) {
+    if (catalog.loading && (split || token === text)) return;
+    const declared = agentDeclares(text, catalog.entries);
+    if (!sendNow && split && !declared) {
       update({ text: text.trim().replace(/^\/split\s*/i, "") });
       return splitFromChat(wt, chat);
     }
     if (disabled || submitting.current) return;
     const builtin = choices.find(choice => choice.kind === "builtin" && choice.token === token && token === text);
-    if (builtin) return choose(builtin);
+    if (builtin && !declared) return choose(builtin);
     input.current?.focus({ preventScroll: true });
     submitting.current = true;
     markSending(chat.id, true);
@@ -157,7 +160,7 @@ export function Composer({ wt, chat, focused }: Props) {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
       const reviewRefs = reviewsForSend(prompt, useReviews.getState().notes);
       const body = prompt.pastes?.length ? text : text.trim();
-      const content = [formatReply(body, prompt.quote), ...prompt.attachments.filter(a => !a.image)
+      const content = [formatReply(body, prompt.quotes), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
       if (draft) {
         id = await materialize(wt.id, chat, "chat");
@@ -205,6 +208,7 @@ export function Composer({ wt, chat, focused }: Props) {
     if (useFlowStore.getState().switchingSessionId === chat.id) return;
     if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
+    if (catalog.loading && !mention && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -217,7 +221,6 @@ export function Composer({ wt, chat, focused }: Props) {
         return;
       }
     }
-    if (catalog.loading && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       if (e.repeat) return;
@@ -268,18 +271,22 @@ export function Composer({ wt, chat, focused }: Props) {
         {choices.map((choice, i) => {
           const origin = choice.kind === "builtin" ? "Flow 内置" :
             providerNames[chat.providerId] + (choice.kind === "skill" ? " 技能" : " 命令");
-          return <button key={choice.kind + ":" + choice.token} role="option" className="menu-row"
-            title={mention ? choice.token : [choice.token, origin, choice.source].join(" · ")}
-            aria-selected={i === selected} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
-            {mention ? <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
-            <span className="truncate">{choice.token}</span>
-            {!mention && <><small className="truncate">{choice.source}</small><small className="choice-origin">{origin}</small></>}
-          </button>;
+          const group = choiceGroup(choice);
+          return <Fragment key={choice.kind + ":" + choice.token}>
+            {group && (!i || choiceGroup(choices[i - 1]) !== group) && <div className="menu-title">{group}</div>}
+            <button role="option" className="menu-row"
+              title={mention ? choice.token : [choice.token, origin, choice.description, choice.source].filter(Boolean).join(" · ")}
+              aria-selected={i === selected} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
+              {mention ? <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
+              <span className="truncate">{choice.token}</span>
+              {!mention && <><small className="truncate">{choice.description || choice.source}</small><small className="choice-origin">{origin}</small></>}
+            </button>
+          </Fragment>;
         })}
         {!choices.length && !catalog.loading && <div className="empty-note">{mention
           ? files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件" : "未找到匹配的命令或技能"}</div>}
       </div>}
-      {prompt.quote && <QuotePreview id={chat.id} quote={prompt.quote} input={input}/>}
+      <QuotePreview id={chat.id} quotes={prompt.quotes} input={input}/>
       {attachments}
       <ComposerInput aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
         clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}

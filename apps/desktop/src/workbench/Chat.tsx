@@ -1,9 +1,10 @@
-import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown, ArrowUp, BookOpen, Columns2, Copy, Forward, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
-  RefreshCw, Search, Settings, Tickets, Timer, Trash2, X,
+  RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
-import type { AgentSessionRecord, ChatImage, RoleBotRecord, SessionMessageRecord, WorktreeRecord } from "@flow/shared";
+import { isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
+  type RoleBotRecord, type SessionMessageRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { setTicketStatus } from "../components/teamwork/TicketReview";
@@ -63,6 +64,10 @@ function Images({ messageId, heights }: { messageId: string; heights: Map<string
 async function editAgain(message: SessionMessageRecord) {
   const { images } = message.imageCount
     ? await flow().dispatchCommand({ type: "session.images", messageId: message.id }) : { images: [] };
+  refill(message, images);
+}
+
+function refill(message: SessionMessageRecord, images: ChatImage[]) {
   const buffers = useBuffers.getState();
   const draft = buffers.prompts[message.sessionId];
   const attachments = [...(draft?.attachments ?? []), ...images.map(image => ({ name: image.name, image, text: "" }))];
@@ -73,12 +78,85 @@ async function editAgain(message: SessionMessageRecord) {
   document.querySelector<HTMLElement>(".pane.focused .composer :is(textarea, .cm-content)")?.focus();
 }
 
+const RewindContext = createContext<((message: SessionMessageRecord) => void) | undefined>(undefined);
+
+export function RewindDialog({ message, worktreeId, close }: {
+  message: SessionMessageRecord; worktreeId: string; close: () => void;
+}) {
+  const { sessionId, id: messageId } = message;
+  const [preview, setPreview] = useState<FlowCommandResultMap["session.rewind.preview"]>();
+  const [restore, setRestore] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const request = useRef<{ id: string; restore: boolean } | undefined>(undefined);
+  const originalImages = useRef<ChatImage[] | undefined>(undefined);
+  const dirty = useBuffers(s => Object.entries(s.files).some(([key, file]) =>
+    key.startsWith(worktreeId + ":") && preview?.files.includes(file.path)));
+  const conflict = dirty ? "待还原的文件有未保存的编辑，请先保存并重新核对。" : preview?.conflict;
+  useEffect(() => {
+    let active = true;
+    flow().dispatchCommand({ type: "session.rewind.preview", sessionId, messageId })
+      .then(result => { if (active) setPreview(result); })
+      .catch(err => { if (active) setError(err.message); });
+    return () => { active = false; };
+  }, [sessionId, messageId]);
+  const submit = async () => {
+    if (busy || !preview || restore && conflict) return;
+    setBusy(true);
+    setError("");
+    try {
+      // Load attachments before their message and image rows are removed.
+      const images = originalImages.current ?? (message.imageCount
+        ? (await flow().dispatchCommand({ type: "session.images", messageId })).images : []);
+      if (images.length !== (message.imageCount ?? 0)) throw new Error("无法取回原问题的图片，请重新打开聊天。");
+      originalImages.current = images;
+      checkLimits([...(useBuffers.getState().prompts[sessionId]?.attachments ?? []),
+        ...images.map(image => ({ image, name: image.name, text: "" }))]);
+      if (request.current?.restore !== restore) request.current = { id: crypto.randomUUID(), restore };
+      const result = await flow().dispatchCommand({
+        type: "session.rewind", sessionId, messageId, requestId: request.current.id,
+        revision: preview.revision, restoreFiles: restore,
+      });
+      close();
+      refill(message, images);
+      void flow().fetchSessionMessages(sessionId);
+      notice(result.restoredFiles ? "已回退对话并还原 " + result.restoredFiles + " 个文件" : "已回退对话，原问题已放回输入框");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "回退失败，请重新核对。");
+      setBusy(false);
+    }
+  };
+  return <Modal title="回退到此处" close={() => { if (!busy) close(); }} width={480}>
+    <div className="form-body rewind-dialog">
+      <p className="confirm-copy">将移除此问题及之后的所有消息，原问题会放回输入框。待发消息将暂停。</p>
+      <div className="truncate rewind-question">{message.content}</div>
+      {preview?.context === "history" && <p className="confirm-copy">续聊时会开启独立会话，使用保留的最近对话文本恢复上下文，不含工具状态和图片。</p>}
+      <label><input type="radio" name="rewind" disabled={busy} checked={!restore} onChange={() => setRestore(false)}/>仅回退对话</label>
+      <label><input type="radio" name="rewind" disabled={busy || !preview || !!conflict} checked={restore}
+        onChange={() => setRestore(true)}/>回退对话并还原文件变更</label>
+      {!preview && !error && <span className="modal-sub">正在核对工作区…</span>}
+      {conflict && <p role="alert" className="confirm-copy">{conflict}</p>}
+      {preview && !conflict && (preview.files.length ? <details>
+        <summary>涉及 {preview.files.length} 个文件。还原时会删除期间新增的文件</summary>
+        <pre>{preview.files.join("\n")}</pre>
+      </details> : <span className="modal-sub">此范围内没有文件变更</span>)}
+      {error && <p role="alert" className="error-text">{error}</p>}
+      <footer>
+        <button type="button" className="secondary" data-autofocus disabled={busy} onClick={close}>取消</button>
+        <button type="button" className="destructive" disabled={busy || !preview || (restore && !!conflict)}
+          onClick={() => void submit()}>{busy ? "正在回退…" : "确认回退"}</button>
+      </footer>
+    </div>
+  </Modal>;
+}
+
 export type DisplayMessage = SessionMessageRecord & { author?: { name: string; bot?: RoleBotRecord } };
 type Checkout = Pick<WorktreeRecord, "id" | "path">;
 const Message = memo(function Message({ message, highlighted, wt, memory }: {
   message: DisplayMessage; highlighted: boolean; wt?: Checkout; memory: TimelineMemory;
 }) {
   const user = message.role === "user";
+  const rewind = useContext(RewindContext);
   const pending = useFlowStore(s => message.status === "streaming" && s.snapshot.agentApprovals?.find(a => a.sessionId === message.sessionId));
   if (message.role === "system") return <p data-message={message.id} className={"room-note" + (highlighted ? " found" : "")}>{message.content}</p>;
   const details = activityState(memory.expanded, message.id);
@@ -111,6 +189,7 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
       </IconButton>}
       {!user && <ForkAction message={message}/>}
       {user && wt && <IconButton label="再次编辑" onClick={() => report(editAgain(message))}><RefreshCw/></IconButton>}
+      {rewind && isRewindPoint(message) && <IconButton label="回退到此处" onClick={() => rewind(message)}><RotateCcw/></IconButton>}
     </div>
     {!user && <ForkOrigin message={message}/>}
   </article>;
@@ -329,6 +408,7 @@ export function Chat({ wt, chat, focused }: {
   wt: WorktreeRecord; chat: DraftTab | AgentSessionRecord; focused: boolean;
 }) {
   const [find, setFind] = useState(false);
+  const [rewind, setRewind] = useState<SessionMessageRecord>();
   const draft = "kind" in chat;
   const tab = draft ? chat : { id: chat.id, kind: "session" as const };
   const agent = providerNames[chat.providerId];
@@ -366,9 +446,13 @@ export function Chat({ wt, chat, focused }: {
         {bot ? <Avatar bot={bot} size={48}/> : <div className="empty-icon"><MessageSquare size={24}/></div>}
         <h2>开始与 {bot?.name ?? agent} 聊天</h2>
         <p>{bot?.systemPrompt ?? `让 ${agent} 检查代码、解释输出或进行修改`}</p>
-      </div> : <ChatForks session={draft ? undefined : chat}>
-        <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind} assistantName={bot?.name ?? agent}/>
+      </div> : <ChatForks key={chat.id} session={draft ? undefined : chat}>
+        <RewindContext.Provider value={!draft && connected && chat.surface === "chat" && !chat.activeTerminalId &&
+          (chat.status === "idle" || chat.status === "error") ? setRewind : undefined}>
+          <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind} assistantName={bot?.name ?? agent}/>
+        </RewindContext.Provider>
       </ChatForks>}
+    {rewind?.sessionId === chat.id && <RewindDialog key={rewind.id} message={rewind} worktreeId={wt.id} close={() => setRewind(undefined)}/>}
     <ChatTicketBar wt={wt} chat={chat}/>
     <Composer wt={wt} chat={chat} focused={focused}/>
   </div>;

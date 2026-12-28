@@ -2,11 +2,12 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
-import { defaultWorkspaceStage, ForkReviewRequired, isWorkspaceStage, TerminalShellError, terminalShellNames } from "@flow/shared";
+import { defaultWorkspaceStage, ForkReviewRequired, HistoryForkRequired, isWorkspaceStage, TerminalShellError, terminalShellNames } from "@flow/shared";
 import type {
   FlowCommand,
   FlowCommandResultMap,
   ProjectRecord,
+  SideQuestionFrame,
   WorktreeRecord,
   WsClientMessage,
   WsServerMessage,
@@ -24,10 +25,12 @@ import { CliWriters } from "./pty/cliWriters.js";
 import { createServiceScanner } from "./services/localServices.js";
 import { runSystemPreflight } from "./system/preflight.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
+import { QuotaService } from "./adapters/quotaService.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
 import { AgentSessionService } from "./sessions/agentSessionService.js";
 import { SessionForks } from "./sessions/sessionFork.js";
+import { SessionRewinds } from "./sessions/sessionRewind.js";
 import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
@@ -166,10 +169,14 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   const publishAgents = () => {
     if (!closing && clients.size) broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
   };
-  const agents = new AgentSettingsService(store.db, publishAgents);
+  const agents = new AgentSettingsService(store.db, () => {
+    quotas.sync();
+    publishAgents();
+  });
+  const quotas = new QuotaService(agents, publishAgents);
   const approvals = new AgentApprovals(publishAgents);
   store.setAgentStateProvider(() => ({
-    installedAgents: agents.agents, agentSettings: agents.settings, agentApprovals: approvals.list(),
+    installedAgents: agents.agents, agentSettings: agents.settings, agentApprovals: approvals.list(), agentQuotas: quotas.list(),
   }));
   await agents.refresh();
   const adapters = new AgentAdapterRegistry(dataDir, agents, approvals);
@@ -210,11 +217,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
 
   const gitOperations = new Set<string>();
+  const rewinds = new SessionRewinds(store, adapters, (id, restoreFiles) => {
+    if (restoreFiles) ensureIdle(id);
+    else ensureGitIdle(id);
+  }, (session, restored) => {
+    broadcastWs({ kind: "session.messages", sessionId: session.id, messages: store.listSessionMessages(session.id) });
+    if (restored) refreshWorktree(session.worktreeId);
+  });
   // A review has no pipeline row yet while Git is preparing its checkout.
   const preparingReviews = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string) {
     if (
       gitOperations.has(id) ||
+      rewinds.inProgress(id) ||
       forks.inProgress(id) ||
       [...preparingReviews.values()].includes(id) ||
       epicRunner.isWorktreeBusy(id) ||
@@ -225,15 +240,16 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   }
 
   function ensureGitIdle(id?: string) {
+    if (id && rewinds.inProgress(id)) throw new Error("正在回退聊天，请稍后再试。");
     if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
   }
 
   async function executeCommand<C extends FlowCommand>(
-    cmd: C, signal?: AbortSignal
+    cmd: C, signal?: AbortSignal, onSideText?: (delta: string) => void
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
-    if (gitOperations.size) {
-      const id = cmd.type === "session.fork" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
+    if ((gitOperations.size || rewinds.busy) && cmd.type !== "session.rewind") {
+      const id = cmd.type === "session.fork" || cmd.type === "session.rewind.preview" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
         "worktreeId" in cmd ? cmd.worktreeId :
         cmd.type === "workflow.run.resume" ? store.getWorkflowRun(cmd.runId)?.worktreeId :
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
@@ -254,6 +270,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return await agents.update(cmd.change, cmd.confirmFullAccess) as FlowCommandResultMap[C["type"]];
       case "agents.refresh":
         return await agents.refresh() as FlowCommandResultMap[C["type"]];
+      case "agents.refreshQuotas":
+        return await quotas.refresh(cmd.manual === true) as FlowCommandResultMap[C["type"]];
+      case "agents.probeModels":
+        return await agents.probeModels(cmd.binaryPath) as FlowCommandResultMap[C["type"]];
       case "agents.discover":
         return await sessions.discover(cmd) as FlowCommandResultMap[C["type"]];
       case "agents.checkUpdates":
@@ -538,11 +558,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "session.fork": {
         return { session: await forks.create(cmd) } as FlowCommandResultMap[C["type"]];
       }
+      case "session.rewind.preview":
+        return await rewinds.preview(cmd) as FlowCommandResultMap[C["type"]];
+      case "session.rewind":
+        return await rewinds.rewind(cmd) as FlowCommandResultMap[C["type"]];
 
       case "session.update": {
         return { session: sessions.updateSession(cmd) } as FlowCommandResultMap[C["type"]];
       }
 
+      case "session.sideQuestion":
+        return await sessions.sideQuestion(cmd, signal, onSideText) as FlowCommandResultMap[C["type"]];
+      case "session.promoteSideQuestion":
+        return sessions.promoteSideQuestion(cmd) as FlowCommandResultMap[C["type"]];
       case "session.send": {
         return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images, undefined, cmd.reviewRefs)) as FlowCommandResultMap[C["type"]];
       }
@@ -832,9 +860,25 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
-        const search = cmd.type === "files.search" ? new AbortController() : undefined;
-        if (search) res.once("close", () => search.abort());
-        const result = await executeCommand(cmd, search?.signal);
+        const controller = cmd.type === "files.search" || cmd.type === "session.sideQuestion" ? new AbortController() : undefined;
+        if (controller) res.once("close", () => controller.abort());
+        // Side answers belong only to this request, never the shared WS feed.
+        if (cmd.type === "session.sideQuestion" && req.headers.accept === "application/x-ndjson") {
+          setCors(res);
+          res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store" });
+          const emit = (frame: SideQuestionFrame) => {
+            if (!res.destroyed) res.write(JSON.stringify(frame) + "\n");
+          };
+          try {
+            const result = await executeCommand(cmd, controller?.signal, delta => emit({ delta }));
+            emit({ result });
+          } catch (error) {
+            emit({ error: error instanceof Error ? error.message : "追问失败" });
+          }
+          res.end();
+          return;
+        }
+        const result = await executeCommand(cmd, controller?.signal);
         sendJson(res, 200, { ok: true, result });
         return;
       }
@@ -844,7 +888,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       const message = err instanceof Error ? err.message : String(err);
       sendJson(res, 400, {
         ok: false, error: message,
-        code: err instanceof TerminalShellError ? TerminalShellError.code : undefined,
+        code: err instanceof TerminalShellError ? TerminalShellError.code : err instanceof HistoryForkRequired ? "history-fork" : undefined,
         forkReview: err instanceof ForkReviewRequired ? err.review : undefined,
       });
     }
@@ -950,7 +994,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       closing = true;
       await epicRunner.close();
       await hub.close();
-      await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), teamwork.disposeAll(), agents.flush()]);
+      await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), rewinds.close(), teamwork.disposeAll(), agents.flush(), quotas.close()]);
       await Promise.allSettled(preparingReviews.keys());
       await Promise.allSettled(pendingDiffs.values());
       await ptys.disposeAll();

@@ -29,9 +29,11 @@ const bridge: FlowDesktopBridge = {
   },
   getAppVersion: () => ipcRenderer.invoke("flow:get-app-version"),
   getUpdateState: () => ipcRenderer.invoke("flow:updater-state"),
+  setUpdatePreferences: patch => ipcRenderer.invoke("flow:updater-preferences", patch),
+  openUpdateRelease: () => ipcRenderer.invoke("flow:updater-release"),
   checkForUpdates: () => ipcRenderer.invoke("flow:updater-check"),
   downloadUpdate: () => ipcRenderer.invoke("flow:updater-download"),
-  installUpdate: () => ipcRenderer.invoke("flow:updater-install"),
+  installUpdate: runningTasks => ipcRenderer.invoke("flow:updater-install", runningTasks),
   onUpdateState: callback => {
     const handle = (_event: unknown, state: AppUpdateState) => callback(state);
     ipcRenderer.on("flow:updater-event", handle);

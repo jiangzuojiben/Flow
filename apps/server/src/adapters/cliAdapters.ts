@@ -10,10 +10,11 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { askQuestions } from "./agentQuestions.js";
 import { CatalogAdapter } from "./acpAdapter.js";
-import { reportedCatalog } from "./composerCatalog.js";
+import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
 import { forkCodex } from "./codexFork.js";
+import { forkClaude } from "./claudeFork.js";
 import { ClaudeContext } from "./contextUsage.js";
 import { withClaudePrompt } from "./claudePrompt.js";
 import { record, stringValue, type ObjectValue } from "./agentRpc.js";
@@ -189,6 +190,10 @@ function runJsonlProcess(opts: SpawnJsonlOptions): Promise<{ exitCode: number; s
 export class ClaudeCliAdapter implements AgentAdapter {
   readonly providerId: AgentProviderId = "claude";
   constructor(private settings?: AgentSettingsService, private approvals?: AgentApprovals) {}
+
+  async forkSession(req: ForkRequest) {
+    return forkClaude(req, this.settings?.getEnv("claude"));
+  }
 
   async runTurn(
     req: AgentTurnRequest,
@@ -548,7 +553,7 @@ export class GeminiCliAdapter implements AgentAdapter {
       args.push("-m", req.model);
     }
 
-    const fullPrompt = nativePrompt(req);
+    const fullPrompt = await cliPrompt(req);
 
     let capturedSessionId = req.providerSessionId;
     let outputText = "";

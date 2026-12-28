@@ -1,7 +1,9 @@
+import type { MessageQuote } from "@flow/shared";
+
 // Offsets index the actual prompt. They are presentation data only, never
 // substituted into text, copied to the clipboard or sent to a provider.
 export type PasteRange = { from: number; to: number; open?: boolean };
-export type PasteDraft = { text: string; pastes?: PasteRange[]; pasteMissing?: true };
+export type PasteDraft = { text: string; pastes?: PasteRange[]; pasteMissing?: true; quotes?: MessageQuote[] };
 export type PasteEdit = { from: number; to: number; insert: string };
 export const draftTextLimit = 512 * 1024;
 
@@ -49,8 +51,8 @@ export function clipboardText(data: Pick<DataTransfer, "getData" | "types">, rem
 }
 
 // Keep v1's id -> string entries readable by older clients. A non-string
-// member in the same JSON write holds only ranges or pending retry IDs,
-// never a second text copy or attachments.
+// member in the same JSON write holds ranges, quotations or pending retry IDs.
+export const quotesKey = "$quotes";
 export const pasteIndexKey = "$pasteRanges";
 export const queueRequestsKey = "$queueRequests";
 const queueRequests = new WeakMap<PasteDraft, string>();
@@ -82,20 +84,23 @@ export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string
   const texts: [string, string][] = [];
   const index: Index = Object.create(null);
   const requests: Record<string, string> = Object.create(null);
+  const quotes: Record<string, MessageQuote[]> = Object.create(null);
   const skippedIds = new Set<string>();
   const savedIds: string[] = [];
   let remaining = draftTextLimit;
   for (const [id, draft] of entries.toReversed()) {
     const { text, pastes, pasteMissing } = draft;
     if (!ids.has(id)) continue;
-    if (text.length > remaining) {
+    const size = text.length + (draft.quotes?.length ? JSON.stringify(draft.quotes).length : 0);
+    if (size > remaining) {
       if (pastes?.length || pasteMissing) index[id] = null;
       skippedIds.add(id);
       continue;
     }
-    if (text) {
-      remaining -= text.length;
-      texts.push([id, text]);
+    if (size) {
+      remaining -= size;
+      if (text) texts.push([id, text]);
+      if (draft.quotes?.length) quotes[id] = draft.quotes;
       const request = queueRequests.get(draft);
       if (request) requests[id] = request;
     }
@@ -103,12 +108,13 @@ export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string
       const ranges = pastes.map(({ from, to }): [number, number] => [from, to]);
       index[id] = { length: text.length, ranges, checksum: checksum(id, text, ranges), missing: pasteMissing };
     } else if (pasteMissing) index[id] = null;
-    if (text || pastes?.length || pasteMissing) savedIds.push(id);
+    if (size || pastes?.length || pasteMissing) savedIds.push(id);
   }
   const data: Record<string, unknown> = Object.fromEntries(texts.reverse());
   if (Object.keys(index).length) data[pasteIndexKey] = index;
   if (Object.keys(requests).length) data[queueRequestsKey] = requests;
-  const empty = !texts.length && !Object.keys(index).length;
+  if (Object.keys(quotes).length) data[quotesKey] = quotes;
+  const empty = !Object.keys(data).length;
   return { serialized: JSON.stringify(data), empty, skipped: skippedIds.size > 0, skippedIds, savedIds };
 }
 
@@ -135,12 +141,22 @@ export function loadPromptTexts(serialized: string) {
   const requests = rawRequests && typeof rawRequests === "object" && !Array.isArray(rawRequests)
     ? rawRequests as Record<string, unknown> : undefined;
   for (const [id, text] of Object.entries(data)) {
-    if (typeof text === "string" && text && id !== pasteIndexKey && id !== queueRequestsKey) {
-      const draft: PasteDraft = { text };
-      const request = requests?.[id];
-      if (typeof request === "string" && queueIdPattern.test(request)) queueRequests.set(draft, request);
-      prompts[id] = draft;
+    if (typeof text === "string" && text && id !== pasteIndexKey && id !== queueRequestsKey && id !== quotesKey) {
+      prompts[id] = { text };
     }
+  }
+  const quotes = data[quotesKey];
+  if (quotes !== undefined) {
+    if (!quotes || typeof quotes !== "object" || Array.isArray(quotes)) throw new Error("引用记录无效");
+    for (const [id, list] of Object.entries(quotes)) {
+      if (!Array.isArray(list) || !list.length || !list.every(q => typeof q?.messageId === "string" &&
+          typeof q.author === "string" && typeof q.text === "string" && q.text.trim())) throw new Error("引用记录无效");
+      (prompts[id] ??= { text: "" }).quotes = list;
+    }
+  }
+  for (const [id, draft] of Object.entries(prompts)) {
+    const request = requests?.[id];
+    if (typeof request === "string" && queueIdPattern.test(request)) queueRequests.set(draft, request);
   }
   const index = data[pasteIndexKey];
   if (index !== undefined) {

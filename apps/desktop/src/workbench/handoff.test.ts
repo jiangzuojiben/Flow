@@ -83,7 +83,7 @@ describe("agent handoff", () => {
   it("preserves quote, attachment, reviews and paste offsets, and creates independent drafts only once", () => {
     const prompt: PromptDraft = {
       text: "a".repeat(1200), pastes: [{ from: 0, to: 1200 }], attachments: [{ name: "m", text: "user" }],
-      quote: { author: "我", text: "q", messageId: "old" }, reviewRefs: [],
+      quotes: [{ author: "我", text: "q", messageId: "old" }], reviewRefs: [],
     };
     const plans = prepareHandoff(targets, ["session:check", "bot:qa", "session:check"], "b".repeat(1100),
       { check: prompt }, new Set(), () => draft);
@@ -91,7 +91,7 @@ describe("agent handoff", () => {
     expect(plans[0].prompt).toMatchObject({ ...prompt, text: prompt.text + "\n\n" + "b".repeat(1100),
       pastes: [{ from: 0, to: 1200 }, { from: 1200, to: 2302 }] });
     expect(plans[1].prompt.attachments).toEqual([]);
-    expect(plans[1].prompt.quote).toBeUndefined();
+    expect(plans[1].prompt.quotes).toBeUndefined();
     expect(prompt.text).toHaveLength(1200);
   });
 

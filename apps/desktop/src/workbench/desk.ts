@@ -33,6 +33,7 @@ export type Preferences = Appearance & {
   floatingHeight: number;
   sendWithMod: boolean;
   shortcuts: ShortcutOverrides;
+  sideQuestion?: { providerId: AgentProviderId; model?: string };
   rail: boolean;
   rememberDrafts: boolean;
   rememberDraftAttachments: boolean;
@@ -115,7 +116,7 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 
 // Keep file contents and attachment data out of persistent preferences.
 export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
-export type PromptDraft = PasteDraft & { attachments: Attachment[]; quote?: MessageQuote; reviewRefs?: ReviewRef[] };
+export type PromptDraft = PasteDraft & { attachments: Attachment[]; reviewRefs?: ReviewRef[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 // An in-flight submit may outlive the pane. A handoff or a surface change
 // must not duplicate the text while the receipt is still outstanding.
@@ -159,7 +160,7 @@ export const useBuffers = create<Buffers>((set) => ({
   setPrompt: (key, value) => set(s => {
     const prompts = { ...s.prompts };
     delete prompts[key];
-    if (value.text || value.attachments.length || value.quote || value.pasteMissing) prompts[key] = value;
+    if (value.text || value.attachments.length || value.quotes?.length || value.pasteMissing) prompts[key] = value;
     return { prompts };
   }),
   setFile: (key, value) => set(s => {
@@ -173,6 +174,15 @@ export const useBuffers = create<Buffers>((set) => ({
 export function updatePrompt(id: string, patch: Partial<PromptDraft>) {
   const buffers = useBuffers.getState();
   buffers.setPrompt(id, { ...(buffers.prompts[id] ?? blankPrompt), ...patch });
+}
+
+export function appendQuote(id: string, quote: MessageQuote) {
+  updatePrompt(id, { quotes: [...useBuffers.getState().prompts[id]?.quotes ?? [], quote] });
+}
+
+export function removeQuote(id: string, index: number) {
+  const quotes = useBuffers.getState().prompts[id]?.quotes?.filter((_, i) => i !== index);
+  updatePrompt(id, { quotes: quotes?.length ? quotes : undefined });
 }
 
 let held: HeldDrafts = new Map();

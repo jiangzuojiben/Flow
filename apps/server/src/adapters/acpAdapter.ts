@@ -1,14 +1,14 @@
 import {
-  AGENT_CATALOG, contextUsage, type AgentModel, type AgentPermission, type AgentProviderId, type AgentStreamEvent, type SessionToolEvent,
+  AGENT_CATALOG, HistoryForkRequired, contextUsage, type AgentPermission, type AgentProviderId, type AgentStreamEvent, type SessionToolEvent,
 } from "@flow/shared";
-import type { AgentAdapter, AgentTurnRequest, InteractiveParams } from "./types.js";
+import type { AgentAdapter, AgentTurnRequest, ForkRequest, InteractiveParams } from "./types.js";
 import { buildInteractive, resolveProgram } from "./agentLaunch.js";
 import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { record, records, startAgentRpc, stringValue, type AgentRpc, type ObjectValue } from "./agentRpc.js";
 import { geminiAcpFlag } from "./cliProbe.js";
-import { nativePrompt } from "../sessions/nativePrompt.js";
-import { reportedCatalog } from "./composerCatalog.js";
+import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
+import { acpInitialize, agyVariant, effortOption, readCatalog, valuesOf } from "./acpCatalog.js";
 import { setTimeout as pause } from "node:timers/promises";
 
 type ConfigValues = Partial<Record<AgentPermission, string>>;
@@ -28,48 +28,28 @@ const permissionValues: Partial<Record<AgentProviderId, ConfigValues>> = {
   codebuddy: { ask: "default", "accept-edits": "acceptEdits", auto: "auto", "full-access": "fullAccess" },
 };
 
-function valuesOf(option?: ObjectValue) {
-  return records(option?.options).flatMap(o => Array.isArray(o.options) ? records(o.options) : [o]);
-}
-
-function effortOption(options: ObjectValue[]) {
-  return options.find(o => o.category === "thought_level" || ["thinking_level", "reasoning_effort", "effort"].includes(stringValue(o.id)));
-}
-
-function readCatalog(opened: ObjectValue) {
-  const options = records(opened.configOptions);
-  const model = options.find(o => o.category === "model" || o.id === "model");
-  const legacy = record(opened.models);
-  const effort = effortOption(options);
-  const efforts = [...new Set(valuesOf(effort).map(o => stringValue(o.value)).filter(e => /^[\w-]{1,48}$/.test(e)))].slice(0, 20);
-  const active = stringValue(model?.currentValue ?? legacy.currentModelId);
-  const levels = stringValue(effort?.currentValue);
-  const seen = new Map<string, AgentModel>();
-  for (const entry of [...valuesOf(model), ...records(legacy.availableModels)]) {
-    const id = stringValue(entry.value ?? entry.modelId);
-    if (!id || id.length > 256 || /^-|[\x00-\x1f]/.test(id) || seen.has(id)) continue;
-    const label = stringValue(entry.name).trim().slice(0, 120) || id;
-    seen.set(id, { id, label, efforts: active === id ? efforts : [] });
-    if (seen.size >= 256) break;
-  }
-  return {
-    models: [...seen.values()], defaultModel: seen.has(active) ? active : undefined,
-    defaultEffort: efforts.includes(levels) ? levels : undefined,
-  };
-}
-
-async function configureSession(rpc: AgentRpc, opened: ObjectValue, sessionId: string, req: AgentTurnRequest) {
+async function configureSession(rpc: AgentRpc, opened: ObjectValue, sessionId: string, req: AgentTurnRequest,
+  notifications: ObjectValue[]) {
   let options = records(opened.configOptions);
-  const setConfig = async (configId: string, value: string) => {
-    const updated = await rpc.call("session/set_config_option", { sessionId, configId, value });
-    const returned = records(updated.configOptions);
-    const applied = returned.find(o => o.id === configId);
-    if (applied && applied.currentValue !== value) throw new Error("智能体未能应用所选设置，请检查 CLI 版本");
+  const mergeOptions = (updated: ObjectValue) => {
+    const returned = [...notifications.splice(0), ...records(updated.configOptions)];
     for (const option of returned) {
       const prior = options.find(o => o.id === option.id);
-      options = [...options.filter(o => o !== prior), { ...prior, ...option }];
+      // A model change may replace the effort selector with a different ID.
+      const previousEffort = effortOption([option]) && effortOption(options);
+      options = options.filter(o => o !== prior && o !== previousEffort);
+      options.push({ ...prior, ...option });
     }
+    return returned;
   };
+  const setConfig = async (configId: string, value: string) => {
+    const updated = await rpc.call("session/set_config_option", { sessionId, configId, value });
+    const returned = mergeOptions(updated);
+    const applied = returned.findLast(o => o.id === configId);
+    if (applied && applied.currentValue !== value) throw new Error("智能体未能应用所选设置，请检查 CLI 版本");
+    return returned;
+  };
+  mergeOptions({});
   const mode = permissionValues[req.providerId]?.[req.policy];
   if (mode) {
     const copilot = req.providerId === "copilot";
@@ -92,20 +72,46 @@ async function configureSession(rpc: AgentRpc, opened: ObjectValue, sessionId: s
       throw new Error("当前 CLI 没有提供此审批模式，请切换到请求批准或升级 CLI");
     }
   }
-  if (req.model && req.providerId !== "omp" && req.providerId !== "gemini") {
-    const model = options.find(o => o.category === "model" || o.id === "model");
+  const model = options.find(o => o.category === "model" || o.id === "model");
+  const agy = req.providerId === "antigravity";
+  const variant = agy && req.model && !valuesOf(model).some(o => o.value === req.model) ? agyVariant(req.model) : undefined;
+  const current = stringValue(record(opened.models).currentModelId);
+  const target = variant?.id ?? req.model ?? (agy && !model && req.effort ? agyVariant(current)?.id : undefined);
+  let level = req.effort ?? variant?.effort;
+  let switched = false;
+  let learnedEfforts = false;
+  if (target && req.providerId !== "omp" && req.providerId !== "gemini") {
     if (model) {
-      if (model.currentValue !== req.model) await setConfig(String(model.id), req.model);
+      if (model.currentValue !== target) {
+        const returned = await setConfig(String(model.id), target);
+        learnedEfforts = !!valuesOf(effortOption(returned)).length;
+        switched = true;
+      }
     } else {
-      await rpc.call("session/set_model", { sessionId, modelId: req.model });
+      const legacy = records(record(opened.models).availableModels);
+      const expanded = agy && !effortOption(options) && legacy.find(o => {
+        const v = agyVariant(stringValue(o.modelId));
+        return v?.id === target && (!level || level === v.effort);
+      });
+      const modelId = expanded ? expanded.modelId : target;
+      const returned = mergeOptions(await rpc.call("session/set_model", { sessionId, modelId }));
+      learnedEfforts = !!valuesOf(effortOption(returned)).length;
+      if (expanded) level = undefined;
+      switched = true;
     }
   }
-  if (req.effort) {
+  if (level) {
     const effort = effortOption(options);
     if (!effort) throw new Error("当前模型未提供推理强度选项，请清除该设置后重试");
-    if (effort.currentValue !== req.effort) await setConfig(String(effort.id), req.effort);
+    // Some CLIs only echo the new model ID. Its default may have changed
+    // even when the previous model's thought_level already matched.
+    if (switched || effort.currentValue !== level) {
+      const returned = await setConfig(String(effort.id), level);
+      learnedEfforts ||= !!valuesOf(effortOption(returned)).length;
+    }
   }
-  return readCatalog({ ...opened, configOptions: options });
+  const catalog = readCatalog({ ...opened, configOptions: options }, req.providerId);
+  return { ...catalog, learnedEfforts };
 }
 
 function describeTool(update: ObjectValue) {
@@ -150,6 +156,34 @@ export class CatalogAdapter implements AgentAdapter {
     return buildInteractive(this.providerId, params, this.settings);
   }
 
+  async forkSession({ source, cwd, signal, beforeCreate }: ForkRequest) {
+    if (this.providerId !== "antigravity" || !source.providerSessionId) throw new HistoryForkRequired();
+    const { file, base, env, custom } = resolveProgram(this.providerId, source.policy, "chat", this.settings);
+    env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
+    const rpc = startAgentRpc({ file, cwd, env, args: [...base, ...custom] }, {
+      notify() {},
+      async request() { throw new Error("分叉过程中不允许执行工具"); },
+    }, AbortSignal.any([signal, AbortSignal.timeout(60_000)]));
+    try {
+      const init = await rpc.call("initialize", acpInitialize);
+      const capabilities = record(init.agentCapabilities);
+      const sessions = record(capabilities.sessionCapabilities);
+      if (!sessions.fork || (!sessions.resume && !capabilities.loadSession))
+        throw new HistoryForkRequired("当前 Antigravity 版本未提供可续接的原生分叉。");
+      beforeCreate();
+      const child = await rpc.call("session/fork", { sessionId: source.providerSessionId, cwd, mcpServers: [] });
+      const id = stringValue(child.sessionId);
+      if (!/^[a-zA-Z0-9][\w.-]{0,200}$/.test(id) || id.toLowerCase() === source.providerSessionId.toLowerCase())
+        throw new Error("无效的分叉标识");
+      return { providerSessionId: id };
+    } catch (error) {
+      if (error instanceof HistoryForkRequired) throw error;
+      throw new Error("无法确认 Antigravity 分叉结果，请先检查本地会话历史。");
+    } finally {
+      await rpc.close();
+    }
+  }
+
   async runTurn(req: AgentTurnRequest, emit: (event: AgentStreamEvent) => void, signal: AbortSignal) {
     if (!AGENT_CATALOG[this.providerId].acp && this.providerId !== "gemini") throw new Error("此智能体只支持交互式终端");
     const started = Date.now();
@@ -176,6 +210,8 @@ export class CatalogAdapter implements AgentAdapter {
     }
     let outputText = "", thinkingText = "", sessionId = req.providerSessionId;
     let provisional: { id: string; entries: ReturnType<typeof reportedCatalog> } | undefined;
+    let commands = req.cachedCommands;
+    const configUpdates: ObjectValue[] = [];
     let accepting = false, replayedAt = 0;
     let compacting = false, activeModel = req.model;
     const tools = new Map<string, SessionToolEvent>();
@@ -186,14 +222,21 @@ export class CatalogAdapter implements AgentAdapter {
         const update = record(params.update);
         // Some agents publish commands before session/new returns the ID.
         // Keep just one bounded list and verify its owner before using it.
-        if (req.onCatalog && update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
+        if (update.sessionUpdate === "available_commands_update" && Array.isArray(update.availableCommands)) {
           if (sessionId && params.sessionId !== sessionId) return;
           const entries = reportedCatalog(this.providerId, update.availableCommands);
           if (!sessionId) provisional = { id: params.sessionId, entries };
-          else req.onCatalog(sessionId, entries);
+          else {
+            commands = entries;
+            req.onCatalog?.(sessionId, entries);
+          }
           return;
         }
         if (params.sessionId !== sessionId) return;
+        if (!accepting && update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+          configUpdates.splice(0, configUpdates.length, ...records(update.configOptions).slice(0, 64));
+          return;
+        }
         if (!accepting) { replayedAt = Date.now(); return; }
         const text = stringValue(record(update.content).text);
         switch (update.sessionUpdate) {
@@ -251,10 +294,7 @@ export class CatalogAdapter implements AgentAdapter {
       },
     }, signal);
     try {
-      const init = await rpc.call("initialize", {
-        protocolVersion: 1, clientInfo: { name: "flow", title: "Flow", version: "0.1.0" },
-        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      });
+      const init = await rpc.call("initialize", acpInitialize);
       const capabilities = record(init.agentCapabilities);
       if (this.providerId === "grok") {
         const methods = records(init.authMethods).map(m => m.id);
@@ -277,17 +317,28 @@ export class CatalogAdapter implements AgentAdapter {
       if (sessionId && open.sessionId && open.sessionId !== sessionId) throw new Error("智能体返回的会话与请求不符");
       sessionId = stringValue(open.sessionId) || sessionId;
       if (!sessionId) throw new Error("智能体未返回会话 ID，请检查登录状态");
-      if (provisional?.id === sessionId) req.onCatalog?.(sessionId, provisional.entries);
-      const initial = readCatalog(open);
+      if (provisional?.id === sessionId) {
+        commands = provisional.entries;
+        req.onCatalog?.(sessionId, commands);
+      }
+      const prior = this.settings.getAgent(this.providerId);
+      const initial = readCatalog(open, this.providerId, prior.models);
+      if (req.providerSessionId && prior.defaultModel && initial.models.some(m => m.id === prior.defaultModel)) {
+        // Resuming a conversation reports its selection, not the CLI's default.
+        initial.defaultModel = prior.defaultModel;
+        initial.defaultEffort = prior.defaultEffort;
+        for (const m of initial.models) m.defaultEffort = prior.models?.find(p => p.id === m.id)?.defaultEffort;
+      }
       this.settings.observeModels(this.providerId, revision, initial);
-      const configured = await configureSession(rpc, open, sessionId, req);
+      const configured = await configureSession(rpc, open, sessionId, req, configUpdates);
       activeModel = req.model ?? configured.defaultModel;
-      if (req.model || req.effort) {
+      if (configured.learnedEfforts) {
         // Never present a per-chat model selection as the CLI default.
         this.settings.observeModels(this.providerId, revision, {
           ...initial, models: initial.models.map(m => {
             const learned = configured.models.find(o => o.id === m.id);
-            return learned?.efforts.length ? learned : m;
+            return learned && learned.id === configured.defaultModel && learned.efforts.length
+              ? { ...m, efforts: learned.efforts } : m;
           }),
         });
       }
@@ -303,8 +354,8 @@ export class CatalogAdapter implements AgentAdapter {
       // Do not pin the chat to a new, empty session when configuring the
       // requested mode or model failed and the CLI wrote no transcript.
       if (sessionId !== req.providerSessionId) emit({ type: "session_init", providerSessionId: sessionId });
+      const text = await cliPrompt(req, commands);
       accepting = true;
-      const text = nativePrompt(req);
       const result = await rpc.call("session/prompt", { sessionId, prompt: [
         { type: "text", text }, ...(req.images ?? []).map(img => ({ type: "image", mimeType: img.mime, data: img.base64 })),
       ] }, 0);

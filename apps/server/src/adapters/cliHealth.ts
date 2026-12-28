@@ -7,6 +7,30 @@ import {
   type AgentCliHealth, type AgentModel, type AgentSettings,
 } from "@flow/shared";
 import { identifyNpm } from "./cliUpdates.js";
+import { readCatalog } from "./acpCatalog.js";
+import { probe, type ProgramProbe } from "./cliProbe.js";
+
+export function modelRoster(agent: AgentCliHealth) {
+  if (!agent.models?.length) return agent.defaultModel
+    ? agent.defaultModel + (agent.defaultEffort ? " [default effort: " + agent.defaultEffort + "]" : "")
+    : "使用 CLI 默认模型";
+  const models = agent.providerId === "antigravity" ? agent.models : agent.models.slice(0, 10);
+  return models.map(m => m.id + (m.efforts.length ? " [efforts: " + m.efforts.join(",") + "]" : "") +
+    (m.supportsFast ? ' [supports fast/speed mode: "fast":true]' : "")).join(", ");
+}
+
+export function parseAntigravityModels(output: string) {
+  const availableModels = output.split(/\r?\n/).flatMap(line => {
+    const row = /^([\w][\w./:-]{0,255})(?:\t+| {2,})([^\t]+)$/.exec(line.trim());
+    if (!row || /^(?:id|model|model_id)$/i.test(row[1])) return [];
+    return [{ modelId: row[1], name: row[2] }];
+  });
+  return readCatalog({ models: { availableModels } }, "antigravity");
+}
+
+export async function readAntigravityModels(program: ProgramProbe, signal: AbortSignal) {
+  return parseAntigravityModels(await probe(program, "models", signal, 8000));
+}
 
 // Only expose UI metadata. The config and catalog can also contain private
 // settings and model instructions, which must never reach the renderer.

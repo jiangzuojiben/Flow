@@ -98,7 +98,7 @@ export class FlowSqliteStore {
   readonly db: DatabaseSync;
   private listeners = new Set<StoreListener>();
   private pendingEvents?: DomainEventRecord[];
-  private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals"> =
+  private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals" | "agentQuotas"> =
     () => ({ installedAgents: [] });
   teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
@@ -122,6 +122,15 @@ export class FlowSqliteStore {
         revision INTEGER NOT NULL,
         prefs TEXT NOT NULL,
         environment TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_catalog (
+        provider TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        executable TEXT NOT NULL,
+        metadata TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(provider, scope)
       );
 
       CREATE TABLE IF NOT EXISTS domain_events (
@@ -206,7 +215,25 @@ export class FlowSqliteStore {
         request_id TEXT NOT NULL UNIQUE,
         source_session_id TEXT NOT NULL,
         source_message_id TEXT NOT NULL,
-        inherited_message_id TEXT NOT NULL
+        inherited_message_id TEXT NOT NULL,
+        history_only INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS session_checkpoints (
+        message_id TEXT PRIMARY KEY REFERENCES session_messages(id) ON DELETE CASCADE,
+        before_json TEXT NOT NULL,
+        after_json TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS session_rewinds (
+        request_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        restore_files INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        native_id TEXT,
+        restored_count INTEGER
       );
 
       -- A missing verified ID means that the request may have reached Codex.
@@ -506,6 +533,9 @@ export class FlowSqliteStore {
     }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'memory_rules_json'").get()) {
       this.db.exec("ALTER TABLE projects ADD COLUMN memory_rules_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_forks') WHERE name = 'history_only'").get()) {
+      this.db.exec("ALTER TABLE session_forks ADD COLUMN history_only INTEGER NOT NULL DEFAULT 0");
     }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('agent_sessions') WHERE name = 'fast'").get()) {
       this.db.exec("ALTER TABLE agent_sessions ADD COLUMN fast INTEGER");
@@ -975,7 +1005,7 @@ export class FlowSqliteStore {
 
   getAgentSession(sessionId: string): AgentSessionRecord | undefined {
     const row = this.db
-      .prepare(`SELECT s.*, f.source_session_id, f.source_message_id, f.inherited_message_id
+      .prepare(`SELECT s.*, f.source_session_id, f.source_message_id, f.inherited_message_id, f.history_only
         FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id WHERE s.id = ?`)
       .get(sessionId) as Record<string, unknown> | undefined;
     return row ? this.mapSession(row) : undefined;
@@ -2382,7 +2412,7 @@ export class FlowSqliteStore {
         AS last_message,
         (SELECT m.status FROM session_messages m
           WHERE m.session_id = s.id AND m.role = 'assistant' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
-        AS last_message_status, f.source_session_id, f.source_message_id, f.inherited_message_id
+        AS last_message_status, f.source_session_id, f.source_message_id, f.inherited_message_id, f.history_only
         FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id ORDER BY s.updated_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const planRows = this.db
@@ -2521,6 +2551,7 @@ export class FlowSqliteStore {
       forkedFrom: r.source_session_id ? {
         sessionId: String(r.source_session_id), messageId: String(r.source_message_id),
         inheritedMessageId: String(r.inherited_message_id),
+        ...(r.history_only ? { historyOnly: true } : {}),
       } : undefined,
       lastMessageStatus: r.last_message_status
         ? (String(r.last_message_status) as import("@flow/shared").SessionMessageRecord["status"])

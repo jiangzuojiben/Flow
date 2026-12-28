@@ -15,7 +15,32 @@ export interface AgentModel {
   supportsFast?: boolean;
 }
 
-export interface AgentCliHealth {
+export interface AgentModelCatalog {
+  models?: AgentModel[];
+  defaultModel?: string;
+  defaultEffort?: string;
+}
+
+export interface QuotaBucket {
+  label: string;
+  usedPercent: number;
+  resetAt?: string;
+}
+
+/** Account limits only. Never include raw provider responses or credentials. */
+export interface AgentQuota {
+  providerId: AgentProviderId;
+  status: "ok" | "unauthenticated" | "expired" | "unavailable" | "rate_limited" | "error";
+  planType: string | null;
+  /** Highest utilization across reported windows. A balance alone has no denominator. */
+  usedPercent: number | null;
+  buckets: QuotaBucket[];
+  balances?: { currency: string; amount: number }[];
+  fetchedAt: string;
+  retryAt?: string;
+}
+
+export interface AgentCliHealth extends AgentModelCatalog {
   providerId: AgentProviderId;
   displayName: string;
   installed: boolean;
@@ -29,9 +54,6 @@ export interface AgentCliHealth {
   supportsStructuredChat: boolean;
   supportsInteractiveCli: boolean;
   supportsSessionResume: boolean;
-  models?: AgentModel[];
-  defaultModel?: string;
-  defaultEffort?: string;
   defaultFast?: boolean;
 }
 
@@ -188,7 +210,7 @@ export interface AgentSessionRecord {
   botId?: string;
   lastMessage?: string;
   /** The last inherited reply has a new local id, independent of its source. */
-  forkedFrom?: { sessionId: string; messageId: string; inheritedMessageId: string };
+  forkedFrom?: { sessionId: string; messageId: string; inheritedMessageId: string; historyOnly?: boolean };
   lastMessageStatus?: SessionMessageRecord["status"];
   queue?: { paused: boolean; items: QueuedPrompt[] };
   /** Live chat turn only. No action means the adapter can only queue input. */
@@ -683,6 +705,7 @@ export interface AppStateSnapshot {
   localTempTickets: LocalTempTicketRecord[];
   decisionGates: DecisionGateRecord[];
   installedAgents: AgentCliHealth[];
+  agentQuotas?: AgentQuota[];
   agentSettings?: AgentSettings;
   agentApprovals?: AgentApproval[];
   recentEvents: DomainEventRecord[];

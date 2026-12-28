@@ -76,15 +76,29 @@ export function supportsImages(id: AgentProviderId, agent?: AgentCliHealth) {
   return id === "mock" || (id !== "dsh" && Boolean(AGENT_CATALOG[id].chat));
 }
 
+export const ANTIGRAVITY_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
+
 export function supportsEffort(id: AgentProviderId) {
   return id === "claude" || id === "codex" || id === "gemini" || id === "pi" || AGENT_CATALOG[id].chat === "acp";
 }
 
 export function supportsSessionFork(session: AgentSessionRecord) {
-  if (session.surface !== "chat" || session.activeTerminalId || !session.providerSessionId) return false;
+  if (session.surface !== "chat" || session.activeTerminalId || !AGENT_CATALOG[session.providerId]?.chat) return false;
   // A new thread must have a concrete policy. Never silently grant full access.
-  return session.providerId === "mock" || (session.providerId === "codex" &&
-    ["plan_readonly", "ask", "auto", "worktree_write"].includes(session.policy));
+  if (session.providerId === "codex") return ["plan_readonly", "ask", "auto", "worktree_write"].includes(session.policy);
+  return session.policy !== "full-access" && agentPermissions(session.providerId, "chat").includes(session.policy);
+}
+
+export function nativeForkAvailable(session: AgentSessionRecord) {
+  return !!session.providerSessionId && ["mock", "codex", "claude", "antigravity"].includes(session.providerId);
+}
+
+export class HistoryForkRequired extends Error {
+  constructor(message = "此智能体不支持在该回答处创建原生分叉。") { super(message); }
+}
+
+export function isRewindPoint(message: SessionMessageRecord) {
+  return message.source === "chat" && message.role === "user" && message.status === "completed" && !message.steeredTo;
 }
 
 export function isForkReply(message: SessionMessageRecord) {
