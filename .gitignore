@@ -10,3 +10,5 @@ dist-electron/
 *.log
 output/playwright/
 output/flow-*-check-*/
+release/
+apps/desktop/build/

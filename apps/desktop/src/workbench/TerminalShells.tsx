@@ -8,7 +8,7 @@ import { Action } from "./ui";
 
 // Both surfaces mount on demand. Never persist detected paths or treat the
 // renderer's last scan as permission to run a program.
-function useTerminalShells() {
+export function useTerminalShells() {
   const connected = useFlowStore(s => s.connected);
   const preferred = useDesk(s => s.prefs.terminalShell);
   const [revision, setRevision] = useState(0);

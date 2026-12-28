@@ -12,7 +12,7 @@ import type {
   WsServerMessage,
 } from "@flow/shared";
 import { FlowSqliteStore } from "./db/sqliteStore.js";
-import { reviewNotes } from "./db/reviewNotes.js";
+import { renameReviewNotes, reviewNotes } from "./db/reviewNotes.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
@@ -22,6 +22,7 @@ import { PtySessionManager } from "./pty/ptyManager.js";
 import { detectTerminalShells, resolveTerminalShell } from "./pty/terminalShells.js";
 import { CliWriters } from "./pty/cliWriters.js";
 import { createServiceScanner } from "./services/localServices.js";
+import { runSystemPreflight } from "./system/preflight.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
@@ -413,10 +414,16 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         if (!wt) throw new Error("找不到这个工作区");
         if (cmd.type === "files.list") return await listFiles(wt, cmd.includeDirectories === true) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal) as FlowCommandResultMap[C["type"]];
-        if (cmd.type === "files.mkdir" || cmd.type === "files.rename") {
-          const result = cmd.type === "files.mkdir" ? await createDirectory(wt.path, cmd.path) :
-            await renameEntry(wt.path, cmd.path, cmd.name, cmd.directory);
-          store.appendEvent(cmd.type === "files.mkdir" ? "directory.created" : "file.renamed", wt.id, result);
+        if (cmd.type === "files.mkdir") {
+          const result = await createDirectory(wt.path, cmd.path);
+          store.appendEvent("directory.created", wt.id, result);
+          refreshWorktree(wt.id);
+          return result as FlowCommandResultMap[C["type"]];
+        }
+        if (cmd.type === "files.rename") {
+          const result = await renameEntry(wt.path, cmd.path, cmd.name, cmd.directory);
+          renameReviewNotes(store, wt.id, wt.path, result);
+          store.appendEvent("file.renamed", wt.id, result);
           refreshWorktree(wt.id);
           return result as FlowCommandResultMap[C["type"]];
         }
@@ -476,6 +483,12 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return cp as FlowCommandResultMap[C["type"]];
       }
 
+      case "system.preflight":
+        return await runSystemPreflight({
+          dataDir,
+          port: actualPort,
+          installedAgents: store.getSnapshot().installedAgents,
+        }) as FlowCommandResultMap[C["type"]];
       case "terminal.shells":
         return { shells: await detectTerminalShells() } as FlowCommandResultMap[C["type"]];
       case "terminal.create": {
@@ -738,6 +751,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       if (req.method === "GET" && url.pathname === "/api/health") {
         sendJson(res, 200, {
           ok: true,
+          service: "flow-server",
+          version: "0.1.0",
           pid: process.pid,
           node: process.version,
           dataDir,

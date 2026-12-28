@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'; img-src 'self' data:;" />
+  <title>Flow · 启动中</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #151515;
+      --panel: #1f1f1f;
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #f0f0f0;
+      --muted: #9a9da3;
+      --subtle: #737780;
+      --accent: #5ca4ec;
+      --danger: #f06565;
+      --danger-bg: rgba(240, 101, 101, 0.12);
+      --btn-bg: rgba(255, 255, 255, 0.08);
+      --btn-hover: rgba(255, 255, 255, 0.14);
+      --primary-bg: #f0f0f0;
+      --primary-text: #151515;
+      --log-bg: #101010;
+    }
+    html[data-theme="light"] {
+      color-scheme: light;
+      --bg: #f7f8fa;
+      --panel: #ffffff;
+      --border: rgba(16, 24, 40, 0.1);
+      --text: #20242b;
+      --muted: #5c6470;
+      --subtle: #7b8494;
+      --accent: #2065b7;
+      --danger: #c93b3b;
+      --danger-bg: rgba(201, 59, 59, 0.09);
+      --btn-bg: rgba(16, 24, 40, 0.06);
+      --btn-hover: rgba(16, 24, 40, 0.11);
+      --primary-bg: #20242b;
+      --primary-text: #ffffff;
+      --log-bg: #f1f3f6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font: 13px/1.5 "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+      user-select: none;
+    }
+    .shell {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+    .dragbar {
+      height: 32px;
+      flex: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 10px 0 14px;
+      -webkit-app-region: drag;
+    }
+    .dragbar-brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .close-btn {
+      -webkit-app-region: no-drag;
+      width: 24px;
+      height: 24px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      display: grid;
+      place-items: center;
+      font-size: 14px;
+    }
+    .close-btn:hover { background: var(--btn-hover); color: var(--text); }
+    .body {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 16px 28px 24px;
+    }
+    .loading-view {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      text-align: center;
+    }
+    .logo {
+      width: 54px;
+      height: 54px;
+      border-radius: 14px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      display: grid;
+      place-items: center;
+      color: var(--text);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+    }
+    .logo svg { width: 32px; height: 24px; }
+    .title { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+    .step-label { color: var(--muted); font-size: 13px; min-height: 20px; }
+    .progress-track {
+      width: 240px;
+      height: 4px;
+      border-radius: 999px;
+      background: var(--btn-bg);
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 15%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 220ms ease;
+    }
+    .meta { font-size: 11.5px; color: var(--subtle); font-family: "Cascadia Mono", Consolas, monospace; }
+
+    .error-view {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .error-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 10px;
+      background: var(--danger-bg);
+      border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+    }
+    .error-badge {
+      width: 24px;
+      height: 24px;
+      border-radius: 50%;
+      background: var(--danger);
+      color: #fff;
+      font-weight: 700;
+      display: grid;
+      place-items: center;
+      flex: none;
+      font-size: 13px;
+    }
+    .error-head h1 { font-size: 15px; font-weight: 650; color: var(--text); margin-bottom: 2px; }
+    .error-head p { font-size: 12.5px; color: var(--muted); user-select: text; word-break: break-word; }
+    .suggestions {
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+    }
+    .suggestions h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 6px; }
+    .suggestions ul { padding-left: 18px; display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--text); }
+    details.logs {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      overflow: hidden;
+    }
+    details.logs summary {
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      list-style: none;
+    }
+    details.logs summary::-webkit-details-marker { display: none; }
+    .log-content {
+      flex: 1;
+      min-height: 70px;
+      max-height: 155px;
+      overflow: auto;
+      padding: 8px 12px;
+      background: var(--log-bg);
+      border-top: 1px solid var(--border);
+      font: 11.5px/1.45 "Cascadia Mono", Consolas, monospace;
+      color: var(--muted);
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: text;
+    }
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 8px;
+      padding-top: 4px;
+    }
+    .actions .spacer { flex: 1; }
+    button.btn {
+      -webkit-app-region: no-drag;
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--btn-bg);
+      color: var(--text);
+      font: inherit;
+      font-weight: 550;
+      cursor: pointer;
+    }
+    button.btn:hover:not(:disabled) { background: var(--btn-hover); }
+    button.btn:disabled { opacity: 0.55; cursor: default; }
+    button.btn.primary {
+      background: var(--primary-bg);
+      color: var(--primary-text);
+      border-color: transparent;
+    }
+    button.btn.primary:hover:not(:disabled) { filter: brightness(0.92); }
+    .shell[data-mode="error"] .loading-view { display: none; }
+    .shell[data-mode="error"] .error-view { display: flex; }
+  </style>
+</head>
+<body>
+  <div class="shell" id="shell" data-mode="loading">
+    <header class="dragbar">
+      <div class="dragbar-brand">
+        <svg viewBox="0 0 28 20" width="18" height="13" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.2">
+          <path d="M2 15h5c6 0 6-10 12-10h6M6 18h4c6 0 6-10 12-10h1M5 11h2c5 0 5-9 11-9"/>
+        </svg>
+        <span>Flow</span>
+      </div>
+      <button class="close-btn" id="closeBtn" aria-label="退出 Flow" title="退出 Flow">✕</button>
+    </header>
+    <main class="body">
+      <section class="loading-view" role="status" aria-live="polite">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 28 20" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="2.1">
+            <path d="M2 15h5c6 0 6-10 12-10h6M6 18h4c6 0 6-10 12-10h1M5 11h2c5 0 5-9 11-9"/>
+          </svg>
+        </div>
+        <div class="title">正在启动 Flow</div>
+        <div class="step-label" id="stepLabel">正在初始化…</div>
+        <div class="progress-track" aria-hidden="true">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+        <div class="meta" id="serverMeta"></div>
+      </section>
+
+      <section class="error-view" role="alert">
+        <div class="error-head">
+          <div class="error-badge" aria-hidden="true">!</div>
+          <div>
+            <h1 id="errorTitle">无法启动 Flow</h1>
+            <p id="errorDetail"></p>
+          </div>
+        </div>
+        <div class="suggestions">
+          <h2>建议排查步骤</h2>
+          <ul id="suggestionList"></ul>
+        </div>
+        <details class="logs" id="logDetails">
+          <summary>诊断日志（<span id="logCount">0</span> 行）</summary>
+          <pre class="log-content" id="logContent"></pre>
+        </details>
+        <div class="actions">
+          <button class="btn" id="copyBtn" type="button">复制诊断信息</button>
+          <button class="btn" id="actionUrlBtn" type="button" style="display:none"></button>
+          <span class="spacer"></span>
+          <button class="btn" id="quitBtn" type="button">退出 Flow</button>
+          <button class="btn primary" id="retryBtn" type="button">重试启动</button>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script>
+    const params = new URLSearchParams(location.search);
+    if (params.get("theme") === "light") {
+      document.documentElement.dataset.theme = "light";
+    }
+    const shell = document.getElementById("shell");
+    const stepLabel = document.getElementById("stepLabel");
+    const progressFill = document.getElementById("progressFill");
+    const serverMeta = document.getElementById("serverMeta");
+    const errorTitle = document.getElementById("errorTitle");
+    const errorDetail = document.getElementById("errorDetail");
+    const suggestionList = document.getElementById("suggestionList");
+    const logCount = document.getElementById("logCount");
+    const logContent = document.getElementById("logContent");
+    const retryBtn = document.getElementById("retryBtn");
+    const copyBtn = document.getElementById("copyBtn");
+    const actionUrlBtn = document.getElementById("actionUrlBtn");
+    const quitBtn = document.getElementById("quitBtn");
+    const closeBtn = document.getElementById("closeBtn");
+    let currentActionUrl = "";
+
+    function render(state) {
+      if (!state) return;
+      const isError = state.phase === "error" && Boolean(state.error);
+      shell.dataset.mode = isError ? "error" : "loading";
+      stepLabel.textContent = state.stepLabel || "正在启动…";
+      progressFill.style.width = Math.max(8, Math.min(100, Number(state.progress || 0))) + "%";
+      serverMeta.textContent = state.serverUrl
+        ? state.serverUrl + (state.attempt > 1 ? " · 第 " + state.attempt + " 次尝试" : "")
+        : "";
+      if (isError && state.error) {
+        errorTitle.textContent = state.error.title || "无法启动 Flow";
+        errorDetail.textContent = state.error.detail || "";
+        suggestionList.replaceChildren();
+        for (const tip of state.error.suggestions || []) {
+          const li = document.createElement("li");
+          li.textContent = tip;
+          suggestionList.appendChild(li);
+        }
+        const logs = Array.isArray(state.logs) ? state.logs : [];
+        logCount.textContent = String(logs.length);
+        logContent.textContent = logs.length ? logs.join("\n") : "（暂无日志输出）";
+        if (state.error.actionUrl && state.error.actionUrl.url) {
+          currentActionUrl = state.error.actionUrl.url;
+          actionUrlBtn.textContent = state.error.actionUrl.label || "打开下载页";
+          actionUrlBtn.style.display = "inline-flex";
+        } else {
+          currentActionUrl = "";
+          actionUrlBtn.style.display = "none";
+        }
+        retryBtn.disabled = false;
+      }
+    }
+
+    retryBtn.addEventListener("click", async () => {
+      retryBtn.disabled = true;
+      await window.flowSplash?.retry();
+    });
+    copyBtn.addEventListener("click", async () => {
+      const ok = await window.flowSplash?.copyDiagnostics();
+      if (ok) {
+        copyBtn.textContent = "已复制诊断信息";
+        setTimeout(() => { copyBtn.textContent = "复制诊断信息"; }, 1800);
+      }
+    });
+    actionUrlBtn.addEventListener("click", () => {
+      if (currentActionUrl) void window.flowSplash?.openDownloadUrl(currentActionUrl);
+    });
+    const quit = () => window.flowSplash?.quit();
+    quitBtn.addEventListener("click", quit);
+    closeBtn.addEventListener("click", quit);
+
+    if (window.flowSplash) {
+      window.flowSplash.onState(render);
+      window.flowSplash.getState().then(render);
+    }
+  </script>
+</body>
+</html>

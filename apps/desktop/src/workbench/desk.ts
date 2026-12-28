@@ -8,7 +8,7 @@ import { keepWorkflowDrafts } from "./workflowDrafts";
 import { restoreAppearance, type Appearance } from "./appearance";
 import type { ShortcutOverrides } from "./keybindings";
 import { assignQueueRequest, queueRequest, type PasteDraft } from "./pastedText";
-import { draftsAtRisk, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
+import { draftsAtRisk, markDraftChanged, restoreCopies, saveDrafts, useDraftStatus } from "./promptDrafts";
 import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, type Workbench } from "./workbenchStorage";
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
 
@@ -43,6 +43,7 @@ export type Preferences = Appearance & {
   muteFocused: boolean;
   cacheTimer: boolean;
   cacheMinutes: 5 | 60;
+  onboardingDone: boolean;
 };
 
 export const defaults: Preferences = {
@@ -52,7 +53,7 @@ export const defaults: Preferences = {
   zoom: 1, sendWithMod: false, rail: true, rememberDrafts: true,
   rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350, shortcuts: {},
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
-  notifyCompletion: false, notifyInput: false, muteFocused: true,
+  notifyCompletion: false, notifyInput: false, muteFocused: true, onboardingDone: false,
 };
 
 type DesktopState = {
@@ -254,7 +255,10 @@ if (typeof window !== "undefined") {
       (s.prompts[id]?.attachments.length || prev.prompts[id]?.attachments.length));
     // Let synchronous draft-to-session transfers finish before pruning.
     if (changed) queueMicrotask(() => flushDrafts());
-    else saveTimer = setTimeout(() => flushDrafts(), 250);
+    else {
+      markDraftChanged();
+      saveTimer = setTimeout(() => flushDrafts(), 250);
+    }
   });
   useDesk.subscribe((s, prev) => {
     if (checkingOwners || useDraftStatus.getState().readError) return;

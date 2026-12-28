@@ -1,0 +1,54 @@
+appId: dev.flow.ade
+productName: Flow
+copyright: Copyright © 2026 Flow Contributors
+
+directories:
+  app: apps/desktop/build/app
+  buildResources: apps/desktop/build
+  output: release
+
+asar: true
+npmRebuild: false
+nodeGypRebuild: false
+
+files:
+  - "**/*"
+
+extraResources:
+  - from: apps/desktop/build/server
+    to: server
+    filter:
+      - "**/*"
+  - from: apps/desktop/build/server/node_modules
+    to: server/node_modules
+    filter:
+      - "**/*"
+
+win:
+  icon: apps/desktop/build/icon.ico
+  artifactName: Flow-${version}-${os}-${arch}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Flow
+  uninstallDisplayName: Flow
+  deleteAppDataOnUninstall: false
+  artifactName: Flow-Setup-${version}.${ext}
+
+publish:
+  - provider: github
+    owner: jiangzuojiben
+    repo: Flow
+    releaseType: release

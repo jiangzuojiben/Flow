@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { holdDraftWrite } from "./draft-opt-out-cases.mjs";
+import { assertQueueCommand, holdDraftWrite } from "./draft-opt-out-cases.mjs";
 
 const optIn = "同时保留草稿附件";
 const original = "原正文\n第二行 🍊";
@@ -26,11 +26,11 @@ export async function verifyRequest(page, { button, server, projects, queue, ini
   await page.evaluate(() => window.setFault("blocked"));
   await button(target ? "发送" : "加入待发队列").click();
   await page.waitForFunction(() => window.commands.length);
-  assert.deepEqual(await page.evaluate(() => window.commands), [target ? {
+  const commands = await page.evaluate(() => window.commands);
+  if (target) assert.deepEqual(commands, [{
     type: "session.send", sessionId: projects[target].session, prompt, images,
-  } : {
-    type: "session.queue", sessionId: projects[0].session, operation: { action: "add", prompt, images },
   }]);
+  else assertQueueCommand(commands, projects[0].session, prompt, images);
   assert.deepEqual(queue(), initialQueue);
   for (const { session } of projects.slice(0, 2)) {
     assert.equal(server.store.getAgentSession(session).policy, "plan_readonly");

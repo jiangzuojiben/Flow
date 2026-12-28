@@ -3,7 +3,7 @@ import {
   ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
   CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, House, Layers,
   List, MessageSquare, MessageSquarePlus, PanelLeft, Pencil, Pin, Plus, Search, Settings,
-  SquareTerminal, Trash2, Users, X,
+  Sparkles, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
@@ -54,6 +54,7 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
     </Action>
     <hr/>
     <Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
+    <Action icon={<Sparkles/>} onClick={() => show({ type: "onboarding", replay: true })}>开始引导</Action>
     <Action shortcut="help" onClick={() => show({ type: "shortcuts" })}>键盘快捷键</Action>
   </Popup>;
 }

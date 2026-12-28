@@ -1,4 +1,5 @@
 import { build } from "esbuild";
+import { copyFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,7 +11,7 @@ const shared = {
   platform: "node",
   target: "node22",
   format: "cjs",
-  external: ["electron"],
+  external: ["electron", "electron-updater"],
   sourcemap: true,
 };
 
@@ -25,6 +26,12 @@ await Promise.all([
     entryPoints: [resolve(root, "electron/preload.ts")],
     outfile: resolve(root, "dist-electron/preload.cjs"),
   }),
+  build({
+    ...shared,
+    entryPoints: [resolve(root, "electron/splashPreload.ts")],
+    outfile: resolve(root, "dist-electron/splash-preload.cjs"),
+  }),
 ]);
+copyFileSync(resolve(root, "electron/splash.html"), resolve(root, "dist-electron/splash.html"));
 
-console.log("[flow-desktop] built dist-electron/{main,preload}.cjs");
+console.log("[flow-desktop] built dist-electron/{main,preload,splash-preload}.cjs + splash.html");

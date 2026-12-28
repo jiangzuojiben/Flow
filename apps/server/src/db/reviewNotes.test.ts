@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { reviewBody, reviewLocation, type FlowCommand, type ReviewNote, type ReviewOperation, type ReviewSource } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
+import { renameReviewNotes } from "./reviewNotes.js";
 
 const before: ReviewSource = {
   path: "src/工作 记录.ts", side: "before", from: 2, to: 3, excerpt: "  const i = 1;\n  return values[i];  ",
@@ -234,5 +235,132 @@ describe("delivery receipts", () => {
     await vi.waitFor(() => expect(state().status).toBe("idle"));
     expect(await notes()).toEqual(changed);
     expect(spy.mock.calls.map(([req]) => req.prompt)).toEqual([op.prompt, op.prompt]);
+  });
+
+  it("remaps persisted review_notes paths on file and directory renames across restarts without breaking workspace isolation or active deliveries", async () => {
+    const wt = runtime.store.getWorktree(worktreeId)!;
+    const other = await project("two");
+    mkdirSync(join(wt.path, "src/nested"), { recursive: true });
+    mkdirSync(join(wt.path, "src-old"), { recursive: true });
+    writeFileSync(join(wt.path, "src/first.md"), "first\n");
+    writeFileSync(join(wt.path, "src/nested/second.ts"), "second\n");
+    writeFileSync(join(wt.path, "src/queued.ts"), "queued\n");
+    writeFileSync(join(wt.path, "src-old/keep.ts"), "keep\n");
+    writeFileSync(join(wt.path, "unrelated.ts"), "unrelated\n");
+
+    const fileNote = { ...before, path: "src/first.md" };
+    const nestedNote = { ...after, path: "src/nested/second.ts" };
+    const siblingNote = { ...before, path: "src-old/keep.ts" };
+    const queuedNote = { ...before, path: "src/queued.ts" };
+    await notes(add(fileNote, "单文件意见"));
+    await notes(add(nestedNote, "目录内意见"));
+    await notes(add(siblingNote, "兄弟目录意见"));
+    const all = await notes(add(queuedNote, "已入队意见"));
+    const queuedItem = all.find(n => n.path === "src/queued.ts")!;
+    await notes(add(fileNote, "其他工作区意见"), other.id);
+
+    // Queue one note before renaming its parent directory.
+    const queuedPrompt = content([queuedItem]);
+    await queue({ action: "add", prompt: queuedPrompt, reviewRefs: refs([queuedItem]) });
+
+    const reviewEventCount = () =>
+      runtime.store.getSnapshot().recentEvents.filter(e => e.type === "review.changed" && e.entityId === worktreeId).length;
+    const eventsBeforeUnrelated = reviewEventCount();
+    await runtime.executeCommand({
+      type: "files.rename", worktreeId, path: "unrelated.ts", name: "still-unrelated.ts", directory: false,
+    });
+    expect(reviewEventCount()).toBe(eventsBeforeUnrelated);
+
+    // Single-file rename updates exact path and emits review.changed.
+    await runtime.executeCommand({
+      type: "files.rename", worktreeId, path: "src/first.md", name: "第一份.md", directory: false,
+    });
+    expect(reviewEventCount()).toBe(eventsBeforeUnrelated + 1);
+    expect((await notes()).map(n => [n.text, n.path])).toEqual([
+      ["单文件意见", "src/第一份.md"],
+      ["目录内意见", "src/nested/second.ts"],
+      ["兄弟目录意见", "src-old/keep.ts"],
+      ["已入队意见", "src/queued.ts"],
+    ]);
+
+    // Directory rename updates only src/ descendants for draftable notes, keeping src-old/ and queued notes intact.
+    await runtime.executeCommand({
+      type: "files.rename", worktreeId, path: "src", name: "笔记", directory: true,
+    });
+    expect(reviewEventCount()).toBe(eventsBeforeUnrelated + 2);
+    expect((await notes()).map(n => [n.text, n.path])).toEqual([
+      ["单文件意见", "笔记/第一份.md"],
+      ["目录内意见", "笔记/nested/second.ts"],
+      ["兄弟目录意见", "src-old/keep.ts"],
+      ["已入队意见", "src/queued.ts"],
+    ]);
+    // Other worktree is isolated.
+    expect((await notes(undefined, other.id)).map(n => n.path)).toEqual(["src/first.md"]);
+
+    // Survives server restart and still acknowledges the queued note on dequeue & prevents duplicate send.
+    await restart();
+    const afterRestart = await notes();
+    expect(afterRestart.map(n => [n.text, n.path, n.delivery?.status])).toEqual([
+      ["单文件意见", "笔记/第一份.md", undefined],
+      ["目录内意见", "笔记/nested/second.ts", undefined],
+      ["兄弟目录意见", "src-old/keep.ts", undefined],
+      ["已入队意见", "src/queued.ts", "queued"],
+    ]);
+    expect((await notes(undefined, other.id)).map(n => n.path)).toEqual(["src/first.md"]);
+
+    const queuedAfterRestart = afterRestart.find(n => n.text === "已入队意见")!;
+    await expect(send([queuedAfterRestart], queuedPrompt)).rejects.toThrow(/已在队列/);
+
+    // Editing the paused queue item preserves the link, and resuming delivers & deletes the queued note.
+    const spy = vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockResolvedValue(result);
+    const qid = state().queue!.items[0].id;
+    await queue({ action: "save", id: qid, original: queuedPrompt, prompt: queuedPrompt + "\n\n补充说明" });
+    expect((await notes()).find(n => n.text === "已入队意见")?.delivery?.status).toBe("queued");
+    await queue({ action: "resume" });
+    await vi.waitFor(() => expect(state().status).toBe("idle"));
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect((await notes()).map(n => [n.text, n.path])).toEqual([
+      ["单文件意见", "笔记/第一份.md"],
+      ["目录内意见", "笔记/nested/second.ts"],
+      ["兄弟目录意见", "src-old/keep.ts"],
+    ]);
+
+    // Failed/aborted notes remain draftable and follow subsequent renames.
+    const draftNote = (await notes())[0];
+    vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockRejectedValueOnce(new Error("offline"));
+    await send([draftNote]);
+    await vi.waitFor(() => expect(state().status).toBe("error"));
+    expect((await notes())[0].delivery?.status).toBe("failed");
+    await runtime.executeCommand({
+      type: "files.rename", worktreeId, path: "笔记/第一份.md", name: "第二份.md", directory: false,
+    });
+    expect((await notes())[0]).toMatchObject({ path: "笔记/第二份.md", delivery: { status: "failed" } });
+  });
+
+  it("applies case-insensitive matching on Windows paths and preserves sending/delivered receipts", async () => {
+    await notes(add({ ...before, path: "SRC/CaseFile.ts" }, "大小写路径"));
+    expect(renameReviewNotes(runtime.store, worktreeId, "C:\\demo", {
+      from: "src", path: "Renamed", directory: true,
+    })).toBe(1);
+    expect((await notes())[0].path).toBe("Renamed/CaseFile.ts");
+
+    expect(renameReviewNotes(runtime.store, worktreeId, "C:\\demo", {
+      from: "renamed/casefile.ts", path: "Renamed/final.ts", directory: false,
+    })).toBe(1);
+    expect((await notes())[0].path).toBe("Renamed/final.ts");
+
+    // A delivered note retained after cleanup failure keeps its path so duplicate sends stay blocked.
+    const saved = await notes();
+    const spy = vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockResolvedValue(result);
+    runtime.store.db.exec(`CREATE TEMP TRIGGER fail_cleanup_rename BEFORE DELETE ON review_notes
+      BEGIN SELECT RAISE(ABORT, 'cleanup unavailable'); END`);
+    await send(saved);
+    await vi.waitFor(() => expect(state().status).toBe("idle"));
+    expect(renameReviewNotes(runtime.store, worktreeId, "C:\\demo", {
+      from: "Renamed/final.ts", path: "Renamed/moved.ts", directory: false,
+    })).toBe(0);
+    expect((await notes())[0]).toMatchObject({ path: "Renamed/final.ts", delivery: { status: "delivered" } });
+    await expect(send(saved)).rejects.toThrow(/已经发送/);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });
