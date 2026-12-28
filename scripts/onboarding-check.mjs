@@ -91,7 +91,7 @@ async function testOnboardingWizardFlow() {
 
     // Step 3: Agents
     await wizard.getByText("配置本机智能体与偏好").waitFor();
-    await wizard.getByText("Flow Mock", { exact: true }).click();
+    await wizard.getByRole("radiogroup", { name: "默认智能体" }).getByText("Flow Mock", { exact: true }).click();
     await wizard.getByRole("button", { name: "下一步" }).click();
 
     // Step 4: Terminal (Windows)
