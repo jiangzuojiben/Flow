@@ -11,6 +11,7 @@ import { flow, notice, openChat, report, show } from "../../workbench/actions";
 import { AssigneeField, HubBadge, isAssignedTo } from "./TeamHubDialog";
 import { TempCard, TempTicketDialog } from "./TempTickets";
 import { QuickTicketDialog, type QuickTicketSeed } from "./QuickTicketDialog";
+import { EpicDeliveryControls } from "./EpicLandDialog";
 import { TicketDrawer } from "./TicketDrawer";
 import { setTicketStatus } from "./TicketReview";
 import {
@@ -546,6 +547,17 @@ export function TicketBoard({
     </div>;
   };
 
+  const renderEpicControls = (epic: TicketEpicRecord, siblings: TeamTicketRecord[]) => <>
+    {renderEpicAutoRunControls(epic, siblings)}
+    <EpicDeliveryControls
+      key={epic.createdAt}
+      epic={epic}
+      siblings={siblings}
+      autoRun={autoRunsByEpic.get(ticketKey(epic))}
+      syncing={syncing}
+    />
+  </>;
+
   const renderPrimaryAction = (ticket: TeamTicketRecord, siblings: TeamTicketRecord[]) => {
     const key = ticketKey(ticket);
     const busy = busyTicketKey === key;
@@ -865,15 +877,14 @@ export function TicketBoard({
                               {scope === "all" && <ProjectBadge projectId={epic.projectId}/>}
                               <span className="bitable-epic-title">{epic.id} · {epic.title}</span>
                             </button>
-                            <span className="bitable-epic-desc truncate" title={epic.summary}>{epic.summary}</span>
-                            <span className="spacer"/>
-                            {renderEpicAutoRunControls(epic, siblings)}
-                            <span className="bitable-epic-progress" title={`已完成 ${doneCount}/${siblings.length}`}>
+                            <span className="bitable-epic-progress" title={`子单已完成 ${doneCount}/${siblings.length}`}>
                               <span className="bitable-progress-track">
                                 <span className="bitable-progress-fill" style={{ width: `${pct}%` }}/>
                               </span>
-                              <span>{doneCount}/{siblings.length}</span>
+                              <span>子单 {doneCount}/{siblings.length}</span>
                             </span>
+                            <span className="bitable-epic-desc truncate" title={epic.summary}>{epic.summary}</span>
+                            {renderEpicControls(epic, siblings)}
                             <button
                               type="button"
                               className="bitable-group-add"
@@ -1115,8 +1126,8 @@ export function TicketBoard({
                         <strong className="kanban-epic-name truncate" title={`${epic.id} · ${epic.title}`}>
                           {epic.id} · {epic.title}
                         </strong>
-                        <span className="kanban-epic-count">{doneCount}/{siblings.length}</span>
-                        {renderEpicAutoRunControls(epic, siblings)}
+                        <span className="kanban-epic-count">子单 {doneCount}/{siblings.length}</span>
+                        {renderEpicControls(epic, siblings)}
                       </div>;
                     })}
                   </div>

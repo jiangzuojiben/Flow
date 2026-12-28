@@ -1,15 +1,48 @@
 import { runGit } from "./runGit.js";
-import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { readOrSaveFile } from "./workspaceFiles.js";
 import type {
   ChangedFileEntry,
+  EpicLandPolicy,
   ProjectRecord,
   WorktreeDiffSnapshot,
   WorktreeRecord,
 } from "@flow/shared";
+
+interface DeliveryCheckout {
+  head: string;
+  tree: string;
+  gitDir: string;
+  commonDir: string;
+  dirty: boolean;
+}
+
+export class DeliveryConflictError extends Error {
+  constructor(reason: string, readonly files: string[]) {
+    super(reason);
+  }
+}
+
+async function mergeTree(path: string, base: string, head: string, env?: NodeJS.ProcessEnv) {
+  try {
+    const { stdout } = await runGit(path, [
+      "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", base, head,
+    ], env);
+    const tree = stdout.split("\0")[0];
+    if (!tree) throw new Error("Git 未返回合入文件树。");
+    return tree;
+  } catch (error) {
+    // Exit 1 is a conflicted merge. Other failures (including an old Git)
+    // must never be treated as a clean preflight.
+    const { code, stdout } = error as { code?: number; stdout?: string };
+    if (code !== 1 || !stdout) throw error;
+    const [, ...paths] = stdout.split("\0");
+    throw new DeliveryConflictError("合入将产生冲突，请先在隔离工作树中解决。", paths.filter(Boolean));
+  }
+}
 
 function slugify(input: string): string {
   return (
@@ -338,6 +371,131 @@ export class GitWorktreeManager {
         capturedAt: now,
       };
     }
+  }
+
+  async deliveryCheckout(wt: WorktreeRecord): Promise<DeliveryCheckout> {
+    if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE || process.env.GIT_COMMON_DIR) {
+      throw new Error("当前环境指定了外部 Git 目录或暂存区，无法安全合入。");
+    }
+    const info = await runGit(wt.path, ["rev-parse", "--path-format=absolute", "--show-toplevel",
+      "--absolute-git-dir", "--git-common-dir", "HEAD", "HEAD^{tree}"]);
+    const [top, gitDir, commonDir, head, tree] = info.stdout.trimEnd().split(/\r?\n/);
+    // Git expands Windows short paths (e.g. the system temp directory).
+    if (!tree || realpathSync.native(top) !== realpathSync.native(wt.path)) throw new Error("工作区的 Git 根目录已变化。");
+    const { stdout } = await runGit(wt.path, ["--no-optional-locks", "status", "--porcelain=v2", "-z",
+      "--branch", "--no-ahead-behind", "--no-renames", "--ignore-submodules=none", "--untracked-files=normal"]);
+    const lines = stdout.split("\0").filter(Boolean);
+    // An interrupted rebase detaches HEAD. Keep the conflict action available
+    // only for the checkout that actually owns this operation.
+    const rebaseHead = join(gitDir, "rebase-merge", "head-name");
+    const rebasing = !wt.isMainCheckout && lines.includes("# branch.head (detached)") &&
+      existsSync(rebaseHead) && readFileSync(rebaseHead, "utf8").trim() === "refs/heads/" + wt.branch;
+    if ((!rebasing && !lines.includes("# branch.head " + wt.branch)) || !lines.includes("# branch.oid " + head)) {
+      throw new Error(`工作区分支或提交已变化，请确认当前检出的是 ${wt.branch}。`);
+    }
+    if (rebasing || lines.some(line => line.startsWith("u "))) {
+      const conflicts = await runGit(wt.path, ["diff", "--name-only", "--diff-filter=U", "-z", "--"]);
+      throw new DeliveryConflictError(rebasing ? `${wt.branch} 有未完成的变基，请在隔离工作树中处理。` :
+        `${wt.branch} 存在未解决的冲突。`, conflicts.stdout.split("\0").filter(Boolean));
+    }
+    if (["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "index.lock"]
+      .some(marker => existsSync(join(gitDir, marker)))) {
+      throw new Error(`${wt.branch} 有未完成的 Git 操作，请先处理。`);
+    }
+    return { gitDir, commonDir: realpathSync.native(commonDir), head, tree, dirty: lines.some(line => !line.startsWith("# ")) };
+  }
+
+  async previewDelivery(base: WorktreeRecord, source: WorktreeRecord, target: DeliveryCheckout, from: DeliveryCheckout) {
+    if (target.commonDir !== from.commonDir) throw new Error("母单工作树与基准工作区不属于同一仓库。");
+    // Even merge-tree writes objects. Keep preview blobs, synthetic commit and
+    // conflict trees out of the real object database and never create a ref.
+    const dir = mkdtempSync(join(tmpdir(), "flow-delivery-"));
+    try {
+      const objects = join(dir, "objects");
+      mkdirSync(objects);
+      const env = {
+        GIT_OBJECT_DIRECTORY: objects,
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: join(from.commonDir, "objects"),
+        GIT_INDEX_FILE: join(dir, "index"),
+        GIT_AUTHOR_NAME: "Flow", GIT_AUTHOR_EMAIL: "flow@localhost",
+        GIT_COMMITTER_NAME: "Flow", GIT_COMMITTER_EMAIL: "flow@localhost",
+      };
+      let sourceTree = from.tree;
+      let head = from.head;
+      if (from.dirty) {
+        copyFileSync(join(from.gitDir, "index"), env.GIT_INDEX_FILE);
+        await runGit(source.path, ["add", "-A"], env);
+        sourceTree = (await runGit(source.path, ["write-tree"], env)).stdout.trim();
+        if (sourceTree === from.tree) {
+          throw new Error("隔离工作树有未提交状态，但全部暂存后没有可提交的改动，请先核对暂存区。");
+        }
+        head = (await runGit(source.path, ["commit-tree", sourceTree, "-p", head, "-m", "Flow preview"], env)).stdout.trim();
+      }
+      return { sourceTree, tree: await mergeTree(base.path, target.head, head, env) };
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  async landDelivery(base: WorktreeRecord, source: WorktreeRecord, target: DeliveryCheckout, from: DeliveryCheckout,
+    preview: { sourceTree: string; tree: string }, mode: EpicLandPolicy["mode"], message: string,
+    { beforeMerge, rebaseAndVerify }: {
+      beforeMerge: () => void;
+      rebaseAndVerify?: (checkout: DeliveryCheckout) => Promise<DeliveryCheckout>;
+    }) {
+    const changed = "工作区在预检后发生了变化，已停止合入，请重新检查。";
+    const checkBase = async () => {
+      const current = await this.deliveryCheckout(base);
+      if (current.dirty || current.head !== target.head || current.commonDir !== target.commonDir) throw new Error(changed);
+    };
+    let head = from.head;
+    if (from.dirty) {
+      await checkBase();
+      const current = await this.deliveryCheckout(source);
+      if (current.head !== head || current.commonDir !== from.commonDir) throw new Error(changed);
+      await runGit(source.path, ["add", "-A"]);
+      if ((await runGit(source.path, ["write-tree"])).stdout.trim() !== preview.sourceTree) throw new Error(changed);
+      await runGit(source.path, ["commit", "-m", message]);
+      head = (await runGit(source.path, ["rev-parse", "HEAD"])).stdout.trim();
+    }
+    let sourceTree = preview.sourceTree;
+    if (rebaseAndVerify) {
+      await checkBase();
+      const current = await this.deliveryCheckout(source);
+      if (current.dirty || current.head !== head || current.tree !== sourceTree || current.commonDir !== from.commonDir) {
+        throw new Error(changed);
+      }
+      beforeMerge();
+      const rebased = await rebaseAndVerify(current);
+      if (rebased.dirty || rebased.tree !== preview.tree || rebased.commonDir !== from.commonDir) throw new Error(changed);
+      head = rebased.head;
+      sourceTree = rebased.tree;
+    }
+    const merged = await mergeTree(base.path, target.head, head);
+    if (merged !== preview.tree) throw new Error(changed);
+    // Prepare exactly the checked tree. Fast-forwarding to it cannot stage
+    // unrelated base changes or leave a half-finished squash/merge in the index.
+    const parents = ["-p", target.head, ...(mode === "merge" ? ["-p", head] : [])];
+    const commit = rebaseAndVerify && mode === "merge" ? head :
+      (await runGit(base.path, ["commit-tree", merged, ...parents, "-m", message])).stdout.trim();
+    const latest = await this.deliveryCheckout(source);
+    if (latest.dirty || latest.head !== head || latest.tree !== sourceTree || latest.commonDir !== from.commonDir) throw new Error(changed);
+    await checkBase();
+    beforeMerge();
+    await runGit(base.path, ["merge", "--no-squash", "--ff-only", "--no-autostash", "--no-overwrite-ignore", commit]);
+    if ((await this.deliveryCheckout(base)).head !== commit) throw new Error(changed);
+    return { head, commit };
+  }
+
+  async deleteLandedBranch(project: ProjectRecord, wt: WorktreeRecord, head: string) {
+    const ref = "refs/heads/" + wt.branch;
+    const { stdout } = await runGit(project.repoPath, ["worktree", "list", "--porcelain", "-z"]);
+    if (wt.isMainCheckout || !wt.branch.startsWith("flow/") || stdout.split("\0").includes("branch " + ref)) {
+      throw new Error("该分支不是空闲的 Flow 临时分支，已保留。");
+    }
+    // Squash does not make the source an ancestor. Delete only the exact
+    // source tip that was incorporated, never a new commit made meanwhile.
+    await runGit(project.repoPath, ["update-ref", "--no-deref", "-d", ref, head]);
   }
 
   async assertRemovable(worktree: WorktreeRecord): Promise<void> {

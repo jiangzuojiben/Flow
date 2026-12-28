@@ -9,6 +9,8 @@ import type {
   DecisionGateRecord,
   DomainEventRecord,
   EpicAutoRunRecord,
+  EpicDeliveryState,
+  EpicLandPolicy,
   PermissionPolicy,
   PlanDecisionAction,
   PlanDecisionsExport,
@@ -567,6 +569,24 @@ export type FlowCommand =
       baseWorktreeId?: string;
     }
   | {
+      type: "ticket.epic.delivery.inspect";
+      projectId: string;
+      epicId: string;
+    }
+  | {
+      type: "ticket.epic.land";
+      projectId: string;
+      epicId: string;
+      mode?: EpicLandPolicy["mode"];
+      cleanupWorktree?: boolean;
+    }
+  | {
+      type: "ticket.epic.policy.set";
+      projectId: string;
+      epicId: string;
+      policy: Partial<Omit<EpicLandPolicy, "mode">> & { mode?: EpicLandPolicy["mode"] | "auto_merge" };
+    }
+  | {
       type: "ticket.epic.autorun";
       projectId: string;
       epicId: string;
@@ -796,6 +816,9 @@ export type FlowCommandResultMap = {
   "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[]; autoRun?: EpicAutoRunRecord };
   "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord; autoRun?: EpicAutoRunRecord };
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
+  "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
+  "ticket.epic.land": { delivery: EpicDeliveryState };
+  "ticket.epic.policy.set": { policy: EpicLandPolicy };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.update": { ticket: TeamTicketRecord };
   "ticket.delete": { deletedId: string };

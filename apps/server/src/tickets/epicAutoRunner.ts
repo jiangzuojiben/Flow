@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { agentPolicy, canLaunch, chooseAgent } from "@flow/shared";
@@ -6,6 +7,7 @@ import type {
   AgentProviderId,
   AgentSessionRecord,
   EpicAutoRunRecord,
+  EpicDeliveryState,
   ProjectRecord,
   TeamTicketRecord,
   TicketEpicRecord,
@@ -16,6 +18,7 @@ import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions/agentSessionService.js";
 import { runCommand } from "../workflow/runCommand.js";
+import { EpicDeliveryService } from "./epicDeliveryService.js";
 import type { TicketService } from "./ticketService.js";
 
 function epicKey(projectId: string, epicId: string): string {
@@ -77,6 +80,7 @@ const DEFAULT_MAX_VERIFY_RETRIES = 2;
 export interface EpicAutoRunnerOptions {
   maxVerifyRetries?: number;
   runVerifyCommand?: typeof runCommand;
+  delivery?: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
 }
 
 export class EpicAutoRunner {
@@ -89,6 +93,7 @@ export class EpicAutoRunner {
 
   private readonly maxVerifyRetries: number;
   private readonly runVerifyCommand: typeof runCommand;
+  private readonly delivery: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -104,6 +109,7 @@ export class EpicAutoRunner {
   ) {
     this.maxVerifyRetries = Math.max(0, options?.maxVerifyRetries ?? DEFAULT_MAX_VERIFY_RETRIES);
     this.runVerifyCommand = options?.runVerifyCommand ?? runCommand;
+    this.delivery = options?.delivery ?? new EpicDeliveryService(store, worktrees);
     this.reloadFromStore();
   }
 
@@ -138,10 +144,10 @@ export class EpicAutoRunner {
     );
   }
 
-  isWorktreeBusy(worktreeId: string): boolean {
+  isWorktreeBusy(worktreeId: string, owner?: EpicAutoRunRecord): boolean {
     for (const [key, record] of this.records.entries()) {
       if (
-        record.worktreeId === worktreeId &&
+        record !== owner && record.worktreeId === worktreeId &&
         (record.status === "running" || this.runningTasks.has(key))
       ) {
         return true;
@@ -200,13 +206,17 @@ export class EpicAutoRunner {
     const hasPendingMine = siblings.some(
       t => this.isMine(t) && (t.status === "open" || t.status === "in_progress")
     );
-    if (!hasPendingMine) {
+    const prev = this.records.get(key);
+    const retryDelivery = !params.ifHasMineOnly && (prev?.status === "paused" || prev?.status === "failed") &&
+      snap.worktrees.some(w => w.id === prev.worktreeId && w.status !== "archived" && existsSync(w.path)) &&
+      siblings.some(t => t.id === prev.completedTicketIds.at(-1) && this.isMine(t) &&
+        t.worktreeId === prev.worktreeId && (t.status === "in_review" || t.status === "done"));
+    if (!hasPendingMine && !retryDelivery) {
       if (params.ifHasMineOnly) return undefined;
       throw new Error("当前母单没有待执行的本人子单");
     }
 
     const priorPromise = active?.promise;
-    const prev = this.records.get(key);
     const controller = new AbortController();
     const now = new Date().toISOString();
     const record: EpicAutoRunRecord = {
@@ -218,6 +228,7 @@ export class EpicAutoRunner {
       activeTicketId: undefined,
       activeSessionId: undefined,
       completedTicketIds: prev?.completedTicketIds ? [...prev.completedTicketIds] : [],
+      verifiedHead: prev?.verifiedHead,
       lastError: undefined,
       updatedAt: now,
     };
@@ -546,6 +557,63 @@ export class EpicAutoRunner {
     return lines.join("\n");
   }
 
+  private async verify(wt: WorktreeRecord, command: string | undefined, label: string, signal: AbortSignal) {
+    signal.throwIfAborted();
+    if (!command?.trim()) return;
+    const result = await this.runVerifyCommand(wt.path, command.trim(), signal, 180_000);
+    this.events.onWorktreeChanged?.(wt.id);
+    signal.throwIfAborted();
+    if (!result.ok) {
+      const summary = summarizeVerifyFailure(result.stderr, result.stdout);
+      return `${label}失败 (exit ${result.exitCode})${summary ? `: ${summary}` : ""}`;
+    }
+  }
+
+  private requestDecision(delivery: EpicDeliveryState, sessionId: string, reason: string) {
+    const { projectId, epicId, branch, baseBranch, conflictFiles } = delivery;
+    const title = `${epicId} · ${delivery.cleanupError ? "工作树清理" : "自动合入"}需要人工处理`;
+    if (this.store.getSnapshot().decisionGates.some(g => g.projectId === projectId &&
+        g.sourceType === "session" && g.sourceId === sessionId && g.title === title && g.status === "needs_you")) return;
+    this.store.insertDecisionGate({
+      id: randomUUID(), projectId, sourceType: "session", sourceId: sessionId, title,
+      question: `${reason} 请核对后手动处理。`,
+      evidenceSummary: [branch && baseBranch ? `${branch} → ${baseBranch}` : branch,
+        ...conflictFiles].filter(Boolean).join("\n"),
+      options: [{ id: "manual", label: "我来处理", recommended: true }, { id: "defer", label: "暂缓处理" }],
+      status: "needs_you", createdAt: new Date().toISOString(),
+    });
+  }
+
+  private async finishEpic(key: string, controller: AbortController, wt: WorktreeRecord, siblings: TeamTicketRecord[]) {
+    const run = this.records.get(key)!;
+    const { signal } = controller;
+    const policy = this.delivery.getPolicy(run);
+    const failure = await this.verify(wt, policy.verifyCommand, `${run.epicId} 母单总检`, signal);
+    signal.throwIfAborted();
+    const last = siblings.find(t => t.id === run.completedTicketIds.at(-1));
+    const canLand = !failure && !!run.verifiedHead && !!last && siblings.every(t => t.status === "done" ||
+      (t.status === "in_review" && this.isMine(t) && run.completedTicketIds.includes(t.id)));
+    const delivery = await this.delivery.finishAutoRun({
+      run, policy, signal,
+      verifiedTickets: canLand ? new Map(siblings.map(t => [t.id, t.updatedAt])) : undefined,
+    });
+    if (delivery.status !== "landed") signal.throwIfAborted();
+    if (failure) {
+      this.patchRun(key, controller, { status: "failed", lastError: failure, delivery });
+      return;
+    }
+    const reason = delivery.cleanupError ?? delivery.reason;
+    if (policy.autoLand && canLand && reason && delivery.status !== "no_changes") {
+      const sessionId = last?.sessionId ?? run.activeSessionId;
+      if (sessionId) this.requestDecision(delivery, sessionId, reason);
+      this.patchRun(key, controller, { status: "paused", lastError: reason, delivery });
+      return;
+    }
+    this.patchRun(key, controller, {
+      status: "completed", activeTicketId: undefined, activeSessionId: undefined, lastError: undefined, delivery,
+    });
+  }
+
   private async runLoop(
     key: string,
     controller: AbortController,
@@ -646,12 +714,7 @@ export class EpicAutoRunner {
                 : "等待其他成员完成前置单",
             });
           } else {
-            this.patchRun(key, controller, {
-              status: "completed",
-              activeTicketId: undefined,
-              activeSessionId: undefined,
-              lastError: undefined,
-            });
+            await this.finishEpic(key, controller, epicWt, siblings);
           }
           return;
         }
@@ -709,6 +772,14 @@ export class EpicAutoRunner {
           return;
         }
 
+        const checkout = project.isGitRepo ? await this.tickets.checkAutoCheckout(epicWt, nextTicket) : undefined;
+        signal.throwIfAborted();
+        if (checkout && processedInRun.size && checkout.head !== this.records.get(key)?.verifiedHead) {
+          throw new Error("母单隔离工作树在两张子单之间出现了其他提交，请先核对。");
+        }
+        if (checkout?.dirty && !(nextTicket.status === "in_progress" && nextTicket.worktreeId === epicWt.id)) {
+          throw new Error("母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。");
+        }
         const claimedTicket = await this.tickets.bindAutoTicket({
           projectId,
           ticketId: nextTicket.id,
@@ -797,9 +868,11 @@ export class EpicAutoRunner {
           return;
         }
 
-        const latestContext = await this.tickets.loadEpicContext(projectId, epicId).catch(() => undefined);
-        const freshTicket =
-          latestContext?.siblings.find(t => t.id === claimedTicket.id) ?? claimedTicket;
+        const latestContext = await this.tickets.loadEpicContext(projectId, epicId);
+        const freshTicket = latestContext.siblings.find(t => t.id === claimedTicket.id);
+        if (!freshTicket || !this.isMine(freshTicket) || freshTicket.sessionId !== session.id) {
+          throw new Error(`${claimedTicket.id} 已被移除或重新分配，请核对后继续。`);
+        }
         const verifyCmd = freshTicket.verifyCommand?.trim();
         if (verifyCmd) {
           for (let attempt = 0; attempt <= this.maxVerifyRetries; attempt += 1) {
@@ -845,15 +918,20 @@ export class EpicAutoRunner {
           }
         }
 
+        let verifiedHead: string | undefined;
+        if (checkout) {
+          verifiedHead = await this.tickets.commitAutoTicket(epicWt, freshTicket, checkout.head, signal);
+          this.events.onWorktreeChanged?.(epicWt.id);
+        }
+        signal.throwIfAborted();
         await this.tickets.completeAutoTicket(projectId, claimedTicket.id, t => this.isMine(t));
         processedInRun.add(claimedTicket.id);
 
         const prevCompleted = this.records.get(key)?.completedTicketIds ?? [];
-        const completedTicketIds = prevCompleted.includes(claimedTicket.id)
-          ? prevCompleted
-          : [...prevCompleted, claimedTicket.id];
+        const completedTicketIds = [...prevCompleted.filter(id => id !== claimedTicket.id), claimedTicket.id];
         this.patchRun(key, controller, {
           completedTicketIds,
+          verifiedHead,
           lastError: undefined,
         });
       }

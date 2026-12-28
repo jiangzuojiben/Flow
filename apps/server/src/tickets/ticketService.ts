@@ -763,6 +763,36 @@ export class TicketService {
     });
   }
 
+  async checkAutoCheckout(wt: WorktreeRecord, ticket: TeamTicketRecord): Promise<{ head: string; dirty: boolean }> {
+    if (wt.isMainCheckout || wt.projectId !== ticket.projectId || !wt.branch.startsWith("flow/") ||
+        (ticket.worktreeId === wt.id && ticket.branch && ticket.branch !== wt.branch) ||
+        this.store.getSnapshot().teamTickets.some(t => t.worktreeId === wt.id && t.epicId !== ticket.epicId) ||
+        this.store.hasRunningTasks(wt.id)) {
+      throw new Error("请确认母单使用的是独占且空闲的 Flow 隔离工作树。");
+    }
+    return this.worktrees.deliveryCheckout(wt);
+  }
+
+  // Keep Git outside mutateAutoTicket: a hub conflict can replay its callback.
+  async commitAutoTicket(wt: WorktreeRecord, ticket: TeamTicketRecord, head: string, signal: AbortSignal) {
+    const before = await this.checkAutoCheckout(wt, ticket);
+    signal.throwIfAborted();
+    if (before.head !== head || ticket.worktreeId !== wt.id || ticket.status !== "in_progress") {
+      throw new Error(`${ticket.id} 的提交或单子绑定已变化，请先核对。`);
+    }
+    if (!before.dirty) return head;
+    const title = ticket.title.replace(/\s+/g, " ").trim();
+    await runGit(wt.path, ["add", "-A"]);
+    signal.throwIfAborted();
+    await runGit(wt.path, ["commit", "-m", `feat(${ticket.id}): ${title}`]);
+    const after = await this.worktrees.deliveryCheckout(wt);
+    if (after.dirty || after.head === head) throw new Error(`${ticket.id} 提交后工作树仍有改动，请先核对。`);
+    this.store.appendEvent("worktree.committed", wt.id, {
+      branch: wt.branch, commitSha: after.head, epicId: ticket.epicId, ticketId: ticket.id,
+    });
+    return after.head;
+  }
+
   completeAutoTicket(
     projectId: string,
     ticketId: string,
