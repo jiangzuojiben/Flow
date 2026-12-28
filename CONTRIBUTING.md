@@ -13,18 +13,19 @@ Flow 公开可读，代码协作仅限受邀成员。请在本仓库创建开发
 
 ## Windows 必需检查
 
-在仓库根目录依次执行以下命令。任何一步失败都要先排查。最后一条直接复用构建产物。
+在仓库根目录依次执行以下命令。任何一步失败都要先排查。最后两条直接复用构建产物。
 
 ```powershell
 npm ci
 npm run typecheck
-npm run typecheck -w @flow/desktop
+npm run typecheck:electron
 npm test
 npm run build
 node scripts/start-check.mjs
+node scripts/desktop-check.mjs --suite=smoke
 ```
 
-[PR 工作流](.github/workflows/pr-ci.yml) 在 Windows 2025 上检查 PR 和目标分支的合并版本。运行摘要会标明源提交和合并版本。只有同一 PR 的旧运行可被新运行取代。冲突、落后于主分支、未解决的评审讨论或必需检查未通过都会阻止合并。不要通过跳过测试来消除失败。
+[PR 工作流](.github/workflows/pr-ci.yml) 在 Windows 2025 上并行运行「构建 + 类型检查 + 启停与首屏 UI 冒烟」、「常规单测（`npm run test:unit`）」和「Windows ConPTY 测试（`npm run test:conpty`）」，再由必需检查任务 `Flow PR Windows` 统一汇聚结果。运行摘要会标明源提交、合并版本与各并行项状态。只有同一 PR 的旧运行可被新运行取代（仅编辑 PR 标题或正文不会重跑）。冲突、落后于主分支、未解决的评审讨论或必需检查未通过都会阻止合并。不要通过跳过测试来消除失败。
 
 ## 完整回归
 

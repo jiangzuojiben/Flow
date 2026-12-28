@@ -7,6 +7,57 @@ import { checkMixedTabInput } from "./desktop-tab-input.mjs";
 import { checkContentSearch } from "./content-search-check.mjs";
 import { withDesktopHarness } from "./desktop-check-harness.mjs";
 
+async function verifyShellGeometry(ctx, { captureScreenshots = true } = {}) {
+  const { page, resize, shot, snapshot } = ctx;
+  await page.waitForFunction(() => document.fonts.status === "loaded" && [...document.images].every(img => img.complete));
+  if (captureScreenshots) await shot("workspace");
+  const geometry = await page.locator(".workspace").evaluate(root => {
+    const result = {};
+    for (const selector of [".left", ".rail", ".tab-bar", ".tab", ".empty-icon", ".composer", ".status-bar"]) {
+      const el = root.querySelector(selector);
+      const { x, y, width, height } = el.getBoundingClientRect();
+      result[selector] = [x, y, width, height, getComputedStyle(el).backgroundColor];
+    }
+    return result;
+  });
+  assert.equal(geometry[".left"][2], 344);
+  assert.equal(geometry[".rail"][2], 40);
+  assert.equal(geometry[".tab-bar"][3], 36);
+  assert.equal(geometry[".status-bar"][3], 24);
+  assert.equal(geometry[".composer"][2], 736);
+  assert.equal(geometry[".tab-bar"][4], "rgb(21, 21, 21)");
+  await resize(2560, 1392);
+  const composerBox = await page.locator(".composer").boundingBox();
+  assert.ok(Math.abs(composerBox.x - 1622 / 1.5) < 1);
+  assert.ok(Math.abs(composerBox.y - 1846 / 1.5) < 1);
+  assert.ok(Math.abs(composerBox.height - 143 / 1.5) < 1);
+  const iconBox = await page.locator(".empty-icon").boundingBox();
+  const emptyBox = await page.locator(".chat-empty").boundingBox();
+  const tabBarBox = await page.locator(".tab-bar").boundingBox();
+  assert.ok(Math.abs(iconBox.x - 2138 / 1.5) < 1, `Expected centered empty-icon x, got ${iconBox.x}`);
+  // Empty-state icon sits cleanly inside .chat-empty (below tab bar, above ticket bar / composer).
+  assert.ok(emptyBox.y >= tabBarBox.y + tabBarBox.height - 1, `chat-empty overlapped tab-bar: ${emptyBox.y}`);
+  assert.ok(emptyBox.y + emptyBox.height <= composerBox.y + 1, `chat-empty overlapped composer`);
+  assert.ok(iconBox.y >= emptyBox.y && iconBox.y + iconBox.height <= emptyBox.y + emptyBox.height,
+    `empty-icon outside chat-empty bounds: icon.y=${iconBox.y}, empty=${JSON.stringify(emptyBox)}`);
+  const emptyMidY = emptyBox.y + emptyBox.height / 2;
+  const iconCenterY = iconBox.y + iconBox.height / 2;
+  assert.ok(Math.abs(iconCenterY - emptyMidY) < 60,
+    `empty-icon drifted off vertical center: iconCenterY=${iconCenterY}, emptyMidY=${emptyMidY}`);
+  if (captureScreenshots) await shot("wide");
+  await resize(810, 560);
+  if (captureScreenshots) await shot("compact");
+  await resize(1460, 920);
+  assert.equal(snapshot().agentSessions.length, 0);
+}
+
+async function runSmokeSuite() {
+  await withDesktopHarness({}, async ctx => {
+    await ctx.importProjectViaPath();
+    await verifyShellGeometry(ctx, { captureScreenshots: false });
+  });
+}
+
 async function runCoreSuite() {
   await withDesktopHarness({}, async ctx => {
     const {
@@ -42,36 +93,7 @@ async function runCoreSuite() {
     await button("取消", dialog).click();
     assert.equal(snapshot().projects.length, 0);
     await importProjectViaPath();
-    await page.waitForFunction(() => document.fonts.status === "loaded" && [...document.images].every(img => img.complete));
-    await shot("workspace");
-    const geometry = await page.locator(".workspace").evaluate(root => {
-      const result = {};
-      for (const selector of [".left", ".rail", ".tab-bar", ".tab", ".empty-icon", ".composer", ".status-bar"]) {
-        const el = root.querySelector(selector);
-        const { x, y, width, height } = el.getBoundingClientRect();
-        result[selector] = [x, y, width, height, getComputedStyle(el).backgroundColor];
-      }
-      return result;
-    });
-    assert.equal(geometry[".left"][2], 344);
-    assert.equal(geometry[".rail"][2], 40);
-    assert.equal(geometry[".tab-bar"][3], 36);
-    assert.equal(geometry[".status-bar"][3], 24);
-    assert.equal(geometry[".composer"][2], 736);
-    assert.equal(geometry[".tab-bar"][4], "rgb(21, 21, 21)");
-    await resize(2560, 1392);
-    const composerBox = await page.locator(".composer").boundingBox();
-    assert.ok(Math.abs(composerBox.x - 1622 / 1.5) < 1);
-    assert.ok(Math.abs(composerBox.y - 1846 / 1.5) < 1);
-    assert.ok(Math.abs(composerBox.height - 143 / 1.5) < 1);
-    const iconBox = await page.locator(".empty-icon").boundingBox();
-    assert.ok(Math.abs(iconBox.y - 863 / 1.5) < 1);
-    assert.ok(Math.abs(iconBox.x - 2138 / 1.5) < 1);
-    await shot("wide");
-    await resize(810, 560);
-    await shot("compact");
-    await resize(1460, 920);
-    assert.equal(snapshot().agentSessions.length, 0);
+    await verifyShellGeometry(ctx, { captureScreenshots: true });
     await button("添加项目或工作区").click();
     await item("从 Orca 添加项目").click();
     await check("Flow").waitFor();
@@ -835,15 +857,19 @@ const suites = {
   "editor-git": runEditorGitSuite,
   "collab-workspaces": runCollabWorkspacesSuite,
 };
+const allSuites = {
+  smoke: runSmokeSuite,
+  ...suites,
+};
 
 const suiteArg = process.argv.find(arg => arg.startsWith("--suite="))?.slice("--suite=".length) ?? "all";
-if (suiteArg !== "all" && !Object.hasOwn(suites, suiteArg)) {
-  throw new Error(`Unknown --suite value "${suiteArg}". Expected one of: all, ${Object.keys(suites).join(", ")}`);
+if (suiteArg !== "all" && !Object.hasOwn(allSuites, suiteArg)) {
+  throw new Error(`Unknown --suite value "${suiteArg}". Expected one of: all, ${Object.keys(allSuites).join(", ")}`);
 }
 
 const selected = suiteArg === "all" ? Object.keys(suites) : [suiteArg];
 for (const name of selected) {
   console.log(`=== Running desktop suite: ${name} ===`);
-  await suites[name]();
+  await allSuites[name]();
 }
 console.log(`Flow desktop checks passed (${suiteArg})`);

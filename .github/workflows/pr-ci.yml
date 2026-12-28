@@ -3,7 +3,7 @@ name: PR checks
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, ready_for_review, edited]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 permissions:
   contents: read
@@ -13,12 +13,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Flow PR Windows
+  build_and_smoke:
+    name: Build, typecheck & UI smoke
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
-      # A skipped required job counts as success. Reject foreign heads explicitly.
       - name: Check source repository
         if: github.event.pull_request.head.repo.full_name != github.repository
         run: throw 'Only branches in this repository are accepted.'
@@ -31,27 +30,112 @@ jobs:
           node-version: '24'
           cache: npm
 
-      - name: Record revisions
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          "Source: $env:HEAD_SHA  " >> $env:GITHUB_STEP_SUMMARY
-          "Merge: $env:GITHUB_SHA" >> $env:GITHUB_STEP_SUMMARY
-
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
       - name: Check workspace types
         run: npm run typecheck
-      - name: Check desktop and Electron types
-        run: npm run typecheck -w @flow/desktop
-      - name: Run Vitest
-        # A Windows short user path (RUNNER~1) changes the DSH fixture's escaped directory.
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-        run: npm test
+      - name: Check Electron main & preload types
+        run: npm run typecheck:electron
       - name: Build all workspaces
         run: npm run build
       - name: Check Electron startup and shutdown
         timeout-minutes: 5
         run: node scripts/start-check.mjs
+      - name: Set up Windows paths and offline default CLI
+        run: |
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          $bin = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'flow-offline-bin')
+          Set-Content -LiteralPath (Join-Path $bin 'codex.cmd') -Encoding ascii -Value '@exit /b 1'
+          $bin.FullName >> $env:GITHUB_PATH
+      - name: Check desktop UI smoke and layout
+        timeout-minutes: 3
+        run: node scripts/desktop-check.mjs --suite=smoke
+
+  test_unit:
+    name: Vitest unit & integration
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check source repository
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: throw 'Only branches in this repository are accepted.'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run unit & integration tests
+        # A Windows short user path (RUNNER~1) changes the DSH fixture's escaped directory.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: npm run test:unit
+
+  test_conpty:
+    name: Vitest Windows ConPTY
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Check source repository
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: throw 'Only branches in this repository are accepted.'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Run Windows ConPTY tests
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: npm run test:conpty
+
+  verify:
+    # Required check name bound in the `Flow · PR and Windows checks` ruleset.
+    name: Flow PR Windows
+    needs: [build_and_smoke, test_unit, test_conpty]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # A skipped required job counts as success. Reject foreign heads explicitly.
+      - name: Check source repository
+        if: github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "Only branches in this repository are accepted." >&2
+          exit 1
+
+      - name: Record revisions and aggregate results
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BUILD_RESULT: ${{ needs.build_and_smoke.result }}
+          UNIT_RESULT: ${{ needs.test_unit.result }}
+          CONPTY_RESULT: ${{ needs.test_conpty.result }}
+        run: |
+          {
+            echo "Source: $HEAD_SHA  "
+            echo "Merge: $GITHUB_SHA"
+            echo ""
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Build, typecheck & UI smoke | $BUILD_RESULT |"
+            echo "| Vitest unit & integration | $UNIT_RESULT |"
+            echo "| Vitest Windows ConPTY | $CONPTY_RESULT |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "$BUILD_RESULT" != "success" ] || [ "$UNIT_RESULT" != "success" ] || [ "$CONPTY_RESULT" != "success" ]; then
+            echo "One or more PR checks failed: build=$BUILD_RESULT unit=$UNIT_RESULT conpty=$CONPTY_RESULT" >&2
+            exit 1
+          fi
