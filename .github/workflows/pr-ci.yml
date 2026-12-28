@@ -4,22 +4,122 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
 
 permissions:
   contents: read
+  pull-requests: read
 
 concurrency:
-  group: flow-pr-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  group: ${{ github.event_name == 'merge_group' && format('flow-mq-{0}', github.sha) || format('flow-pr-{0}', github.event.pull_request.number) }}
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
+  detect_changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_code: ${{ steps.classify.outputs.run_code }}
+      run_packaging: ${{ steps.classify.outputs.run_packaging }}
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+      changed_count: ${{ steps.classify.outputs.changed_count }}
+    steps:
+      - name: Check source repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: |
+          echo "Only branches in this repository are accepted." >&2
+          exit 1
+
+      - name: Classify changed files
+        id: classify
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const docsOnlyPatterns = [
+              /\.md$/i,
+              /^\.github\/pull_request_template\.md$/i,
+              /^\.github\/release\.yml$/i,
+              /^\.github\/ISSUE_TEMPLATE\//i,
+              /^LICENSE(\.[^/]+)?$/i,
+            ];
+            const packagingPatterns = [
+              /^electron-builder\.yml$/i,
+              /^package\.json$/i,
+              /^package-lock\.json$/i,
+              /^(apps|packages)\/[^/]+\/package\.json$/i,
+              /^scripts\/(prepare-package|package-check|onboarding-check|release-prepare|release-tag|release-scripts\.test)\.mjs$/i,
+              /^scripts\/lib\/release-utils\.mjs$/i,
+              /^apps\/desktop\/(electron|scripts)\//i,
+              /^apps\/desktop\/public\/flow\.png$/i,
+              /onboarding/i,
+              /^\.github\/workflows\/(pr-ci|release)\.yml$/i,
+            ];
+
+            let files = [];
+            let conservativeAll = false;
+
+            if (context.eventName === 'pull_request') {
+              const prFiles = await github.paginate(github.rest.pulls.listFiles, {
+                ...context.repo,
+                pull_number: context.payload.pull_request.number,
+                per_page: 100,
+              });
+              for (const f of prFiles) {
+                if (f.filename) files.push(f.filename);
+                if (f.previous_filename) files.push(f.previous_filename);
+              }
+            } else if (context.eventName === 'merge_group') {
+              const mg = context.payload.merge_group;
+              const { data } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo,
+                basehead: `${mg.base_sha}...${mg.head_sha}`,
+              });
+              const compareFiles = data.files || [];
+              if (compareFiles.length === 0 || compareFiles.length >= 300) {
+                conservativeAll = true;
+              } else {
+                for (const f of compareFiles) {
+                  if (f.filename) files.push(f.filename);
+                  if (f.previous_filename) files.push(f.previous_filename);
+                }
+              }
+            } else {
+              conservativeAll = true;
+            }
+
+            files = [...new Set(files.map(f => f.replaceAll('\\', '/')))];
+            const docsOnly = !conservativeAll && files.length > 0 && files.every(f => docsOnlyPatterns.some(re => re.test(f)));
+            const runCode = conservativeAll || !docsOnly;
+            const matchedPackaging = conservativeAll
+              ? ['(conservative fallback)']
+              : files.filter(f => packagingPatterns.some(re => re.test(f)));
+            const runPackaging = conservativeAll || matchedPackaging.length > 0;
+
+            core.setOutput('run_code', String(runCode));
+            core.setOutput('run_packaging', String(runPackaging));
+            core.setOutput('docs_only', String(docsOnly));
+            core.setOutput('changed_count', String(files.length));
+
+            await core.summary
+              .addHeading('Change Classification')
+              .addTable([
+                ['Changed files', String(files.length)],
+                ['Docs-only fast path', String(docsOnly)],
+                ['Run Windows code checks', String(runCode)],
+                ['Run onboarding & packaging smoke', String(runPackaging)],
+              ])
+              .write();
+
   build_and_smoke:
     name: Build, typecheck & UI smoke
+    needs: [detect_changes]
+    if: needs.detect_changes.outputs.run_code == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
       - name: Check source repository
-        if: github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: throw 'Only branches in this repository are accepted.'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,6 +130,8 @@ jobs:
           node-version: '24'
           cache: npm
 
+      - name: Verify monorepo version sync
+        run: npm run version:check
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
       - name: Check workspace types
@@ -54,11 +156,13 @@ jobs:
 
   test_unit:
     name: Vitest unit & integration
+    needs: [detect_changes]
+    if: needs.detect_changes.outputs.run_code == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
       - name: Check source repository
-        if: github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: throw 'Only branches in this repository are accepted.'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -80,11 +184,13 @@ jobs:
 
   test_conpty:
     name: Vitest Windows ConPTY
+    needs: [detect_changes]
+    if: needs.detect_changes.outputs.run_code == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
       - name: Check source repository
-        if: github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: throw 'Only branches in this repository are accepted.'
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -103,39 +209,104 @@ jobs:
           TMP: ${{ runner.temp }}
         run: npm run test:conpty
 
+  package_and_onboarding:
+    name: Onboarding & Windows packaging smoke
+    needs: [detect_changes]
+    if: needs.detect_changes.outputs.run_packaging == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Check source repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: throw 'Only branches in this repository are accepted.'
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Build all workspaces
+        run: npm run build
+      - name: Check first-run onboarding wizard
+        timeout-minutes: 5
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: node scripts/onboarding-check.mjs
+      - name: Build unpacked Windows desktop app
+        timeout-minutes: 10
+        run: npm run dist:win:dir
+      - name: Smoke-test packaged Flow.exe and Node diagnostic fallback
+        timeout-minutes: 5
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: npm run test:package
+
   verify:
     # Required check name bound in the `Flow · PR and Windows checks` ruleset.
     name: Flow PR Windows
-    needs: [build_and_smoke, test_unit, test_conpty]
+    needs: [detect_changes, build_and_smoke, test_unit, test_conpty, package_and_onboarding]
     if: always() && !cancelled()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       # A skipped required job counts as success. Reject foreign heads explicitly.
       - name: Check source repository
-        if: github.event.pull_request.head.repo.full_name != github.repository
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
         run: |
           echo "Only branches in this repository are accepted." >&2
           exit 1
 
       - name: Record revisions and aggregate results
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          DETECT_RESULT: ${{ needs.detect_changes.result }}
+          RUN_CODE: ${{ needs.detect_changes.outputs.run_code }}
+          RUN_PACKAGING: ${{ needs.detect_changes.outputs.run_packaging }}
+          DOCS_ONLY: ${{ needs.detect_changes.outputs.docs_only }}
+          CHANGED_COUNT: ${{ needs.detect_changes.outputs.changed_count }}
           BUILD_RESULT: ${{ needs.build_and_smoke.result }}
           UNIT_RESULT: ${{ needs.test_unit.result }}
           CONPTY_RESULT: ${{ needs.test_conpty.result }}
+          PKG_RESULT: ${{ needs.package_and_onboarding.result }}
         run: |
           {
+            echo "Event: $EVENT_NAME  "
             echo "Source: $HEAD_SHA  "
-            echo "Merge: $GITHUB_SHA"
+            echo "Merge: $GITHUB_SHA  "
+            echo "Changed files: ${CHANGED_COUNT:-0} (docs_only=${DOCS_ONLY:-false}, run_code=${RUN_CODE:-false}, run_packaging=${RUN_PACKAGING:-false})"
             echo ""
-            echo "| Check | Result |"
-            echo "| --- | --- |"
-            echo "| Build, typecheck & UI smoke | $BUILD_RESULT |"
-            echo "| Vitest unit & integration | $UNIT_RESULT |"
-            echo "| Vitest Windows ConPTY | $CONPTY_RESULT |"
+            echo "| Check | Required | Result |"
+            echo "| --- | --- | --- |"
+            echo "| Detect changed paths | yes | $DETECT_RESULT |"
+            echo "| Build, typecheck & UI smoke | ${RUN_CODE:-false} | $BUILD_RESULT |"
+            echo "| Vitest unit & integration | ${RUN_CODE:-false} | $UNIT_RESULT |"
+            echo "| Vitest Windows ConPTY | ${RUN_CODE:-false} | $CONPTY_RESULT |"
+            echo "| Onboarding & Windows packaging smoke | ${RUN_PACKAGING:-false} | $PKG_RESULT |"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$BUILD_RESULT" != "success" ] || [ "$UNIT_RESULT" != "success" ] || [ "$CONPTY_RESULT" != "success" ]; then
-            echo "One or more PR checks failed: build=$BUILD_RESULT unit=$UNIT_RESULT conpty=$CONPTY_RESULT" >&2
+
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "Change detection failed: $DETECT_RESULT" >&2
             exit 1
+          fi
+
+          if [ "$RUN_CODE" = "true" ]; then
+            if [ "$BUILD_RESULT" != "success" ] || [ "$UNIT_RESULT" != "success" ] || [ "$CONPTY_RESULT" != "success" ]; then
+              echo "One or more required code checks failed: build=$BUILD_RESULT unit=$UNIT_RESULT conpty=$CONPTY_RESULT" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "$RUN_PACKAGING" = "true" ]; then
+            if [ "$PKG_RESULT" != "success" ]; then
+              echo "Required onboarding & packaging smoke check failed: pkg=$PKG_RESULT" >&2
+              exit 1
+            fi
           fi

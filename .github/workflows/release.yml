@@ -6,46 +6,213 @@ on:
       - 'v*.*.*'
   workflow_dispatch:
     inputs:
-      draft:
-        description: Create as draft GitHub Release (manual dispatch only)
-        type: boolean
-        default: true
+      mode:
+        description: 'dry-run (build & upload artifacts only) or publish-draft (create/update Draft Release for an existing tag)'
+        type: choice
+        default: dry-run
+        options:
+          - dry-run
+          - publish-draft
+      tag:
+        description: 'Existing vX.Y.Z tag (required when mode=publish-draft; ignored in dry-run)'
+        type: string
+        required: false
       prerelease:
-        description: Mark release as pre-release
+        description: 'Force mark release as pre-release (tags containing "-" are always pre-release)'
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
-  group: flow-release-${{ github.ref }}
+  group: flow-release-${{ github.event_name == 'workflow_dispatch' && (inputs.tag || github.ref) || github.ref }}
   cancel-in-progress: false
 
 jobs:
+  release_gate:
+    name: Verify Release Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      mode: ${{ steps.resolve.outputs.mode }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      should_publish: ${{ steps.resolve.outputs.should_publish }}
+    steps:
+      - name: Resolve revision and enforce main + regression gate
+        id: resolve
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        with:
+          script: |
+            const semverTagRe = /^v\d+\.\d+\.\d+(?:-(alpha|beta|rc)\.\d+)?$/;
+            let mode = 'tag-release';
+            let tag = '';
+            let sha = context.sha;
+            let shouldPublish = false;
+
+            if (context.eventName === 'push') {
+              tag = context.ref.replace(/^refs\/tags\//, '');
+              if (!semverTagRe.test(tag)) {
+                return core.setFailed(`Tag "${tag}" is not valid SemVer (expected vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N).`);
+              }
+              shouldPublish = true;
+            } else {
+              mode = process.env.INPUT_MODE || 'dry-run';
+              if (mode === 'dry-run') {
+                shouldPublish = false;
+              } else if (mode === 'publish-draft') {
+                tag = (process.env.INPUT_TAG || '').trim();
+                if (!semverTagRe.test(tag)) {
+                  return core.setFailed('When mode=publish-draft, provide an existing SemVer tag such as v0.2.0 or v0.2.0-rc.1.');
+                }
+                const { data: refData } = await github.rest.git.getRef({
+                  ...context.repo,
+                  ref: `tags/${tag}`,
+                });
+                sha = refData.object.sha;
+                if (refData.object.type === 'tag') {
+                  const { data: tagObj } = await github.rest.git.getTag({
+                    ...context.repo,
+                    tag_sha: sha,
+                  });
+                  sha = tagObj.object.sha;
+                }
+                shouldPublish = true;
+              } else {
+                return core.setFailed(`Unsupported mode: ${mode}`);
+              }
+            }
+
+            const prerelease = process.env.INPUT_PRERELEASE === 'true' || tag.includes('-');
+            let regressionUrl = '(skipped in dry-run)';
+
+            if (shouldPublish) {
+              // 1. Verify commit is on main (behind_by === 0 when comparing tag_sha...main)
+              const { data: cmp } = await github.rest.repos.compareCommitsWithBasehead({
+                ...context.repo,
+                basehead: `${sha}...main`,
+              });
+              if (cmp.behind_by !== 0) {
+                return core.setFailed(
+                  `Tag ${tag} (${sha.slice(0, 12)}) is not reachable from main (behind_by=${cmp.behind_by}). Only commits merged into main can be released.`
+                );
+              }
+
+              // 2. Refuse to overwrite an already-published (non-draft) GitHub Release
+              try {
+                const { data: existing } = await github.rest.repos.getReleaseByTag({
+                  ...context.repo,
+                  tag,
+                });
+                if (existing && !existing.draft) {
+                  return core.setFailed(
+                    `Release ${tag} is already published (${existing.html_url}). Refusing to overwrite a published release; cut a new patch version instead.`
+                  );
+                }
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+
+              // 3. Verify Windows regression passed for this exact commit SHA on main
+              const maxAttempts = 36; // 36 * 20s = 12 minutes
+              let passedRun = null;
+              for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+                const { data: runsData } = await github.rest.actions.listWorkflowRuns({
+                  ...context.repo,
+                  workflow_id: 'regression.yml',
+                  head_sha: sha,
+                  event: 'push',
+                  per_page: 10,
+                });
+                const runs = runsData.workflow_runs || [];
+                passedRun = runs.find(r => r.status === 'completed' && r.conclusion === 'success');
+                if (passedRun) break;
+
+                const activeRun = runs.find(r => ['queued', 'in_progress', 'waiting'].includes(r.status));
+                if (activeRun && attempt < maxAttempts) {
+                  core.info(`Windows regression is ${activeRun.status} (${activeRun.html_url}); waiting 20s (${attempt}/${maxAttempts})...`);
+                  await new Promise(resolve => setTimeout(resolve, 20000));
+                  continue;
+                }
+                if (activeRun) {
+                  return core.setFailed(`Timed out waiting for Windows regression on ${sha.slice(0, 12)}: ${activeRun.html_url}`);
+                }
+
+                const completedRun = runs.find(r => r.status === 'completed');
+                if (completedRun) {
+                  return core.setFailed(
+                    `Windows regression for ${sha.slice(0, 12)} finished with "${completedRun.conclusion}": ${completedRun.html_url}`
+                  );
+                }
+                return core.setFailed(
+                  `No push-triggered Windows regression run found for ${sha.slice(0, 12)} on main. Run Windows regression first.`
+                );
+              }
+              regressionUrl = passedRun.html_url;
+            }
+
+            core.setOutput('mode', mode);
+            core.setOutput('tag', tag);
+            core.setOutput('sha', sha);
+            core.setOutput('prerelease', String(prerelease));
+            core.setOutput('should_publish', String(shouldPublish));
+
+            await core.summary
+              .addHeading('Release Gate')
+              .addTable([
+                ['Mode', mode],
+                ['Tag', tag || '(none - dry-run)'],
+                ['Commit SHA', sha],
+                ['Pre-release', String(prerelease)],
+                ['Windows regression', regressionUrl],
+              ])
+              .write();
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.resolve.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Verify all workspace manifests and lockfile match version/tag
+        env:
+          RELEASE_TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          if [ -n "$RELEASE_TAG" ]; then
+            node scripts/release-prepare.mjs --check --tag "$RELEASE_TAG"
+          else
+            node scripts/release-prepare.mjs --check
+          fi
+
   build_windows:
     name: Build & Verify Windows Packages
+    needs: [release_gate]
     runs-on: windows-2025
     timeout-minutes: 30
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.release_gate.outputs.sha }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           cache: npm
-
-      - name: Verify tag matches package.json version
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        run: |
-          $tag = "${{ github.ref_name }}".TrimStart('v')
-          $pkg = (Get-Content package.json -Raw | ConvertFrom-Json).version
-          if ($tag -ne $pkg) {
-            throw "Git tag v$tag does not match package.json version $pkg"
-          }
 
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
@@ -55,9 +222,11 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: |
+          npm run version:check
           npm run typecheck
           npm run typecheck:electron
           npm run test:unit
+          npm run test:conpty
 
       - name: Build Windows NSIS installer and portable ZIP
         env:
@@ -78,8 +247,12 @@ jobs:
         shell: pwsh
         run: |
           $files = Get-ChildItem -Path release -File | Where-Object {
-            $_.Name -match '\.(exe|zip|yml)$' -and $_.Name -notlike '*.blockmap'
+            $_.Name -match '(^Flow-Setup-.*\.exe$|^Flow-.*-win-x64\.zip$|^(latest|alpha|beta|rc)\.yml$)'
           } | Sort-Object Name
+          $hasUpdaterYml = $files | Where-Object { $_.Name -match '^(latest|alpha|beta|rc)\.yml$' }
+          if (-not $hasUpdaterYml) {
+            throw "Expected electron-updater metadata file (latest.yml / rc.yml / beta.yml / alpha.yml) not found in release/."
+          }
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $($f.Name)"
@@ -88,7 +261,7 @@ jobs:
           Get-Content release/SHA256SUMS.txt
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: flow-windows-x64
           path: |
@@ -96,19 +269,58 @@ jobs:
             release/Flow-Setup-*.exe.blockmap
             release/Flow-*-win-x64.zip
             release/latest.yml
+            release/rc.yml
+            release/beta.yml
+            release/alpha.yml
             release/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Create or update Draft GitHub Release
+        if: needs.release_gate.outputs.should_publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.release_gate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.release_gate.outputs.prerelease }}
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:RELEASE_TAG
+          $isPre = $env:IS_PRERELEASE -eq 'true'
           $assets = Get-ChildItem -Path release -File | Where-Object {
-            $_.Name -match '(^Flow-Setup-.*\.exe(\.blockmap)?$|^Flow-.*-win-x64\.zip$|^latest\.yml$|^SHA256SUMS\.txt$)'
-          } | ForEach-Object { $_.FullName }
-          $flags = @("--generate-notes")
-          if ("${{ inputs.prerelease }}" -eq "true" -or $tag -match '-') { $flags += "--prerelease" }
-          gh release create $tag @assets --title "Flow $tag" @flags
+            $_.Name -match '(^Flow-Setup-.*\.exe(\.blockmap)?$|^Flow-.*-win-x64\.zip$|^(latest|alpha|beta|rc)\.yml$|^SHA256SUMS\.txt$)'
+          } | Sort-Object Name | ForEach-Object { $_.FullName }
+
+          if ($assets.Count -lt 5) {
+            throw "Expected at least 5 release assets, found $($assets.Count)."
+          }
+
+          $existingJson = gh release list --limit 100 --json tagName,isDraft,url
+          $existing = ($existingJson | ConvertFrom-Json) | Where-Object { $_.tagName -eq $tag } | Select-Object -First 1
+
+          if ($existing) {
+            if (-not $existing.isDraft) {
+              throw "Release $tag is already published ($($existing.url)). Refusing to modify a published release."
+            }
+            Write-Host "Draft release $tag already exists ($($existing.url)); updating assets idempotently."
+            gh release upload $tag @assets --clobber
+            if ($isPre) {
+              gh release edit $tag --draft --prerelease
+            } else {
+              gh release edit $tag --draft --prerelease=false
+            }
+            $releaseUrl = $existing.url
+          } else {
+            $flags = @("--draft", "--generate-notes", "--title", "Flow $tag")
+            if ($isPre) {
+              $flags += "--prerelease"
+            }
+            $releaseUrl = (gh release create $tag @assets @flags).Trim()
+          }
+
+          @(
+            "## Draft Release Ready: Flow $tag"
+            ""
+            "- **Release URL**: $releaseUrl"
+            "- **Draft**: true（需负责人核验安装包、\`SHA256SUMS.txt\` 与中文分类 Release Notes 后手动点击 **Publish release**）"
+            "- **Pre-release**: $isPre"
+            "- **Assets**: $($assets.Count) files uploaded"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
