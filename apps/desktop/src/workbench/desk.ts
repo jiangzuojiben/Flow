@@ -43,6 +43,7 @@ export type Preferences = Appearance & {
   muteFocused: boolean;
   cacheTimer: boolean;
   cacheMinutes: 5 | 60;
+  onboardingDone: boolean;
 };
 
 export const defaults: Preferences = {
@@ -52,7 +53,7 @@ export const defaults: Preferences = {
   zoom: 1, sendWithMod: false, rail: true, rememberDrafts: true,
   rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350, shortcuts: {},
   agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
-  notifyCompletion: false, notifyInput: false, muteFocused: true,
+  notifyCompletion: false, notifyInput: false, muteFocused: true, onboardingDone: false,
 };
 
 type DesktopState = {

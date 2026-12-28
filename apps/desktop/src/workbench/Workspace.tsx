@@ -1,10 +1,12 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
 import { TerminalShellError } from "@flow/shared";
+import type { StartupContext } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
 import { DraftReadWarning } from "./DraftWarning";
-import { addProject, desk, flow, report, show, useOverlay } from "./actions";
+import { addProject, desk, flow, importProject, report, show, useOverlay } from "./actions";
+import { shouldAutoShowOnboarding, shouldMarkExistingUserOnboarded } from "./onboarding";
 import { IconButton, ResizeHandle } from "./ui";
 import { AppMenu, Rail, Sidebar, SideHeader } from "./Sidebar";
 import { Inspector } from "./Inspector";
@@ -47,6 +49,7 @@ function Welcome() {
             </div>
             {window.flowDesktop?.listOrcaProjects && <button className="orca-import"
               onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</button>}
+            <button className="orca-import" onClick={() => show({ type: "onboarding", replay: true })}>运行设置引导</button>
           </> : <><LoaderCircle size={20} className="animate-spin"/><p>正在连接本地运行时…</p></>}
         </div>
       </div>
@@ -73,14 +76,39 @@ function Toast() {
   </div>;
 }
 
+function normalizePathKey(path: string) {
+  const cleaned = path.replace(/[\\/]+$/, "");
+  return window.flowDesktop?.platform === "win32" ? cleaned.replaceAll("\\", "/").toLowerCase() : cleaned;
+}
+
+function openOrImportProjectPath(dirPath: string) {
+  const key = normalizePathKey(dirPath);
+  const snap = flow().snapshot;
+  const existing = snap.projects.find(p => normalizePathKey(p.repoPath) === key);
+  if (existing) {
+    const wt = snap.worktrees.find(w => w.projectId === existing.id && w.isMainCheckout)
+      ?? snap.worktrees.find(w => w.projectId === existing.id);
+    if (wt) {
+      flow().selectWorktree(wt.id);
+      return;
+    }
+  }
+  report(importProject(dirPath));
+}
+
 export function Workspace() {
   const settingsOpen = useOverlay(s => s.overlay?.type === "settings");
+  const onboardingOpen = useOverlay(s => s.overlay?.type === "onboarding");
+  const fullscreenOverlay = settingsOpen || onboardingOpen;
+  const ready = useFlowStore(s => s.ready);
   const selected = useFlowStore(s => s.selectedWorktreeId);
   const wt = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === selected));
   const floating = useDesk(s => selected ? s.layouts[selected]?.floating : undefined);
   const active = useFlowStore(s => s.activeNav);
   const prefs = useDesk(s => s.prefs);
   const [width, setWidth] = useState(innerWidth);
+  const [startupContext, setStartupContext] = useState<StartupContext | null>(null);
+  const onboardingEvaluated = useRef(false);
   const right = wt && prefs.rightOpen && active === "workspace";
   const reviewing = useDesk(s => selected && s.layouts[selected]?.groups.some(g =>
     g.tabs.some(t => t.id === g.active && t.kind === "diff")));
@@ -92,8 +120,52 @@ export function Workspace() {
   useConversationActivity();
   useReviewSync(selected);
   useDesktopNotifications();
-  useSettingsFocus(settingsOpen);
-  useWorkbenchAppearance(settingsOpen || Boolean(right && !compact));
+  useSettingsFocus(fullscreenOverlay);
+  useWorkbenchAppearance(fullscreenOverlay || Boolean(right && !compact));
+
+  useEffect(() => {
+    let activeMount = true;
+    const bridge = window.flowDesktop;
+    if (bridge?.getStartupContext) {
+      void bridge.getStartupContext()
+        .then(ctx => { if (activeMount) setStartupContext(ctx); })
+        .catch(() => { if (activeMount) setStartupContext({ skipAutoOnboarding: false, forceOnboarding: false }); });
+    } else {
+      setStartupContext({ skipAutoOnboarding: false, forceOnboarding: false });
+    }
+    const offOpen = bridge?.onOpenProjectPath?.(dirPath => {
+      if (flow().ready) openOrImportProjectPath(dirPath);
+    });
+    return () => {
+      activeMount = false;
+      offOpen?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!ready || !startupContext || onboardingEvaluated.current) return;
+    onboardingEvaluated.current = true;
+    if (startupContext.pendingProjectPath) {
+      openOrImportProjectPath(startupContext.pendingProjectPath);
+    }
+    const snap = flow().snapshot;
+    const check = {
+      ready,
+      onboardingDone: desk().prefs.onboardingDone,
+      projectCount: snap.projects.length,
+      sessionCount: snap.agentSessions.length,
+      agentSettingsRevision: snap.agentSettings?.revision ?? 0,
+      skipAutoOnboarding: startupContext.skipAutoOnboarding,
+      forceOnboarding: startupContext.forceOnboarding,
+    };
+    if (shouldMarkExistingUserOnboarded(check)) {
+      desk().configure({ onboardingDone: true });
+      return;
+    }
+    if (shouldAutoShowOnboarding(check) && !useOverlay.getState().overlay) {
+      show({ type: "onboarding" });
+    }
+  }, [ready, startupContext]);
 
   useEffect(() => {
     if (!watchChanges || !selected) return;
@@ -134,7 +206,7 @@ export function Workspace() {
   const desktop = window.flowDesktop?.setZoom ? window.flowDesktop.platform : "web";
   return <div className={`workspace ${desktop}${right ? " with-inspector" : ""}${!prefs.leftOpen ? " hide-sidebar" : ""}`}>
     <RecentTabSwitcher wtId={active === "workspace" ? wt?.id : undefined}/>
-    <div className="desk" inert={settingsOpen}>
+    <div className="desk" inert={fullscreenOverlay}>
       {(prefs.leftOpen || prefs.rail) && <div className="left" style={{ width: prefs.leftOpen ? leftWidth : 40 }}>
         {prefs.leftOpen ? <SideHeader/> :
           <div className="title-drag mini-header"><IconButton label="展开侧边栏" onClick={() => desk().configure({ leftOpen: true })}>
@@ -162,7 +234,7 @@ export function Workspace() {
     {wt && floating?.visible && <Suspense fallback={null}>
       <FloatingTerminal wtId={wt.id} name={wt.name} id={floating.id} key={floating.id}/>
     </Suspense>}
-    {!settingsOpen && <DraftReadWarning/>}
+    {!fullscreenOverlay && <DraftReadWarning/>}
     <StatusBar/>
     <Toast/>
     <Dialogs/>

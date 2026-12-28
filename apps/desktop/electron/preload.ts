@@ -21,6 +21,12 @@ const bridge: FlowDesktopBridge = {
   setZoom: (factor) => ipcRenderer.invoke("flow:zoom", factor),
   getWindowZoom: () => webFrame.getZoomFactor(),
   getServerUrl: () => ipcRenderer.invoke("flow:get-server-url"),
+  getStartupContext: () => ipcRenderer.invoke("flow:get-startup-context"),
+  onOpenProjectPath: callback => {
+    const handle = (_event: unknown, dirPath: string) => callback(dirPath);
+    ipcRenderer.on("flow:open-project-path", handle);
+    return () => { ipcRenderer.off("flow:open-project-path", handle); };
+  },
   pickDirectory: () => ipcRenderer.invoke("flow:pick-directory"),
   pickAgentExecutable: () => ipcRenderer.invoke("flow:pick-agent-executable"),
   setSettingsChrome: (frame, scheme) => ipcRenderer.invoke("flow:settings-chrome", frame, scheme),

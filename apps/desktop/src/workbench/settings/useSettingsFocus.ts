@@ -1,12 +1,14 @@
 import { useLayoutEffect, useRef } from "react";
 import { useOverlay } from "../actions";
 
-// Capture the return target before the desk becomes inert. Settings is lazy
-// loaded, so document.activeElement may already be body by the time it mounts.
+const isFullscreenOverlay = (type?: string) => type === "settings" || type === "onboarding";
+
+// Capture the return target before the desk becomes inert. Settings/Onboarding
+// are lazy loaded, so document.activeElement may already be body by the time they mount.
 export function useSettingsFocus(open: boolean) {
   const restore = useRef<(() => void) | null>(null);
   useLayoutEffect(() => useOverlay.subscribe(({ overlay }, previous) => {
-    if (overlay?.type !== "settings" || previous.overlay?.type === "settings") return;
+    if (!isFullscreenOverlay(overlay?.type) || isFullscreenOverlay(previous.overlay?.type)) return;
     const target = document.activeElement;
     const selection = document.getSelection();
     const range = selection?.rangeCount && !selection.isCollapsed &&

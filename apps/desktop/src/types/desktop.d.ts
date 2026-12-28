@@ -7,6 +7,12 @@ export type PreviewShortcut = {
 
 export type OrcaProject = { name: string; path: string; available: boolean };
 
+export type StartupContext = {
+  skipAutoOnboarding: boolean;
+  forceOnboarding: boolean;
+  pendingProjectPath?: string;
+};
+
 // Only opaque routing keys cross the bridge. The main process owns the system copy.
 export type ConversationNotice = { worktreeId: string; id: string } & (
   | { kind: "session" | "room"; failed: boolean }
@@ -31,6 +37,8 @@ export interface FlowDesktopBridge {
   setZoom: (factor: number) => Promise<void>;
   getWindowZoom: () => number;
   getServerUrl: () => Promise<string>;
+  getStartupContext: () => Promise<StartupContext>;
+  onOpenProjectPath: (callback: (dirPath: string) => void) => () => void;
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;
   setSettingsChrome: (frame: boolean, scheme?: "dark" | "light") => Promise<void>;
