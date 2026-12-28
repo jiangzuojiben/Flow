@@ -12,7 +12,7 @@ Flow 公开可读，代码协作仅限受邀成员。请在本仓库创建开发
    - 常用 scope：`desktop`、`server`、`shared`、`teamwork`、`chat`、`terminal`、`release`。
    - [PR title & labels](.github/workflows/pr-title.yml) 会在 PR 打开与标题编辑时即时校验，并自动同步 `type:*` 标签（驱动中文分类 Release Notes）。
 5. 作者处理检查失败和评审意见。若其他 PR 先合并，可在 GitHub PR 页面直接点击 **Update branch**，或在本地执行 `git fetch origin && git merge origin/main && git push`，等待最新合并版本重新通过检查。
-6. 负责人审核最新差异、测试证据和未解决的讨论。涉及工作流、测试入口、打包脚本或依赖时，额外检查令牌权限、执行代码和日志内容。仅负责人可以合并，仓库已锁定 **Squash and merge**（使用 PR 标题作为单行提交标题，不拼接冗长提交正文），支持开启 **Auto-merge**（审核完成后等待必需检查全绿自动合入）。负责人自己的 PR 也必须通过检查，无需第二人批准。
+6. 协作者与负责人审核最新差异、测试证据和未解决的讨论。涉及工作流、测试入口、打包脚本或依赖时，额外检查令牌权限、执行代码和日志内容。仓库已锁定 **Squash and merge**（使用 PR 标题作为单行提交标题，不拼接冗长提交正文），具有 `Write`/`Admin` 权限的团队成员提的非 Draft PR 会由 [PR auto-merge](.github/workflows/pr-auto-merge.yml) 自动开启 **Auto-merge**（全部必需检查通过且同步最新 `main` 后自动合入；如需暂缓合并，请保持 Draft 或添加 `no-auto-merge` 标签）。所有成员（含负责人）的 PR 均须通过必需检查。
 7. 每次合并会自动删除源分支，并触发该次提交的完整回归。
 
 > 注：因仓库当前归属个人账号（`User`），GitHub 平台暂不支持原生 Merge Queue，因此采用 **Squash-only + Update branch + Auto-merge**。所有 PR 必需检查工作流已提前兼容 `merge_group` 事件，未来若迁移至 GitHub Organization 可直接开启 Merge Queue。
@@ -123,10 +123,10 @@ CI 使用 `node scripts/agent-check.mjs --require-first-setup` 验证 [Antigravi
 
 ## 维护仓库设置
 
-- 保持 Pull requests 为 Collaborators only，受邀协作者仅限团队成员。公开阅读及评论仍可用。
+- 保持 Pull requests 为 Collaborators only，项目内受邀 Contributors 统一授予 `Write` 权限。公开阅读及评论仍可用。
 - 合并策略锁定 **Squash and merge**（`PR_TITLE` + `BLANK`），开启 **Automatically delete head branches**、**Always suggest updating pull request branches** 与 **Allow auto-merge**。
-- `Flow · Owner merges only` 仅给管理员角色通过 PR 更新 `main` 的权限。增加管理员前必须重新核对唯一负责人的约束。
-- `Flow · PR and Windows checks` 不设豁免，禁止强推与删除，要求 PR、Squash 合并、解决讨论、同步最新主分支，并绑定 GitHub Actions 的 `Flow PR Windows` 与 `Flow PR Title`。所需批准数为 0，由唯一合并者履行审核职责。
+- [PR auto-merge](.github/workflows/pr-auto-merge.yml) 对 `Write`/`Admin` 成员提交的非 Draft 同仓 PR 自动开启 Squash Auto-merge；添加 `no-auto-merge` 标签可显式阻止自动合并。
+- `Flow · PR and Windows checks` 不设豁免，禁止直推、强推与删除 `main`，要求 PR、Squash 合并、解决讨论、同步最新主分支，并绑定 GitHub Actions 的 `Flow PR Windows` 与 `Flow PR Title`。
 - `Flow · Protect release tags` 保护所有 `refs/tags/v*` 标签（禁止创建、更新、删除与强推），仅仓库管理员角色可绕过以执行发版打标。
 - 若必需任务更名，先让新旧任务并行成功，再切换规则，最后移除旧任务。规则异常时暂停普通合并，核对触发事件、检查名和来源，恢复最近可用的配置后复测。
 - 默认令牌只读。报告任务在独立运行器上写入 Issues，不检出被测代码。仅使用固定完整提交 SHA 的 Action，更新前核对官方发布版本。
