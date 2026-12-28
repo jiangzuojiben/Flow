@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { withClaudePrompt } from "../adapters/claudePrompt.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
+import { buildSessionSystemPrompt } from "./agentSessionService.js";
 import { userInput } from "./followUp.js";
 import { legacyChatText, nativePrompt, nativeUserText } from "./nativePrompt.js";
 
@@ -92,4 +93,48 @@ it.each([false, true])("keeps Windows Claude multiline instructions out of cmd.e
   else await expect(run).resolves.toBe("ok");
   expect(path).not.toBe("");
   expect(existsSync(path)).toBe(false);
+});
+
+it("keeps bot, project memoryRules and task assignments without injecting chat ticket workflow prompts", () => {
+  const now = new Date().toISOString();
+  const baseSession = {
+    id: "s1", projectId: "p1", worktreeId: "w1", title: "chat", providerId: "antigravity" as const,
+    status: "idle" as const, surface: "chat" as const, policy: "worktree_write" as const,
+    createdAt: now, updatedAt: now,
+  };
+  const project = {
+    id: "p1", name: "Flow", repoPath: "/repo", defaultBranch: "main", isGitRepo: true,
+    createdAt: now, updatedAt: now,
+  };
+  const bot = {
+    id: "b1", name: "Reviewer", role: "reviewer" as const, providerId: "antigravity" as const,
+    policy: "plan_readonly" as const, systemPrompt: "只读审阅", memoryRules: ["不改业务代码"],
+    isBuiltin: false, createdAt: now, updatedAt: now,
+  };
+
+  expect(buildSessionSystemPrompt({ session: baseSession, project })).toBeUndefined();
+
+  const withRules = buildSessionSystemPrompt({
+    session: baseSession,
+    project: { ...project, memoryRules: ["不改业务代码", "改动需附验证输出"] },
+    bot,
+  });
+  expect(withRules).toContain("只读审阅");
+  expect(withRules).toContain("[项目共享记忆规则 · Flow]\n- 改动需附验证输出");
+  expect(withRules).not.toContain("flow-tickets");
+  expect(withRules).not.toContain("软约束");
+
+  expect(buildSessionSystemPrompt({
+    session: { ...baseSession, providerSessionId: "acp-1" },
+    project: { ...project, memoryRules: ["改动需附验证输出"] },
+    bot,
+  })).toBeUndefined();
+
+  const assigned = buildSessionSystemPrompt({
+    session: { ...baseSession, providerSessionId: "acp-1" },
+    project: { ...project, memoryRules: ["改动需附验证输出"] },
+    assignment: true,
+  });
+  expect(assigned).toContain("[项目共享记忆规则 · Flow]");
+  expect(assigned).toContain("[Flow 任务分派]");
 });

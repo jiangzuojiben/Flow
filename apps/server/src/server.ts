@@ -223,7 +223,6 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     },
   });
   store.setEpicAutoRunsProvider(() => epicRunner.list());
-  tickets.setAutoRunner(epicRunner);
   const hub = new HubClient(store, tickets, () => broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() }));
 
   store.subscribe((event, snapshot) => {
@@ -325,8 +324,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
         "sessionId" in cmd ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
       ensureGitIdle(id);
-      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim" ||
-           ((cmd.type === "ticket.create" || cmd.type === "ticket.split.publish") && cmd.autoStartMine)) &&
+      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim") &&
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {

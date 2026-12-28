@@ -41,7 +41,6 @@ export type Overlay =
       providerId?: AgentProviderId;
       model?: string;
       initialDraft?: TicketSplitProposal;
-      initialAutoStartMine?: boolean;
     }
   | { type: "history"; id: string; title: string }
   | { type: "rename"; wtId: string; tab: Tab }
