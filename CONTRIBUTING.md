@@ -36,7 +36,7 @@ node scripts/desktop-check.mjs --suite=smoke
 
 ```powershell
 npm run test:onboarding
-npm run dist:win:dir
+npm run dist:win:nsis
 npm run test:package
 ```
 
@@ -45,7 +45,7 @@ PR 合并绑定两项必需检查：
 - **`Flow PR Windows`**（[pr-ci.yml](.github/workflows/pr-ci.yml)）：先由 `detect_changes` 识别改动范围，再按需在 Windows 2025 上并行运行：
   - **纯文档改动**（仅 `.md`、PR 模板、`.github/release.yml`、`LICENSE`）：跳过重量级 Windows 构建与测试，快速通过 `Flow PR Windows`。
   - **常规代码改动**：并行运行「版本同步 + 构建 + 类型检查 + 启停与首屏 UI 冒烟」、「常规单测（`npm run test:unit`）」与「Windows ConPTY 测试（`npm run test:conpty`）」。
-  - **触及 Electron / 打包 / 依赖 / 首次引导 / CI 发版工作流**：额外并行加跑 `package_and_onboarding`（首次引导向导检查 + `dist:win:dir` + 打包后 `Flow.exe` 冒烟与缺 Node 引导页校验）。
+  - **触及 Electron / 打包 / 依赖 / 首次引导 / CI 发版工作流**：额外并行加跑 `package_and_onboarding`（首次引导向导检查 + `dist:win:nsis` + 打包后 `Flow.exe` 冒烟、`app-update.yml` 与缺 Node 引导页校验）。
 
 冲突、落后于主分支、未解决的评审讨论或任一必需检查未通过都会阻止合并。不要通过跳过测试来消除失败。
 

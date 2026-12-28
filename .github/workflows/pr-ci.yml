@@ -238,9 +238,9 @@ jobs:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
         run: node scripts/onboarding-check.mjs
-      - name: Build unpacked Windows desktop app
+      - name: Build Windows NSIS package (without portable ZIP)
         timeout-minutes: 10
-        run: npm run dist:win:dir
+        run: npm run dist:win:nsis
       - name: Smoke-test packaged Flow.exe and Node diagnostic fallback
         timeout-minutes: 5
         env:
