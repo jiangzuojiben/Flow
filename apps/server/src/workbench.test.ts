@@ -112,6 +112,43 @@ describe("local Git staging", () => {
   }, 25000);
 });
 
+describe("ticket-linked UI review", () => {
+  it("keeps decisions reversible and independent from explicit, status-checked ticket updates", async () => {
+    server = await createFlowServer({ port: 0, dataDir: temp() });
+    const run = server.executeCommand;
+    const { project } = await run({ type: "project.import", repoPath: temp() });
+    const projectId = project.id;
+    const { ticket } = await run({ type: "ticket.create", projectId, title: "对比按钮", priority: "P1",
+      useCase: "检查焦点", acceptance: ["焦点可见"], uiVerify: { mode: "split_preview" } });
+    const ticketId = ticket.id;
+    const update = { type: "ticket.update", projectId, ticketId } as const;
+    await run({ ...update, status: "in_review" });
+    const { item } = await run({ type: "uiReview.create", projectId, ticketId, title: ticket.title,
+      before: image, after: { ...image, name: "焦点.png" } });
+    const itemId = item.id;
+    await run({ type: "uiReview.update", projectId, itemId, description: "键盘导航" });
+    const decide = { type: "uiReview.decide", projectId, itemId } as const;
+    await run({ ...decide, decision: "rejected", note: "缺少轮廓" });
+    expect(server.store.getSnapshot()).toMatchObject({
+      teamTickets: [{ id: ticketId, status: "in_review" }],
+      uiReviewItems: [{ id: itemId, ticketId, description: "键盘导航", decision: "rejected", decisionNote: "缺少轮廓" }],
+    });
+    const { item: undone } = await run({ ...decide, decision: "pending" });
+    expect(undone.decisionNote).toBeUndefined();
+    expect(undone.decidedAt).toBeUndefined();
+    await run({ ...decide, decision: "changes_requested" });
+    await run({ ...update, expectedStatus: "in_review", status: "in_progress" });
+    await run({ ...decide, decision: "approved" });
+    await expect(run({ ...update, expectedStatus: "in_review", status: "done" })).rejects.toThrow(/状态已更新/);
+    expect(server.store.getSnapshot().teamTickets[0].status).toBe("in_progress");
+    await run({ ...update, expectedStatus: "in_progress", status: "done" });
+    await run({ type: "uiReview.delete", projectId, itemId });
+    expect(server.store.getSnapshot()).toMatchObject({
+      uiReviewItems: [], teamTickets: [{ id: ticketId, status: "done", acceptance: ticket.acceptance }],
+    });
+  });
+});
+
 describe("workflow edits", () => {
   it("keeps separate Chinese names, preserves external changes and rejects stale saves and runs", async () => {
     const dir = temp();

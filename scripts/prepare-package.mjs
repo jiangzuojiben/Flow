@@ -198,6 +198,10 @@ copyFilteredDir(join(root, "apps/server/dist"), join(serverStage, "dist"), (rel)
   return !lower.endsWith(".map") && !lower.endsWith(".d.ts") && !lower.includes(".test.");
 });
 
+if (existsSync(join(root, "apps/server/assets"))) {
+  cpSync(join(root, "apps/server/assets"), join(serverStage, "assets"), { recursive: true });
+}
+
 // Stage compiled @flow/shared inside server's node_modules
 const sharedStage = join(serverStage, "node_modules/@flow/shared");
 mkdirSync(sharedStage, { recursive: true });

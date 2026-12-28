@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { contextUsage } from "@flow/shared";
+import { contextUsage, UI_REVIEW_DECISIONS } from "@flow/shared";
 import type {
   AgentSessionRecord,
   AppStateSnapshot,
@@ -10,6 +10,7 @@ import type {
   DecisionGateRecord,
   DomainEventRecord,
   EpicAutoRunRecord,
+  FlowCommand,
   PlanRecord,
   ProjectRecord,
   RoleBotRecord,
@@ -24,10 +25,13 @@ import type {
   TicketAttachmentPayload,
   TicketEpicRecord,
   TerminalSessionRecord,
+  UiReviewDecision,
+  UiReviewItemRecord,
   WorkflowDefinitionRecord,
   WorkflowRunRecord,
   WorktreeRecord,
 } from "@flow/shared";
+import { validateImages } from "../sessions/chatImages.js";
 import { queuePreviews } from "./promptQueue.js";
 import { initReviewNotes } from "./reviewNotes.js";
 
@@ -43,6 +47,39 @@ function storedContextUsage(value: unknown) {
 
 export function nativeClaimHash(providerId: string, nativeId: string): string {
   return createHash("sha256").update(`${providerId}\0${nativeId.toLowerCase()}`).digest("hex");
+}
+
+type Command<T extends FlowCommand["type"]> = Extract<FlowCommand, { type: T }>;
+
+// Keep both BLOBs out of the snapshot query, including when updating just one side.
+const uiReviewQuery = `SELECT r.*,
+  b.id AS before_id, b.name AS before_name, b.mime AS before_mime, length(b.data) AS before_size,
+  a.id AS after_id, a.name AS after_name, a.mime AS after_mime, length(a.data) AS after_size
+  FROM ui_review_items r
+  JOIN ui_review_images b ON b.item_id = r.id AND b.side = 'before'
+  JOIN ui_review_images a ON a.item_id = r.id AND a.side = 'after'`;
+
+const reviewDemos = [
+  ["search", "220px 搜索高亮换行", "在 220px 宽的搜索结果中，高亮词保持完整，长标题自然换行。"],
+  ["focus", "键盘焦点可见性", "用 Tab 键聚焦保存按钮时，检查焦点环与按钮边缘的间距和对比度。"],
+  ["status", "任务状态辨识", "用图标和文字区分任务状态，避免只靠颜色判断进度。"],
+] as const;
+
+function demoImage(key: (typeof reviewDemos)[number][0], side: "before" | "after"): ChatImage {
+  const name = `${key}-${side}.png`;
+  const bytes = readFileSync(new URL(`../../assets/ui-review/${name}`, import.meta.url));
+  return { name, mime: "image/png", base64: bytes.toString("base64") };
+}
+
+function reviewText(value: string, limit: number): string {
+  if (typeof value !== "string" || value.length > limit) throw new Error(`请填写不超过 ${limit} 字的评审文本`);
+  return value.trim();
+}
+
+function reviewTitle(value: string): string {
+  const title = reviewText(value, 200);
+  if (!title) throw new Error("请填写评审标题");
+  return title;
 }
 
 // Keep the executable definition private. Only its version belongs in live snapshots.
@@ -368,6 +405,30 @@ export class FlowSqliteStore {
         id TEXT NOT NULL,
         record_json TEXT NOT NULL,
         PRIMARY KEY (project_id, id)
+      );
+
+      CREATE TABLE IF NOT EXISTS ui_review_items (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        ticket_id TEXT,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        decision TEXT NOT NULL DEFAULT 'pending',
+        decision_note TEXT,
+        decided_at TEXT,
+        is_demo INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ui_review_ticket ON ui_review_items (project_id, ticket_id);
+      CREATE TABLE IF NOT EXISTS ui_review_images (
+        item_id TEXT NOT NULL REFERENCES ui_review_items(id) ON DELETE CASCADE,
+        side TEXT NOT NULL CHECK (side IN ('before', 'after')),
+        id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (item_id, side)
       );
 
       CREATE TABLE IF NOT EXISTS epic_auto_runs (
@@ -2003,6 +2064,11 @@ export class FlowSqliteStore {
 
   setHubConfig(config?: HubConfig) {
     this.runInTx(() => {
+      // Short ticket IDs can be reused in another pool. Keep the local reviews.
+      if (this.getHubConfig()?.serverUrl !== config?.serverUrl) {
+        this.db.prepare(`UPDATE ui_review_items SET ticket_id = NULL, updated_at = ?
+          WHERE (project_id, ticket_id) IN (SELECT project_id, id FROM team_tickets)`).run(new Date().toISOString());
+      }
       this.db.exec("DELETE FROM hub_config; DELETE FROM ticket_epics; DELETE FROM team_tickets");
       if (config) this.db.prepare("INSERT INTO hub_config VALUES (1,?,?,?,?)")
         .run(config.serverUrl, config.token, config.hubName, JSON.stringify(config.self));
@@ -2038,6 +2104,7 @@ export class FlowSqliteStore {
       if (!this.db.prepare("DELETE FROM local_temp_tickets WHERE project_id=? AND id=?").run(projectId, id).changes) {
         throw new Error("找不到本地临时单");
       }
+      this.unlinkUiReviews(projectId, id);
     });
   }
 
@@ -2092,6 +2159,7 @@ export class FlowSqliteStore {
         for (const id of removed) {
           unlink.run(now, projectId, id);
           deleteAgent.run(projectId, id);
+          this.unlinkUiReviews(projectId, id);
         }
       }
       const existingSpecs = new Map<string, TicketAgentSpec>();
@@ -2127,6 +2195,138 @@ export class FlowSqliteStore {
           AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
       }
     });
+  }
+
+  private unlinkUiReviews(projectId: string, ticketId: string): void {
+    this.db.prepare("UPDATE ui_review_items SET ticket_id = NULL, updated_at = ? WHERE project_id = ? AND ticket_id = ?")
+      .run(new Date().toISOString(), projectId, ticketId);
+  }
+
+  private checkReviewTicket(projectId: string, ticketId?: string | null): void {
+    if (ticketId == null) return;
+    if (typeof ticketId !== "string" || !this.db.prepare(`
+      SELECT 1 FROM team_tickets WHERE project_id = ? AND id = ?
+      UNION ALL SELECT 1 FROM local_temp_tickets WHERE project_id = ? AND id = ?
+    `).get(projectId, ticketId, projectId, ticketId)) throw new Error("当前项目中找不到该单子");
+  }
+
+  private getUiReview(projectId: string, itemId: string): UiReviewItemRecord {
+    const row = this.db.prepare(`${uiReviewQuery} WHERE r.project_id = ? AND r.id = ?`).get(projectId, itemId);
+    if (!row) throw new Error("当前项目中找不到该评审项");
+    return this.mapUiReview(row);
+  }
+
+  private writeReviewImage(itemId: string, side: "before" | "after", image: ChatImage): void {
+    if (!image.name.trim() || typeof image.mime !== "string") throw new Error("评审图片无效");
+    this.db.prepare(`INSERT OR REPLACE INTO ui_review_images (item_id, side, id, name, mime, data)
+      VALUES (?, ?, ?, ?, ?, ?)`).run(itemId, side, randomUUID(), image.name, image.mime, Buffer.from(image.base64, "base64"));
+  }
+
+  private insertUiReview(id: string, cmd: Omit<Command<"uiReview.create">, "type">, isDemo: boolean): void {
+    this.checkReviewTicket(cmd.projectId, cmd.ticketId);
+    validateImages([cmd.before, cmd.after]);
+    const now = new Date().toISOString();
+    this.db.prepare(`INSERT INTO ui_review_items
+      (id, project_id, ticket_id, title, description, is_demo, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, cmd.projectId, cmd.ticketId ?? null, reviewTitle(cmd.title),
+        reviewText(cmd.description ?? "", 8000), Number(isDemo), now, now);
+    this.writeReviewImage(id, "before", cmd.before);
+    this.writeReviewImage(id, "after", cmd.after);
+  }
+
+  createUiReview(cmd: Command<"uiReview.create">): UiReviewItemRecord {
+    const { projectId } = cmd;
+    if (!this.getProject(projectId)) throw new Error("找不到该项目");
+    const id = randomUUID();
+    this.appendEvent("uiReview.created", id, { projectId }, () => this.insertUiReview(id, cmd, false));
+    return this.getUiReview(projectId, id);
+  }
+
+  updateUiReview(cmd: Command<"uiReview.update">): UiReviewItemRecord {
+    const { projectId, itemId, before, after } = cmd;
+    this.appendEvent("uiReview.updated", itemId, { projectId }, () => {
+      const item = this.getUiReview(projectId, itemId);
+      this.checkReviewTicket(projectId, cmd.ticketId);
+      const ticketId = cmd.ticketId === undefined ? item.ticketId : cmd.ticketId;
+      const title = cmd.title === undefined ? item.title : reviewTitle(cmd.title);
+      const description = cmd.description === undefined ? item.description : reviewText(cmd.description, 8000);
+      const replaced = before !== undefined || after !== undefined;
+      if (replaced) {
+        const retained = (before === undefined ? item.before.sizeBytes : 0) + (after === undefined ? item.after.sizeBytes : 0);
+        validateImages([before, after].filter(image => image !== undefined), retained);
+        if (before) this.writeReviewImage(itemId, "before", before);
+        if (after) this.writeReviewImage(itemId, "after", after);
+      }
+      // A prior decision only applies to the exact pair of images reviewed.
+      this.db.prepare(`UPDATE ui_review_items SET ticket_id = ?, title = ?, description = ?,
+        decision = ?, decision_note = ?, decided_at = ?, updated_at = ? WHERE project_id = ? AND id = ?`)
+        .run(ticketId ?? null, title, description, replaced ? "pending" : item.decision,
+          replaced ? null : item.decisionNote ?? null, replaced ? null : item.decidedAt ?? null,
+          new Date().toISOString(), projectId, itemId);
+    });
+    return this.getUiReview(projectId, itemId);
+  }
+
+  deleteUiReview(projectId: string, itemId: string): void {
+    this.appendEvent("uiReview.deleted", itemId, { projectId }, () => {
+      if (!this.db.prepare("DELETE FROM ui_review_items WHERE project_id = ? AND id = ?").run(projectId, itemId).changes) {
+        throw new Error("当前项目中找不到该评审项");
+      }
+    });
+  }
+
+  decideUiReview({ projectId, itemId, decision, note }: Command<"uiReview.decide">): UiReviewItemRecord {
+    if (!UI_REVIEW_DECISIONS.includes(decision)) throw new Error("无效的评审决定");
+    const decisionNote = decision === "pending" ? null : reviewText(note ?? "", 8000) || null;
+    const now = new Date().toISOString();
+    this.appendEvent("uiReview.decided", itemId, { projectId, decision, decisionNote }, () => {
+      const result = this.db.prepare(`UPDATE ui_review_items SET decision = ?, decision_note = ?, decided_at = ?,
+        updated_at = ? WHERE project_id = ? AND id = ?`)
+        .run(decision, decisionNote, decision === "pending" ? null : now, now, projectId, itemId);
+      if (!result.changes) throw new Error("当前项目中找不到该评审项");
+    });
+    return this.getUiReview(projectId, itemId);
+  }
+
+  readUiReviewImage({ projectId, itemId, ticketId, imageId }: Command<"uiReview.image.read">): ChatImage {
+    const row = this.db.prepare(`SELECT i.name, i.mime, i.data FROM ui_review_images i
+      JOIN ui_review_items r ON r.id = i.item_id
+      WHERE r.project_id = ? AND r.id = ? AND r.ticket_id IS ? AND i.id = ?`)
+      .get(projectId, itemId, ticketId ?? null, imageId);
+    if (!row) throw new Error("找不到该评审图片");
+    return { name: String(row.name), mime: String(row.mime) as ChatImage["mime"],
+      base64: Buffer.from(row.data as Uint8Array).toString("base64") };
+  }
+
+  seedUiReviewDemo(projectId: string): UiReviewItemRecord[] {
+    if (!this.getProject(projectId)) throw new Error("找不到该项目");
+    const items: UiReviewItemRecord[] = [];
+    this.appendEvent("uiReview.demoSeeded", projectId, { projectId }, () => {
+      this.db.prepare("DELETE FROM ui_review_items WHERE project_id = ? AND is_demo = 1").run(projectId);
+      // Insert in reverse so the newest-first snapshot starts with the search example.
+      for (const [key, title, description] of reviewDemos.toReversed()) {
+        const id = randomUUID();
+        this.insertUiReview(id, { projectId, title, description,
+          before: demoImage(key, "before"), after: demoImage(key, "after") }, true);
+        items.unshift(this.getUiReview(projectId, id));
+      }
+    });
+    return items;
+  }
+
+  private mapUiReview(row: Record<string, unknown>): UiReviewItemRecord {
+    const image = (side: "before" | "after") => ({
+      id: String(row[`${side}_id`]), name: String(row[`${side}_name`]),
+      mime: String(row[`${side}_mime`]) as ChatImage["mime"], sizeBytes: Number(row[`${side}_size`]),
+    });
+    return {
+      id: String(row.id), projectId: String(row.project_id), ticketId: row.ticket_id ? String(row.ticket_id) : undefined,
+      title: String(row.title), description: String(row.description), before: image("before"), after: image("after"),
+      decision: String(row.decision) as UiReviewDecision,
+      decisionNote: row.decision_note ? String(row.decision_note) : undefined,
+      decidedAt: row.decided_at ? String(row.decided_at) : undefined, isDemo: Boolean(row.is_demo),
+      createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+    };
   }
 
   listEpicAutoRuns(): EpicAutoRunRecord[] {
@@ -2225,6 +2425,8 @@ export class FlowSqliteStore {
         .map(r => JSON.parse(String(r.record_json)) as TicketEpicRecord),
       teamTickets: this.db.prepare("SELECT record_json FROM team_tickets").all()
         .map(r => JSON.parse(String(r.record_json)) as TeamTicketRecord),
+      uiReviewItems: this.db.prepare(`${uiReviewQuery} ORDER BY r.created_at DESC, r.rowid DESC`).all()
+        .map(r => this.mapUiReview(r)),
       ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
       teamHub: this.teamHub,
       localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()

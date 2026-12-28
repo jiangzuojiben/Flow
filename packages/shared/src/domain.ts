@@ -574,6 +574,30 @@ export interface TicketUiVerifySlot {
   baselineNote?: string;
 }
 
+export const UI_REVIEW_DECISIONS = ["pending", "approved", "changes_requested", "rejected"] as const;
+export type UiReviewDecision = (typeof UI_REVIEW_DECISIONS)[number];
+
+export interface UiReviewImageMeta extends Pick<ChatImage, "name" | "mime"> {
+  id: string;
+  sizeBytes: number;
+}
+
+export interface UiReviewItemRecord {
+  id: string;
+  projectId: string;
+  ticketId?: string;
+  title: string;
+  description: string;
+  before: UiReviewImageMeta;
+  after: UiReviewImageMeta;
+  decision: UiReviewDecision;
+  decisionNote?: string;
+  decidedAt?: string;
+  isDemo: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface TicketAgentSpec {
   providerId: AgentProviderId;
   model?: string;
@@ -643,6 +667,7 @@ export interface AppStateSnapshot {
   teamRooms: TeamRoomRecord[];
   ticketEpics: TicketEpicRecord[];
   teamTickets: TeamTicketRecord[];
+  uiReviewItems: UiReviewItemRecord[];
   epicAutoRuns?: EpicAutoRunRecord[];
   teamHub: TeamHubStatus;
   localTempTickets: LocalTempTicketRecord[];

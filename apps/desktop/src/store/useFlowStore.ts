@@ -162,6 +162,7 @@ const EMPTY_SNAPSHOT: AppStateSnapshot = {
   teamRooms: [],
   ticketEpics: [],
   teamTickets: [],
+  uiReviewItems: [],
   teamHub: { paired: false, connected: false, members: [] },
   localTempTickets: [],
   decisionGates: [],
