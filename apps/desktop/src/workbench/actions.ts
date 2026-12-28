@@ -26,6 +26,7 @@ export type Overlay =
   | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }
   | { type: "renameEntry"; wt: WorktreeRecord; path: string; directory: boolean }
   | { type: "commit"; wt: WorktreeRecord }
+  | { type: "integration"; worktreeId: string; source?: string; batch?: { title: string; branches: Record<string, string> } }
   | { type: "review"; scope: CodeContext; edit?: ReviewNote }
   | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
   | { type: "editWorktree"; wt: WorktreeRecord }
@@ -116,6 +117,14 @@ export function assertSaved(wtIds: string[]) {
   const dirty = Object.entries(useBuffers.getState().files).find(([key]) =>
     wtIds.some(id => key.startsWith(id + ":")));
   if (dirty) throw new Error("请先保存或关闭未保存的文件 · " + dirty[1].path);
+}
+
+export function openIntegration(wt: WorktreeRecord, asTarget = false) {
+  const trees = flow().snapshot.worktrees.filter(w => w.projectId === wt.projectId && w.status !== "archived");
+  const pending = flow().activeDiff;
+  const target = asTarget || wt.isMainCheckout || pending?.worktreeId === wt.id && pending.gitOperation ? wt :
+    trees.find(w => w.id === wt.parentWorktreeId) ?? trees.find(w => w.isMainCheckout) ?? wt;
+  show({ type: "integration", worktreeId: target.id, source: target.id === wt.id ? undefined : wt.branch });
 }
 
 export function removeWorktree(wt: WorktreeRecord) {

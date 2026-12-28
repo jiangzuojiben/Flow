@@ -2,6 +2,10 @@
 .change-actions .file-row { width: auto; padding: 4px 7px; }
 .commit-trigger { flex: none; display: flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 6px; background: var(--hover); color: var(--body); font: 12px/1.4 var(--font-sans); }
 .commit-trigger:hover { background: var(--pressed); }
+.merge-trigger { display: flex; align-items: center; gap: 7px; padding: 8px 11px; font-size: 12px; color: var(--body); border-bottom: 1px solid var(--line); }
+.merge-trigger:hover { background: var(--hover); }
+.status-bar .status-operation { color: var(--warning); }
+.merge-trigger span { margin-left: auto; color: var(--muted); font-size: 11px; }
 .commit-body { padding-top: 10px; gap: 11px; }
 .commit-body .modal-sub strong { max-width: 38%; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .index-view { background: var(--surface); display: grid; grid-template-columns: 34% 1fr; height: min(405px, 42vh); border-radius: 8px; border: 1px solid var(--line); overflow: hidden; }

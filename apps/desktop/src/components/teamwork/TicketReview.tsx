@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { GalleryHorizontal, Plus } from "lucide-react";
+import { GalleryHorizontal, GitMerge, Plus } from "lucide-react";
 import { create } from "zustand";
 import type { TeamTicketRecord, TicketStatus, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
-import { flow, notice, openDiff, report } from "../../workbench/actions";
+import { flow, notice, openDiff, openIntegration, report } from "../../workbench/actions";
 
 export const useTicketReview = create<{
   target?: { wtId: string; ticketId: string };
@@ -97,6 +97,8 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
         <button disabled={busy || missingWt || wrongBranch} className="primary" onClick={() => report(finish("done"))}>对比通过 · 结单</button>
         <button disabled={busy} className="secondary" onClick={() => report(finish("in_progress"))}>打回修改</button>
       </>}
+      {!wt.isMainCheckout && !wrongBranch && !missingWt && <button className="secondary" disabled={busy}
+        onClick={() => openIntegration(wt)}><GitMerge size={14}/>评审与合并</button>}
       <button className="secondary" onClick={close}>收起</button>
     </div>
     <TicketUiReviews ticket={ticket} disabled={busy}/>

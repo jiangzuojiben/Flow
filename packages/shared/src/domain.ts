@@ -111,6 +111,7 @@ export interface GitIndexSnapshot {
 export interface WorktreeDiffSnapshot {
   worktreeId: string;
   branch: string;
+  gitOperation?: import("./integration.js").IntegrationOperation;
   baseCommit: string;
   headCommit: string;
   isClean: boolean;

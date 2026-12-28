@@ -12,7 +12,7 @@ import { useFlowStore } from "../../store/useFlowStore";
 import { copyText, flow, show, showChange } from "../../workbench/actions";
 import { openFromList } from "../../workbench/notifications";
 import { AgentIcon } from "../../workbench/ui";
-import { addDispatchDraft, reportDraft } from "./dispatchDesk";
+import { addDispatchDraft, reportDraft, useDispatchDesk } from "./dispatchDesk";
 import { dispatchElapsed, duplicateDispatch } from "./dispatchPlan";
 import { DispatchResults, Evidence } from "./DispatchEvidence";
 
@@ -20,6 +20,12 @@ const stateIcons = {
   queued: CircleDashed, running: LoaderCircle, succeeded: CheckCircle2, failed: AlertCircle, blocked: Hourglass,
   stopping: LoaderCircle, canceled: CircleSlash,
 };
+
+type TaskFilter = "all" | "attention" | DispatchTaskState;
+const filters: [TaskFilter, string][] = [
+  ["all", "全部"], ["attention", "待处理"], ["running", "执行中"], ["stopping", "停止中"], ["queued", "排队"], ["failed", "失败"],
+  ["blocked", "受阻"], ["canceled", "已停止"], ["succeeded", "已完成"],
+];
 
 function StateTag({ state, label, approval }: { state: DispatchTaskState; label?: string; approval?: boolean }) {
   const Icon = approval ? Hand : stateIcons[state];
@@ -112,7 +118,14 @@ export function DispatchRun({ runId, revision }: { runId: string; revision?: num
   const connected = useFlowStore(s => !!s.socketSnapshot);
   const [run, setRun] = useState<TaskDispatch>();
   const [now, setNow] = useState(Date.now);
-  const [summary, setSummary] = useState(false);
+  const resultTarget = useDispatchDesk(s => s.resultTarget === runId);
+  const [summary, setSummary] = useState(resultTarget);
+  useEffect(() => {
+    if (!resultTarget) return;
+    setSummary(true);
+    useDispatchDesk.setState({ resultTarget: undefined });
+  }, [resultTarget]);
+  const [filter, setFilter] = useState<TaskFilter>("all");
   const [waiting, setWaiting] = useState(false);
   const [error, setError] = useState("");
   const [refresh, setRefresh] = useState(0);
@@ -145,6 +158,7 @@ export function DispatchRun({ runId, revision }: { runId: string; revision?: num
       const { run: next } = await flow().dispatchCommand({ type: "team.tasks.control", command });
       setRun(current => !current || current.revision <= next.revision ? next : current);
       setSummary(false);
+      setFilter("all");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally { setWaiting(false); }
@@ -167,9 +181,15 @@ export function DispatchRun({ runId, revision }: { runId: string; revision?: num
   const disabled = !connected || waiting || run.state === "stopping";
   const source = snap.worktrees.find(w => w.id === run.worktreeId);
   const fallback = source ?? snap.worktrees.find(w => w.projectId === run.projectId && w.isMainCheckout);
-  const attention = run.tasks.filter(t => t.state === "running" &&
-    snap.agentApprovals?.some(a => a.sessionId === t.attempts.at(-1)?.sessionId)).length;
-  const report = dispatchReport(run);
+  const attention = new Set(run.tasks.filter(t => {
+    const attempt = dispatchAttempt(t);
+    return t.state === "running" && attempt?.messageId &&
+      snap.agentApprovals?.some(a => a.sessionId === attempt.sessionId) &&
+      snap.agentSessions.some(s => s.id === attempt.sessionId && s.turn?.id === attempt.messageId);
+  }));
+  const totals = { ...counts, running: counts.running - attention.size, attention: attention.size, all: counts.total };
+  const current = totals[filter] ? filter : "all";
+  const matches = (task: DispatchTask) => current === "all" || current === (attention.has(task) ? "attention" : task.state);
   return <div className="dispatch-scroll">
     <div className="dispatch-body">
       <header className="dispatch-head">
@@ -191,21 +211,24 @@ export function DispatchRun({ runId, revision }: { runId: string; revision?: num
       </header>
       <div className="dispatch-meter">
         <div className="dispatch-meter-title">
-          <strong data-state={run.state}>{dispatchLabels[run.state]}</strong>
-          <b>{counts.succeeded} / {counts.total} 已完成</b>
+          {run.state !== "completed" && <strong data-state={run.state}>{dispatchLabels[run.state]}</strong>}
+          <span data-state={run.state === "completed" ? "completed" : undefined}>
+            {counts.succeeded} / {counts.total} 已完成</span>
           <div className="spacer"/><Timer size={13}/>{dispatchElapsed(run.createdAt, run.endedAt, now)}
         </div>
         <div className="dispatch-bar" role="progressbar" aria-label="成功完成的任务" aria-valuenow={counts.succeeded}
           aria-valuemin={0} aria-valuemax={counts.total}>
-          {run.tasks.map(t => <span key={t.id} data-state={t.state} title={t.title + " · " + dispatchTaskLabels[t.state]}/>)}
+          {run.tasks.map(t => <span key={t.id} data-state={attention.has(t) ? "attention" : t.state}
+            title={t.title + " · " + (attention.has(t) ? "待处理" : dispatchTaskLabels[t.state])}/>)}
         </div>
-        <div className="dispatch-counts">
-          {!!attention && <b><Hand size={13}/>{attention} 待处理</b>}
-          <span>{counts.active} 执行中</span><span>{counts.queued} 排队</span>
-          <span data-state={counts.failed ? "failed" : ""}>{counts.failed} 失败</span>
-          <span data-state={counts.blocked ? "blocked" : ""}>{counts.blocked} 受阻</span>
-          {!!counts.canceled && <span>{counts.canceled} 已停止</span>}
-        </div>
+        {run.state !== "completed" && <div className="dispatch-counts" role="group" aria-label="按任务状态筛选">
+          {filters.map(([key, label]) => totals[key] > 0 && <button key={key}
+            aria-pressed={!summary && current === key} aria-label={"查看" + label + "任务"}
+            onClick={() => { setSummary(false); setFilter(!summary && current === key ? "all" : key); }}>
+            {key === "attention" && <Hand size={13} data-state="attention"/>}
+            <span data-state={key}>{label} {totals[key]}</span>
+          </button>)}
+        </div>}
         {run.state === "paused" && <p><CirclePause size={14}/>已暂停新任务，当前任务继续执行。恢复后自动补位。</p>}
         {run.interruptedAt && <p><TriangleAlert size={14}/>运行时已中断，未自动重新派发。重试前请核对原会话和改动。</p>}
       </div>
@@ -218,14 +241,14 @@ export function DispatchRun({ runId, revision }: { runId: string; revision?: num
         {error && <button className="dispatch-subtle" onClick={() => setRefresh(v => v + 1)}>刷新</button>}
       </p>}
       <div className="dispatch-section">
-        <button aria-pressed={!summary} onClick={() => setSummary(false)}>任务进度</button>
+        <button aria-pressed={!summary} onClick={() => { setSummary(false); setFilter("all"); }}>任务进度</button>
         <button aria-pressed={summary} onClick={() => setSummary(true)}>结果汇总</button>
         <div className="spacer"/>
-        <button className="dispatch-subtle" onClick={() => copyText(report)}><ClipboardCopy size={14}/>复制汇总</button>
+        <button className="dispatch-subtle" onClick={() => copyText(dispatchReport(run))}><ClipboardCopy size={14}/>复制汇总</button>
         <button className="dispatch-subtle" disabled={!source} onClick={() => reportDraft(run)}>
           <FileText size={14}/>转为聊天草稿</button>
       </div>
-      {summary ? <DispatchResults run={run}/> : <div className="dispatch-list">{run.tasks.map((task, i) =>
+      {summary ? <DispatchResults run={run}/> : <div className="dispatch-list">{run.tasks.map((task, i) => matches(task) &&
         <TaskRow key={task.id} run={run} task={task} index={i} now={now} disabled={disabled} control={control}/>)}</div>}
     </div>
   </div>;

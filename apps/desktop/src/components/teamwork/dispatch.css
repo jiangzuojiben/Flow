@@ -44,6 +44,7 @@
 .dispatch-search:focus-within { border-color: var(--focus); }
 .dispatch-search :is(input, select) { padding: 4px 0; border: 0; }
 .dispatch-search input { flex: 1; }
+.dispatch-search-toggle { display: none; }
 .dispatch-search select { max-width: 76px; font-size: 11px; color: var(--secondary); }
 .dispatch-history { flex: 1; min-height: 0; padding: 0 8px 10px; overflow: auto; }
 .dispatch-history button {
@@ -92,7 +93,9 @@
 .dispatch-options { margin-top: 8px; font-size: 12px; color: var(--muted); align-items: baseline; flex-wrap: wrap; }
 .dispatch-options > label { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .dispatch-options > label input { width: 138px; padding: 2px 6px; font-size: 12px; }
-.dispatch-options details { min-width: 0; flex: 1; }
+.dispatch-options > label select { padding: 2px 5px; font-size: 12px; max-width: 116px; }
+.dispatch-options > label + label { margin-left: 4px; }
+.dispatch-options details { min-width: 0; flex: 1 0 98px; }
 .dispatch-options summary, .dispatch-expanded summary, .dispatch-goal summary { cursor: pointer; }
 .dispatch-options summary { display: flex; align-items: center; gap: 4px; }
 .dispatch-deps { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 7px; }
@@ -115,16 +118,19 @@
 .dispatch-meter { border: 1px solid var(--line); background: var(--surface); border-radius: 11px; padding: 15px 17px; }
 .dispatch-meter-title, .dispatch-counts { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
 .dispatch-meter-title strong { font-size: 14px; font-weight: 570; margin-right: 3px; }
-.dispatch-meter-title b { font-weight: 520; color: var(--secondary); }
+.dispatch-meter-title > span { font-weight: 520; color: var(--secondary); }
 .dispatch-bar { display: flex; width: 100%; gap: 4px; margin: 12px 0; }
 .dispatch-bar span { height: 6px; flex: 1; border-radius: 5px; background: var(--border); }
 .dispatch-hub :is(svg, span, strong)[data-state=running] { color: var(--accent); }
 .dispatch-hub :is(svg, span, strong):is([data-state=completed], [data-state=succeeded]) { color: var(--dispatch-ok); }
 .dispatch-hub :is(svg, span, strong):is([data-state=blocked], [data-state=attention], [data-state=paused]) { color: var(--warning); }
 .dispatch-hub :is(svg, span, strong)[data-state=failed] { color: var(--danger); }
-.dispatch-bar span:is([data-state=succeeded], [data-state=running], [data-state=failed], [data-state=blocked]) { background: currentColor; }
-.dispatch-counts { gap: 6px 18px; }
-.dispatch-counts b, .dispatch-meter p { display: flex; align-items: center; gap: 5px; color: var(--warning); font-weight: 500; }
+.dispatch-bar span:is([data-state=succeeded], [data-state=running], [data-state=failed], [data-state=blocked], [data-state=attention]) { background: currentColor; }
+.dispatch-counts { gap: 4px; }
+.dispatch-counts button { display: inline-flex; align-items: center; gap: 4px; padding: 4px 8px; border-radius: 6px; }
+.dispatch-counts button:hover { background: var(--hover); }
+.dispatch-counts button[aria-pressed=true] { background: var(--active); color: var(--strong); }
+.dispatch-meter p { display: flex; align-items: center; gap: 5px; color: var(--warning); font-weight: 500; }
 .dispatch-meter p { font-size: 12px; margin-top: 8px; }
 .dispatch-goal { margin: 14px 2px; color: var(--muted); font-size: 12px; }
 .dispatch-goal summary { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -190,11 +196,14 @@
   .dispatch-head { gap: 6px; }
 }
 @container (max-width: 760px) {
-  .dispatch-sidebar { width: 100%; flex-direction: row; align-items: center; border-right: 0; border-bottom: 1px solid var(--line); }
+  .dispatch-sidebar { width: 100%; flex-direction: row; flex-wrap: wrap; align-items: center; border-right: 0; border-bottom: 1px solid var(--line); }
   .dispatch-new { padding: 6px 8px; flex-direction: column; gap: 2px; }
   .dispatch-new button { padding-block: 4px; }
   .dispatch-search { display: none; }
-  .dispatch-history { display: flex; overflow-x: auto; padding: 4px; gap: 4px; }
+  .dispatch-search[data-open=true] { display: flex; order: 1; flex: 1 1 100%; margin: 0 8px 8px; }
+  .dispatch-search-toggle { display: inline-flex; padding: 7px; color: var(--muted); border-radius: 6px; }
+  .dispatch-search-toggle:is([aria-expanded=true], :hover) { background: var(--active); color: var(--strong); }
+  .dispatch-history { display: flex; min-width: 0; overflow-x: auto; padding: 4px; gap: 4px; }
   .dispatch-history button { width: 176px; flex: none; padding: 8px; }
   .dispatch-history small time { display: none; }
 }

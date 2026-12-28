@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FilePenLine, FolderGit2, GitFork, Plus, Search, UsersRound } from "lucide-react";
 import { dispatchActive, dispatchCounts, dispatchLabels, type DispatchSummary, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
@@ -18,9 +18,14 @@ export function DispatchHub({ worktree }: { worktree: WorktreeRecord }) {
   const selected = useDispatchDesk(s => s.selected[projectId]);
   const [history, setHistory] = useState<DispatchSummary[]>([]);
   const [query, setQuery] = useState("");
+  const [searchOpen, setSearchOpen] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
   const [filter, setFilter] = useState<"all" | "active" | "failed">("all");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  useEffect(() => {
+    if (searchOpen) searchInput.current?.focus();
+  }, [searchOpen]);
   useEffect(() => {
     if (!connected) return;
     const abort = new AbortController();
@@ -31,7 +36,7 @@ export function DispatchHub({ worktree }: { worktree: WorktreeRecord }) {
       setError("");
       const state = useDispatchDesk.getState();
       if (!runs.length && !state.selected[projectId] && !state.drafts.some(d => d.projectId === projectId))
-        addDispatchDraft(reviewDraft(worktree));
+        addDispatchDraft(reviewDraft(worktree, flow().snapshot));
     }, err => {
       if (abort.signal.aborted) return;
       setLoading(false);
@@ -48,6 +53,10 @@ export function DispatchHub({ worktree }: { worktree: WorktreeRecord }) {
   const runs = [...byId.values()].sort((a, b) => Number(dispatchActive(b.state)) - Number(dispatchActive(a.state)) ||
     b.updatedAt.localeCompare(a.updatedAt));
   const current = selected ?? drafts[0]?.id ?? runs[0]?.id;
+  useEffect(() => {
+    // Reordering the rail on a worker update must not replace the open detail.
+    if (current && !useDispatchDesk.getState().selected[projectId]) selectDispatch(projectId, current);
+  }, [current, projectId]);
   const draft = drafts.find(d => d.id === current);
   const matches = (title: string) => title.toLowerCase().includes(query.toLowerCase().trim());
   const visible = runs.filter(r => matches(r.title) && (filter === "all" ||
@@ -56,7 +65,7 @@ export function DispatchHub({ worktree }: { worktree: WorktreeRecord }) {
   const add = (preset: boolean) => {
     setQuery("");
     setFilter("all");
-    addDispatchDraft(preset ? reviewDraft(worktree) : newDispatch(worktree, [taskSpec(), taskSpec()]));
+    addDispatchDraft(preset ? reviewDraft(worktree, snap) : newDispatch(worktree, [taskSpec(), taskSpec()]));
   };
   return <section className="dispatch-hub" aria-label="任务分派">
     <aside className="dispatch-sidebar">
@@ -65,8 +74,18 @@ export function DispatchHub({ worktree }: { worktree: WorktreeRecord }) {
         <button className="dispatch-subtle" onClick={() => add(true)} title="两项独立分析，完成后交给主管汇总">
           <UsersRound size={14}/>并行评审</button>
       </div>
-      <div className="dispatch-search">
-        <Search size={14}/><input type="search" aria-label="搜索分派" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索分派"/>
+      <button className="dispatch-search-toggle" aria-label="搜索与筛选分派" title="搜索与筛选分派"
+        aria-expanded={searchOpen || !!query || filter !== "all"}
+        onClick={() => {
+          if (query || filter !== "all" || searchOpen) {
+            setQuery("");
+            setFilter("all");
+            setSearchOpen(false);
+          } else setSearchOpen(true);
+        }}><Search size={14}/></button>
+      <div className="dispatch-search" data-open={searchOpen || !!query || filter !== "all"}>
+        <Search size={14}/><input ref={searchInput} type="search" aria-label="搜索分派" value={query}
+          onChange={e => setQuery(e.target.value)} placeholder="搜索分派"/>
         <select aria-label="筛选分派" value={filter} onChange={e => setFilter(e.target.value as typeof filter)}>
           <option value="all">全部</option><option value="active">进行中</option><option value="failed">未完成</option>
         </select>

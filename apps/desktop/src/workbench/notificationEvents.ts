@@ -22,6 +22,7 @@ export function isLiveNotice(snap: AppStateSnapshot, target: ConversationNotice)
   const { id, worktreeId } = target;
   if (!snap.worktrees.some(w => w.id === worktreeId)) return false;
   switch (target.kind) {
+    case "dispatch": return !!snap.dispatches?.some(r => r.id === id && r.worktreeId === worktreeId);
     case "room": return snap.teamRooms.some(r => r.id === id && r.worktreeId === worktreeId);
     case "session": return snap.agentSessions.some(s => s.id === id && s.worktreeId === worktreeId);
     case "gate": return snap.decisionGates.some(g => g.id === id && g.status === "needs_you" &&
@@ -45,8 +46,16 @@ export function noticeCollector() {
     if (lastSeq !== undefined && latest > lastSeq && prefs.notifyCompletion) {
       for (const event of [...snap.recentEvents].reverse()) {
         if (event.seq <= lastSeq) continue;
+        if (event.type === "dispatch.settled" || event.type === "dispatch.stop") {
+          // Many attempts can settle in the same snapshot. Only notify for the
+          // final revision and skip stale completions after a user retry.
+          const run = snap.dispatches?.find(r => r.id === event.entityId);
+          if (run && run.revision === event.payload.revision && (run.state === "completed" || run.state === "failed"))
+            notices.push({ kind: "dispatch", id: run.id, worktreeId: run.worktreeId, failed: run.state === "failed" });
+          continue;
+        }
         const kind = completionKinds.get(event.type);
-        if (!kind) continue;
+        if (!kind || kind === "session" && event.payload.dispatchId) continue;
         const id = event.entityId;
         const list = kind === "room" ? snap.teamRooms : snap.agentSessions;
         const worktreeId = list.find(s => s.id === id)?.worktreeId;

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   dispatchReport, normalizeDispatch, type DispatchControl, type DispatchPlan, type DispatchTaskSpec, type TaskDispatch,
@@ -9,6 +10,7 @@ import {
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
 import type { AgentTurnRequest } from "../adapters/types.js";
 import { runGit } from "../git/runGit.js";
+import { GitWorktreeManager } from "../git/worktreeManager.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 import { DispatchRepository } from "./dispatchRepository.js";
 
@@ -18,6 +20,7 @@ afterEach(async () => {
   await runtime?.close();
   runtime = undefined;
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (root) rmSync(root, { recursive: true, force: true, maxRetries: 6 });
   root = undefined;
 });
@@ -99,6 +102,8 @@ describe("parallel task dispatch", () => {
     expect(calls).toHaveLength(2);
     expect(fast.req.model).toBe("offline");
     expect(fast.req.systemPrompt).toContain("边界回归");
+    expect(fast.req.systemPrompt).toContain("[Flow 任务分派]");
+    expect(fast.req.systemPrompt).not.toContain("flow-tickets");
     fast.finish("证据A");
     const child = await call("child");
     expect(child.req.prompt).toContain("证据A");
@@ -119,6 +124,9 @@ describe("parallel task dispatch", () => {
     const done = await wait(id, r => r.state === "completed");
     expect(dispatchReport(done)).toContain("完成 4/4");
     expect(dispatchReport(done)).toContain("answer-final");
+    const events = server.store.getSnapshot().recentEvents;
+    expect(events.find(e => e.type === "session.turn.completed" && e.entityId === final.req.sessionId)?.payload.dispatchId).toBe(id);
+    expect(events.find(e => e.type === "dispatch.settled" && e.entityId === id)?.payload.revision).toBe(done.revision);
     expect(new Set(calls.map(c => c.req.sessionId)).size).toBe(4);
   });
 
@@ -179,6 +187,34 @@ describe("parallel task dispatch", () => {
     expect(calls.map(c => c.label)).not.toContain("later");
   });
 
+  it("keeps a checkout canceled during Git setup discoverable without sending a request", async () => {
+    const { server, plan, launch, control, wait, calls } = await setup(true);
+    const add = GitWorktreeManager.prototype.createIsolatedWorktree;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let path: string | undefined;
+    vi.spyOn(GitWorktreeManager.prototype, "createIsolatedWorktree").mockImplementationOnce(
+      async function (this: GitWorktreeManager, params) {
+        const wt = await add.call(this, params);
+        path = wt.path;
+        await gate;
+        return wt;
+      });
+    const run = await launch(plan([task("writing", [], true), task("later")], 1));
+    try {
+      await vi.waitFor(() => expect(path).toBeTruthy(), { timeout: 8000 });
+      const stopping = await control({ action: "cancel", runId: run.id, version: 0 });
+      expect(stopping.state).toBe("stopping");
+      expect(stopping.tasks.map(t => t.state)).toEqual(["stopping", "canceled"]);
+    } finally { release(); }
+    const done = await wait(run.id, r => r.state === "canceled");
+    const attempt = done.tasks[0].attempts[0];
+    expect(server.store.getWorktree(attempt.worktreeId!)?.path).toBe(path);
+    expect(attempt.sessionId).toBeUndefined();
+    expect(calls).toHaveLength(0);
+    expect(dispatchReport(done)).toContain("已保留独立工作树");
+  });
+
   it("pins the selected commit, isolates parallel edits and creates a fresh branch on retry", async () => {
     const { project, server, launch, plan, call, control, wait } = await setup(true);
     writeFileSync(join(project, "base.txt"), "uncommitted");
@@ -190,6 +226,7 @@ describe("parallel task dispatch", () => {
     expect(readFileSync(join(one.req.cwd, "base.txt"), "utf8").trim()).toBe("BASE");
     writeFileSync(join(one.req.cwd, "failed.txt"), "partial");
     writeFileSync(join(two.req.cwd, "success.txt"), "evidence\n");
+    writeFileSync(join(two.req.cwd, "base.txt"), "branch two\n");
     one.fail();
     two.finish();
     const failed = await wait(a.id, run => run.state === "failed");
@@ -198,6 +235,7 @@ describe("parallel task dispatch", () => {
     const retry = await call("w1", 1);
     expect(retry.req.cwd).not.toBe(one.req.cwd);
     expect(existsSync(join(retry.req.cwd, "failed.txt"))).toBe(false);
+    writeFileSync(join(retry.req.cwd, "base.txt"), "branch one retry\n");
     retry.finish();
     const report = await call("report");
     expect(report.req.prompt).toContain("success.txt");
@@ -211,6 +249,71 @@ describe("parallel task dispatch", () => {
     expect(readFileSync(join(project, "base.txt"), "utf8")).toBe("uncommitted");
     expect(existsSync(join(project, "success.txt"))).toBe(false);
     expect(dispatchReport(done)).toContain("success.txt");
+    expect(dispatchReport(done)).toContain("base.txt · 任务 1、2");
+  });
+
+  it("runs two offline CLI transports concurrently and routes each question to its own chat", async () => {
+    const { server, cmd, plan, launch, wait, call } = await setup();
+    const win = process.platform === "win32";
+    const file = join(root!, win ? "Offline Agent.cmd" : "Offline Agent");
+    const fixture = fileURLToPath(new URL("../../../../scripts/fixtures/agent.mjs", import.meta.url));
+    vi.stubEnv("CODEX_HOME", join(root!, "codex-home"));
+    vi.stubEnv("CLAUDE_CONFIG_DIR", join(root!, "claude-home"));
+    vi.stubEnv("TEST_INVOCATIONS", join(root!, "turns.jsonl"));
+    writeFileSync(file, win
+      ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${process.execPath}" "${fixture}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${fixture}" "$@"\n`, { mode: 0o755 });
+    for (const id of ["claude", "codex"] as const) {
+      const { agents } = await cmd({ type: "agents.update", change: { kind: "profile", id,
+        patch: { command: file, args: "--test-questions", permission: "plan_readonly" } } });
+      expect(agents.find(a => a.providerId === id)?.binaryPath).toBe(file);
+    }
+    const { bot } = await cmd({ type: "bot.save", name: "离线评审", role: "reviewer", providerId: "claude",
+      policy: "plan_readonly", model: "offline", systemPrompt: "只读检查" });
+    const input = plan([
+      { ...task("scope"), providerId: "claude", botId: bot.id, effort: "medium" },
+      { ...task("proof"), providerId: "codex", model: "offline", effort: "high", fast: true },
+      task("summary", ["scope", "proof"]),
+    ]);
+    const { id } = await launch({ ...input, summaryId: "summary" });
+    const live = await wait(id, r => r.tasks[0].state === "running" && r.tasks[1].state === "running" &&
+      server.store.getSnapshot().agentApprovals?.length === 2);
+    const [a, b] = live.tasks.map(t => t.attempts[0]);
+    expect(a).toMatchObject({ model: "offline", effort: "medium" });
+    expect(b).toMatchObject({ model: "offline", effort: "high", fast: true });
+    expect(a.sessionId).not.toBe(b.sessionId);
+    const requests = server.store.getSnapshot().agentApprovals!;
+    for (const attempt of [b, a]) {
+      const question = requests.find(q => q.sessionId === attempt.sessionId)!;
+      expect(question.questions?.length).toBe(2);
+      await cmd({ type: "agents.answer", id: question.id, answers: [["登录页面"], ["验证中文"]] });
+      if (attempt === b) {
+        await wait(id, r => r.tasks[1].state === "succeeded" && r.tasks[2].state === "queued");
+        expect(server.store.getSnapshot().agentApprovals?.map(q => q.sessionId)).toEqual([a.sessionId]);
+      }
+    }
+    const report = await call("summary");
+    expect(report.req.prompt).toContain("已收到回答");
+    expect(report.req.prompt).not.toContain("验证中文");
+    report.finish("已汇总");
+    const done = await wait(id, r => r.state === "completed");
+    expect(dispatchReport(done)).toContain("offline · high · 快速");
+    expect(server.store.getSnapshot().agentApprovals).toEqual([]);
+  });
+
+  it("keeps Mock fixture commands inert in task goals and produces a bounded, clearly simulated summary", async () => {
+    const { launch, project, plan, wait, server } = await setup();
+    vi.restoreAllMocks();
+    const input = plan([task("read"), task("report", ["read"])]);
+    input.goal = "[FLOW_TEAM_REVIEWER] [SIMULATE_RO_VIOLATION] [FLOW_TEAM_WRITER]";
+    const { id } = await launch({ ...input, summaryId: "report" });
+    const done = await wait(id, r => r.state === "completed");
+    expect(existsSync(join(project, "unauthorized-reviewer-edit.txt"))).toBe(false);
+    const report = done.tasks.at(-1)!.attempts[0];
+    expect(report.output).toContain("Flow Mock 模拟汇总");
+    expect(report.output).toContain("已接收 1 项前置结果");
+    expect(report.output).not.toContain("SIMULATE_RO_VIOLATION");
+    expect(server.store.listSessionMessages(report.sessionId!)).toHaveLength(2);
   });
 
   it("restores completed replies but does not replay interrupted or pending requests after restart", async () => {

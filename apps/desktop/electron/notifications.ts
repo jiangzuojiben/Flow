@@ -10,7 +10,8 @@ function readTarget(value: unknown): ConversationNotice | undefined {
   if (!validId(id) || !validId(worktreeId)) return;
   if (kind === "gate") return { kind, id, worktreeId };
   if ((kind === "approval" || kind === "question") && validId(sessionId)) return { kind, id, worktreeId, sessionId };
-  if ((kind === "session" || kind === "room") && typeof failed === "boolean") return { kind, id, worktreeId, failed };
+  if ((kind === "session" || kind === "room" || kind === "dispatch") && typeof failed === "boolean")
+    return { kind, id, worktreeId, failed };
 }
 
 function title(target: ConversationNotice) {
@@ -19,6 +20,7 @@ function title(target: ConversationNotice) {
     case "question": return "智能体正在等待回答";
     case "gate": return "有事项需要你决定";
     case "room": return target.failed ? "群聊讨论中断" : "群聊讨论完成";
+    case "dispatch": return target.failed ? "分派中有未完成的任务" : "分派任务全部完成";
     case "session": return target.failed ? "智能体任务失败" : "智能体任务完成";
   }
 }
@@ -41,7 +43,8 @@ export function registerNotifications(win: BrowserWindow) {
     if (!Notification.isSupported()) return false;
     const notification = new Notification({
       title: "Flow · " + title(target),
-      body: target.kind === "gate" ? "点击查看待决事项" : "点击返回原会话",
+      body: target.kind === "gate" ? "点击查看待决事项" :
+        target.kind === "dispatch" ? "点击查看分派结果" : "点击返回原会话",
     });
     const release = () => active.delete(notification);
     notification.once("failed", () => {

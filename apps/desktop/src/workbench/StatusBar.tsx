@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
-import { Activity, Coffee, GitBranch, GitFork, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
-import { dispatchActive, dispatchCounts, dispatchLabels } from "@flow/shared";
-import { openDispatch } from "../components/teamwork/dispatchDesk";
+import { Activity, Coffee, GitBranch, GitFork, GitMerge, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { dispatchActive, dispatchCounts, dispatchLabels, operationNames } from "@flow/shared";
+import { openDispatch } from "./notifications";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
@@ -15,6 +15,9 @@ export function StatusBar() {
   const connected = useFlowStore(s => s.connected);
   const current = useFlowStore(s => s.selectedWorktreeId);
   const activeDispatches = snap.dispatches?.filter(r => dispatchActive(r.state)) ?? [];
+  const progress = dispatchCounts({ tasks: activeDispatches.flatMap(r => r.tasks) });
+  const pending = new Set(snap.agentApprovals?.map(a => a.sessionId));
+  const needsInput = activeDispatches.some(r => r.tasks.some(t => t.state === "running" && t.sessionId && pending.has(t.sessionId)));
   const recentDispatches = snap.dispatches?.filter(r => !dispatchActive(r.state)).slice(0, 3) ?? [];
   const floating = useDesk(s => current ? s.layouts[current]?.floating : undefined);
   const [awake, setAwake] = useState(false);
@@ -44,11 +47,13 @@ export function StatusBar() {
     <IconButton label="会话中心" shortcut="sessionCenter" className="session-center-trigger"
       onClick={() => show({ type: "sessionCenter" })}><MessagesSquare/><span>会话中心</span></IconButton>
     {current && <Popup label="任务分派" className="status-item dispatch-trigger" above width={320}
-      trigger={<><GitFork/><span>分派</span>{activeDispatches.length > 0 && <b>{activeDispatches.length}</b>}</>}>
+      trigger={<>{needsInput ? <Hand className="dispatch-pending"/> : <GitFork/>}<span>分派</span>
+        {!!progress.total && <b title={activeDispatches.length + " 批分派 · 已完成 " + progress.succeeded + " 项，共 " + progress.total + " 项"}>
+          {progress.succeeded}/{progress.total}</b>}</>}>
       <Action icon={<GitFork/>} onClick={() => openDispatch()}>当前项目的任务分派</Action>
       {[...activeDispatches, ...recentDispatches].map(r => {
         const counts = dispatchCounts(r);
-        const needs = snap.agentApprovals?.some(a => r.tasks.some(t => t.sessionId === a.sessionId && t.state === "running"));
+        const needs = r.tasks.some(t => t.state === "running" && t.sessionId && pending.has(t.sessionId));
         return <Action key={r.id} icon={needs ? <Hand/> : <GitBranch/>}
           hint={(needs ? "待处理" : dispatchLabels[r.state]) + " · " + counts.succeeded + "/" + counts.total}
           title={snap.projects.find(p => p.id === r.projectId)?.name + " · " + r.title}
@@ -84,7 +89,11 @@ export function StatusBar() {
       onClick={() => flow().setActiveNav("inbox")}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
     {current && <IconButton label="浮动终端" shortcut="floating" className="icon-btn floating-toggle"
       aria-pressed={!!floating?.visible} onClick={() => report(toggleFloating())}><SquareTerminal/></IconButton>}
-    {diff && diff.changedFiles.length > 0 && <button className="status-item" onClick={() => showChange(diff.worktreeId, "")} title="查看更改">
+    {diff?.gitOperation && diff.worktreeId === current ? <button className="status-item status-operation"
+      onClick={() => show({ type: "integration", worktreeId: diff.worktreeId })}
+      title={diff.branch + " · 查看进行中的 Git 操作"}>
+      <GitMerge/>{operationNames[diff.gitOperation]}待处理
+    </button> : diff && diff.changedFiles.length > 0 && <button className="status-item" onClick={() => showChange(diff.worktreeId, "")} title="查看更改">
       <GitBranch/>{diff.changedFiles.length}
     </button>}
     {window.flowDesktop?.keepAwake && <IconButton label={autoAwake ? "智能体运行时防止休眠" : awake ? "允许电脑休眠" : "防止电脑休眠"}

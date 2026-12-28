@@ -111,10 +111,14 @@ export async function withDesktopHarness({ failureName = "failure" } = {}, run) 
     delete env.FLOW_SMOKE_TEST;
     app = await electron.launch({
       executablePath: electronPath,
-      args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(dir, "profile")],
+      args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(dir, "profile"),
+        "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"],
       env, timeout: 20000,
     });
     page = await app.firstWindow();
+    // Hidden Windows surfaces may return a stale compositor frame even after
+    // the DOM has updated. Keep painting in this isolated test window only.
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setBackgroundThrottling(false));
     page.on("pageerror", error => { errors.push(error.message); console.error(error.message); });
     page.on("console", msg => {
       if (msg.type() !== "error") return;

@@ -44,7 +44,7 @@ export type AppUpdateState = {
 
 // Only opaque routing keys cross the bridge. The main process owns the system copy.
 export type ConversationNotice = { worktreeId: string; id: string } & (
-  | { kind: "session" | "room"; failed: boolean }
+  | { kind: "session" | "room" | "dispatch"; failed: boolean }
   | { kind: "approval" | "question"; sessionId: string }
   | { kind: "gate" }
 );

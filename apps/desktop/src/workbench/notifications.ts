@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { create } from "zustand";
-import type { AppStateSnapshot } from "@flow/shared";
+import type { AppStateSnapshot, DispatchSummary } from "@flow/shared";
+import { navigateDispatch } from "../components/teamwork/dispatchDesk";
 import type { ConversationNotice } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, notice, openChat, openRoom, selected, show, useOverlay } from "./actions";
@@ -61,11 +62,20 @@ export function isLiveDestination(snapshot: AppStateSnapshot, target: Destinatio
 
 export function expiredNotice(target: Destination) {
   if (target.kind === "draft") return "该草稿已发送或移除。";
+  if (target.kind === "dispatch") return "分派已移出最近记录，请到项目的任务分派中查看。";
   return target.kind === "session" || target.kind === "room" ? "原会话或工作区已移除。" : "该请求已处理或已撤回。";
 }
 
 export function openFromList(target: Destination) {
   openNotice(target, undefined, true);
+}
+
+export function openDispatch(run?: DispatchSummary) {
+  const editors = useNoticeTarget.getState().editors;
+  if (editors.some(e => e.busy)) return notice("当前操作尚未完成，请稍后再试。");
+  if (!editors.length) return navigateDispatch(run);
+  show({ type: "confirm", title: "前往任务分派？", accept: "继续前往",
+    message: editors.map(e => e.title).join("、") + " 还有未保存的编辑，离开可能会丢失这些内容。", run: () => navigateDispatch(run) });
 }
 
 export function openNotice(target: Destination, confirmed?: Confirmation, fromList = false) {
@@ -77,7 +87,7 @@ export function openNotice(target: Destination, confirmed?: Confirmation, fromLi
   if (!isLiveDestination(snapshot, target)) return notice(expiredNotice(target));
   // Browser tabs stay mounted when switching chats within their workspace.
   // Opening the inbox or switching workspaces unmounts the whole pane.
-  const editors = registered.filter(e => kind === "gate" || e.retainedIn !== worktreeId);
+  const editors = registered.filter(e => kind === "gate" || kind === "dispatch" || e.retainedIn !== worktreeId);
   if (editors.some(e => e.busy)) return notice("当前操作尚未完成，请稍后再试。");
   if (editors.length && !confirmed) {
     useNoticeTarget.setState({ confirmation: { registered, editors, target, fromList } });
@@ -95,6 +105,8 @@ export function openNotice(target: Destination, confirmed?: Confirmation, fromLi
     const floating = desk().layouts[worktreeId]?.floating;
     if (floating?.visible) desk().update(worktreeId, l => ({ ...l, floating: { ...floating, visible: false } }));
     flow().setActiveNav("inbox");
+  } else if (kind === "dispatch") {
+    navigateDispatch(snapshot.dispatches!.find(r => r.id === id)!, true);
   } else if (kind === "room") {
     openRoom(snapshot.teamRooms.find(r => r.id === id)!);
   } else if (kind === "draft") {
@@ -105,7 +117,7 @@ export function openNotice(target: Destination, confirmed?: Confirmation, fromLi
   } else {
     openChat(worktreeId, "sessionId" in target ? target.sessionId : id);
   }
-  useNoticeTarget.setState({ target: kind === "session" || kind === "room" || kind === "draft" ? undefined : target });
+  useNoticeTarget.setState({ target: kind === "gate" || kind === "approval" || kind === "question" ? target : undefined });
 }
 
 export function useDesktopNotifications() {

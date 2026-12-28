@@ -234,6 +234,7 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .status-bar .session-center-trigger { width: auto; white-space: nowrap; font-size: 11px; }
 .status-bar .dispatch-trigger { flex: none; white-space: nowrap; }
 .dispatch-trigger b { color: var(--accent); font-weight: 600; }
+.dispatch-trigger .dispatch-pending { color: var(--warning); }
 @media (max-width: 850px) {
   .status-bar .dispatch-trigger span { display: none; }
 }

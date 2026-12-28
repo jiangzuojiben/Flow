@@ -1,11 +1,11 @@
 import { lazy, Suspense } from "react";
-import { ClipboardCopy, GitBranch, Layers, ListChecks, MessageSquareText, TriangleAlert } from "lucide-react";
+import { ClipboardCopy, GitBranch, GitMerge, Layers, ListChecks, MessageSquareText, TriangleAlert } from "lucide-react";
 import {
-  dispatchActive, dispatchAttempt, dispatchChanges, dispatchOwner, dispatchResults, dispatchStopNote, dispatchTaskLabels, unfinishedParents,
+  dispatchActive, dispatchAttempt, dispatchChanges, dispatchModel, dispatchOwner, dispatchResults, dispatchStopNote, dispatchTaskLabels, unfinishedParents,
   type DispatchAttempt, type TaskDispatch,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
-import { copyText, showChange } from "../../workbench/actions";
+import { copyText, openIntegration, show, showChange } from "../../workbench/actions";
 import { openFromList } from "../../workbench/notifications";
 import { IconButton } from "../../workbench/ui";
 
@@ -34,7 +34,8 @@ export function Evidence({ attempt, current = false }: { attempt: DispatchAttemp
     </div>}
     <div className="dispatch-links">
       {branch && <button disabled={!wt} onClick={() => wt && showChange(wt.id, "")}>
-        <GitBranch size={13}/>独立分支 {branch}{!wt && "（已移除）"}</button>}
+        <GitBranch size={13}/>独立分支 {branch}{!wt && "（工作树已移除）"}</button>}
+      {branch && wt && <button onClick={() => openIntegration(wt)}><GitMerge size={13}/>评审与合并</button>}
       {sessionId && (!current || !session) && <button disabled={!session} onClick={() => session &&
         openFromList({ kind: "session", id: session.id, worktreeId: session.worktreeId, failed: attempt.state === "failed" })}>
         <MessageSquareText size={13}/>{session ? "查看会话" : "会话已移除"}</button>}
@@ -44,11 +45,18 @@ export function Evidence({ attempt, current = false }: { attempt: DispatchAttemp
 
 export function DispatchResults({ run }: { run: TaskDispatch }) {
   const { branches, files, overlaps, partial } = dispatchChanges(run);
+  const target = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === run.worktreeId));
+  const batch = { title: run.title, branches: Object.fromEntries(run.tasks.flatMap(task => {
+    const attempt = dispatchAttempt(task);
+    return attempt?.branch ? [[attempt.branch, task.title]] : [];
+  })) };
   return <div className="dispatch-report">
     {dispatchActive(run.state) && <p>当前为阶段性汇总，随任务进度更新。</p>}
     {branches > 0 && <section className="dispatch-integrate">
       <h3><Layers size={15}/>{branches} 个独立分支 · {partial ? "已记录 " : ""}{files} 个文件</h3>
       <p>写入基准 {run.baseCommit?.slice(0, 12)} · 分支未自动合并。{partial && "改动清单不完整，请在工作树中核对。"}</p>
+      {target && <button className="secondary" onClick={() => show({ type: "integration", worktreeId: target.id, batch })}>
+        <GitMerge size={14}/>评审本批分支</button>}
       {overlaps.length > 0 && <div className="dispatch-overlap">
         <strong><TriangleAlert size={14}/>多个分支改动了同一路径，合并前请核对</strong>
         {overlaps.map(([path, ids]) => <p key={path}><code>{path}</code> · 任务 {ids.join("、")}</p>)}
@@ -66,7 +74,7 @@ export function DispatchResults({ run }: { run: TaskDispatch }) {
           {attempt?.output && <IconButton label={"复制任务 " + index + " 的结果"} onClick={() => copyText(attempt.output!)}>
             <ClipboardCopy/></IconButton>}
         </header>
-        <p>{[dispatchOwner(task), attempt?.model || task.model,
+        <p>{[dispatchOwner(task), dispatchModel(attempt?.sessionId ? attempt : task),
           attempt && task.attempts.length > 1 && "第 " + task.attempts.length + " 次"].filter(Boolean).join(" · ")}</p>
         {parents.length > 0 && (task.state === "queued" || task.state === "blocked") &&
           <p>等待前置任务完成 · {parents.map(t => t.title).join("、")}</p>}

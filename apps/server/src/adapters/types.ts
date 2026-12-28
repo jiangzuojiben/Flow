@@ -10,6 +10,13 @@ import type {
 
 export type Steer = (input: { id: string; prompt: string; images: ChatImage[] }) => Promise<"accepted" | "rejected">;
 
+export interface TaskAssignment {
+  runId: string;
+  title: string;
+  dependencies: string[];
+  summary: boolean;
+}
+
 export interface AgentTurnRequest {
   sessionId: string;
   providerId: AgentProviderId;
@@ -30,6 +37,8 @@ export interface AgentTurnRequest {
   onCatalog?: (providerSessionId: string, entries: ComposerEntry[]) => void;
   policy: AgentPermission;
   providerSessionId?: string;
+  /** Set by the local dispatcher only. Mock must never interpret evidence as test commands. */
+  mockAssignment?: TaskAssignment;
 }
 
 export interface AgentTurnResult {

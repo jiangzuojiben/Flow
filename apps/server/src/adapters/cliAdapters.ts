@@ -771,6 +771,28 @@ rl.on("line", (line) => {
 
     await wait(45);
 
+    // Upstream excerpts, ticket briefs and handoffs can contain fixture
+    // markers. A Mock dispatch is observational, including on write branches.
+    const assignment = req.mockAssignment;
+    if (assignment) {
+      const outputText = [
+        "Flow Mock 模拟" + (assignment.summary ? "汇总" : "执行") + " · " + assignment.title,
+        assignment.dependencies.length ? "已接收 " + assignment.dependencies.length + " 项前置结果 · " + assignment.dependencies.join("、") : "",
+        "当前工作区可见条目（抽样） · " + (workspaceFiles.join("、") || "空目录"),
+        "本轮仅演示调度和结果传递，未修改文件或运行验证。请使用真实智能体执行分析或实现。",
+      ].filter(Boolean).join("\n\n");
+      for (const text of outputText.match(/.{1,22}/gs) ?? [outputText]) {
+        await wait(55);
+        onEvent({ type: "text_delta", text });
+      }
+      const timestamp = new Date().toISOString();
+      for (const [role, content] of [["user", req.prompt], ["assistant", outputText]]) {
+        appendFileSync(transcriptPath, JSON.stringify({ id: randomUUID(), role, content, timestamp }) + "\n");
+      }
+      const durationMs = Date.now() - start;
+      onEvent({ type: "turn_done", outputText, exitCode: 0, durationMs });
+      return { outputText, providerSessionId, transcriptPath, exitCode: 0, durationMs };
+    }
     if (req.prompt.includes("[FLOW_TICKET_SPLIT_JSON]")) {
       const topic = req.prompt.match(/需求：([^\r\n]+)/)?.[1] ?? req.prompt.replace("[FLOW_TICKET_SPLIT_JSON]", "");
       const proposal = exampleProposal(topic);

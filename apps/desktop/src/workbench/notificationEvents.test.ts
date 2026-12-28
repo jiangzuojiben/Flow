@@ -23,6 +23,32 @@ function snapshot() {
 }
 
 describe("desktop notifications", () => {
+  test("reports only the current batch result, without hiding questions or subsequent chat replies", () => {
+    const collect = noticeCollector();
+    const snap = snapshot();
+    collect(snap, all);
+    const run = { ...source, id: "dispatch", title: "private", updatedAt: "", revision: 3, state: "running" as const, tasks: [] };
+    const settled = (seq: number, revision: number) =>
+      ({ ...event(seq, "dispatch.settled", run.id), payload: { revision } });
+    snap.dispatches = [run];
+    snap.agentApprovals = [question];
+    snap.recentEvents.unshift(settled(3, 3), { ...event(2), payload: { dispatchId: run.id } });
+    expect(collect(snap, all).map(t => t.kind)).toEqual(["question"]);
+    snap.dispatches = [{ ...run, state: "failed", revision: 5 }];
+    snap.recentEvents.unshift(settled(5, 5), { ...event(4, "session.turn.failed"), payload: { dispatchId: run.id } });
+    const target = { kind: "dispatch" as const, id: run.id, worktreeId: "original", failed: true };
+    expect(collect(snap, all)).toEqual([target]);
+    expect(collect(snap, all)).toEqual([]);
+    snap.dispatches = [{ ...run, state: "completed", revision: 9 }];
+    snap.recentEvents.unshift(event(9), settled(8, 9), settled(7, 7), settled(6, 6));
+    expect(collect(snap, all)).toEqual([
+      { ...target, failed: false }, { kind: "session", id: "chat", worktreeId: "original", failed: false },
+    ]);
+    expect(isLiveNotice(snap, { ...target, worktreeId: "other" })).toBe(false);
+    snap.dispatches = [];
+    expect(isLiveNotice(snap, target)).toBe(false);
+  });
+
   test("one targeted or manually limited discussion round is a single unread event", () => {
     const collect = noticeCollector();
     const snap = snapshot();

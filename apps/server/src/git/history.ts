@@ -41,7 +41,7 @@ async function branches(wt: WorktreeRecord): Promise<GitHistoryPage["branches"]>
   });
 }
 
-async function log(wt: WorktreeRecord, revision: string, count: number, offset = 0) {
+export async function gitLog(wt: WorktreeRecord, revision: string, count: number, offset = 0) {
   const raw = await git(wt, [
     "log", "--topo-order", "--no-show-signature", "--no-notes", "--no-color", "-z",
     "--format=%H%x00%P%x00%an%x00%aI%x00%s", "--max-count=" + count, "--skip=" + offset,
@@ -68,7 +68,7 @@ export async function readHistory(wt: WorktreeRecord, cmd: HistoryRequest): Prom
   const headCommit = branch ? refs.find(b => b.ref === ref.trim())?.sha ?? null :
     (await git(wt, ["rev-parse", "--verify", "HEAD"])).trim();
   if (cmd.headCommit !== undefined && cmd.headCommit !== headCommit) throw new Error(stale);
-  const commits = headCommit ? await log(wt, headCommit, pageSize + 1, offset) : [];
+  const commits = headCommit ? await gitLog(wt, headCommit, pageSize + 1, offset) : [];
   return { headCommit, branch, branches: refs, commits: commits.slice(0, pageSize), hasMore: commits.length > pageSize };
 }
 
@@ -94,7 +94,7 @@ async function resolveRange(wt: WorktreeRecord, scope: GitComparison): Promise<O
     const reachable = await git(wt, ["for-each-ref", "--count=1", "--contains=" + sha, "--format=%(objectname)", "refs/heads", "refs/remotes"]);
     if (!reachable.trim()) throw new Error("此提交不在本地分支历史中。");
   });
-  const [commit] = await log(wt, sha, 1);
+  const [commit] = await gitLog(wt, sha, 1);
   if (!commit || commit.sha !== sha) throw new Error(stale);
   // Git log hides parents at shallow boundaries. Do not label that snapshot
   // as an initial commit or display the entire tree as additions.
@@ -110,6 +110,11 @@ function diffArgs({ baseCommit, headCommit }: Pick<GitHistoryDiff, "baseCommit" 
 
 export async function readHistoryDiff(wt: WorktreeRecord, scope: GitComparison): Promise<GitHistoryDiff> {
   const range = await resolveRange(wt, scope);
+  return readTreeDiff(wt, range);
+}
+
+// Callers must first resolve both objects from the current local repository.
+export async function readTreeDiff(wt: WorktreeRecord, range: Omit<GitHistoryDiff, "changedFiles">): Promise<GitHistoryDiff> {
   // --raw gives statuses, --numstat gives counts. Both are NUL-delimited,
   // including paths that contain tabs, spaces or non-ASCII characters.
   const raw = await git(wt, [...diffArgs(range), "--raw", "--numstat", "-z", "--"]);
@@ -134,17 +139,21 @@ export async function readHistoryDiff(wt: WorktreeRecord, scope: GitComparison):
 }
 
 export async function readHistoryPatch(wt: WorktreeRecord, cmd: PatchRequest) {
-  if (typeof cmd.path !== "string" || !cmd.path || isAbsolute(cmd.path) || cmd.path.includes("\0") ||
-    cmd.path.split(/[\\/]/).some(p => !p || p === "." || p === ".." || /^\.git[. ]*$/i.test(p)))
-    throw new Error("请选择有效的变更文件。");
   const range = await resolveRange(wt, cmd.scope);
   if (range.baseCommit !== cmd.baseCommit || range.headCommit !== cmd.headCommit) throw new Error(stale);
-  const raw = await git(wt, [...diffArgs(range), "--raw", "-z", "-p", "--src-prefix=a/", "--dst-prefix=b/", "--", cmd.path]);
+  return readTreePatch(wt, range, cmd.path);
+}
+
+export async function readTreePatch(wt: WorktreeRecord, range: Pick<GitHistoryDiff, "baseCommit" | "headCommit">, path: string) {
+  if (typeof path !== "string" || !path || isAbsolute(path) || path.includes("\0") ||
+    path.split(/[\\/]/).some(p => !p || p === "." || p === ".." || /^\.git[. ]*$/i.test(p)))
+    throw new Error("请选择有效的变更文件。");
+  const raw = await git(wt, [...diffArgs(range), "--raw", "-z", "-p", "--src-prefix=a/", "--dst-prefix=b/", "--", path]);
   // A literal pathspec also matches descendants when a file became a folder.
   // Match the raw NUL-delimited path, independent of Git's header quoting.
   const boundary = raw.indexOf("\0\0");
   const files = raw.slice(0, boundary).split("\0");
-  const index = files.findIndex((value, i) => i % 2 === 1 && value === cmd.path);
+  const index = files.findIndex((value, i) => i % 2 === 1 && value === path);
   if (boundary < 0 || index < 0) throw new Error("请选择当前范围内的变更文件。");
   const text = raw.slice(boundary + 2);
   const patch = files.length === 2 ? text : text.split(/\n(?=diff --git )/)[(index - 1) / 2];

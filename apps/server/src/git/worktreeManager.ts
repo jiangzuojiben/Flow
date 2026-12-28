@@ -1,9 +1,11 @@
 import { runGit } from "./runGit.js";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { readOrSaveFile } from "./workspaceFiles.js";
+import { inspectTree, operationAt } from "./integrationStatus.js";
+import { verifyCheckoutPaths } from "./mergePreview.js";
 import type {
   ChangedFileEntry,
   EpicLandPolicy,
@@ -50,7 +52,7 @@ function slugify(input: string): string {
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9._-]+/g, "-")
-      .replace(/^-+|-+$/g, "") || "task"
+      .replace(/^-+|-+$/g, "").replace(/^\.+$/, "") || "task"
   );
 }
 
@@ -137,15 +139,18 @@ export class GitWorktreeManager {
     baseRef?: string;
     parentWorktreeId?: string;
     comment?: string;
+    // Internal only. A verified, unoccupied refs/heads entry, never an
+    // arbitrary expression supplied by the worktree.create RPC.
+    existingBranch?: string;
   }): Promise<WorktreeRecord> {
     const { project, name, parentWorktreeId, comment } = params;
     if (!project.isGitRepo) {
       throw new Error(`Project "${project.name}" is a plain folder, not a Git repository.`);
     }
 
-    const slug = slugify(name);
+    const slug = slugify(name).slice(0, 64);
     const shortId = randomUUID().slice(0, 6);
-    const branchName = `flow/${slug}-${shortId}`;
+    const branchName = params.existingBranch ?? `flow/${slug}-${shortId}`;
     const projectDir = join(this.worktreesRootDir, slugify(project.name));
     mkdirSync(projectDir, { recursive: true });
     const targetPath = resolve(join(projectDir, `${slug}-${shortId}`));
@@ -161,7 +166,9 @@ export class GitWorktreeManager {
       );
     }
 
-    await runGit(project.repoPath, ["worktree", "add", "-b", branchName, targetPath, baseRef]);
+    if (params.existingBranch) {
+      await runGit(project.repoPath, ["worktree", "add", "--no-guess-remote", "--", targetPath, params.existingBranch]);
+    } else await runGit(project.repoPath, ["worktree", "add", "-b", branchName, targetPath, baseRef]);
     const { stdout: commitOut } = await runGit(targetPath, ["rev-parse", "HEAD"]);
     const baseCommit = commitOut.trim();
     const now = new Date().toISOString();
@@ -248,9 +255,12 @@ export class GitWorktreeManager {
     }
     try {
       let headCommit: string;
+      let gitDir: string | undefined;
       try {
-        const h = await runGit(worktree.path, ["rev-parse", "--verify", "HEAD"]);
-        headCommit = h.stdout.trim();
+        const h = await runGit(worktree.path, ["rev-parse", "--absolute-git-dir", "--verify", "HEAD"]);
+        const parts = h.stdout.trimEnd().split(/\r?\n/);
+        headCommit = parts.pop()!;
+        gitDir = parts.join("\n");
       } catch (error) {
         if (worktree.baseCommit !== "UNBORN") throw error;
         headCommit = "UNBORN";
@@ -329,7 +339,7 @@ export class GitWorktreeManager {
             deletions: 0,
           });
         } else {
-          const code = xy.replace(" ", "")[0] ?? "M";
+          const code = xy.includes("U") || xy === "AA" || xy === "DD" ? "U" : xy.replace(" ", "")[0] ?? "M";
           const status = (["M", "A", "D", "R", "U"].includes(code) ? code : "M") as ChangedFileEntry["status"];
           const existing = statsByPath.get(filePath);
           changedFilesMap.set(filePath, {
@@ -351,6 +361,7 @@ export class GitWorktreeManager {
         branch: worktree.branch,
         baseCommit: scope === "uncommitted" ? compareBase : worktree.baseCommit,
         headCommit,
+        gitOperation: (gitDir ? operationAt(gitDir) : undefined) ?? (changedFiles.some(f => f.status === "U") ? "unmerged" : undefined),
         isClean: changedFiles.length === 0,
         changedFiles,
         unifiedDiff: combinedDiff,
@@ -499,8 +510,17 @@ export class GitWorktreeManager {
   }
 
   async assertRemovable(worktree: WorktreeRecord): Promise<void> {
-    const { stdout } = await runGit(worktree.path, ["status", "--porcelain=v1"]);
-    if (stdout.trim()) throw new Error("此工作区还有未提交的更改，请先处理更改再移除。");
+    const { info } = await inspectTree(worktree);
+    if (info.error) throw new Error(info.error);
+    if (info.operation) throw new Error("此工作树仍有 Git 操作，请先完成或中止。");
+    if (info.dirty) throw new Error("此工作区还有未提交的更改，请先处理更改再移除。");
+    await verifyCheckoutPaths(worktree, "remove");
+  }
+
+  assertManagedPath(worktree: WorktreeRecord) {
+    const path = relative(realpathSync(this.worktreesRootDir), realpathSync(worktree.path));
+    if (worktree.isMainCheckout || !path || isAbsolute(path) || path === ".." || path.startsWith(".." + sep))
+      throw new Error("仅可移除 Flow 管理的独立工作树。");
   }
 
   async removeIsolatedWorktree(
