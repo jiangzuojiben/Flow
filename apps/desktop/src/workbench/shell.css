@@ -232,6 +232,11 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .status-bar svg, .status-bar .icon-btn svg { width: 12px; height: 12px; }
 .status-item:hover, .status-item[aria-expanded=true] { color: var(--text); background: var(--hover); }
 .status-bar .session-center-trigger { width: auto; white-space: nowrap; font-size: 11px; }
+.status-bar .dispatch-trigger { flex: none; white-space: nowrap; }
+.dispatch-trigger b { color: var(--accent); font-weight: 600; }
+@media (max-width: 850px) {
+  .status-bar .dispatch-trigger span { display: none; }
+}
 @media (max-width: 960px) {
   .status-bar { gap: 3px; padding-inline: 8px; }
   .status-bar .agent-status { display: none; }

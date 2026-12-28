@@ -8,6 +8,8 @@ import { desk, flow, notice, show, type Overlay } from "../../workbench/actions"
 import { providerNames } from "../../workbench/tabs";
 import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
+import { openDispatchDraft } from "./dispatchDesk";
+import { splitDispatch } from "./dispatchPlan";
 import { loadAutoStartMinePref, saveAutoStartMinePref, TicketAgentField, worktreeForProject } from "./ticketShared";
 
 const modes = {
@@ -184,6 +186,15 @@ export function TicketSplitDialog({
       </fieldset>}
       <footer>
         <button className="secondary" type="button" disabled={!!busy} onClick={add}><Plus size={14}/>添加子单</button>
+        {!!tickets.length && <button type="button" className="secondary" disabled={!!busy}
+          title="复制任务和依赖到分派草稿，不入池、不自动开工" onClick={() => {
+            try {
+              const next = splitDispatch(targetWt, draft, flow().snapshot);
+              next.splitSource = { type: "ticketSplit", wt: targetWt, sessionId, initialPrompt: prompt, initialDraft: draft,
+                providerId: provider, model: provider === providerId ? model : undefined, initialAutoStartMine: autoStartMine };
+              openDispatchDraft(targetWt, next);
+            } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+          }}>转为分派草稿</button>}
         <label
           className="ticket-autostart-check"
           title="入池后在共享隔离分支按依赖顺序自动接力执行指派给我的子单"

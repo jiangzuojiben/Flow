@@ -1,6 +1,9 @@
 import { useMemo, useState } from "react";
 import { Columns2, Forward, Search, Users, X } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
+import { dispatchLimits } from "@flow/shared";
+import { openDispatchDraft } from "../components/teamwork/dispatchDesk";
+import { newDispatch, reviewDraft, taskSpec } from "../components/teamwork/dispatchPlan";
 import { desk, flow, focusActiveSurface, notice, overlayOpen, selected, show } from "./actions";
 import { queueRequest, useBuffers, useDesk, useSending } from "./desk";
 import {
@@ -150,6 +153,18 @@ export default function HandoffDialog({ source }: { source: HandoffSource }) {
           pending ? "请等待接收方完成发送或恢复草稿，也可以移除该接收方。" : "交接内容过长，请缩短后再试。")}
       </p>}
       <footer>
+        {chosen.every(t => t.kind === "agent" || t.kind === "bot") && <button className="secondary" type="button"
+          title="带入共同目标并逐项分工，确认后才启动" disabled={changed || !text.trim() || !ready || chosen.length > dispatchLimits.tasks}
+          onClick={() => {
+            if (readSource(source)?.[scope] !== context[scope]) return setError("来源消息已变更，请重新选择。");
+            const draft = chosen.length ? newDispatch(context.wt, chosen.map(t => ({
+              ...taskSpec(t.name, "", t.providerId), botId: t.bot?.id, policy: t.bot?.policy ?? "plan_readonly",
+            }))) : reviewDraft(context.wt);
+            draft.plan.title = ("协作 · " + context.label).slice(0, dispatchLimits.title);
+            draft.plan.goal = text;
+            draft.origin = "来自交接 · 可逐项编辑，尚未发送";
+            openDispatchDraft(context.wt, draft);
+          }}>并行分派</button>}
         {canSplit && <label><input type="checkbox" checked={beside} onChange={e => setBeside(e.target.checked)}/><Columns2 size={14}/>与来源并排打开</label>}
         <div className="spacer"/>
         <button type="button" className="secondary" onClick={close}>取消</button>

@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { Activity, Coffee, GitBranch, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { Activity, Coffee, GitBranch, GitFork, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { dispatchActive, dispatchCounts, dispatchLabels } from "@flow/shared";
+import { openDispatch } from "../components/teamwork/dispatchDesk";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
@@ -12,6 +14,8 @@ export function StatusBar() {
   const diff = useFlowStore(s => s.activeDiff);
   const connected = useFlowStore(s => s.connected);
   const current = useFlowStore(s => s.selectedWorktreeId);
+  const activeDispatches = snap.dispatches?.filter(r => dispatchActive(r.state)) ?? [];
+  const recentDispatches = snap.dispatches?.filter(r => !dispatchActive(r.state)).slice(0, 3) ?? [];
   const floating = useDesk(s => current ? s.layouts[current]?.floating : undefined);
   const [awake, setAwake] = useState(false);
   const preventAgentSleep = useDesk(s => s.prefs.preventAgentSleep);
@@ -39,6 +43,18 @@ export function StatusBar() {
   return <footer className="status-bar" data-connected={connected}>
     <IconButton label="会话中心" shortcut="sessionCenter" className="session-center-trigger"
       onClick={() => show({ type: "sessionCenter" })}><MessagesSquare/><span>会话中心</span></IconButton>
+    {current && <Popup label="任务分派" className="status-item dispatch-trigger" above width={320}
+      trigger={<><GitFork/><span>分派</span>{activeDispatches.length > 0 && <b>{activeDispatches.length}</b>}</>}>
+      <Action icon={<GitFork/>} onClick={() => openDispatch()}>当前项目的任务分派</Action>
+      {[...activeDispatches, ...recentDispatches].map(r => {
+        const counts = dispatchCounts(r);
+        const needs = snap.agentApprovals?.some(a => r.tasks.some(t => t.sessionId === a.sessionId && t.state === "running"));
+        return <Action key={r.id} icon={needs ? <Hand/> : <GitBranch/>}
+          hint={(needs ? "待处理" : dispatchLabels[r.state]) + " · " + counts.succeeded + "/" + counts.total}
+          title={snap.projects.find(p => p.id === r.projectId)?.name + " · " + r.title}
+          onClick={() => openDispatch(r)}>{r.title}</Action>;
+      })}
+    </Popup>}
     <Popup label="本机智能体" className="status-item" above trigger={<span>本机</span>} width={265}>
       <div className="menu-title">本机智能体</div>
       {snap.installedAgents.filter(a => a.installed).map(agent =>

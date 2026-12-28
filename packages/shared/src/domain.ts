@@ -696,6 +696,7 @@ export interface AppStateSnapshot {
   workflowRuns: WorkflowRunRecord[];
   roleBots: RoleBotRecord[];
   teamPipelines: TeamReviewPipelineRecord[];
+  dispatches?: import("./taskDispatch.js").DispatchSummary[];
   teamRooms: TeamRoomRecord[];
   ticketEpics: TicketEpicRecord[];
   teamTickets: TeamTicketRecord[];

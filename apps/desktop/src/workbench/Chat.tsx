@@ -1,6 +1,6 @@
 import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, BookOpen, Columns2, Copy, Forward, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
+  ArrowDown, ArrowUp, BookOpen, Columns2, Copy, Forward, GitFork, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import { isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
@@ -8,6 +8,7 @@ import { isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowComman
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { setTicketStatus } from "../components/teamwork/TicketReview";
+import { openDispatch } from "../components/teamwork/dispatchDesk";
 import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { copyText, deleteChat, flow, newChat, notice, report, show, split, splitFromChat, useMessageTarget } from "./actions";
@@ -415,6 +416,7 @@ export function Chat({ wt, chat, focused }: {
   const bot = useFlowStore(s => s.snapshot.roleBots.find(b => b.id === chat.botId));
   const connected = useFlowStore(s => s.connected);
   const messages = useFlowStore(s => s.messagesBySession[chat.id]);
+  const dispatch = useFlowStore(s => s.snapshot.dispatches?.find(r => r.tasks.some(t => t.sessionId === chat.id)));
   const running = !draft && chat.status === "running";
   const fontSize = useDesk(s => s.prefs.chatFont);
   useEffect(() => {
@@ -425,6 +427,7 @@ export function Chat({ wt, chat, focused }: {
       {!draft && chat.providerId === "claude" && chat.status === "idle" && chat.lastTurnCompletedAt &&
         <PromptCacheTimer completed={chat.lastTurnCompletedAt}/>}
       <SurfaceSwitch chat={chat} wtId={wt.id}/>
+      {dispatch && <IconButton label={"返回任务分派 · " + dispatch.title} onClick={() => openDispatch(dispatch)}><GitFork/></IconButton>}
       <IconButton label="拆单" className="split-ticket" onClick={() => splitFromChat(wt, chat)}><Tickets/>拆单</IconButton>
       <IconButton label="新建聊天" onClick={() => newChat(chat.providerId, bot)}><MessageSquarePlus/></IconButton>
       <IconButton label="向右拆分" shortcut="splitRight" onClick={() => split("right")}><Columns2/></IconButton>

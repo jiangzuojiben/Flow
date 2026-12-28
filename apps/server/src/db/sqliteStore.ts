@@ -103,6 +103,7 @@ export class FlowSqliteStore {
   teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
   private epicAutoRunsProvider: () => EpicAutoRunRecord[] = () => [];
+  private dispatchesProvider: () => NonNullable<AppStateSnapshot["dispatches"]> = () => [];
   private liveTurn: (sessionId: string) => AgentSessionRecord["turn"] = () => undefined;
 
   constructor(dbPath: string) {
@@ -638,6 +639,10 @@ export class FlowSqliteStore {
 
   setEpicAutoRunsProvider(provider: () => EpicAutoRunRecord[]): void {
     this.epicAutoRunsProvider = provider;
+  }
+
+  setDispatchesProvider(provider: FlowSqliteStore["dispatchesProvider"]): void {
+    this.dispatchesProvider = provider;
   }
 
   setLiveTurnProvider(provider: FlowSqliteStore["liveTurn"]): void {
@@ -2450,6 +2455,7 @@ export class FlowSqliteStore {
 
     const queues = queuePreviews(this.db);
     const epicAutoRuns = this.epicAutoRunsProvider();
+    const dispatches = this.dispatchesProvider();
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
@@ -2470,6 +2476,7 @@ export class FlowSqliteStore {
       uiReviewItems: this.db.prepare(`${uiReviewQuery} ORDER BY r.created_at DESC, r.rowid DESC`).all()
         .map(r => this.mapUiReview(r)),
       ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
+      ...(dispatches.length ? { dispatches } : {}),
       teamHub: this.teamHub,
       localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()
         .map(r => JSON.parse(String(r.record_json)) as LocalTempTicketRecord),

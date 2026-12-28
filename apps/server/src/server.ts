@@ -34,6 +34,7 @@ import { SessionRewinds } from "./sessions/sessionRewind.js";
 import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
+import { TaskDispatcher } from "./teamwork/taskDispatcher.js";
 import { GitTicketRepository } from "./tickets/ticketRepository.js";
 import { TicketService } from "./tickets/ticketService.js";
 import { EpicAutoRunner } from "./tickets/epicAutoRunner.js";
@@ -217,6 +218,8 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
 
   const gitOperations = new Set<string>();
+  const dispatcher = new TaskDispatcher(store, worktrees, sessions, agents, ensureGitIdle);
+  store.setDispatchesProvider(() => dispatcher.records.summaries());
   const rewinds = new SessionRewinds(store, adapters, (id, restoreFiles) => {
     if (restoreFiles) ensureIdle(id);
     else ensureGitIdle(id);
@@ -233,6 +236,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       forks.inProgress(id) ||
       [...preparingReviews.values()].includes(id) ||
       epicRunner.isWorktreeBusy(id) ||
+      dispatcher.isBusy(id) ||
       store.hasRunningTasks(id)
     ) {
       throw new Error("这个工作区有正在进行的任务，请先等待完成或停止任务。");
@@ -561,6 +565,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "session.rewind.preview":
         return await rewinds.preview(cmd) as FlowCommandResultMap[C["type"]];
       case "session.rewind":
+        if (dispatcher.ownsTurn(cmd.sessionId)) throw new Error("任务仍在执行，请先等待结束或停止该任务");
         return await rewinds.rewind(cmd) as FlowCommandResultMap[C["type"]];
 
       case "session.update": {
@@ -605,6 +610,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "session.delete": {
+        if (dispatcher.ownsTurn(cmd.sessionId)) throw new Error("任务仍在执行，请先等待结束或停止该任务");
         sessions.deleteSession(cmd.sessionId);
         return { deletedId: cmd.sessionId } as FlowCommandResultMap[C["type"]];
       }
@@ -740,6 +746,14 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         }
       }
 
+      case "team.tasks.start":
+        return { run: await dispatcher.start(cmd.plan) } as FlowCommandResultMap[C["type"]];
+      case "team.tasks.control":
+        return { run: dispatcher.control(cmd.command) } as FlowCommandResultMap[C["type"]];
+      case "team.tasks.get":
+        return { run: dispatcher.records.get(cmd.runId) } as FlowCommandResultMap[C["type"]];
+      case "team.tasks.history":
+        return { runs: dispatcher.records.summaries(cmd.projectId) } as FlowCommandResultMap[C["type"]];
       case "team.room.create": {
         return { room: teamwork.createRoom(cmd) } as FlowCommandResultMap[C["type"]];
       }
@@ -906,6 +920,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     });
     await hub.start();
     store.recoverInterruptedWork(gate => teamwork.onGateResolved(gate));
+    dispatcher.recover();
     epicRunner.reloadFromStore();
     ready = true;
   } catch (err) {
@@ -992,7 +1007,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     executeCommand,
     close: async () => {
       closing = true;
-      await epicRunner.close();
+      await Promise.all([epicRunner.close(), dispatcher.close()]);
       await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), rewinds.close(), teamwork.disposeAll(), agents.flush(), quotas.close()]);
       await Promise.allSettled(preparingReviews.keys());

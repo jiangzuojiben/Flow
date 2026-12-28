@@ -53,6 +53,7 @@ import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } f
 import type { TerminalShellId, TerminalShellOption } from "./terminalShells.js";
 import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
+import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
 
 export interface WorkspaceSearchOptions {
   caseSensitive?: boolean;
@@ -92,6 +93,10 @@ export type SideQuestionFrame = { delta: string } | { result: { answer: string }
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | { type: "team.tasks.start"; plan: DispatchPlan }
+  | { type: "team.tasks.control"; command: DispatchControl }
+  | { type: "team.tasks.get"; runId: string }
+  | { type: "team.tasks.history"; projectId: string }
   | ({ type: "session.sideQuestion"; question: string } & SideQuestionContext)
   | ({ type: "session.promoteSideQuestion" } & SideQuestionContext)
   | { type: "system.preflight" }
@@ -683,6 +688,10 @@ export interface LocalServiceScan {
 }
 
 export type FlowCommandResultMap = {
+  "team.tasks.start": { run: TaskDispatch };
+  "team.tasks.control": { run: TaskDispatch };
+  "team.tasks.get": { run: TaskDispatch };
+  "team.tasks.history": { runs: DispatchSummary[] };
   "review.notes": { notes: ReviewNote[] };
   "agents.update": { settings: AgentSettings; agents: AppStateSnapshot["installedAgents"] };
   "agents.refresh": { detected: number };

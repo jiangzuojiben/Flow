@@ -8,20 +8,26 @@
 .ticket-split .form-pair { gap: 8px; }
 .ticket-split footer {
   position: sticky; bottom: 0; margin-top: 0; padding: 10px 0 14px;
-  background: #262626; border-top: 1px solid var(--line);
+  background: var(--overlay); border-top: 1px solid var(--line); flex-wrap: wrap;
 }
+.ticket-split .ticket-autostart-check { flex-direction: row; color: var(--secondary); }
+.ticket-split .ticket-autostart-check input { accent-color: var(--accent); }
 .ticket-split .error-text { max-height: 60px; overflow: auto; font-size: 12px; }
 .ticket-draft, .ticket-card {
   border: 1px solid #353535; background: #1e1e1e; border-radius: 9px;
   padding: 11px 13px; min-width: 0; overflow-wrap: anywhere;
 }
-.ticket-draft strong { flex: none; color: #ccc; font: 600 12px var(--font-mono); }
+.ticket-split .ticket-draft { background: var(--canvas); border-color: var(--border); }
+.ticket-draft strong { flex: none; color: var(--secondary); font: 600 12px var(--font-mono); }
 .ticket-draft .ticket-deps { font-size: 12px; color: var(--muted); flex-wrap: wrap; gap: 5px; }
 .ticket-deps button, .ticket-status, .ticket-block, .ticket-priority {
   background: #ffffff0f; color: #bbb; border-radius: 5px; padding: 2px 7px; font-size: 11px; line-height: 1.5;
 }
 .ticket-deps button:hover { color: white; background: #3c3c3c; }
 .ticket-deps button[aria-pressed=true], .ticket-status[data-status=in_progress] { color: #b2d4ff; background: #233c5a; }
+.ticket-split .ticket-deps button { color: var(--secondary); background: var(--button); }
+.ticket-split .ticket-deps button:hover { background: var(--active); }
+.ticket-split .ticket-deps button[aria-pressed=true] { color: var(--accent); background: var(--diff-header-bg); }
 .ticket-status[data-status=done] { color: #9adeb3; background: #1d3d2c; }
 .ticket-status[data-status=in_review] { color: #d9bfff; background: #3e2f52; }
 .ticket-block { color: #ffbe73; background: #4f341c; font-weight: 600; flex: none; }
@@ -42,6 +48,10 @@
 .ticket-session-badge:hover { filter: brightness(1.15); color: #fff; }
 .ticket-priority { font-weight: 650; color: var(--priority); background: color-mix(in srgb, var(--priority) 15%, transparent); flex: none; }
 .ticket-split select.ticket-priority { color: var(--priority); font-weight: 620; }
+.ticket-split [data-priority=P0] { --priority: var(--danger); }
+.ticket-split [data-priority=P1] { --priority: var(--warning); }
+.ticket-split [data-priority=P2] { --priority: var(--accent); }
+.ticket-split [data-priority=P3] { --priority: var(--muted); }
 [data-priority=P0] { --priority: #ff8b8b; }
 [data-priority=P1] { --priority: #ffbe73; }
 [data-priority=P2] { --priority: #8fc1ff; }
