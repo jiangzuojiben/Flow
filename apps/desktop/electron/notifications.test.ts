@@ -29,6 +29,17 @@ function setup() {
 }
 
 describe("native notification IPC", () => {
+  test("returns only opaque batch routing data and never echoes the brief", () => {
+    const { send, event, win } = setup();
+    const run = { kind: "dispatch", id: "batch", worktreeId: "work", failed: true };
+    expect(send(event, { ...run, failed: undefined }, false)).toBe(false);
+    expect(send(event, { ...run, body: "private", goal: "private" }, false)).toBe(true);
+    const notification = ipc.show.mock.lastCall![0];
+    expect(notification.options).toEqual({ title: "Flow · 分派中有未完成的任务", body: "点击查看分派结果" });
+    notification.emit("click");
+    expect(win.webContents.send).toHaveBeenCalledExactlyOnceWith("flow:notification-click", run);
+  });
+
   test("rejects guests, subframes, unknown kinds, incomplete IDs and untyped focus flags", () => {
     const { send, event } = setup();
     expect(send({ ...event, sender: {} }, target, true)).toBe(false);

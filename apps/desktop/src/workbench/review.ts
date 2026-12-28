@@ -71,8 +71,8 @@ export function findReviewDraft(wtId: string, notes: ReviewNote[]) {
     prompts[tab.id] && isChatTarget(wtId, tab, flow().snapshot) && notes.every(note => reviewDraftStatus(prompts[tab.id], note)));
 }
 
-export function draftReview(wtId: string, target?: Tab, only?: string) {
-  const notes = useReviews.getState().notes.filter(n => n.wtId === wtId && canDraft(n) && (!only || n.id === only));
+export function draftReview(wtId: string, target?: Tab, only?: string, source = useReviews.getState().notes) {
+  const notes = source.filter(n => n.wtId === wtId && canDraft(n) && (!only || n.id === only));
   if (!notes.length) return notice("当前工作区没有可带入的评审意见");
   const tab = target ?? findReviewDraft(wtId, notes);
   const context = reviewContext(notes, tab && useBuffers.getState().prompts[tab.id]);

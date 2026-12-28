@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
-  CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, House, Layers,
+  CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, GitMerge, House, Layers,
   Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Plus, Search, Settings,
   Sparkles, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
@@ -14,7 +14,7 @@ import { inputMethodActive } from "./inputMethod";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show, toggleWorkspacePin,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openIntegration, openRoom, removeWorktree, report, show, toggleWorkspacePin,
 } from "./actions";
 import { worktreeName, type DraftTab } from "./tabs";
 import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
@@ -282,6 +282,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <Action icon={<MessageSquarePlus/>} onClick={() => { flow().selectWorktree(wt.id); newChat(); }}>新建聊天</Action>
         <Action icon={<SquareTerminal/>} onClick={() => { flow().selectWorktree(wt.id); report(newTerminal()); }}>新建终端</Action>
         <Action icon={<MessagesSquare/>} onClick={browse}>查看工作区会话</Action>
+        {row.project.isGitRepo && <Action icon={<GitMerge/>} onClick={() => openIntegration(wt)}>工作树与合并</Action>}
         <hr/>
         <Action icon={<Pencil/>} onClick={() => show({ type: "editWorktree", wt })}>编辑名称和备注</Action>
         <Action icon={<Pin/>} onClick={() => toggleWorkspacePin(wt.id)}>{pinned ? "取消置顶" : "置顶工作区"}</Action>

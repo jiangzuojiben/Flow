@@ -352,7 +352,7 @@ function Preferences({ page, go, projectId }: {
       {drafts}
     </>}
     {page === "notifications" && (window.flowDesktop?.notify ? <>
-      <ToggleRow title="任务完成" description="智能体回复或群聊讨论结束时提醒，包括执行失败。"
+      <ToggleRow title="任务完成" description="智能体回复或群聊讨论结束时提醒，包括执行失败。分派任务按整批提醒。"
         value={prefs.notifyCompletion} onChange={notifyCompletion => configure({ notifyCompletion })}/>
       <ToggleRow title="需要输入" description="有智能体提问、工具审批或待决事项时提醒。"
         value={prefs.notifyInput} onChange={notifyInput => configure({ notifyInput })}/>

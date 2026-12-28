@@ -158,8 +158,10 @@ export default function HandoffDialog({ source }: { source: HandoffSource }) {
           onClick={() => {
             if (readSource(source)?.[scope] !== context[scope]) return setError("来源消息已变更，请重新选择。");
             const draft = chosen.length ? newDispatch(context.wt, chosen.map(t => ({
-              ...taskSpec(t.name, "", t.providerId), botId: t.bot?.id, policy: t.bot?.policy ?? "plan_readonly",
-            }))) : reviewDraft(context.wt);
+                ...taskSpec(t.name, t.bot && t.bot.policy !== "plan_readonly" ? "" :
+                  "独立分析交接内容与共同目标，给出有依据的建议，列出风险和待验证项。", t.providerId),
+                botId: t.bot?.id, policy: t.bot?.policy ?? "plan_readonly",
+              }))) : reviewDraft(context.wt, snap);
             draft.plan.title = ("协作 · " + context.label).slice(0, dispatchLimits.title);
             draft.plan.goal = text;
             draft.origin = "来自交接 · 可逐项编辑，尚未发送";

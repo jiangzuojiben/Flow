@@ -54,6 +54,7 @@ import type { TerminalShellId, TerminalShellOption } from "./terminalShells.js";
 import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
 import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
+import type { IntegrationCommand, IntegrationResults } from "./integration.js";
 
 export interface WorkspaceSearchOptions {
   caseSensitive?: boolean;
@@ -93,6 +94,7 @@ export type SideQuestionFrame = { delta: string } | { result: { answer: string }
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | IntegrationCommand
   | { type: "team.tasks.start"; plan: DispatchPlan }
   | { type: "team.tasks.control"; command: DispatchControl }
   | { type: "team.tasks.get"; runId: string }
@@ -132,6 +134,7 @@ export type FlowCommand =
       name: string;
       baseRef?: string;
       parentWorktreeId?: string;
+      parentHead?: string;
       comment?: string;
     }
   | {
@@ -687,7 +690,7 @@ export interface LocalServiceScan {
   unassignedPorts: number;
 }
 
-export type FlowCommandResultMap = {
+export type FlowCommandResultMap = IntegrationResults & {
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
   "team.tasks.get": { run: TaskDispatch };

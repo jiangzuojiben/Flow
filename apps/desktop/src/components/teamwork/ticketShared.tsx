@@ -147,7 +147,7 @@ export function ProjectBadge({ projectId }: { projectId: string }) {
   </span>;
 }
 
-function candidateEfforts(providerId: AgentProviderId, agent?: AgentCliHealth, modelId?: string, currentEffort?: string): string[] {
+export function candidateEfforts(providerId: AgentProviderId, agent?: AgentCliHealth, modelId?: string, currentEffort?: string): string[] {
   if (!supportsEffort(providerId)) return [];
   const matched = agent?.models?.find(m => m.id === (modelId || agent.defaultModel));
   let base: string[] = [];

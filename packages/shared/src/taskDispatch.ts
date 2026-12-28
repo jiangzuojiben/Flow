@@ -1,5 +1,5 @@
 import { agentNames, isAgentId, type AgentProviderId } from "./agentCatalog.ts";
-import { agentPermissions } from "./agents.ts";
+import { agentPermissions, supportsEffort } from "./agents.ts";
 import type { PermissionPolicy } from "./domain.js";
 
 export const dispatchLimits = { tasks: 12, concurrency: 4, title: 96, goal: 4000, prompt: 4000, excerpt: 3000 } as const;
@@ -11,6 +11,8 @@ export interface DispatchTaskSpec {
   providerId: AgentProviderId;
   botId?: string;
   model?: string;
+  effort?: string;
+  fast?: boolean;
   policy: PermissionPolicy;
   dependsOn: string[];
 }
@@ -37,6 +39,8 @@ export interface DispatchAttempt {
   sessionId?: string;
   messageId?: string;
   model?: string;
+  effort?: string;
+  fast?: boolean;
   worktreeId?: string;
   branch?: string;
   diff?: { total: number; files: string[]; additions: number; deletions: number; error?: string };
@@ -132,9 +136,13 @@ export function normalizeDispatch(plan: DispatchPlan): DispatchPlan {
         new Set(task.dependsOn).size !== task.dependsOn.length) throw new Error(label + " 的依赖无效或重复");
     const model = task.model === undefined || task.model === "" ? undefined : required(task.model, label + " 的模型", 256);
     if (model && /^-|[\x00-\x1f]/.test(model)) throw new Error(label + " 的模型名称无效");
+    if (task.effort !== undefined && (typeof task.effort !== "string" || !/^[\w-]{1,48}$/.test(task.effort) || !supportsEffort(task.providerId)))
+      throw new Error(label + " 的推理强度无效");
+    if (task.fast !== undefined && (typeof task.fast !== "boolean" || task.providerId !== "codex"))
+      throw new Error(label + " 不支持此速度设置");
     return { id, title, prompt, providerId: task.providerId, policy: task.policy,
       botId: task.botId === undefined ? undefined : required(task.botId, label + " 的角色", 128),
-      model, dependsOn: task.dependsOn.map(key) };
+      model, effort: task.effort, fast: task.fast, dependsOn: task.dependsOn.map(key) };
   });
   const byId = new Map(tasks.map(t => [t.id, t]));
   if (byId.size !== tasks.length) throw new Error("任务标识重复");
@@ -162,6 +170,10 @@ export function normalizeDispatch(plan: DispatchPlan): DispatchPlan {
 export function dispatchOwner(task: DispatchTask) {
   const agent = agentNames[task.providerId];
   return task.botName ? task.botName + " · " + agent : agent;
+}
+
+export function dispatchModel(spec: Pick<DispatchTaskSpec, "model" | "effort" | "fast">) {
+  return [spec.model, spec.effort, spec.fast ? "快速" : undefined].filter(Boolean).join(" · ");
 }
 
 export function unfinishedParents(run: TaskDispatch, task: DispatchTask) {
@@ -221,7 +233,7 @@ export function dispatchReport(run: TaskDispatch) {
   if (changes.partial) lines.push("改动清单不完整，请在工作树中检查全部文件。");
   dispatchResults(run).forEach(({ task, index, summary }) => {
     const attempt = dispatchAttempt(task);
-    const headers = [dispatchOwner(task), attempt?.model || task.model, dispatchTaskLabels[task.state],
+    const headers = [dispatchOwner(task), dispatchModel(attempt?.sessionId ? attempt : task), dispatchTaskLabels[task.state],
       task.attempts.length > 1 && "第 " + task.attempts.length + " 次"].filter(Boolean);
     lines.push("", "## " + (summary ? "汇总 · " : index + ". ") + task.title, headers.join(" · "));
     if (task.state === "canceled") lines.push(dispatchStopNote(task));

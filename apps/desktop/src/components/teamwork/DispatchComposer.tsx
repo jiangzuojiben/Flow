@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { ArrowRight, Check, ChevronDown, Copy, GitBranch, ListTree, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import {
-  agentNames, agentPermissions, dispatchLimits, type AgentProviderId, type DispatchPlan, type DispatchTaskSpec,
+  agentNames, agentPermissions, dispatchLimits, dispatchModel, type AgentProviderId, type DispatchPlan, type DispatchTaskSpec,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { show } from "../../workbench/actions";
 import { AgentIcon, IconButton, Modal } from "../../workbench/ui";
-import { dispatchAgents, dispatchProblem, replaceTasks, taskSpec, withSummary, type DispatchDraft } from "./dispatchPlan";
+import { dispatchAgents, dispatchPreviewModel, dispatchProblem, replaceTasks, taskSpec, withSummary, type DispatchDraft } from "./dispatchPlan";
 import { launchDispatch, removeDispatchDraft, updateDispatchDraft } from "./dispatchDesk";
+import { candidateEfforts } from "./ticketShared";
 
 function TaskFields({ draft, task, index, git }: {
   draft: DispatchDraft; task: DispatchTaskSpec; index: number; git: boolean;
@@ -16,23 +17,28 @@ function TaskFields({ draft, task, index, git }: {
   const { tasks } = draft.plan;
   const summary = task.id === draft.plan.summaryId;
   const agents = dispatchAgents(snap);
-  const bots = snap.roleBots.filter(b => (!summary && git || b.policy === "plan_readonly") &&
+  const bots = snap.roleBots.filter(b => (b.policy === "plan_readonly" || !summary && git && b.policy === "worktree_write") &&
     agents.some(a => a.providerId === b.providerId) && agentPermissions(b.providerId, "chat").includes(b.policy));
   const label = "任务 " + (index + 1);
   const bot = bots.find(b => b.id === task.botId);
   const agent = agents.find(a => a.providerId === task.providerId);
+  const profile = snap.agentSettings?.profiles[task.providerId];
+  const model = task.model || bot?.model || profile?.model;
+  const efforts = candidateEfforts(task.providerId, agent, model, task.effort);
   const valid = agent && (!task.botId || bot && bot.providerId === task.providerId && bot.policy === task.policy);
   const setTasks = (next: DispatchTaskSpec[]) => updateDispatchDraft(replaceTasks(draft, next));
   const update = (patch: Partial<DispatchTaskSpec>) => setTasks(tasks.map(t => t === task ? { ...task, ...patch } : t));
   const parents = tasks.filter(t => t !== task && t.id !== draft.plan.summaryId);
   const choose = (id: string) => {
     const assigned = bots.find(b => "bot/" + b.id === id);
-    if (assigned) update({ botId: assigned.id, providerId: assigned.providerId, policy: assigned.policy, model: undefined });
+    if (assigned) update({ botId: assigned.id, providerId: assigned.providerId, policy: assigned.policy,
+      model: undefined, effort: undefined, fast: undefined });
     else {
       const providerId = id as AgentProviderId;
       const write = git && !summary && !task.botId && task.policy === "worktree_write" &&
         agentPermissions(providerId, "chat").includes("worktree_write");
-      update({ botId: undefined, providerId, policy: write ? "worktree_write" : "plan_readonly", model: undefined });
+      update({ botId: undefined, providerId, policy: write ? "worktree_write" : "plan_readonly", model: undefined,
+        effort: undefined, fast: undefined });
     }
   };
   return <article className="dispatch-fields" data-summary={summary} aria-label={label}>
@@ -81,10 +87,19 @@ function TaskFields({ draft, task, index, git }: {
           </div>
         </details>}
       <label>模型<input aria-label={label + " 模型"} list={"models-" + task.id} value={task.model ?? ""}
-        maxLength={256} onChange={e => update({ model: e.target.value || undefined })}
-        placeholder={bot?.model || snap.agentSettings?.profiles[task.providerId]?.model || "默认"}/>
+        maxLength={256} onChange={e => update({ model: e.target.value || undefined, effort: undefined })}
+        placeholder={bot?.model || profile?.model || "默认"}/>
         <datalist id={"models-" + task.id}>{agent?.models?.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}</datalist>
       </label>
+      {efforts.length > 0 && <label>推理<select value={task.effort ?? ""} aria-label={label + " 推理强度"}
+        onChange={e => update({ effort: e.target.value || undefined })}>
+        <option value="">默认</option>{efforts.map(e => <option value={e} key={e}>{e}</option>)}
+      </select></label>}
+      {task.providerId === "codex" && <label>速度<select value={task.fast === undefined ? "" : String(task.fast)}
+        aria-label={label + " 速度"} onChange={e => update({ fast: e.target.value === "" ? undefined : e.target.value === "true" })}>
+        <option value="">{agent?.defaultFast ? "默认快速" : "默认"}</option>
+        <option value="true">快速</option><option value="false">标准</option>
+      </select></label>}
     </div>
   </article>;
 }
@@ -117,6 +132,7 @@ export function DispatchComposer({ draft }: { draft: DispatchDraft }) {
           <div><h2>分派任务</h2><p>{draft.origin || "任务各用独立会话，草稿会在本窗口保留。"}</p></div>
           <div className="spacer"/>
           {draft.splitSource && <button className="dispatch-subtle" onClick={() => show(draft.splitSource!)}>返回原拆单</button>}
+          {draft.mergeSource && <button className="dispatch-subtle" onClick={() => show(draft.mergeSource!)}>返回合并</button>}
           <button className="dispatch-subtle" disabled={!source}
             onClick={() => source && show({ type: "ticketSplit", wt: source, initialPrompt: plan.goal, providerId: plan.tasks[0]?.providerId })}>
             <ListTree size={14}/>AI 拆单
@@ -139,7 +155,7 @@ export function DispatchComposer({ draft }: { draft: DispatchDraft }) {
         </div>
         <div className="dispatch-section">
           <h3>任务清单 <span>{tasks.length} / {dispatchLimits.tasks}</span></h3><div className="spacer"/>
-          {!draft.plan.summaryId && <button className="dispatch-subtle" disabled={full} onClick={() => updateDispatchDraft(withSummary(draft))}>
+          {!draft.plan.summaryId && <button className="dispatch-subtle" disabled={full} onClick={() => updateDispatchDraft(withSummary(draft, snap))}>
             <ListTree size={14}/>加只读汇总</button>}
           <button className="dispatch-subtle" disabled={full} onClick={add}><Plus size={14}/>添加任务</button>
         </div>
@@ -163,7 +179,7 @@ export function DispatchComposer({ draft }: { draft: DispatchDraft }) {
         <ol>{tasks.map((task, i) => <li key={task.id}>
           <span className="dispatch-index">{i + 1}</span>
           <div><strong>{task.title}</strong>
-            <p>{[snap.roleBots.find(b => b.id === task.botId)?.name, agentNames[task.providerId], task.model,
+            <p>{[snap.roleBots.find(b => b.id === task.botId)?.name, agentNames[task.providerId], dispatchModel(dispatchPreviewModel(task, snap)),
               task.dependsOn.length ? "等待 " + task.dependsOn.map(id => "#" + (1 + tasks.findIndex(t => t.id === id))).join("、") : "就绪"].filter(Boolean).join(" · ")}</p>
           </div>
           {task.policy === "worktree_write" ? <span className="dispatch-write"><GitBranch size={13}/>独立写入</span> : <span><ShieldCheck size={13}/>只读</span>}

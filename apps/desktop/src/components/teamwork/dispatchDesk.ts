@@ -5,7 +5,6 @@ import {
 import { useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, show } from "../../workbench/actions";
 import { useBuffers } from "../../workbench/desk";
-import { useNoticeTarget } from "../../workbench/notifications";
 import { draftTextLimit } from "../../workbench/pastedText";
 import { useDraftStatus } from "../../workbench/promptDrafts";
 import { dispatchProblem, type DispatchDraft } from "./dispatchPlan";
@@ -16,6 +15,7 @@ export const useDispatchDesk = create<{
   drafts: DispatchDraft[];
   selected: Record<string, string>;
   targetProject?: string;
+  resultTarget?: string;
 }>(() => ({ drafts: [], selected: {} }));
 
 export function selectDispatch(projectId: string, id: string) {
@@ -75,20 +75,14 @@ export function openDispatchDraft(wt: WorktreeRecord, draft: DispatchDraft) {
   navigate(wt);
 }
 
-export function openDispatch(run?: DispatchSummary) {
-  const go = () => {
-    const { snapshot, selectedWorktreeId } = flow();
-    const wt = snapshot.worktrees.find(w => w.id === (run?.worktreeId ?? selectedWorktreeId)) ??
-      snapshot.worktrees.find(w => w.projectId === run?.projectId && w.isMainCheckout);
-    if (!wt) return notice("请先打开项目工作区");
-    if (run) selectDispatch(run.projectId, run.id);
-    navigate(wt);
-  };
-  const editors = useNoticeTarget.getState().editors;
-  if (editors.some(e => e.busy)) return notice("当前操作尚未完成，请稍后再试。");
-  if (!editors.length) return go();
-  show({ type: "confirm", title: "前往任务分派？", accept: "继续前往",
-    message: editors.map(e => e.title).join("、") + " 还有未保存的编辑，离开可能会丢失这些内容。", run: go });
+export function navigateDispatch(run?: DispatchSummary, showResults = false) {
+  const { snapshot, selectedWorktreeId } = flow();
+  const wt = snapshot.worktrees.find(w => w.id === (run?.worktreeId ?? selectedWorktreeId)) ??
+    snapshot.worktrees.find(w => w.projectId === run?.projectId && w.isMainCheckout);
+  if (!wt) return notice("请先打开项目工作区");
+  useDispatchDesk.setState({ resultTarget: showResults ? run?.id : undefined });
+  if (run) selectDispatch(run.projectId, run.id);
+  navigate(wt);
 }
 
 export function reportDraft(run: TaskDispatch) {

@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import {
   Activity, Camera, Check, File, FilePlus, Files, FolderPlus, GitBranch,
-  FileDiff, GitCommitHorizontal, RefreshCw, Search, Server, X,
+  FileDiff, GitCommitHorizontal, GitMerge, RefreshCw, Search, Server, X,
 } from "lucide-react";
-import type { WorktreeRecord } from "@flow/shared";
+import { operationNames, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, newFile, notice, openDiff, openFile, report, show, useDiffTarget } from "./actions";
+import { desk, flow, newFile, notice, openDiff, openFile, openIntegration, report, show, useDiffTarget } from "./actions";
 import { useDesk } from "./desk";
 import { IconButton } from "./ui";
 import { ReviewList } from "./ReviewList";
@@ -43,6 +43,10 @@ function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: ()
       <button className="commit-trigger" onClick={() => show({ type: "commit", wt })}><GitCommitHorizontal size={14}/>暂存与提交</button>
       <IconButton label="创建 Git 检查点" title="创建检查点，不改变分支和暂存区" onClick={() => report(checkpoint())}><Camera/></IconButton>
     </div>
+    <button className="merge-trigger" onClick={() => openIntegration(wt, !!diff?.gitOperation)}>
+      <GitMerge size={14}/>工作树与合并
+      <span>{diff?.gitOperation ? operationNames[diff.gitOperation] + "待处理" : "比较分支"}</span>
+    </button>
     {diff?.changedFiles.length ? <>
       <div className="change-list">
         <button className="file-row" aria-pressed={!selected} onClick={() => setCurrent("")}>全部更改 ({diff.changedFiles.length})</button>

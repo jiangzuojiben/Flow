@@ -8,7 +8,6 @@ import { isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowComman
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { setTicketStatus } from "../components/teamwork/TicketReview";
-import { openDispatch } from "../components/teamwork/dispatchDesk";
 import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { copyText, deleteChat, flow, newChat, notice, report, show, split, splitFromChat, useMessageTarget } from "./actions";
@@ -21,7 +20,7 @@ import { SelectionReply } from "./SelectionReply";
 import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
 import { activityState, ToolActivity } from "./ToolActivity";
 import { checkLimits, imageSource } from "./attachments";
-import { useDismissOnNotice } from "./notifications";
+import { openDispatch, useDismissOnNotice } from "./notifications";
 
 const Reply = lazy(() => import("./Reply"));
 

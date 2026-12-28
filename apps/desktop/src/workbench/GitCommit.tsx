@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { GitBranch, GitCommitHorizontal, LoaderCircle, Minus, Plus, RefreshCw } from "lucide-react";
 import type { GitIndexSnapshot, WorktreeRecord } from "@flow/shared";
-import { assertSaved, flow, notice, show } from "./actions";
+import { assertSaved, flow, notice, openIntegration, show } from "./actions";
 import { IconButton, Modal } from "./ui";
 import { useNoticeEditor } from "./notifications";
 
@@ -21,13 +21,13 @@ const StagedPatch = memo(function StagedPatch({ patch }: { patch: string }) {
   </pre>;
 });
 
-export function GitCommit({ wt }: { wt: WorktreeRecord }) {
+export function GitCommit({ wt, dismiss = () => show(null) }: { wt: WorktreeRecord; dismiss?: () => void }) {
   const [snapshot, setSnapshot] = useState<GitIndexSnapshot>();
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState<"read" | "stage" | "commit" | null>("read");
   const sequence = useRef(0);
-  const close = () => { if (!busy || busy === "read") show(null); };
+  const close = () => { if (!busy || busy === "read") dismiss(); };
   useNoticeEditor(message ? "暂存与提交" : undefined, busy === "stage" || busy === "commit");
   const worktreeId = wt.id;
   const handleError = (error: unknown) => {
@@ -76,9 +76,9 @@ export function GitCommit({ wt }: { wt: WorktreeRecord }) {
       const result = await flow().dispatchCommand({
         type: "worktree.commit", worktreeId, message, revision: snapshot.revision,
       });
-      show(null);
+      dismiss();
       notice("已提交到 " + result.branch + " · " + result.commitSha.slice(0, 8));
-      void flow().refreshDiff(worktreeId);
+      if (flow().selectedWorktreeId === worktreeId) void flow().refreshDiff(worktreeId);
     } catch (e) {
       handleError(e);
       setBusy(null);
@@ -120,7 +120,9 @@ export function GitCommit({ wt }: { wt: WorktreeRecord }) {
       </div>
       <label>提交说明<textarea rows={3} placeholder="简要说明这次改动" maxLength={4000} disabled={busy === "commit"}
         value={message} onChange={e => setMessage(e.target.value)}/></label>
-      {error && <p className="error-text" role="alert">{error}</p>}
+      {error && <p className="error-text" role="alert">{error}
+        {/冲突|合并|变基|拣选/.test(error) && <button className="secondary" onClick={() => openIntegration(wt, true)}>查看 Git 操作</button>}
+      </p>}
       <footer>
         <span className="modal-sub">仅提交暂存区，会运行仓库的 Git 钩子。关闭窗口会保留暂存状态。</span>
         <div className="spacer"/>

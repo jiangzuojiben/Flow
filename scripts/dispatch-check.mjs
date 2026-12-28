@@ -86,8 +86,13 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   const permission = adapters.approvals.request({ sessionId: first.req.sessionId, title: "允许检查队列实现？",
     options: [{ optionId: "ok", name: "同意检查", kind: "allow_once" }] }, first.signal);
   await button("立即处理", row(0)).waitFor();
+  assert.equal(await button("查看执行中任务", hub).innerText(), "执行中 1");
+  assert.equal(await page.locator(".dispatch-trigger b").textContent(), "0/3");
   await checkSize();
   await screenshot("dispatch-progress");
+  await button("查看待处理任务", hub).click();
+  await count(hub.locator(".dispatch-task"), 1);
+  await button("展开任务 1", hub).waitFor();
   await button("立即处理", row(0)).click();
   await page.getByText("允许检查队列实现？", { exact: true }).first().waitFor();
   await button("同意检查").click();
@@ -102,8 +107,13 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   await button("展开任务 1", hub).click();
   await row(0).getByText("queue-note.txt", { exact: true }).waitFor();
   await screenshot("dispatch-partial");
+  await button("查看受阻任务", hub).click();
+  await count(hub.locator(".dispatch-task"), 1);
+  await button("展开任务 3", hub).waitFor();
+  await button("查看失败任务", hub).click();
+  await button("展开任务 2", hub).waitFor();
   assert.equal(existsSync(join(project, "queue-note.txt")), false);
-  await button("重试", row(1)).click();
+  await button("重试", row(0)).click();
   await button("确认重试").click();
   const retry = await find("风险与验证", 1);
   assert.notEqual(retry.req.sessionId, second.req.sessionId);
@@ -130,6 +140,11 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   await resize(780, 540);
   await checkSize();
   await screenshot("dispatch-report-narrow");
+  await button("搜索与筛选分派", hub).click();
+  await label("搜索分派").fill("不存在的分派记录");
+  await count(hub.locator(".dispatch-history button"), 0);
+  await button("搜索与筛选分派", hub).click();
+  await count(hub.locator(".dispatch-history button"), 1);
   await resize(1320, 850);
   await button("转为聊天草稿", hub).click();
   await until(async () => (await composer.inputValue()).includes("调度实现和验证范围"), "No report draft");
@@ -142,9 +157,15 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   assert.equal(run.worktreeId, mainWorktree.id);
   console.log("Parallel execution, live approval, isolated diff, retry, downstream context and draft report passed");
 
+  // Simulate a native click without showing a toast on the test desktop.
+  // It should select this exact batch and open the report immediately.
+  await ctx.app.evaluate(({ BrowserWindow }, target) => {
+    BrowserWindow.getAllWindows()[0].webContents.send("flow:notification-click", target);
+  }, { kind: "dispatch", worktreeId: mainWorktree.id, id, failed: false });
+  await summary.waitFor();
+  await button("任务进度", hub).click();
   // The report is an unsent draft. Open an existing worker and reuse just its
   // visible reply, including the recipients chosen in the handoff picker.
-  await jump(title);
   await button("打开会话", row(1)).click();
   const reply = page.locator(".from-agent").last();
   await reply.hover();
@@ -158,6 +179,7 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   assert.match(await label("共同目标").inputValue(), /迁移后的边界/);
   assert.equal(await label("任务 1 执行者").inputValue(), "bot/bot-architect");
   assert.equal(await label("任务 2 执行者").inputValue(), "bot/bot-qa");
+  assert.equal(await button("预览分派", hub).isEnabled(), true);
   assert.equal(snapshot().agentSessions.length, 4);
 
   // AI split proposals should remain unpublished and recoverable. Test the
@@ -168,6 +190,11 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   await split.getByLabel("拆单智能体").selectOption("mock");
   await button("生成草稿", split).click();
   await button("转为分派草稿", split).waitFor();
+  // The hidden native window may still hold the pre-generation frame.
+  // Resize after the asynchronously generated ticket cards have mounted.
+  await resize(1324, 850);
+  await button("转为分派草稿", split).hover();
+  await page.mouse.move(3, 3);
   await shot("dispatch-split");
   await button("转为分派草稿", split).click();
   await button("返回原拆单", hub).waitFor();
@@ -213,6 +240,9 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   await count(hub.locator(".dispatch-history button"), 1);
   console.log("Handoff, unpublished split, dependency validation and cancellation passed");
   await page.reload();
+  // Wake the hidden Electron surface after navigation before measuring it,
+  // just as in the session-center reload check.
+  await resize(1220, 740);
   await page.locator(".status-bar[data-connected=true]").waitFor();
   await page.locator(".chat").first().waitFor();
   await jump("当前项目的任务分派");
@@ -225,4 +255,45 @@ await withDesktopHarness({ failureName: "dispatch-failure" }, async ctx => {
   assert.equal(await label("任务 3 权限").isDisabled(), true);
   assert.equal(snapshot().agentSessions.length, 6);
   console.log("Handoff, unpublished split, dependency validation, cancel, history and reuse passed");
+
+  // Use the shipping Mock implementation here so the real transcript and
+  // terminal exercise the same session that supplied the batch evidence.
+  mock.runTurn = original;
+  await button("并行评审", hub).click();
+  const name = "离线并行评审";
+  await label("分派名称").fill(name);
+  await label("共同目标").fill("说明调度风险并给出回归方案");
+  await button("预览分派", hub).click();
+  await button("确认启动 3 项", confirm).click();
+  await hub.getByText("3 / 3 已完成", { exact: true }).waitFor({ timeout: 15000 });
+  const batch = snapshot().dispatches.find(r => r.title === name);
+  const load = async () => (await cmd({ type: "team.tasks.get", runId: batch.id })).run;
+  const frozen = await load();
+  assert.match(frozen.tasks[2].attempts[0].output, /已接收 2 项前置结果/);
+  const sid = frozen.tasks[0].attempts[0].sessionId;
+  const current = () => server.store.getAgentSession(sid);
+  const nativeId = current().providerSessionId;
+  assert.ok(nativeId);
+  await button("打开会话", row(0)).click();
+  await button("返回任务分派 · " + name).waitFor();
+  await composer.fill("保留在聊天的草稿");
+  await button("切换至 CLI").click();
+  await until(() => current()?.surface === "cli", "Worker could not switch to CLI");
+  const terminal = current().activeTerminalId;
+  const read = () => server.ptys.getScrollback(terminal);
+  await until(() => read().includes("mock-cli>"), "Worker terminal did not start");
+  assert.ok(!read().includes("保留在聊天的草稿"));
+  server.ptys.write(terminal, "\x15worker-followup" + (process.platform === "win32" ? "\r" : "\n"));
+  await until(() => read().includes("[Mock CLI Reply]"), "Worker follow-up did not complete");
+  await button("返回聊天").click();
+  await composer.waitFor();
+  assert.equal(await composer.inputValue(), "保留在聊天的草稿");
+  assert.equal(current().providerSessionId, nativeId);
+  assert.equal(server.store.listSessionMessages(sid).length, 4);
+  await button("返回任务分派 · " + name).click();
+  await button("结果汇总", hub).click();
+  await summary.getByText(/已接收 2 项前置结果/).waitFor();
+  assert.deepEqual(await load(), frozen);
+  assert.ok(!(await summary.innerText()).includes("worker-followup"));
+  console.log("Built-in Mock review, worker Chat/CLI roundtrip, draft and immutable evidence passed");
 });

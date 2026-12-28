@@ -1,8 +1,8 @@
 import { useLayoutEffect, useMemo, useState } from "react";
-import { GitBranch, Inbox, Loader2, Play, Plus, Settings, ShieldCheck, Trash2, Users } from "lucide-react";
+import { GitBranch, GitMerge, Inbox, Loader2, Play, Plus, Settings, ShieldCheck, Trash2, Users } from "lucide-react";
 import type { RoleBotRecord, TeamReviewPipelineRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
-import { botChat, createRoom, deleteRoom, desk, newTerminal, notice, openRoom, removeWorktree, report, show } from "../../workbench/actions";
+import { botChat, createRoom, deleteRoom, desk, newTerminal, notice, openIntegration, openRoom, removeWorktree, report, show } from "../../workbench/actions";
 import { Avatar, IconButton, relativeTime } from "../../workbench/ui";
 import { providerNames } from "../../workbench/tabs";
 import { TicketBoard } from "./TicketBoard";
@@ -384,6 +384,11 @@ export function TeamWorkHub({
                         <span>查看代码差异</span>
                       </button>
 
+                      {checkout && !checkout.isMainCheckout && (pipe.status === "approved" || pipe.status === "handed_off") && (
+                        <button type="button" className="secondary text-xs" onClick={() => openIntegration(checkout)}>
+                          <GitMerge size={14}/>评审与合并
+                        </button>
+                      )}
                       {pipe.status === "handed_off" && checkout && (
                         <button type="button" className="secondary text-xs" onClick={() => {
                           selectWorktree(checkout.id);

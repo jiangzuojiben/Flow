@@ -11,3 +11,4 @@ export * from "./messageQuote.ts";
 export * from "./roomParticipants.ts";
 export * from "./workspaceSearch.ts";
 export * from "./taskDispatch.ts";
+export * from "./integration.ts";

@@ -237,12 +237,18 @@ export class TaskDispatcher {
       this.checkAgent(task);
       const { session } = await this.sessions.createSession({
         worktreeId: wt.id, providerId: task.providerId, botId: task.botId, model: task.model,
+        effort: task.effort, fast: task.fast,
         policy: task.policy, surface: "chat", title: task.title + " · " + run.title,
       });
       attempt.sessionId = session.id;
       attempt.model = session.model;
+      attempt.effort = session.effort;
+      attempt.fast = session.fast;
       if (stopping()) return;
-      const { assistantMessage } = await this.sessions.sendMessage(session.id, dispatchPrompt(run, task));
+      const { assistantMessage } = await this.sessions.sendMessage(session.id, dispatchPrompt(run, task), [], undefined, undefined, {
+        runId: run.id, title: task.title, summary: task.id === run.summaryId,
+        dependencies: run.tasks.filter(t => task.dependsOn.includes(t.id)).map(t => t.title),
+      });
       attempt.messageId = assistantMessage.id;
       this.records.save(run, "linked");
       if (stopping()) this.sessions.abortTurn(session.id, assistantMessage.id);

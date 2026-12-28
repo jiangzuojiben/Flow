@@ -24,6 +24,7 @@ import { useNoticeEditor } from "./notifications";
 
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
 const WorkspaceBoard = lazy(() => import("./WorkspaceBoard"));
+const IntegrationDesk = lazy(() => import("./integration/IntegrationDesk"));
 const SessionCenter = lazy(() => import("./SessionCenter"));
 const Handoff = lazy(() => import("./HandoffDialog"));
 const OnboardingWizard = lazy(() => import("./onboarding/OnboardingWizard").then(m => ({ default: m.OnboardingWizard })));
@@ -68,8 +69,10 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
   </Modal>;
 }
 
-function WorktreeForm({ project, wt, initialBase, initialStage, dismiss, onSaved }: {
+function WorktreeForm({ project, wt, initialBase, initialStage, parent, parentHead, dismiss, onSaved }: {
   project: ProjectRecord; wt?: WorktreeRecord; initialBase?: string; initialStage?: WorkspaceStage; dismiss?: () => void;
+  parent?: WorktreeRecord;
+  parentHead?: string;
   onSaved?: (updated: WorktreeRecord, previousStage?: WorkspaceStage) => void;
 }) {
   const [name, setName] = useState(wt ? worktreeName(wt) : "");
@@ -100,6 +103,8 @@ function WorktreeForm({ project, wt, initialBase, initialStage, dismiss, onSaved
       }
       const { worktree } = await flow().dispatchCommand({
         type: "worktree.create", projectId: project.id, name: name.trim(), comment: comment.trim(), baseRef, stage,
+        parentWorktreeId: parent?.branch === baseRef ? parent.id : undefined,
+        parentHead: parent?.branch === baseRef ? parentHead : undefined,
       });
       if (onSaved) return onSaved(worktree);
       desk().configure(revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, worktree.id));
@@ -112,6 +117,9 @@ function WorktreeForm({ project, wt, initialBase, initialStage, dismiss, onSaved
         {branches.map(b => <option key={b}>{b}</option>)}
       </select> : <input value={baseRef} onChange={e => setBaseRef(e.target.value)}/>}
     </label>}
+    {parentHead && parent?.branch === baseRef && <p className="modal-sub">
+      从 {baseRef} 的提交 {parentHead.slice(0, 8)} 创建独立分支。未提交的改动留在原工作树。
+    </p>}
     <label>看板进度<select value={stage} onChange={e => setStage(e.target.value as WorkspaceStage)}>
       {workspaceStages.map(id => <option key={id} value={id}>{stageLabels[id]}</option>)}
     </select></label>
@@ -323,6 +331,9 @@ export function Dialogs() {
   switch (overlay.type) {
     case "search": return <Search scope={overlay.scope} initialQuery={overlay.query}/>;
     case "workspaceBoard": return <Suspense fallback={null}><WorkspaceBoard Editor={WorktreeForm}/></Suspense>;
+    case "integration": return <Suspense fallback={null}>
+      <IntegrationDesk key={overlay.worktreeId} entry={overlay} Editor={WorktreeForm}/>
+    </Suspense>;
     case "sessionCenter": return <Suspense fallback={null}><SessionCenter {...overlay} Editor={Rename}/></Suspense>;
     case "handoff": return <Suspense fallback={null}><Handoff source={overlay.source}/></Suspense>;
     case "history": return <SessionHistory key={overlay.id} id={overlay.id} title={overlay.title}/>;

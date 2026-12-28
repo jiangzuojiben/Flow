@@ -936,7 +936,8 @@ export class FlowSqliteStore {
   updateAgentSession(
     sessionId: string,
     patch: Partial<Omit<AgentSessionRecord, "id" | "projectId" | "worktreeId" | "createdAt">>,
-    eventType?: string
+    eventType?: string,
+    dispatchId?: string
   ): AgentSessionRecord {
     const existing = this.getAgentSession(sessionId);
     if (!existing) {
@@ -992,7 +993,8 @@ export class FlowSqliteStore {
     };
 
     if (eventType) {
-      this.appendEvent(eventType, sessionId, { ...patch }, mutate);
+      // Link the assigned turn only. Later manual follow-ups are ordinary chat events.
+      this.appendEvent(eventType, sessionId, dispatchId ? { ...patch, dispatchId } : { ...patch }, mutate);
     } else {
       this.runInTx(mutate);
       const syntheticEvent: DomainEventRecord = {

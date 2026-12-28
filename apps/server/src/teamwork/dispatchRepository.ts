@@ -25,6 +25,7 @@ export class DispatchRepository {
       );
       CREATE INDEX IF NOT EXISTS dispatch_project ON task_dispatches(project_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS dispatch_updated ON task_dispatches(updated_at DESC);
+      CREATE INDEX IF NOT EXISTS dispatch_state ON task_dispatches(state);
     `);
   }
 

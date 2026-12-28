@@ -15,6 +15,8 @@ import type {
 import { FlowSqliteStore } from "./db/sqliteStore.js";
 import { renameReviewNotes, reviewNotes } from "./db/reviewNotes.js";
 import { GitWorktreeManager } from "./git/worktreeManager.js";
+import { WorktreeIntegration } from "./git/integration.js";
+import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
@@ -190,6 +192,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     },
   });
   const sessions = new AgentSessionService(store, ptys, adapters, dataDir, {
+    assertAgentStart: (id, policy) => {
+      ensureGitIdle(id);
+      if (policy !== "plan_readonly") integrations.assertWritable(id);
+    },
     onTurnChanged: publishAgents,
     onStreamEvent: (sessionId, messageId, event) => {
       broadcastWs({ kind: "session.stream", sessionId, messageId, event });
@@ -227,14 +233,14 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     broadcastWs({ kind: "session.messages", sessionId: session.id, messages: store.listSessionMessages(session.id) });
     if (restored) refreshWorktree(session.worktreeId);
   });
-  // A review has no pipeline row yet while Git is preparing its checkout.
-  const preparingReviews = new Map<Promise<unknown>, string>();
+  // Child worktrees and pipelines don't have rows while Git prepares them.
+  const preparingCheckouts = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string) {
     if (
       gitOperations.has(id) ||
       rewinds.inProgress(id) ||
       forks.inProgress(id) ||
-      [...preparingReviews.values()].includes(id) ||
+      [...preparingCheckouts.values()].includes(id) ||
       epicRunner.isWorktreeBusy(id) ||
       dispatcher.isBusy(id) ||
       store.hasRunningTasks(id)
@@ -247,6 +253,31 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     if (id && rewinds.inProgress(id)) throw new Error("正在回退聊天，请稍后再试。");
     if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
   }
+
+  function integrationBusy(id: string) {
+    try { ensureIdle(id); } catch { return "有任务正在运行"; }
+    if (ptys.listSessions().some(t => t.worktreeId === id && t.status === "running" && t.linkedAgentSessionId))
+      return "有智能体正在使用 CLI，请先切回聊天";
+  }
+  const integrationJobs = new Set<Promise<unknown>>();
+  const integrations = new WorktreeIntegration(store, worktrees, {
+    busy: integrationBusy,
+    terminalOpen: id => ptys.listSessions().some(t => t.worktreeId === id && t.status === "running"),
+    drain: id => pendingDiffs.get(id),
+    acquire(ids) {
+      for (const id of ids) {
+        const reason = integrationBusy(id);
+        if (reason) throw new Error("工作树" + reason + "。");
+      }
+      for (const id of ids) gitOperations.add(id);
+      return () => {
+        for (const id of ids) {
+          gitOperations.delete(id);
+          refreshWorktree(id);
+        }
+      };
+    },
+  });
 
   async function executeCommand<C extends FlowCommand>(
     cmd: C, signal?: AbortSignal, onSideText?: (delta: string) => void
@@ -361,16 +392,30 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         if (!project) {
           throw new Error(`Project not found: ${cmd.projectId}`);
         }
-        const wt = await worktrees.createIsolatedWorktree({
-          project,
-          name: cmd.name,
-          baseRef: cmd.baseRef,
-          parentWorktreeId: cmd.parentWorktreeId,
-          comment: cmd.comment,
-        });
-        wt.stage = cmd.stage ?? defaultWorkspaceStage;
-        store.insertWorktree(wt);
-        return { worktree: wt } as FlowCommandResultMap[C["type"]];
+        const parent = cmd.parentWorktreeId && store.getWorktree(cmd.parentWorktreeId);
+        if (cmd.parentWorktreeId !== undefined || cmd.parentHead !== undefined) {
+          if (!parent || parent.projectId !== project.id || parent.status === "archived") throw new Error("请选择同项目中的来源工作树。");
+          ensureGitIdle(parent.id);
+        }
+        const start = (async () => {
+          if (cmd.parentHead !== undefined) {
+            if (!parent || parent.branch !== cmd.baseRef) throw new Error(staleIntegration);
+            const { info } = await inspectTree(parent);
+            if (info.error || info.operation || info.head !== cmd.parentHead) throw new Error(staleIntegration);
+          }
+          const wt = await worktrees.createIsolatedWorktree({
+            project, name: cmd.name, baseRef: cmd.parentHead ?? cmd.baseRef,
+            parentWorktreeId: cmd.parentWorktreeId, comment: cmd.comment,
+          });
+          if (cmd.parentHead && cmd.baseRef) wt.baseRef = cmd.baseRef;
+          wt.stage = cmd.stage ?? defaultWorkspaceStage;
+          store.insertWorktree(wt);
+          return { worktree: wt };
+        })();
+        const root = parent || store.listWorktreesForProject(project.id).find(w => w.isMainCheckout);
+        if (root) preparingCheckouts.set(start, root.id);
+        try { return await start as FlowCommandResultMap[C["type"]]; }
+        finally { preparingCheckouts.delete(start); }
       }
 
       case "worktree.remove": {
@@ -471,6 +516,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { file } as FlowCommandResultMap[C["type"]];
       }
 
+      case "worktree.catalog":
+      case "worktree.compare":
+      case "worktree.mergePatch":
+      case "worktree.localChanges":
+      case "worktree.mergeState":
+      case "worktree.stagedPatch":
+      case "worktree.conflictFile":
+      case "worktree.integrate": {
+        const job = integrations.execute(cmd);
+        integrationJobs.add(job);
+        try { return await job as FlowCommandResultMap[C["type"]]; }
+        finally { integrationJobs.delete(job); }
+      }
       case "worktree.history":
       case "worktree.historyDiff":
       case "worktree.historyPatch": {
@@ -738,11 +796,11 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
       case "team.pipeline.start": {
         const start = teamwork.startReviewPipeline(cmd);
-        preparingReviews.set(start, cmd.worktreeId);
+        preparingCheckouts.set(start, cmd.worktreeId);
         try {
           return { pipeline: await start } as FlowCommandResultMap[C["type"]];
         } finally {
-          preparingReviews.delete(start);
+          preparingCheckouts.delete(start);
         }
       }
 
@@ -1007,10 +1065,11 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     executeCommand,
     close: async () => {
       closing = true;
+      await Promise.allSettled(integrationJobs);
       await Promise.all([epicRunner.close(), dispatcher.close()]);
       await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), rewinds.close(), teamwork.disposeAll(), agents.flush(), quotas.close()]);
-      await Promise.allSettled(preparingReviews.keys());
+      await Promise.allSettled(preparingCheckouts.keys());
       await Promise.allSettled(pendingDiffs.values());
       await ptys.disposeAll();
       for (const ws of clients) {

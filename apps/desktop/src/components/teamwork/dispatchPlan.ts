@@ -10,6 +10,7 @@ export interface DispatchDraft {
   plan: DispatchPlan;
   origin?: string;
   splitSource?: Extract<Overlay, { type: "ticketSplit" }>;
+  mergeSource?: Extract<Overlay, { type: "integration" }>;
   starting?: boolean;
   error?: string;
 }
@@ -23,20 +24,38 @@ export function newDispatch(wt: WorktreeRecord, tasks: DispatchTaskSpec[], title
     plan: { requestId: crypto.randomUUID(), worktreeId: wt.id, title, goal, concurrency: 2, tasks } };
 }
 
-export function reviewDraft(wt: WorktreeRecord) {
-  return withSummary(newDispatch(wt, [
-    { ...taskSpec("方案分析", "梳理相关代码与接口，给出改动建议及依据。"), botId: "bot-architect" },
-    { ...taskSpec("风险与验证", "独立检查边界条件与回归风险，列出可验证的测试用例。"), botId: "bot-qa" },
-  ], "并行评审"));
+function reviewSpec(snap: AppStateSnapshot, botId: string, title: string, prompt: string) {
+  const role = snap.roleBots.find(b => b.id === botId && b.policy === "plan_readonly");
+  if (!role || !dispatchAgents(snap).some(a => a.providerId === role.providerId)) return taskSpec(title, prompt);
+  return { ...taskSpec(title, prompt, role.providerId), botId };
 }
 
-export function withSummary(draft: DispatchDraft): DispatchDraft {
-  const task = taskSpec("结论汇总", "对照前置任务的实际结果，合并一致结论，列出分歧、未验证项和建议下一步。分开标明事实与推测。");
+export function reviewDraft(wt: WorktreeRecord, snap: AppStateSnapshot) {
+  return withSummary(newDispatch(wt, [
+    reviewSpec(snap, "bot-architect", "方案分析", "梳理相关代码与接口，给出改动建议及依据。"),
+    reviewSpec(snap, "bot-qa", "风险与验证", "独立检查边界条件与回归风险，列出可验证的测试用例。"),
+  ], "并行评审"), snap);
+}
+
+export function withSummary(draft: DispatchDraft, snap: AppStateSnapshot): DispatchDraft {
+  const task = reviewSpec(snap, "bot-coordinator", "结论汇总", "对照前置任务的实际结果，合并一致结论，列出分歧、未验证项和建议下一步。分开标明事实与推测。");
   const tasks = draft.plan.tasks;
-  const providerId = tasks[0]?.providerId ?? "mock";
-  if (providerId === "mock") task.botId = "bot-coordinator";
-  else if (agentPermissions(providerId, "chat").includes("plan_readonly")) task.providerId = providerId;
-  return { ...draft, plan: { ...draft.plan, summaryId: task.id, tasks: [...tasks, { ...task, dependsOn: tasks.map(t => t.id) }] } };
+  // Keep an all-Mock exercise offline. Never introduce another provider only
+  // to summarize, as that would share all of the upstream answers with it.
+  const providers = tasks.filter(t => agentPermissions(t.providerId, "chat").includes("plan_readonly")).map(t => t.providerId);
+  const providerId = providers.find(p => p !== "mock") ?? "mock";
+  const summary = task.providerId === providerId ? task : taskSpec(task.title, task.prompt, providerId);
+  return { ...draft, plan: { ...draft.plan, summaryId: summary.id, tasks: [...tasks, { ...summary, dependsOn: tasks.map(t => t.id) }] } };
+}
+
+export function dispatchPreviewModel(task: DispatchTaskSpec, snap: AppStateSnapshot) {
+  const profile = snap.agentSettings?.profiles[task.providerId];
+  const agent = snap.installedAgents.find(a => a.providerId === task.providerId);
+  const bot = snap.roleBots.find(b => b.id === task.botId);
+  const model = task.model ?? bot?.model ?? profile?.model;
+  const effort = task.effort ?? (model === profile?.model ? profile?.effort : undefined);
+  const fast = task.providerId === "codex" && (task.fast ?? agent?.defaultFast);
+  return { model, effort, fast };
 }
 
 export function replaceTasks(draft: DispatchDraft, next: DispatchTaskSpec[]): DispatchDraft {
@@ -67,7 +86,8 @@ export function splitDispatch(wt: WorktreeRecord, proposal: TicketSplitProposal,
       t.uiVerify?.baselineNote && "对比要点 · " + t.uiVerify.baselineNote]
       .filter(Boolean).join("\n");
     return { ...taskSpec(t.title, prompt, spec?.providerId), id: t.tempKey, dependsOn: [...t.dependsOn],
-      botId: spec?.botId, model: spec?.model, policy: bot ? bot.policy : "plan_readonly" as const };
+      botId: spec?.botId, model: spec?.model, effort: spec?.effort, fast: spec?.fast,
+      policy: bot ? bot.policy : "plan_readonly" as const };
   });
   return newDispatch(wt, tasks, proposal.epicTitle, proposal.epicSummary, "来自 AI 拆单 · 独立草稿，未入池，未变更负责人");
 }

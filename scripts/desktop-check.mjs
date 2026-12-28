@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { MockAgentAdapter } from "../apps/server/dist/adapters/cliAdapters.js";
 import { checkPreviewTabSwitch, checkTabNavigation } from "./desktop-tabs-check.mjs";
 import { checkMixedTabInput } from "./desktop-tab-input.mjs";
 import { checkContentSearch } from "./content-search-check.mjs";
@@ -261,14 +260,24 @@ async function runCoreSuite() {
     console.log("Checking queued follow-ups, edit, reorder, stop and resume");
     // Hold one local turn until Stop to exercise the busy composer without a
     // timing dependency on a real provider or a deliberately long timeout.
-    const runTurn = MockAgentAdapter.prototype.runTurn;
-    MockAgentAdapter.prototype.runTurn = (_req, _emit, signal) => new Promise((_resolve, reject) => {
+    const mock = server.sessions.adapters.get("mock");
+    const runTurn = mock.runTurn;
+    let held = false;
+    mock.runTurn = (_req, _emit, signal) => new Promise((_resolve, reject) => {
+      signal.throwIfAborted();
       signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+      held = true;
     });
-    await composer.fill("先阅读项目结构");
-    await press("Enter");
-    await button("停止 (Esc)").waitFor();
-    MockAgentAdapter.prototype.runTurn = runTurn;
+    try {
+      await composer.fill("先阅读项目结构");
+      await press("Enter");
+      await button("停止 (Esc)").waitFor();
+      // The busy UI precedes the asynchronous Git checkpoint. Keep the
+      // override installed until this particular turn reaches its adapter.
+      await until(() => held, "The mock did not receive the turn to hold");
+    } finally {
+      mock.runTurn = runTurn;
+    }
     await composer.fill("接着检查配置");
     await button("加入待发队列").click();
     const queued = page.locator(".queued-row");
@@ -687,10 +696,15 @@ async function runCollabWorkspacesSuite() {
     await page.locator(".file-row").filter({ hasText: "README.md" }).waitFor();
     await shot("worktree");
     await page.reload();
+    // Wake the hidden Electron surface after reload before sending keyboard
+    // shortcuts, just as in the workspace board and session center suites.
+    await resize(1300, 820);
     await current.filter({ hasText: "布局优化" }).waitFor();
     await page.locator(".file-row").filter({ hasText: "README.md" }).waitFor();
+    await composer.click();
     assert.equal(await composer.inputValue(), "工作区草稿");
     await press("Control+l");
+    await page.locator(".file-row").filter({ hasText: "README.md" }).waitFor({ state: "hidden" });
 
     console.log("Checking cross-worktree conversation search");
     await press("Control+k");

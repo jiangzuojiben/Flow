@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, GitBranch, Plus, Search } from "lucide-react";
+import { ArrowRight, GitBranch, GitMerge, Plus, Search } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { assertSaved, createWorktree, flow, notice, show } from "./actions";
+import { assertSaved, createWorktree, flow, notice, openIntegration, show } from "./actions";
 import { Action, Popup } from "./ui";
 import { inputMethodActive } from "./inputMethod";
 
@@ -63,6 +63,7 @@ function BranchList({ wt }: { wt: WorktreeRecord }) {
       {!matches?.length && <p className="menu-note">{error || (branches ? "没有匹配的分支" : "正在读取…")}</p>}
     </div>
     <hr/>
+    <Action icon={<GitMerge/>} onClick={() => openIntegration(wt)}>工作树与合并</Action>
     <Action icon={<Plus/>} shortcut="newWorkspace" onClick={() => createWorktree(project)}>新建工作区</Action>
   </>;
 }

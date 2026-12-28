@@ -368,6 +368,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   ): Promise<FlowCommandResultMap[C["type"]]> => {
     const { serverUrl } = get();
     const timeout = cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined;
+    const localGitError = cmd.type.startsWith("worktree.history") ||
+      /^worktree\.(catalog|compare|mergePatch|localChanges|mergeState|stagedPatch|conflictFile|integrate)$/.test(cmd.type);
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
     const res = await fetch(`${serverUrl}/api/command`, {
       method: "POST",
@@ -378,7 +380,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (cmd.type === "session.fork" && get().snapshot.agentSessions.some(s => s.id === cmd.sessionId && s.providerId === "codex"))
         throw new Error("未收到分叉结果。Codex 可能已创建副本，请先核对会话历史中的最后一轮回答。重新点击分叉会先检查上次请求。");
       const message = "无法连接本地运行时，请稍后重试。";
-      if (cmd.type.startsWith("worktree.history") && !signal?.aborted) throw new Error(message);
+      if (localGitError && !signal?.aborted) throw new Error(message);
       if (cmd.type !== "files.search" && cmd.type !== "files.check" && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight" && !signal?.aborted) {
         set({ lastError: message, surfaceError: null });
       }
@@ -397,7 +399,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (cmd.type === "session.fork" && payload.code === "history-fork") throw new HistoryForkRequired(errMsg);
       if (cmd.type === "session.rewind" || cmd.type === "session.rewind.preview") throw new Error(errMsg);
       if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);
-      if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history") && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight") {
+      if (!cmd.type.startsWith("files.") && !localGitError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight") {
         set({ lastError: errMsg, surfaceError: null });
       }
       throw new Error(errMsg);
