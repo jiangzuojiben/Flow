@@ -1,0 +1,114 @@
+name: PR auto-merge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, ready_for_review, unlabeled]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: flow-pr-automerge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  enable_auto_merge:
+    name: Enable Squash auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enable Squash auto-merge for eligible team PRs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            if (!pr) return;
+
+            const repoFullName = `${context.repo.owner}/${context.repo.repo}`;
+            if (pr.head?.repo?.full_name !== repoFullName) {
+              core.info('Skipping external fork PR.');
+              return;
+            }
+
+            if (pr.draft) {
+              core.info(`PR #${pr.number} is a Draft; skipping auto-merge.`);
+              return;
+            }
+
+            const labels = (pr.labels || []).map(l => l.name);
+            if (labels.includes('no-auto-merge')) {
+              core.info(`PR #${pr.number} has label "no-auto-merge"; skipping auto-merge.`);
+              return;
+            }
+
+            const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+              ...context.repo,
+              username: pr.user.login,
+            });
+            if (!['admin', 'write'].includes(perm.permission)) {
+              core.info(`Author @${pr.user.login} has permission "${perm.permission}"; skipping auto-merge.`);
+              return;
+            }
+
+            const stateQuery = `
+              query($id: ID!) {
+                node(id: $id) {
+                  ... on PullRequest {
+                    mergeStateStatus
+                    autoMergeRequest {
+                      enabledAt
+                      mergeMethod
+                    }
+                  }
+                }
+              }
+            `;
+            const state = await github.graphql(stateQuery, { id: pr.node_id });
+            const prNode = state?.node;
+            if (prNode?.autoMergeRequest) {
+              core.info(`Auto-merge is already enabled on PR #${pr.number} (${prNode.autoMergeRequest.mergeMethod}).`);
+              return;
+            }
+
+            const mutation = `
+              mutation($id: ID!) {
+                enablePullRequestAutoMerge(input: {
+                  pullRequestId: $id,
+                  mergeMethod: SQUASH
+                }) {
+                  pullRequest {
+                    number
+                    autoMergeRequest {
+                      enabledAt
+                      mergeMethod
+                    }
+                  }
+                }
+              }
+            `;
+
+            try {
+              await github.graphql(mutation, { id: pr.node_id });
+              await core.summary
+                .addHeading('PR Auto-Merge Enabled')
+                .addRaw(`已为 #${pr.number}（作者 \`@${pr.user.login}\`，权限 \`${perm.permission}\`）自动开启 **Squash Auto-merge**。所有必需检查通过后将自动合入 \`main\` 并删除源分支。如需暂停自动合并，请添加 \`no-auto-merge\` 标签或转为 Draft。`, true)
+                .write();
+            } catch (err) {
+              const message = String(err?.message || err);
+              if (message.includes('clean status')) {
+                core.info(`PR #${pr.number} is already CLEAN; merging directly via Squash.`);
+                await github.rest.pulls.merge({
+                  ...context.repo,
+                  pull_number: pr.number,
+                  merge_method: 'squash',
+                });
+                await core.summary
+                  .addHeading('PR Merged Automatically')
+                  .addRaw(`#${pr.number} 所有必需检查已通过，已直接以 Squash 方式自动合入 \`main\`。`, true)
+                  .write();
+              } else {
+                throw err;
+              }
+            }

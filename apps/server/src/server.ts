@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import { defaultWorkspaceStage, ForkReviewRequired, HistoryForkRequired, isWorkspaceStage, TerminalShellError, terminalShellNames } from "@flow/shared";
 import type {
+  EpicAutoRunRecord,
   FlowCommand,
   FlowCommandResultMap,
   ProjectRecord,
@@ -40,6 +41,7 @@ import { TaskDispatcher } from "./teamwork/taskDispatcher.js";
 import { GitTicketRepository } from "./tickets/ticketRepository.js";
 import { TicketService } from "./tickets/ticketService.js";
 import { EpicAutoRunner } from "./tickets/epicAutoRunner.js";
+import { EpicDeliveryService } from "./tickets/epicDeliveryService.js";
 import { HubClient } from "./hub/hubClient.js";
 
 export interface FlowServerOptions {
@@ -214,6 +216,11 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
     },
     onWorktreeChanged: refreshWorktree,
+  }, {
+    delivery: {
+      getPolicy: target => delivery.getPolicy(target),
+      finishAutoRun: auto => trackLanding(auto.run.projectId, delivery.finishAutoRun(auto)),
+    },
   });
   store.setEpicAutoRunsProvider(() => epicRunner.list());
   tickets.setAutoRunner(epicRunner);
@@ -235,13 +242,13 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   });
   // Child worktrees and pipelines don't have rows while Git prepares them.
   const preparingCheckouts = new Map<Promise<unknown>, string>();
-  function ensureIdle(id: string) {
+  function ensureIdle(id: string, owner?: EpicAutoRunRecord) {
     if (
       gitOperations.has(id) ||
       rewinds.inProgress(id) ||
       forks.inProgress(id) ||
       [...preparingCheckouts.values()].includes(id) ||
-      epicRunner.isWorktreeBusy(id) ||
+      epicRunner.isWorktreeBusy(id, owner) ||
       dispatcher.isBusy(id) ||
       store.hasRunningTasks(id)
     ) {
@@ -279,6 +286,24 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     },
   });
 
+  const landings = new Map<Promise<unknown>, string>();
+  async function trackLanding<T>(projectId: string, pending: Promise<T>) {
+    landings.set(pending, projectId);
+    try {
+      return await pending;
+    } finally {
+      landings.delete(pending);
+    }
+  }
+  const delivery = new EpicDeliveryService(store, worktrees, gitOperations, {
+    ensureIdle,
+    beforeCleanup: async id => {
+      await pendingDiffs.get(id);
+      ptys.closeForWorktree(id);
+    },
+    refresh: refreshWorktree,
+  });
+
   async function executeCommand<C extends FlowCommand>(
     cmd: C, signal?: AbortSignal, onSideText?: (delta: string) => void
   ): Promise<FlowCommandResultMap[C["type"]]> {
@@ -290,6 +315,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
         "sessionId" in cmd ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
       ensureGitIdle(id);
+      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim" ||
+           ((cmd.type === "ticket.create" || cmd.type === "ticket.split.publish") && cmd.autoStartMine)) &&
+          [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
       case "review.notes": {
@@ -783,6 +811,13 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return await tickets.deleteTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.sync":
         return await tickets.sync(cmd.projectId) as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.delivery.inspect":
+        return { delivery: await delivery.inspect(cmd) } as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.policy.set":
+        return { policy: delivery.setPolicy(cmd) } as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.land": {
+        return { delivery: await trackLanding(cmd.projectId, delivery.land(cmd)) } as FlowCommandResultMap[C["type"]];
+      }
       case "ticket.epic.autorun": {
         const autoRun = cmd.action === "stop"
           ? epicRunner.stop(cmd.projectId, cmd.epicId)
@@ -1067,6 +1102,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       closing = true;
       await Promise.allSettled(integrationJobs);
       await Promise.all([epicRunner.close(), dispatcher.close()]);
+      await Promise.allSettled(landings.keys());
       await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), rewinds.close(), teamwork.disposeAll(), agents.flush(), quotas.close()]);
       await Promise.allSettled(preparingCheckouts.keys());
