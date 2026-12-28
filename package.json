@@ -26,10 +26,14 @@
     "test:onboarding": "npm run build && node scripts/onboarding-check.mjs",
     "stage:package": "npm run build && node scripts/prepare-package.mjs",
     "dist:win:dir": "npm run stage:package && electron-builder --config electron-builder.yml --win --x64 --dir",
+    "dist:win:nsis": "npm run stage:package && electron-builder --config electron-builder.yml --win nsis --x64 --publish never",
     "dist:win": "npm run stage:package && electron-builder --config electron-builder.yml --win --x64 --publish never",
     "test:package": "node scripts/package-check.mjs",
     "test:desktop": "npm run build && node scripts/desktop-check.mjs",
-    "test:agents": "npm run build && node scripts/agent-check.mjs"
+    "test:agents": "npm run build && node scripts/agent-check.mjs",
+    "version:check": "node scripts/release-prepare.mjs --check",
+    "release:prepare": "node scripts/release-prepare.mjs",
+    "release:tag": "node scripts/release-tag.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
