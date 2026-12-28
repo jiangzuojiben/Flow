@@ -33,7 +33,8 @@
     "test:agents": "npm run build && node scripts/agent-check.mjs",
     "version:check": "node scripts/release-prepare.mjs --check",
     "release:prepare": "node scripts/release-prepare.mjs",
-    "release:tag": "node scripts/release-tag.mjs"
+    "release:tag": "node scripts/release-tag.mjs",
+    "release:ship": "node scripts/release-ship.mjs"
   },
   "devDependencies": {
     "@testing-library/dom": "^10.4.2",

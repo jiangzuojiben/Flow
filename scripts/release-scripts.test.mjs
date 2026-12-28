@@ -8,9 +8,33 @@ import {
   compareSemver,
   computeNextVersion,
   isPrereleaseVersion,
+  isStrictVersionBumpPair,
+  parseReleaseCommitSubject,
   parseSemver,
   validateConventionalTitle,
 } from "./lib/release-utils.mjs";
+
+function makeVersionFixture(version, extra = {}) {
+  return {
+    manifests: {
+      "package.json": { name: "flow-ade", version, scripts: { build: "tsc" }, ...(extra.root ?? {}) },
+      "apps/desktop/package.json": { name: "@flow/desktop", version, ...(extra.desktop ?? {}) },
+      "apps/server/package.json": { name: "@flow/server", version, ...(extra.server ?? {}) },
+      "packages/shared/package.json": { name: "@flow/shared", version, ...(extra.shared ?? {}) },
+    },
+    lock: {
+      name: "flow-ade",
+      version,
+      packages: {
+        "": { version },
+        "apps/desktop": { version },
+        "apps/server": { version },
+        "packages/shared": { version },
+        "node_modules/ws": { version: "8.18.1", ...(extra.ws ?? {}) },
+      },
+    },
+  };
+}
 
 describe("release-utils SemVer helpers", () => {
   it("parses stable and prerelease versions", () => {
@@ -94,6 +118,102 @@ describe("release-utils SemVer helpers", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("strict pure version-bump verification", () => {
+  const versionFiles = [
+    "package.json",
+    "apps/desktop/package.json",
+    "apps/server/package.json",
+    "packages/shared/package.json",
+    "package-lock.json",
+  ];
+
+  it("accepts a pure version-only increment across all 5 manifest files", () => {
+    const base = makeVersionFixture("0.1.1");
+    const head = makeVersionFixture("0.1.2");
+    expect(
+      isStrictVersionBumpPair({
+        changedFiles: versionFiles,
+        baseManifests: base.manifests,
+        headManifests: head.manifests,
+        baseLock: base.lock,
+        headLock: head.lock,
+      })
+    ).toMatchObject({ ok: true, baseVersion: "0.1.1", nextVersion: "0.1.2", tag: "v0.1.2", prerelease: false });
+
+    const rcHead = makeVersionFixture("0.2.0-rc.1");
+    expect(
+      isStrictVersionBumpPair({
+        changedFiles: versionFiles,
+        baseManifests: base.manifests,
+        headManifests: rcHead.manifests,
+        baseLock: base.lock,
+        headLock: rcHead.lock,
+      })
+    ).toMatchObject({ ok: true, tag: "v0.2.0-rc.1", prerelease: true });
+  });
+
+  it("rejects any extra file, script change, dependency change, or version downgrade", () => {
+    const base = makeVersionFixture("0.1.1");
+    const head = makeVersionFixture("0.1.2");
+
+    expect(
+      isStrictVersionBumpPair({
+        changedFiles: [...versionFiles, "apps/server/src/index.ts"],
+        baseManifests: base.manifests,
+        headManifests: head.manifests,
+        baseLock: base.lock,
+        headLock: head.lock,
+      })
+    ).toMatchObject({ ok: false });
+
+    const scriptChanged = makeVersionFixture("0.1.2", { root: { scripts: { build: "echo hacked" } } });
+    expect(
+      isStrictVersionBumpPair({
+        changedFiles: versionFiles,
+        baseManifests: base.manifests,
+        headManifests: scriptChanged.manifests,
+        baseLock: base.lock,
+        headLock: scriptChanged.lock,
+      })
+    ).toMatchObject({ ok: false });
+
+    const depChanged = makeVersionFixture("0.1.2", { ws: { version: "8.18.2" } });
+    expect(
+      isStrictVersionBumpPair({
+        changedFiles: versionFiles,
+        baseManifests: base.manifests,
+        headManifests: depChanged.manifests,
+        baseLock: base.lock,
+        headLock: depChanged.lock,
+      })
+    ).toMatchObject({ ok: false });
+
+    expect(
+      isStrictVersionBumpPair({
+        changedFiles: versionFiles,
+        baseManifests: head.manifests,
+        headManifests: base.manifests,
+        baseLock: head.lock,
+        headLock: base.lock,
+      })
+    ).toMatchObject({ ok: false });
+  });
+
+  it("parses release commit subjects cleanly", () => {
+    expect(parseReleaseCommitSubject("chore(release): v0.1.2 (#64)")).toEqual({
+      version: "0.1.2",
+      tag: "v0.1.2",
+      prerelease: false,
+    });
+    expect(parseReleaseCommitSubject("chore(release): v0.2.0-rc.1")).toEqual({
+      version: "0.2.0-rc.1",
+      tag: "v0.2.0-rc.1",
+      prerelease: true,
+    });
+    expect(parseReleaseCommitSubject("feat(desktop): add feature (#65)")).toBeNull();
   });
 });
 

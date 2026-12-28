@@ -20,9 +20,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
-      run_code: ${{ steps.classify.outputs.run_code }}
-      run_packaging: ${{ steps.classify.outputs.run_packaging }}
-      docs_only: ${{ steps.classify.outputs.docs_only }}
+      run_code: ${{ steps.finalize.outputs.run_code }}
+      run_packaging: ${{ steps.finalize.outputs.run_packaging }}
+      docs_only: ${{ steps.finalize.outputs.docs_only }}
+      version_only: ${{ steps.finalize.outputs.version_only }}
       changed_count: ${{ steps.classify.outputs.changed_count }}
     steps:
       - name: Check source repository
@@ -43,26 +44,38 @@ jobs:
               /^\.github\/ISSUE_TEMPLATE\//i,
               /^LICENSE(\.[^/]+)?$/i,
             ];
+            const versionOnlyFiles = new Set([
+              'package.json',
+              'apps/desktop/package.json',
+              'apps/server/package.json',
+              'packages/shared/package.json',
+              'package-lock.json',
+            ]);
             const packagingPatterns = [
               /^electron-builder\.yml$/i,
               /^package\.json$/i,
               /^package-lock\.json$/i,
               /^(apps|packages)\/[^/]+\/package\.json$/i,
-              /^scripts\/(prepare-package|package-check|onboarding-check|release-prepare|release-tag|release-scripts\.test)\.mjs$/i,
+              /^scripts\/(prepare-package|package-check|onboarding-check|release-prepare|release-tag|release-ship|release-scripts\.test)\.mjs$/i,
               /^scripts\/lib\/release-utils\.mjs$/i,
               /^apps\/desktop\/(electron|scripts)\//i,
               /^apps\/desktop\/public\/flow\.png$/i,
               /onboarding/i,
-              /^\.github\/workflows\/(pr-ci|release)\.yml$/i,
+              /^\.github\/workflows\/(pr-ci|release|release-auto-ship)\.yml$/i,
             ];
 
             let files = [];
             let conservativeAll = false;
+            let baseSha = '';
+            let headSha = '';
 
             if (context.eventName === 'pull_request') {
+              const pr = context.payload.pull_request;
+              baseSha = pr.base.sha;
+              headSha = pr.head.sha;
               const prFiles = await github.paginate(github.rest.pulls.listFiles, {
                 ...context.repo,
-                pull_number: context.payload.pull_request.number,
+                pull_number: pr.number,
                 per_page: 100,
               });
               for (const f of prFiles) {
@@ -71,6 +84,8 @@ jobs:
               }
             } else if (context.eventName === 'merge_group') {
               const mg = context.payload.merge_group;
+              baseSha = mg.base_sha;
+              headSha = mg.head_sha;
               const { data } = await github.rest.repos.compareCommitsWithBasehead({
                 ...context.repo,
                 basehead: `${mg.base_sha}...${mg.head_sha}`,
@@ -90,6 +105,7 @@ jobs:
 
             files = [...new Set(files.map(f => f.replaceAll('\\', '/')))];
             const docsOnly = !conservativeAll && files.length > 0 && files.every(f => docsOnlyPatterns.some(re => re.test(f)));
+            const versionCandidate = !conservativeAll && files.length > 0 && Boolean(baseSha && headSha) && files.every(f => versionOnlyFiles.has(f));
             const runCode = conservativeAll || !docsOnly;
             const matchedPackaging = conservativeAll
               ? ['(conservative fallback)']
@@ -99,17 +115,71 @@ jobs:
             core.setOutput('run_code', String(runCode));
             core.setOutput('run_packaging', String(runPackaging));
             core.setOutput('docs_only', String(docsOnly));
+            core.setOutput('version_candidate', String(versionCandidate));
+            core.setOutput('base_sha', baseSha);
+            core.setOutput('head_sha', headSha);
             core.setOutput('changed_count', String(files.length));
 
-            await core.summary
-              .addHeading('Change Classification')
-              .addTable([
-                ['Changed files', String(files.length)],
-                ['Docs-only fast path', String(docsOnly)],
-                ['Run Windows code checks', String(runCode)],
-                ['Run onboarding & packaging smoke', String(runPackaging)],
-              ])
-              .write();
+      - name: Checkout base to verify strict pure version-bump candidate
+        if: steps.classify.outputs.version_candidate == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.classify.outputs.base_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js for strict version-bump verification
+        if: steps.classify.outputs.version_candidate == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Verify strict deep-JSON version-only bump
+        id: bump_check
+        if: steps.classify.outputs.version_candidate == 'true'
+        env:
+          BASE_SHA: ${{ steps.classify.outputs.base_sha }}
+          HEAD_SHA: ${{ steps.classify.outputs.head_sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
+          if node scripts/release-prepare.mjs --check-bump-only --base "$BASE_SHA" --head "$HEAD_SHA"; then
+            echo "version_only=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "version_only=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Finalize change classification
+        id: finalize
+        env:
+          DOCS_ONLY: ${{ steps.classify.outputs.docs_only }}
+          VERSION_ONLY: ${{ steps.bump_check.outputs.version_only || 'false' }}
+          BASE_RUN_CODE: ${{ steps.classify.outputs.run_code }}
+          BASE_RUN_PACKAGING: ${{ steps.classify.outputs.run_packaging }}
+          CHANGED_COUNT: ${{ steps.classify.outputs.changed_count }}
+        run: |
+          if [ "$VERSION_ONLY" = "true" ]; then
+            RUN_CODE="false"
+            RUN_PACKAGING="false"
+          else
+            RUN_CODE="$BASE_RUN_CODE"
+            RUN_PACKAGING="$BASE_RUN_PACKAGING"
+          fi
+          echo "docs_only=$DOCS_ONLY" >> "$GITHUB_OUTPUT"
+          echo "version_only=$VERSION_ONLY" >> "$GITHUB_OUTPUT"
+          echo "run_code=$RUN_CODE" >> "$GITHUB_OUTPUT"
+          echo "run_packaging=$RUN_PACKAGING" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Change Classification"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Changed files | $CHANGED_COUNT |"
+            echo "| Docs-only fast path | $DOCS_ONLY |"
+            echo "| Pure version-bump fast path | $VERSION_ONLY |"
+            echo "| Run Windows code checks | $RUN_CODE |"
+            echo "| Run onboarding & packaging smoke | $RUN_PACKAGING |"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   build_and_smoke:
     name: Build, typecheck & UI smoke
@@ -271,6 +341,7 @@ jobs:
           RUN_CODE: ${{ needs.detect_changes.outputs.run_code }}
           RUN_PACKAGING: ${{ needs.detect_changes.outputs.run_packaging }}
           DOCS_ONLY: ${{ needs.detect_changes.outputs.docs_only }}
+          VERSION_ONLY: ${{ needs.detect_changes.outputs.version_only }}
           CHANGED_COUNT: ${{ needs.detect_changes.outputs.changed_count }}
           BUILD_RESULT: ${{ needs.build_and_smoke.result }}
           UNIT_RESULT: ${{ needs.test_unit.result }}
@@ -281,7 +352,7 @@ jobs:
             echo "Event: $EVENT_NAME  "
             echo "Source: $HEAD_SHA  "
             echo "Merge: $GITHUB_SHA  "
-            echo "Changed files: ${CHANGED_COUNT:-0} (docs_only=${DOCS_ONLY:-false}, run_code=${RUN_CODE:-false}, run_packaging=${RUN_PACKAGING:-false})"
+            echo "Changed files: ${CHANGED_COUNT:-0} (docs_only=${DOCS_ONLY:-false}, version_only=${VERSION_ONLY:-false}, run_code=${RUN_CODE:-false}, run_packaging=${RUN_PACKAGING:-false})"
             echo ""
             echo "| Check | Required | Result |"
             echo "| --- | --- | --- |"

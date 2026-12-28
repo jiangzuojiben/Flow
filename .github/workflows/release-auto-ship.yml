@@ -1,0 +1,119 @@
+name: Auto-ship Release PR
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: flow-auto-ship-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  detect_release:
+    name: Detect merged Release PR commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      tag: ${{ steps.check.outputs.tag }}
+      sha: ${{ steps.check.outputs.sha }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Verify commit is an untagged strict pure version-bump Release commit
+        id: check
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { execFileSync } = require('node:child_process');
+            const subject = execFileSync('git', ['log', '-1', '--pretty=%s', 'HEAD'], { encoding: 'utf8' }).trim();
+            const subjectMatch = /^chore\(release\):\s+v(\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.\d+)?)(?:\s+\(#\d+\))?$/.exec(subject);
+
+            const skip = async (reason) => {
+              core.setOutput('should_release', 'false');
+              core.setOutput('tag', '');
+              core.setOutput('sha', context.sha);
+              core.setOutput('prerelease', 'false');
+              await core.summary.addHeading('Auto-ship skipped').addRaw(reason, true).write();
+            };
+
+            if (!subjectMatch) {
+              return skip(`Commit "${subject}" is not a chore(release): vX.Y.Z commit.`);
+            }
+
+            const version = subjectMatch[1];
+            const tag = `v${version}`;
+
+            let parentSha = '';
+            try {
+              parentSha = execFileSync('git', ['rev-parse', 'HEAD^1'], { encoding: 'utf8' }).trim();
+            } catch {
+              return skip('Commit has no first parent.');
+            }
+
+            try {
+              execFileSync(
+                process.execPath,
+                ['scripts/release-prepare.mjs', '--check-bump-only', '--base', parentSha, '--head', 'HEAD'],
+                { stdio: 'inherit' }
+              );
+              execFileSync(
+                process.execPath,
+                ['scripts/release-prepare.mjs', '--check', '--tag', tag],
+                { stdio: 'inherit' }
+              );
+            } catch {
+              return skip(`Commit "${subject}" did not pass strict pure version-bump verification for ${tag}.`);
+            }
+
+            try {
+              await github.rest.git.getRef({ ...context.repo, ref: `tags/${tag}` });
+              return skip(`Tag ${tag} already exists on origin.`);
+            } catch (err) {
+              if (err.status !== 404) throw err;
+            }
+
+            const prerelease = tag.includes('-');
+            core.setOutput('should_release', 'true');
+            core.setOutput('tag', tag);
+            core.setOutput('sha', context.sha);
+            core.setOutput('prerelease', String(prerelease));
+            await core.summary
+              .addHeading(`Auto-shipping Flow ${tag}`)
+              .addTable([
+                ['Commit', context.sha],
+                ['Parent', parentSha],
+                ['Tag', tag],
+                ['Pre-release', String(prerelease)],
+              ])
+              .write();
+
+  ship:
+    name: Build & Draft Release
+    needs: [detect_release]
+    if: needs.detect_release.outputs.should_release == 'true'
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.detect_release.outputs.tag }}
+      sha: ${{ needs.detect_release.outputs.sha }}
+      create_tag: true
+      publish: false
+      prerelease: ${{ needs.detect_release.outputs.prerelease == 'true' }}
+    secrets: inherit
