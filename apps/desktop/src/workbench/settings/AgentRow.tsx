@@ -4,13 +4,15 @@ import {
   Play, Plus, RotateCcw, Star, Trash2, X,
 } from "lucide-react";
 import {
-  AGENT_CATALOG, agentCommandPreview, agentPermissions, agentPolicy, agentSurface, canLaunch, permissionEnv, permissionLabels,
+  AGENT_CATALOG, ANTIGRAVITY_EFFORTS, agentCommandPreview, agentPermissions, agentPolicy, agentSurface, canLaunch, permissionEnv, permissionLabels,
   type AgentChanges, type AgentCliHealth, type AgentMutation, type AgentSettings, type SessionSurfaceMode,
 } from "@flow/shared";
 import { Action, AgentIcon, IconButton, Popup } from "../ui";
 import { PermissionMenu } from "../AgentPermissionMenu";
 import { copyText, flow, newAgent, show } from "../actions";
 import { useNoticeEditor, useNoticeTarget } from "../notifications";
+import { useAgentModels } from "../useAgentModels";
+import { effortNames } from "../tabs";
 
 export type SaveAgent = (change: AgentMutation) => Promise<boolean>;
 
@@ -129,7 +131,10 @@ function AgentDetails({ agent, settings, save, mode }: {
   const choices = agentPermissions(id, mode);
   const patch = (value: AgentChanges) => save({ kind: "profile", id, patch: value });
   const model = agent.models?.find(m => m.id === (profile.model || agent.defaultModel));
-  const levels = model?.efforts.length ? model.efforts : id === "claude" ? ["low", "medium", "high", "xhigh", "max"]
+  const loading = useAgentModels(agent);
+  const [customModel, setCustomModel] = useState(false);
+  const levels = id === "antigravity" ? model?.efforts ?? ANTIGRAVITY_EFFORTS
+    : model?.efforts.length ? model.efforts : id === "claude" ? ["low", "medium", "high", "xhigh", "max"]
     : id === "pi" ? ["off", "minimal", "low", "medium", "high"] : ["minimal", "low", "medium", "high", "xhigh"];
   const cliEffort = ["claude", "codex", "antigravity", "pi"].includes(id);
   const effective = agentPolicy(settings, id, mode);
@@ -152,13 +157,26 @@ function AgentDetails({ agent, settings, save, mode }: {
     {agent.chatBinaryPath && <ProgramPath key={agent.chatBinaryPath} path={agent.chatBinaryPath} surface="chat" agent={agent}/>}
     {!agent.installed && <p>如果 {spec.label} 不在 PATH 中，请填写可执行文件的完整路径。</p>}
     {spec.chat && <div className="agent-default-model">
-      <TextSetting label="默认模型" key={"model-" + profile.model} placeholder={agent.defaultModel || "使用智能体默认值"}
-        list={"models-" + id} saved={profile.model} save={model => patch({ model, effort: null })}/>
+      {id === "antigravity" && !!agent.models?.length && !customModel && (!profile.model || model)
+        ? <label className="agent-field">默认模型
+          <select aria-label="默认模型" value={profile.model ?? ""} onChange={e => {
+            if (e.target.value === "__custom__") setCustomModel(true);
+            else void patch({ model: e.target.value || null, effort: null });
+          }}>
+            <option value="">使用智能体默认值</option>
+            {agent.models.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}
+            <option value="__custom__">手动输入模型…</option>
+          </select>
+        </label>
+        : <TextSetting label="默认模型" key={"model-" + profile.model} placeholder={loading ? "正在读取模型…" : agent.defaultModel || "使用智能体默认值"}
+          list={"models-" + id} saved={profile.model} save={model => patch({ model, effort: null })}/>}
       <datalist id={"models-" + id}>{agent.models?.map(m => <option key={m.id} value={m.id}>{m.label}</option>)}</datalist>
-      {(cliEffort || !!model?.efforts.length || !!profile.effort) && <label className="agent-field">推理强度{!cliEffort && "（聊天）"}
+      {((cliEffort && !!levels.length) || !!model?.efforts.length || !!profile.effort) && <label className="agent-field">推理强度{!cliEffort && "（聊天）"}
         <select value={profile.effort ?? ""} onChange={e => void patch({ effort: e.target.value || null })}>
           <option value="">使用模型默认值</option>
-          {[...new Set([...levels, ...(profile.effort ? [profile.effort] : [])])].map(level => <option key={level} value={level}>{level}</option>)}
+          {[...new Set([...levels, ...(profile.effort ? [profile.effort] : [])])].map(level => <option key={level} value={level}>
+            {id === "antigravity" && effortNames[level] ? effortNames[level] + " (" + level + ")" : level}
+          </option>)}
         </select>
       </label>}
     </div>}

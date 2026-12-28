@@ -261,9 +261,10 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  width: 92px;
-  height: 30px;
+  width: max-content;
+  max-width: calc(100% - 8px);
+  height: 32px;
+  overflow: hidden;
   font-size: 12px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -271,7 +272,41 @@
   color: var(--text);
   box-shadow: var(--shadow);
 }
-.selection-reply:hover { background: var(--active); }
+.selection-reply button {
+  display: flex; align-items: center; justify-content: center; gap: 6px; white-space: nowrap;
+  height: 100%; padding: 0 10px; min-width: 0;
+}
+.selection-reply button + button { border-left: 1px solid var(--border); }
+.selection-reply button:hover { background: var(--active); }
+.selection-reply kbd { font: inherit; color: var(--secondary); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.selection-reply kbd:empty { display: none; }
+@container (max-width: 310px) { .selection-reply kbd { display: none; } }
+.quote-list { max-height: min(24vh, 180px); overflow: auto; }
+.side-question {
+  position: absolute; z-index: 4; width: min(410px, 100% - 12px); max-height: calc(100% - 12px);
+  display: flex; flex-direction: column; overflow: auto; padding: 10px 12px; gap: 8px;
+  background: var(--overlay); color: var(--text); font-size: 13px;
+  border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow);
+}
+.side-question :is(header, footer), .side-model { display: flex; gap: 7px; align-items: center; min-width: 0; }
+.side-question header { color: var(--secondary); font-size: 12px; }
+.side-question strong { color: var(--text); font-weight: 600; }
+.side-excerpt { border-left: 2px solid var(--focus); color: var(--secondary); padding-left: 8px; flex: none; }
+.side-thread { max-height: 39vh; overflow: auto; user-select: text; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.6; }
+.side-thread:empty { display: none; }
+.side-prompt { margin: 8px 0 6px auto; padding: 5px 10px; width: fit-content; max-width: 90%; border-radius: 10px; background: var(--bubble); }
+.side-author { color: var(--secondary); font-size: 11px; margin-bottom: 3px; }
+.side-question textarea {
+  resize: none; flex: none; padding: 8px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--surface); font: inherit; line-height: 1.5;
+}
+.side-question textarea:focus { outline: 1px solid var(--focus); }
+.side-model :is(select, input) {
+  background: var(--hover); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 4px 6px; min-width: 0; max-width: 145px; font-size: 12px;
+}
+.side-model input { width: 135px; }
+.side-question footer .icon-btn { background: var(--active-strong); border-radius: 50%; }
 .quote-preview {
   display: flex;
   align-items: flex-start;
@@ -350,6 +385,13 @@
 .message:is(:hover,:focus-within,:last-child) .message-actions { opacity: 1; }
 .message-actions .icon-btn { width: 20px; height: 20px; }
 .message-actions svg { width: 13px; height: 13px; }
+.rewind-dialog .rewind-question { color: var(--secondary); padding: 8px 10px; background: var(--surface); border-radius: 7px; }
+.form-body.rewind-dialog label { flex-direction: row; align-items: center; gap: 9px; font-size: 13px; color: var(--text); }
+.rewind-dialog label:has(:disabled) { color: var(--muted); }
+.form-body.rewind-dialog input[type=radio] { margin: 0; padding: 0; width: 14px; height: 14px; accent-color: var(--accent); }
+.rewind-dialog [role=alert] { color: var(--warning); }
+.rewind-dialog details { font-size: 12px; color: var(--secondary); }
+.rewind-dialog pre { max-height: 140px; overflow: auto; user-select: text; }
 .fork-origin {
   display: flex; align-items: center; gap: 10px; width: 100%; margin: 6px 0;
   color: #999; font-size: 12px; white-space: nowrap; user-select: none;

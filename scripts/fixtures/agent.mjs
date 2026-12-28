@@ -160,13 +160,18 @@ if (args.includes("--test-credential-error")) {
       case "initialize":
         reply(id, { protocolVersion: 1, agentCapabilities: {
           loadSession: true, promptCapabilities: { image: !args.includes("--text-only") },
+          ...(args.includes("--test-fork") ? { sessionCapabilities: { fork: {} } } : {}),
         } });
+        break;
+      case "session/fork":
+        reply(id, { sessionId: "offline-fork" });
         break;
       case "session/load":
       case "session/new":
         if (method === "session/load") text("不应再次显示的旧消息");
         if (args.includes("--test-catalog")) update({ sessionUpdate: "available_commands_update",
-          availableCommands: [{ name: "acp-command", description: "private-metadata" }, { name: "skill:acp-skill" }] });
+          availableCommands: [{ name: "acp-command", description: "检查工作区 " + (process.env.AGENT_TEST_COLOR || "") },
+            { name: "skill:acp-skill" }, { name: "plan", description: "制定计划" }] });
         reply(id, { sessionId, configOptions: [
           { id: "mode", category: "mode", currentValue: "default" },
           { id: "model", category: "model", currentValue: "offline", options: [
@@ -178,6 +183,11 @@ if (args.includes("--test-credential-error")) {
         ] });
         break;
       case "session/set_config_option":
+        if (params.configId === "model" && args.includes("--test-dynamic-effort")) {
+          reply(id, { configOptions: [{ id: "model", currentValue: params.value },
+            { id: "thought_level", currentValue: "max", options: [{ value: "none" }, { value: "low" }, { value: "max" }] }] });
+          break;
+        }
         reply(id, { configOptions: [{ id: params.configId, currentValue: params.value }] });
         break;
       case "session/prompt":

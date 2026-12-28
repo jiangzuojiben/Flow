@@ -17,7 +17,10 @@ function matchesText(turn: ObjectValue, prompts: SessionMessageRecord[], reply: 
   const answers = items.filter(item => item.type === "agentMessage" || item.type === "plan");
   return users.length === prompts.length && users.every((user, i) => {
     const blocks = records(user.content);
-    return blocks.filter(b => b.type === "text").map(b => b.text).join("") === prompts[i].content &&
+    // codex exec receives Flow's workspace instructions inline on Git projects.
+    const text = blocks.filter(b => b.type === "text").map(b => b.text).join("");
+    const prompt = text.replace(/^\[System Instructions\]\n[\s\S]*?\n\n\[User Request\]\n/, "");
+    return (text === prompts[i].content || prompt === prompts[i].content) &&
       blocks.filter(b => b.type === "image" || b.type === "localImage").length === (prompts[i].imageCount ?? 0);
   }) && answers.map(item => item.text).join("\n") === reply.content;
 }

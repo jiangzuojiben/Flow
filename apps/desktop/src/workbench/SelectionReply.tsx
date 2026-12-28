@@ -1,8 +1,11 @@
 import { useEffect, useState, type RefObject } from "react";
-import { Quote, X } from "lucide-react";
+import { MessageCircleQuestion, Quote, X } from "lucide-react";
 import type { MessageQuote } from "@flow/shared";
 import type { DisplayMessage } from "./Chat";
-import { updatePrompt } from "./desk";
+import { appendQuote, removeQuote, useDesk } from "./desk";
+import { shortcutLabel } from "./keybindings";
+import { SideQuestionPopover } from "./SideQuestionPopover";
+import { useFlowStore } from "../store/useFlowStore";
 import { IconButton } from "./ui";
 
 function readSelection(view: HTMLElement) {
@@ -21,13 +24,17 @@ function readSelection(view: HTMLElement) {
   if (rect.bottom <= bounds.top || rect.top >= bounds.bottom) return;
   const left = rect.left + rect.width / 2 - bounds.left;
   const top = rect.top - bounds.top;
-  return { messageId, text, left, top: top > 40 ? top - 36 : Math.min(bounds.height - 34, top + rect.height + 6) };
+  return { messageId, text, left, top: Math.max(0, top > 40 ? top - 38 : Math.min(bounds.height - 34, top + rect.height + 6)),
+    range: range.cloneRange() };
 }
 
 export function SelectionReply({ timeline, messages, assistantName }: {
   timeline: RefObject<HTMLDivElement | null>; messages: DisplayMessage[]; assistantName?: string;
 }) {
   const [offer, setOffer] = useState<ReturnType<typeof readSelection>>();
+  const [side, setSide] = useState<{ range: Range; quote: MessageQuote }>();
+  const shortcuts = useDesk(s => s.prefs.shortcuts);
+  const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === messages[0]?.sessionId && a.surface === "chat"));
   useEffect(() => {
     const view = timeline.current!;
     const listeners = new AbortController();
@@ -50,35 +57,50 @@ export function SelectionReply({ timeline, messages, assistantName }: {
     window.addEventListener("blur", () => { dragging = false; clear(); }, { signal });
     return () => listeners.abort();
   }, [timeline]);
-  if (!offer) return null;
-  const reply = () => {
-    setOffer(undefined);
-    const message = messages.find(m => m.id === offer.messageId);
+  const message = offer && messages.find(m => m.id === offer.messageId);
+  const insert = (id: string, quote: MessageQuote) => {
     const input = timeline.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)");
     const readOnly = input instanceof HTMLTextAreaElement ? input.readOnly : input?.getAttribute("aria-readonly") === "true";
-    if (!message || !input || readOnly) return;
-    const author = message.author?.name ?? (message.role === "user" ? "我" : assistantName ?? "智能体");
-    updatePrompt(message.sessionId, { quote: { messageId: message.id, author, text: offer.text } });
+    if (!input || readOnly) return;
+    appendQuote(id, quote);
+    setSide(undefined);
+    setOffer(undefined);
     window.getSelection()?.removeAllRanges();
     input.focus({ preventScroll: true });
   };
-  return <button type="button" className="selection-reply" onMouseDown={e => e.preventDefault()} onClick={reply}
-    style={{ left: `clamp(51px, ${offer.left}px, 100% - 51px)`, top: offer.top }}>
-    <Quote size={13}/>引用回复
-  </button>;
+  if (side && session) return <SideQuestionPopover session={session} {...side} close={() => setSide(undefined)}
+    insert={quote => insert(session.id, quote)}/>;
+  if (!offer || !message) return null;
+  const author = message.author?.name ?? (message.role === "user" ? "我" : assistantName ?? "智能体");
+  const quote = { messageId: message.id, author, text: offer.text };
+  const half = session ? 157 : 70;
+  return <div className="selection-reply" role="group" aria-label="选区操作" onMouseDown={e => e.preventDefault()}
+    style={{ left: `clamp(min(50%, ${half}px), ${offer.left}px, 100% - ${half}px)`, top: offer.top }}>
+    <button type="button" data-action="quote" aria-label="引用回复" onClick={() => insert(message.sessionId, quote)}>
+      <Quote size={13}/>Quote<kbd>{shortcutLabel("quote", shortcuts)}</kbd>
+    </button>
+    {session && <button type="button" data-action="sideQuestion" aria-label="Side Question" onClick={() => {
+      setSide({ range: offer.range, quote });
+      setOffer(undefined);
+      window.getSelection()?.removeAllRanges();
+    }}>
+      <MessageCircleQuestion size={13}/>Side Question<kbd>{shortcutLabel("sideQuestion", shortcuts)}</kbd>
+    </button>}
+  </div>;
 }
 
-export function QuotePreview({ id, quote, input }: {
-  id: string; quote: MessageQuote; input: RefObject<HTMLElement | null>;
+export function QuotePreview({ id, quotes, input }: {
+  id: string; quotes?: MessageQuote[]; input: RefObject<HTMLElement | null>;
 }) {
-  return <div className="quote-preview">
+  if (!quotes?.length) return null;
+  return <div className="quote-list">{quotes.map((quote, index) => <div className="quote-preview" key={index}>
     <div role="status">
       <strong className="truncate">引用 {quote.author}</strong>
       <div title={quote.text}>{quote.text}</div>
     </div>
     <IconButton label="取消引用" onClick={() => {
-      updatePrompt(id, { quote: undefined });
+      removeQuote(id, index);
       input.current?.focus({ preventScroll: true });
     }}><X/></IconButton>
-  </div>;
+  </div>)}</div>;
 }

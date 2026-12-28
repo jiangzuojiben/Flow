@@ -23,6 +23,7 @@ const fixture = put(win ? "offline.cmd" : "offline", win
   : '#!/bin/sh\ntouch "' + marker + '"\nexit 1\n');
 process.env.CODEX_HOME = join(root, "codex");
 process.env.CLAUDE_CONFIG_DIR = join(root, "claude");
+process.env.HOME = process.env.USERPROFILE = root;
 const reservation = createServer();
 const port = await bindTestPort(reservation);
 await new Promise(resolve => reservation.close(resolve));
@@ -112,7 +113,7 @@ try {
   await field.press("ArrowLeft");
   await field.press("ArrowLeft");
   await option("/write", "Claude 技能").waitFor();
-  await field.press("ArrowUp");
+  await field.press("ArrowDown");
   assert.equal(await option("/write", "Claude 技能").getAttribute("aria-selected"), "true");
   await field.press("Tab");
   await page.keyboard.insertText("继续");

@@ -22,6 +22,8 @@ export interface AgentTurnRequest {
   systemPrompt?: string;
   /** A user can respond to interactive questions in this turn. */
   interactiveChat?: boolean;
+  /** A draft may have seen ACP commands before the new session reports them. */
+  cachedCommands?: ComposerEntry[];
   /** Offered by a live transport only after it can accept a follow-up. */
   onInput?: (input?: "interrupt" | Steer) => void;
   /** Only supplied for an existing Flow chat, never for background tasks. */

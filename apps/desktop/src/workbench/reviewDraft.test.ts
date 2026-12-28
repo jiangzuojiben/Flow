@@ -89,7 +89,7 @@ describe("review draft handoff", () => {
     useFlowStore.setState({ selectedWorktreeId: wt.id, snapshot });
     const tab = { ...useDesk.getState().createDraft(snapshot), title: "新标题" };
     useDesk.getState().open(wt.id, tab);
-    const draft = { text: "用户输入", attachments: [original], quote: { messageId: "m1", author: "Flow", text: "保留引用" } };
+    const draft = { text: "用户输入", attachments: [original], quotes: [{ messageId: "m1", author: "Flow", text: "保留引用" }] };
     useBuffers.getState().setPrompt(tab.id, draft);
     expect(appendContext(wt.id, reviewContext(all, draft), { ...tab, title: "旧标题" })).toBe(true);
     expect(useDesk.getState().layouts[wt.id].groups[0].tabs[0]).toEqual(tab);

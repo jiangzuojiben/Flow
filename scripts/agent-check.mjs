@@ -308,7 +308,9 @@ async function configureAgent(window) {
   await menu("与所有智能体相同").waitFor();
   await page.keyboard.press("Escape");
   await page.locator(".popup").waitFor({ state: "hidden" });
-  await change("默认模型", "model", "offline");
+  await until(() => antigravity().models?.some(m => m.id === "offline"), "models were not discovered before first turn");
+  await field("默认模型").selectOption("offline");
+  await until(() => prefs().profiles.antigravity?.model === "offline", "model did not save");
   await change("启动参数", "args", '--tag "Flow Agent"');
   await button("添加变量", row).click();
   await field("变量名").fill("DEMO_COLOR");

@@ -678,13 +678,16 @@ export class TeamWorkEngine {
     if (room.status === "escalated_gate" && params.triggerRounds !== false) throw new Error("请先处理群聊的待决事项。");
     // Attribute the selection to the stored speaker. Only the new message can mention members.
     let content = params.message.trim();
-    if (params.quote) {
-      const { messageId, text } = params.quote;
-      const source = this.store.listTeamRoomMessages(room.id).find(m => m.id === messageId);
-      if (!source || source.senderType === "system" || typeof text !== "string" || !text.trim()) {
-        throw new Error("引用的群聊消息无效，请重新选择。");
-      }
-      content = formatReply(content, { messageId, text, author: source.senderName });
+    const quotes = params.quotes ?? (params.quote && [params.quote]);
+    if (quotes?.length) {
+      const messages = new Map(this.store.listTeamRoomMessages(room.id).map(m => [m.id, m]));
+      content = formatReply(content, quotes.map(({ messageId, text }) => {
+        const source = messages.get(messageId);
+        if (!source || source.senderType === "system" || typeof text !== "string" || !text.trim()) {
+          throw new Error("引用的群聊消息无效，请重新选择。");
+        }
+        return { messageId, text, author: source.senderName };
+      }));
     }
     if (room.status === "converged" && params.triggerRounds !== false) {
       Object.assign(room, this.store.updateTeamRoom(room.id, {

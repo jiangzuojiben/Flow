@@ -4,9 +4,10 @@ import { isAbsolute } from "node:path";
 import {
   AGENT_CATALOG, AGENT_IDS, DEFAULT_AGENTS, agentPermissions, agentSurface, canLaunch, isAgentId, permissionLabels, splitAgentArgs, supportsEffort,
   type AgentCliHealth, type AgentMutation, type AgentPermission, type AgentProfile, type AgentProviderId,
-  type AgentSettings, type SessionSurfaceMode,
+  type AgentSettings, type SessionSurfaceMode, type AgentModelCatalog, type ComposerEntry,
 } from "@flow/shared";
-import { commandParts, detectInstalledAgentClis } from "./cliHealth.js";
+import { commandParts, detectInstalledAgentClis, readAntigravityModels } from "./cliHealth.js";
+import { probeAcpCatalog } from "./acpCatalog.js";
 import { probeVersion, supportsCodexIsolation } from "./cliProbe.js";
 import { CliUpdates } from "./cliUpdates.js";
 
@@ -190,6 +191,8 @@ export class AgentSettingsService {
   private inventory: AgentCliHealth[] = [];
   private queue: Promise<unknown> = Promise.resolve();
   private probes = new Map<string, Promise<string>>();
+  private catalogProbes = new Map<AgentProviderId, Promise<void>>();
+  private lastProbe = new Map<AgentProviderId, number>();
   private codexProbe?: { file: string; time: number; pending: Promise<boolean> };
   private lifetime = new AbortController();
   private releases = new CliUpdates();
@@ -259,8 +262,92 @@ export class AgentSettingsService {
     return { version: await job };
   }
 
-  // Keep only UI-safe metadata returned by the user's own connection. No
-  // extra probe sessions, credentials, provider instructions or model prompts.
+  private cached<T>(agent: AgentCliHealth, scope: string, ttl = 15 * 60_000) {
+    const file = agent.chatBinaryPath ?? agent.binaryPath;
+    if (!file) return;
+    const row = this.db.prepare(`SELECT metadata FROM agent_catalog
+      WHERE provider=? AND scope=? AND executable=? AND updated_at>?`)
+      .get(agent.providerId, scope, file, Date.now() - ttl);
+    if (row) {
+      try { return JSON.parse(String(row.metadata)) as T; } catch { /* Rebuild from the CLI. */ }
+    }
+  }
+
+  private cache(agent: AgentCliHealth, scope: string, data: AgentModelCatalog | ComposerEntry[]) {
+    const file = agent.chatBinaryPath ?? agent.binaryPath;
+    if (!file || this.lifetime.signal.aborted) return;
+    this.db.prepare(`INSERT OR REPLACE INTO agent_catalog (provider, scope, executable, metadata, updated_at)
+      VALUES (?, ?, ?, ?, ?)`).run(agent.providerId, scope, file, JSON.stringify(data), Date.now());
+  }
+
+  observeCommands(id: AgentProviderId, scope: string, entries: ComposerEntry[]) {
+    if (AGENT_CATALOG[id].acp || id === "gemini") this.cache(this.getAgent(id), scope, entries);
+  }
+
+  cachedCommands(id: AgentProviderId, scope: string) {
+    const agent = this.getAgent(id);
+    if (!AGENT_CATALOG[id].acp && id !== "gemini") return [];
+    const local = this.cached<ComposerEntry[]>(agent, scope);
+    const entries = local ?? this.cached<ComposerEntry[]>(agent, "commands");
+    if (Array.isArray(entries)) return entries.map(e => ({ ...e, source: local ? "工作区 ACP" : "ACP" }));
+  }
+
+  async commands(id: AgentProviderId, scope: string) {
+    const prior = this.cachedCommands(id, scope);
+    if (prior) return prior;
+    await this.ensureCatalog(id);
+    return this.cachedCommands(id, scope) ?? [];
+  }
+
+  async probeModels(binaryPath: string) {
+    await this.queue;
+    const agent = this.getAgent("antigravity");
+    check(canLaunch(agent, "chat") && binaryPath && agent.binaryPath === binaryPath, "程序路径已更改，请刷新后重试");
+    if (!this.cached(agent, "models") || !this.cached(agent, "commands")) await this.ensureCatalog("antigravity");
+    return { found: !!this.getAgent("antigravity").models?.length };
+  }
+
+  // Share one short-lived metadata connection across pickers and the first
+  // slash. Never start every installed agent during startup or PATH refresh.
+  private async ensureCatalog(id: AgentProviderId): Promise<void> {
+    const agent = this.getAgent(id);
+    const file = agent.chatBinaryPath ?? agent.binaryPath;
+    if (!file || !canLaunch(agent, "chat") || this.lifetime.signal.aborted) return;
+    const pending = this.catalogProbes.get(id);
+    if (pending) {
+      await pending;
+      if (!this.lastProbe.has(id)) return this.ensureCatalog(id);
+      return;
+    }
+    if (Date.now() - (this.lastProbe.get(id) ?? 0) < 60_000) return;
+    const revision = this.current.revision;
+    const program = this.probeProgram(file);
+    Object.assign(program.env, { NO_BROWSER: "true", AGY_CLI_DISABLE_AUTO_UPDATE: "true", KIMI_CODE_NO_AUTO_UPDATE: "1" });
+    const valid = () => !this.lifetime.signal.aborted && this.current.revision === revision &&
+      file === (this.getAgent(id).chatBinaryPath ?? this.getAgent(id).binaryPath);
+    const job = (async () => {
+      const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(8000)]);
+      const result = await probeAcpCatalog(id, program, signal).catch(() => undefined);
+      if (!valid()) return;
+      if (result) {
+        const { commands, ...catalog } = result;
+        if (commands) this.cache(agent, "commands", commands);
+        this.observeModels(id, revision, catalog);
+      }
+      if (id === "antigravity" && !result?.models.some(m => m.efforts.length)) {
+        const fallback = await readAntigravityModels(program, this.lifetime.signal).catch(() => undefined);
+        if (!valid() || !fallback?.models.length) return;
+        this.observeModels(id, revision, { ...fallback, defaultModel: result?.defaultModel });
+      }
+    })().finally(() => {
+      if (valid()) this.lastProbe.set(id, Date.now());
+      this.catalogProbes.delete(id);
+    });
+    this.catalogProbes.set(id, job);
+    return job;
+  }
+
+  // Image capability is observed only during real turns.
   observeImageInput(id: AgentProviderId, revision: number, supported: boolean) {
     if (revision !== this.current.revision) return;
     const agent = this.getAgent(id);
@@ -269,10 +356,10 @@ export class AgentSettingsService {
     this.notify();
   }
 
-  observeModels(id: AgentProviderId, revision: number,
-    catalog: Pick<AgentCliHealth, "models" | "defaultModel" | "defaultEffort">) {
+  observeModels(id: AgentProviderId, revision: number, catalog: AgentModelCatalog) {
     if (revision !== this.current.revision || !catalog.models?.length) return;
     const agent = this.getAgent(id);
+    if (id === "antigravity") this.cache(agent, "models", catalog);
     if (JSON.stringify(agent.models) === JSON.stringify(catalog.models) &&
         agent.defaultModel === catalog.defaultModel && agent.defaultEffort === catalog.defaultEffort) return;
     this.inventory = this.inventory.map(a => a === agent ? { ...agent, ...catalog } : a);
@@ -291,7 +378,11 @@ export class AgentSettingsService {
     return this.serialize(async () => {
       this.load();
       this.codexProbe = undefined;
+      this.lastProbe.clear();
       this.inventory = await detectInstalledAgentClis(this.current, undefined, this.getEnv("codex").CODEX_HOME);
+      const agy = this.getAgent("antigravity");
+      const catalog = this.cached<AgentModelCatalog>(agy, "models", 7 * 86400_000);
+      if (Array.isArray(catalog?.models)) Object.assign(agy, catalog);
       this.notify();
       return { detected: this.inventory.filter(a => a.installed && a.providerId !== "mock").length };
     });
@@ -321,6 +412,10 @@ export class AgentSettingsService {
         ON CONFLICT(id) DO UPDATE SET revision=excluded.revision, prefs=excluded.prefs, environment=excluded.environment
         WHERE agent_settings.revision=?`).run(settings.revision, JSON.stringify(settings), JSON.stringify(env), this.current.revision);
       check(write.changes, "智能体设置已在其他窗口更新，请刷新后重试");
+      if (scan || change.kind === "profile" && change.patch.enabled === false) {
+        this.db.prepare("DELETE FROM agent_catalog WHERE provider=?").run(change.id);
+        this.lastProbe.delete(change.id);
+      }
       if (this.current.checkCliUpdates && !settings.checkCliUpdates) this.releases.cancel();
       this.current = settings;
       this.environment = env;
@@ -343,7 +438,7 @@ export class AgentSettingsService {
   async flush() {
     this.lifetime.abort();
     this.releases.cancel();
-    await Promise.allSettled([this.queue, ...this.probes.values(), this.codexProbe?.pending]);
+    await Promise.allSettled([this.queue, ...this.probes.values(), ...this.catalogProbes.values(), this.codexProbe?.pending]);
   }
 }
 

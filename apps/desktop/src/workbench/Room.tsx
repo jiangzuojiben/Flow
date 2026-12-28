@@ -20,7 +20,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const messages = useFlowStore(s => s.roomMessagesByRoom[id]);
   const connected = useFlowStore(s => s.connected);
   const prompt = useBuffers(s => s.prompts[id] ?? blankPrompt);
-  const { text, quote } = prompt;
+  const { text, quotes } = prompt;
   const isolated = useDraftStatus(s => s.readError);
   const { chatFont, sendWithMod } = useDesk(s => s.prefs);
   const [find, setFind] = useState(false);
@@ -63,7 +63,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
     try {
       const result = await flow().dispatchCommand({
         type: "team.room.send", roomId: id, message: text, triggerRounds: rounds,
-        quote: quote && { messageId: quote.messageId, text: quote.text },
+        quotes: quotes?.map(({ messageId, text }) => ({ messageId, text })),
       });
       useFlowStore.setState(s => ({ roomMessagesByRoom: { ...s.roomMessagesByRoom, [id]: result.messages } }));
     } catch (err) {
@@ -105,7 +105,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
             <Avatar bot={bot} size={19}/><span className="truncate">{bot.name}</span>
           </button>)}
         </div>}
-        {quote && <QuotePreview id={id} quote={quote} input={input}/>}
+        <QuotePreview id={id} quotes={quotes} input={input}/>
         <ComposerInput aria-label="群聊输入框" {...fieldProps} readOnly={sending}
           clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
           placeholder={rounds ? "向群聊发送消息，可 @ 指定成员" : "发一条消息，不触发讨论"} onKeyDown={e => {

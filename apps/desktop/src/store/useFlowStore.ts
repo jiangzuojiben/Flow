@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { ForkReviewRequired, TerminalShellError } from "@flow/shared";
+import { ForkReviewRequired, HistoryForkRequired, TerminalShellError } from "@flow/shared";
 import { reconcileRemoved, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
@@ -393,6 +393,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     if (!res.ok || !payload.ok || payload.result === undefined) {
       if (cmd.type === "session.fork" && payload.forkReview) throw new ForkReviewRequired(payload.forkReview);
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
+      if (cmd.type === "session.fork" && payload.code === "history-fork") throw new HistoryForkRequired(errMsg);
+      if (cmd.type === "session.rewind" || cmd.type === "session.rewind.preview") throw new Error(errMsg);
       if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);
       if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history") && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight") {
         set({ lastError: errMsg, surfaceError: null });

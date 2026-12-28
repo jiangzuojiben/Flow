@@ -12,6 +12,18 @@ function press(key: string, scope: ShortcutScope = "global", overrides: Shortcut
 }
 
 describe("workbench shortcuts", () => {
+  test("selection actions only shadow the sidebar inside a message selection", () => {
+    expect(press("Ctrl+KeyL")).toBe("toggleRight");
+    expect(press("Ctrl+KeyL", "selection")).toBe("quote");
+    expect(press("Ctrl+KeyE", "selection")).toBe("sideQuestion");
+    const edits = readShortcuts({ quote: null, sideQuestion: "Alt+KeyE" });
+    expect(press("Ctrl+KeyL", "selection", edits)).toBeUndefined();
+    expect(press("Ctrl+KeyE", "selection", edits)).toBeUndefined();
+    expect(press("Alt+KeyE", "selection", edits)).toBe("sideQuestion");
+    expect(press("Ctrl+KeyL", "global", edits)).toBe("toggleRight");
+    expect(editShortcut({}, "quote", "Ctrl+KeyE").error).toContain("Side Question");
+  });
+
   test("all defaults, aliases and reset targets agree with the dispatcher", () => {
     for (const id of shortcutIds) {
       const { scope, keys } = shortcuts[id];
