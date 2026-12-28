@@ -673,6 +673,38 @@ export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" |
   updatedAt: string;
 }
 
+/** Local to this checkout. Team ticket sync must never opt another user in. */
+export interface EpicLandPolicy {
+  autoLand: boolean;
+  mode: "squash" | "merge";
+  cleanupWorktree: boolean;
+  verifyCommand?: string;
+}
+
+export type EpicDeliveryStatus =
+  | "unavailable" | "no_changes" | "ready" | "base_dirty" | "conflict" | "blocked" | "landed";
+
+export interface EpicDeliveryState {
+  projectId: string;
+  epicId: string;
+  policy: EpicLandPolicy;
+  status: EpicDeliveryStatus;
+  reason?: string;
+  worktreeId?: string;
+  branch?: string;
+  headCommit?: string;
+  hasUncommittedChanges?: boolean;
+  baseWorktreeId?: string;
+  baseBranch?: string;
+  baseCommit?: string;
+  conflictFiles: string[];
+  landedCommit?: string;
+  landedAt?: string;
+  mode?: EpicLandPolicy["mode"];
+  cleanedUp?: boolean;
+  cleanupError?: string;
+}
+
 export interface EpicAutoRunRecord {
   epicId: string;
   projectId: string;
@@ -682,6 +714,8 @@ export interface EpicAutoRunRecord {
   activeTicketId?: string;
   activeSessionId?: string;
   completedTicketIds: string[];
+  verifiedHead?: string;
+  delivery?: EpicDeliveryState;
   lastError?: string;
   updatedAt: string;
 }

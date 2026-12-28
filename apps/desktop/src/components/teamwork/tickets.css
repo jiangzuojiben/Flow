@@ -179,14 +179,14 @@
   padding: 0; background: #191b1f; border-bottom: 1px solid #2a2d34; border-top: 1px solid #262930;
 }
 .bitable-group-bar {
-  display: flex; align-items: center; gap: 10px; height: 35px; padding: 0 14px 0 10px; min-width: 0;
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-height: 35px; padding: 6px 14px 6px 10px;
 }
 .bitable-group-toggle {
   display: inline-flex; align-items: center; gap: 6px; color: #eaeef6; font-weight: 600; font-size: 12.5px; flex: none;
 }
 .bitable-group-toggle:hover { color: #fff; }
 .bitable-epic-title { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bitable-epic-desc { color: #8b909a; font-size: 11.5px; max-width: 360px; }
+.bitable-epic-desc { color: #8b909a; font-size: 11.5px; flex: 1 1 0; }
 .bitable-epic-progress {
   display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: #9fa6b2;
   font-variant-numeric: tabular-nums; flex: none;
@@ -209,8 +209,9 @@
 .ticket-autostart-check input { accent-color: #6ea8ff; cursor: pointer; }
 
 .epic-autorun-controls {
-  display: inline-flex; align-items: center; gap: 6px; flex: none; min-width: 0;
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
 }
+.epic-autorun-controls:empty { display: none; }
 .epic-autorun-pill {
   display: inline-flex; align-items: center; gap: 5px; height: 23px; max-width: 240px;
   padding: 0 9px; border-radius: 99px; font-size: 11px; font-weight: 600;
@@ -260,7 +261,7 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   padding: 8px 14px 0; flex: none;
 }
 .kanban-epic-chip {
-  display: inline-flex; align-items: center; gap: 7px; min-height: 30px; max-width: 100%;
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 7px; min-height: 30px; max-width: 100%;
   padding: 3px 9px; border-radius: 8px; background: #1c1e24; border: 1px solid #2d313b;
 }
 .kanban-epic-name {
@@ -270,6 +271,60 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   font-size: 11px; color: #97a0ad; font-variant-numeric: tabular-nums;
   padding: 0 5px; border-radius: 99px; background: #ffffff10; flex: none;
 }
+
+/* Epic delivery is independent of ticket completion and remains visible when collapsed. */
+.epic-delivery {
+  display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; max-width: 100%; font-size: 11px;
+}
+.bitable-group-bar .epic-delivery { margin-left: auto; }
+.epic-delivery-policy {
+  height: 23px; padding: 0 4px; border-radius: 5px; border: 1px solid #3b404a;
+  color: #c9d2e1; background: #22262e; font-size: inherit; cursor: pointer;
+}
+.epic-delivery-chip, .epic-land-check {
+  --tone: #b9c4d5; --tint: #262d37;
+  color: var(--tone); background: var(--tint); border: 1px solid color-mix(in srgb, var(--tone) 24%, transparent);
+}
+:is(.epic-delivery-chip, .epic-land-check)[data-status="ready"] { --tone: #afd2ff; --tint: #1c3049; }
+:is(.epic-delivery-chip, .epic-land-check)[data-status="landed"] { --tone: #99e7b5; --tint: #1b3829; }
+:is(.epic-delivery-chip, .epic-land-check):is([data-status="base_dirty"], [data-status="blocked"]) {
+  --tone: #ffd18b; --tint: #3a2c19;
+}
+:is(.epic-delivery-chip, .epic-land-check)[data-status="conflict"] { --tone: #ffb6ae; --tint: #452425; }
+.epic-delivery-chip {
+  display: inline-flex; align-items: center; gap: 5px; height: 23px; max-width: 100%; padding: 0 8px;
+  border-radius: 99px; white-space: nowrap; font-size: inherit; font-weight: 550;
+}
+.epic-delivery-chip:hover, .epic-delivery-policy:hover { filter: brightness(1.18); }
+.epic-delivery-chip .truncate { max-width: 170px; font: 11px var(--font-mono); }
+.epic-land { font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; user-select: text; }
+.epic-land strong { font-size: 14px; }
+.epic-land-branches, .epic-land h3, .epic-land-list li {
+  display: flex; align-items: center; gap: 8px;
+}
+.epic-land-branches { margin-top: 4px; color: #9ec6fc; flex-wrap: wrap; }
+.epic-land code { font: 11.5px var(--font-mono); }
+.epic-land h3 { font-weight: 600; font-size: 12.5px; margin: 0; flex-wrap: wrap; }
+.epic-land h3 small { color: #aaaeb8; font-size: 11.5px; font-weight: 400; margin-right: auto; }
+.epic-land p { margin: 4px 0 0; color: #c5cad2; }
+.epic-land p.error-text, .epic-deletions { color: #ffa39f; }
+.epic-land p.epic-land-warning { color: #ffd18b; }
+.epic-additions { color: #91dfad; }
+.epic-land-check { padding: 9px 12px; border-radius: 8px; }
+.epic-land-check button { margin-left: auto; background: #ffffff0c; }
+.epic-land-check button:hover { background: #ffffff1a; }
+.epic-land-list {
+  margin: 6px 0 0; padding: 4px 10px; border-radius: 7px; background: #0003; list-style: none;
+  max-height: 130px; overflow: auto; font-variant-numeric: tabular-nums;
+}
+.epic-land-list li { padding: 3px 0; }
+.epic-land-list li + li { border-top: 1px solid #ffffff0c; }
+.epic-land-list code { color: #bfd5f4; }
+.epic-land-list code.truncate { flex: 1; color: #d4d8df; }
+.epic-land-options { display: grid; gap: 10px; }
+.epic-land-options > div { display: flex; flex-wrap: wrap; gap: 8px 20px; }
+.form-body.epic-land .epic-land-options label { flex-direction: row; align-items: center; cursor: pointer; }
+.form-body.epic-land .epic-land-options input { width: auto; padding: 0; accent-color: #8abaff; }
 
 .bitable-row {
   height: 38px; border-bottom: 1px solid #232323; background: var(--canvas);
