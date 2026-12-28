@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import {
-  isForkReply, supportsSessionFork, type AgentSessionRecord, type FlowCommand, type SessionMessageRecord,
+  HistoryForkRequired, isForkReply, nativeForkAvailable, supportsSessionFork,
+  type AgentSessionRecord, type FlowCommand, type SessionMessageRecord,
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
@@ -62,8 +63,8 @@ function installHistory(store: FlowSqliteStore, cmd: Fork, sessionId: string, hi
     }
   }
   store.db.prepare(`INSERT INTO session_forks
-    (session_id, request_id, source_session_id, source_message_id, inherited_message_id)
-    VALUES (?, ?, ?, ?, ?)`).run(sessionId, cmd.requestId, cmd.sessionId, cmd.messageId, ids.get(cmd.messageId)!);
+    (session_id, request_id, source_session_id, source_message_id, inherited_message_id, history_only)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(sessionId, cmd.requestId, cmd.sessionId, cmd.messageId, ids.get(cmd.messageId)!, Number(!!cmd.historyOnly));
 }
 
 export class SessionForks {
@@ -80,19 +81,22 @@ export class SessionForks {
 
   async create(cmd: Fork) {
     if (this.lifetime.signal.aborted || typeof cmd.sessionId !== "string" || typeof cmd.messageId !== "string" ||
-        typeof cmd.requestId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(cmd.requestId)) {
+        typeof cmd.requestId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(cmd.requestId) ||
+        cmd.historyOnly !== undefined && (cmd.historyOnly !== true || cmd.retryToken !== undefined)) {
       throw new Error("无效的分叉请求。");
     }
     const { sessionId, requestId, messageId } = cmd;
     const receipt = this.store.db.prepare("SELECT * FROM session_forks WHERE request_id = ?").get(requestId);
     if (receipt) {
-      if (receipt.source_session_id !== sessionId || receipt.source_message_id !== messageId)
+      if (receipt.source_session_id !== sessionId || receipt.source_message_id !== messageId ||
+          !!receipt.history_only !== !!cmd.historyOnly)
         throw new Error("分叉请求与原回答不匹配。");
       return this.store.getAgentSession(String(receipt.session_id))!;
     }
     const active = this.pending.get(sessionId);
     if (active) {
-      if (active.cmd.requestId === requestId && active.cmd.messageId === messageId) return active.result;
+      if (active.cmd.requestId === requestId && active.cmd.messageId === messageId &&
+          active.cmd.historyOnly === cmd.historyOnly) return active.result;
       throw new Error("正在分叉此聊天，请稍后重试。");
     }
     const source = this.store.getAgentSession(sessionId);
@@ -107,11 +111,19 @@ export class SessionForks {
     const wt = store.getWorktree(source.worktreeId);
     if (!wt || wt.projectId !== source.projectId) throw new Error("原工作区已不可用。");
     const adapter = adapters.get(source.providerId);
-    if (!adapter.forkSession) throw new Error("此智能体不支持分叉。");
+    const history = readHistory(store, cmd);
+    if (!cmd.historyOnly && (!nativeForkAvailable(source) || !adapter.forkSession)) throw new HistoryForkRequired();
+    if (!cmd.historyOnly && source.providerId === "codex" &&
+        (source.forkedFrom?.historyOnly || history.some(m => m.source !== "chat" || m.status !== "completed")))
+      throw new HistoryForkRequired("Codex 无法按原生回合复制这段历史。");
+    // ACP forks the entire session. An earlier answer must never inherit the suffix.
+    const atTip = () => store.listSessionMessages(source.id).length === history.length;
+    const wholeSession = !cmd.historyOnly && source.providerId === "antigravity";
+    if (wholeSession && (!atTip() || source.status !== "idle"))
+      throw new HistoryForkRequired("Antigravity 只能从最近一次已结束的会话末尾原生分叉。");
     const settings = adapters.settings.settings;
     const agent = adapters.settings.assertAvailable(source.providerId, "chat", source.policy);
-    const history = readHistory(store, cmd);
-    const attempt = source.providerId === "codex" ? new CodexForkAttempt(store.db, cmd, [
+    const attempt = !cmd.historyOnly && source.providerId === "codex" ? new CodexForkAttempt(store.db, cmd, [
       source.projectId, wt.id, wt.path, source.providerSessionId, source.policy, source.model, source.effort, source.botId,
       settings.revision, agent.binaryPath, agent.chatBinaryPath, history,
     ]) : undefined;
@@ -124,6 +136,7 @@ export class SessionForks {
           current.providerId !== source.providerId || current.providerSessionId !== source.providerSessionId ||
           current.worktreeId !== wt.id || store.getWorktree(wt.id)?.path !== wt.path ||
           current.policy !== source.policy || current.model !== source.model || current.effort !== source.effort ||
+          current.fast !== source.fast || (wholeSession && (!atTip() || current.status !== "idle")) ||
           current.botId !== source.botId || (current.botId && !store.getRoleBot(current.botId)) ||
           adapters.settings.settings !== settings || currentAgent.binaryPath !== agent.binaryPath ||
           currentAgent.chatBinaryPath !== agent.chatBinaryPath ||
@@ -136,7 +149,7 @@ export class SessionForks {
     let onFailure: "retry" | "changed" | "recover" | undefined = attempt?.verifiedId ? "retry" : undefined;
     let discard: (() => void) | undefined;
     try {
-      const native = await adapter.forkSession({
+      const native = cmd.historyOnly ? undefined : await adapter.forkSession!({
         source, cwd: wt.path, history, signal: this.lifetime.signal, verifiedId: attempt?.verifiedId,
         beforeCreate: () => {
           currentSource();
@@ -144,15 +157,15 @@ export class SessionForks {
           onFailure = "retry";
         },
       });
-      discard = native.discard;
-      attempt?.verify(native.providerSessionId);
+      discard = native?.discard;
+      if (native) attempt?.verify(native.providerSessionId);
       onFailure = "recover";
       return store.runInTx(() => {
         onFailure = "changed";
         const current = currentSource();
         onFailure = "recover";
-        if (!native.providerSessionId || store.db.prepare(`SELECT 1 FROM agent_sessions
-          WHERE provider_id = ? AND provider_session_id = ? COLLATE NOCASE`).get(source.providerId, native.providerSessionId)) {
+        if (!cmd.historyOnly && (!native?.providerSessionId || store.db.prepare(`SELECT 1 FROM agent_sessions
+          WHERE provider_id = ? AND provider_session_id = ? COLLATE NOCASE`).get(source.providerId, native.providerSessionId))) {
           onFailure = "retry";
           throw new Error("智能体未创建独立的会话。");
         }
@@ -160,7 +173,7 @@ export class SessionForks {
         store.insertAgentSession({
           id, projectId: wt.projectId, worktreeId: wt.id, title: "分叉 · " + current.title,
           providerId: source.providerId, policy: source.policy, model: source.model, effort: source.effort, botId: source.botId,
-          providerSessionId: native.providerSessionId, transcriptPath: native.transcriptPath,
+          fast: source.fast, providerSessionId: native?.providerSessionId, transcriptPath: native?.transcriptPath,
           surface: "chat", status: "idle", createdAt: now, updatedAt: now,
         });
         installHistory(store, cmd, id, history);

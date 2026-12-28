@@ -23,6 +23,15 @@ function snapshot() {
 }
 
 describe("desktop notifications", () => {
+  test("one targeted or manually limited discussion round is a single unread event", () => {
+    const collect = noticeCollector();
+    const snap = snapshot();
+    collect(snap, all);
+    snap.recentEvents.unshift(event(2, "team.room.round.completed", "room"));
+    expect(collect(snap, all)).toEqual([{ kind: "room", worktreeId: "original", id: "room", failed: false }]);
+    expect(collect(snap, all)).toEqual([]);
+  });
+
   test("seeds history silently, consumes muted events and does not rewind on stale reconnects", () => {
     const collect = noticeCollector();
     const snap = snapshot();

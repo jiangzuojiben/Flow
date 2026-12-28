@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
   CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, House, Layers,
-  List, MessageSquare, MessageSquarePlus, PanelLeft, Pencil, Pin, Plus, Search, Settings,
+  Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Plus, Search, Settings,
   Sparkles, SquareTerminal, Trash2, Users, X,
 } from "lucide-react";
 import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared";
@@ -14,11 +14,12 @@ import { inputMethodActive } from "./inputMethod";
 import { useActivity } from "./activity";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openRoom, removeWorktree, report, show, toggleWorkspacePin,
 } from "./actions";
 import { worktreeName, type DraftTab } from "./tabs";
 import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
 import { FilterSummary, WorkspaceControls } from "./WorkspaceControls";
+import { StageMenu } from "./StageMenu";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
 
 export const navigation = [
@@ -41,6 +42,7 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
     <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加项目</Action>
     {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
     <Action icon={<GitBranch/>} shortcut="newWorkspace" onClick={() => createWorktree()}>新建工作区</Action>
+    <Action icon={<Kanban/>} shortcut="workspaceBoard" onClick={() => show({ type: "workspaceBoard" })}>工作区看板</Action>
     <Action icon={<CircleDot/>} shortcut="newAgent" onClick={() => newAgent()}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat()}>新建聊天</Action>
     <Action icon={<SquareTerminal/>} shortcut="newTerminal" onClick={() => report(newTerminal())}>新建终端</Action>
@@ -121,12 +123,14 @@ export function Rail() {
     <Popup label="更多工具" trigger={<Ellipsis/>}>
       <Action icon={<FolderClosed/>} shortcut="files" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("files"); }}>资源管理器</Action>
       <Action icon={<GitBranch/>} shortcut="sourceControl" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("diff"); }}>源代码管理</Action>
+      <Action icon={<MessagesSquare/>} shortcut="sessionCenter" onClick={() => show({ type: "sessionCenter" })}>会话中心</Action>
       <Action icon={<MessageSquare/>} onClick={() => show({ type: "search", scope: "chats" })}>会话历史</Action>
       <hr/>
       <Action onClick={() => desk().configure({ rail: false })}>隐藏导航栏</Action>
       <Action shortcut="help" onClick={() => show({ type: "shortcuts" })}>键盘快捷键</Action>
     </Popup>
     <div className="spacer"/>
+    <IconButton label="工作区看板" shortcut="workspaceBoard" onClick={() => show({ type: "workspaceBoard" })}><Kanban/></IconButton>
     <IconButton label="显示当前项" onClick={reveal}><Crosshair/></IconButton>
     <IconButton label="团队服务器与成员" onClick={() => show({ type: "teamHub" })}>
       {hub.paired ? <Avatar index={hub.self?.avatarIndex} size={22}/> : <Users strokeWidth={1.7}/>}
@@ -210,11 +214,8 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
   const layout = useDesk(s => s.layouts[wt.id]);
   const drafts = layout?.groups.flatMap(g => g.tabs).filter((t): t is DraftTab => t.kind === "draft") ?? [];
   const name = worktreeName(wt);
+  const browse = () => show({ type: "sessionCenter", worktreeId: wt.id });
   const ref = useRef<HTMLDivElement>(null);
-  const pin = () => {
-    const ids = desk().prefs.pinned;
-    desk().configure({ pinned: pinned ? ids.filter(id => id !== wt.id) : [...ids, wt.id] });
-  };
   const selectRow = () => {
     const keep = keepFeatureNav();
     if (flow().activeNav === "teamwork") useTicketScope.getState().setScope("project");
@@ -250,12 +251,16 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     </button>
     {wt.comment && <button className="wt-comment truncate" onClick={() => show({ type: "editWorktree", wt })}>{wt.comment}</button>}
     <div className="wt-meta">
+      <StageMenu wt={wt} onChange={stage => report(flow().dispatchCommand({
+        type: "worktree.update", worktreeId: wt.id, stage, expectedStage: wt.stage,
+      }))}/>
       {showProject && <span className="workspace-project truncate" title={row.project.repoPath}>{row.project.name}</span>}
       {sessions.slice(0, 7).map(s => <button key={s.id} className={"tiny-agent " + s.status}
         title={s.title + " · " + (s.surface === "cli" ? "CLI" : "聊天")} onClick={() => openChat(wt.id, s.id)}>
         <AgentIcon id={s.providerId} size={12}/>
       </button>)}
-      {sessions.length > 7 && <span>+{sessions.length - 7}</span>}
+      {sessions.length > 7 && <button type="button" className="tiny-agent" title="查看此工作区的全部会话"
+        aria-label={"查看 " + name + " 的全部会话"} onClick={browse}>+{sessions.length - 7}</button>}
       {terminals.length > 0 && <button className="tiny-agent" title="显示终端" onClick={() => {
         flow().selectWorktree(wt.id);
         desk().open(wt.id, { kind: "terminal", id: terminals[0].id });
@@ -276,9 +281,10 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <Action icon={<CircleDot/>} onClick={() => { flow().selectWorktree(wt.id); newAgent(); }}>新建智能体</Action>
         <Action icon={<MessageSquarePlus/>} onClick={() => { flow().selectWorktree(wt.id); newChat(); }}>新建聊天</Action>
         <Action icon={<SquareTerminal/>} onClick={() => { flow().selectWorktree(wt.id); report(newTerminal()); }}>新建终端</Action>
+        <Action icon={<MessagesSquare/>} onClick={browse}>查看工作区会话</Action>
         <hr/>
         <Action icon={<Pencil/>} onClick={() => show({ type: "editWorktree", wt })}>编辑名称和备注</Action>
-        <Action icon={<Pin/>} onClick={pin}>{pinned ? "取消置顶" : "置顶工作区"}</Action>
+        <Action icon={<Pin/>} onClick={() => toggleWorkspacePin(wt.id)}>{pinned ? "取消置顶" : "置顶工作区"}</Action>
         <Action icon={<Copy/>} onClick={() => copyText(wt.path)}>复制路径</Action>
         {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(wt.path))}>在资源管理器中显示</Action>}
         {!wt.isMainCheckout && <><hr/><Action danger icon={<Trash2/>} shortcut="removeWorkspace"

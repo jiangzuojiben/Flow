@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { AgentProviderId, ComposerCatalog, FlowCommand, WorktreeRecord } from "@flow/shared";
+import { AGENT_CATALOG, type AgentProviderId, type ComposerCatalog, type FlowCommand, type WorktreeRecord } from "@flow/shared";
 import { flow } from "./actions";
 
 type Request = Extract<FlowCommand, { type: "agents.discover" }>;
@@ -16,10 +16,12 @@ export function useComposerCatalog(enabled: boolean, wt: WorktreeRecord, provide
   useEffect(() => {
     if (!request) return;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5000)]);
+    const acp = AGENT_CATALOG[providerId].acp || providerId === "gemini";
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(acp ? 20000 : 5000)]);
     void flow().dispatchCommand(request, signal).then(catalog => {
       if (!Array.isArray(catalog?.entries) || !catalog.entries.every(entry =>
         (entry?.kind === "command" || entry?.kind === "skill") && typeof entry.source === "string" &&
+        (entry.description === undefined || typeof entry.description === "string" && entry.description.length <= 240) &&
         typeof entry.token === "string" && /^[/$][\p{L}\p{N}_.:-]{1,102}$/u.test(entry.token))) {
         throw new Error("无法识别智能体命令列表");
       }

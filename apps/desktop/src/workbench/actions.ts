@@ -2,12 +2,13 @@ import { create } from "zustand";
 import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, TerminalShellError } from "@flow/shared";
 import type { AgentMutation, AgentProviderId, CliReturnWarning, ProjectRecord, RoleBotRecord, TeamRoomRecord, TerminalShellId, TicketSplitProposal, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
-import { agentPreferences, blankPrompt, useBuffers, useDesk } from "./desk";
+import { agentPreferences, blankPrompt, queueRequest, useBuffers, useDesk, useSending } from "./desk";
 import { previewAddress } from "./browserPreview";
 import { usePreviews } from "./previews";
 import { originPane, tabOrigin, type TabOrigin } from "./tabSearch";
 import type { CodeContext, ReviewNote } from "./review";
 import type { OnboardingStep } from "./onboarding";
+import type { HandoffSource } from "./handoff";
 import {
   activeTab, getChat, mergeGroups, openTab, providerNames, removeTab, replaceDraft, replaceTab, splitTab, surfaceAction, tabName, worktreeName,
   type ChatConfig, type Direction, type DraftTab, type FileSelection, type Layout, type Tab,
@@ -15,10 +16,12 @@ import {
 import { cyclePane, expandPane } from "./paneLayout";
 
 export type Overlay =
-  | { type: "import" | "orcaProjects" | "shortcuts" | "teamHub" }
+  | { type: "import" | "orcaProjects" | "shortcuts" | "teamHub" | "workspaceBoard" }
   | { type: "onboarding"; step?: OnboardingStep; replay?: boolean }
   | { type: "settings"; agent?: AgentProviderId; page?: "general" | "appearance" | "agents" | "terminal" | "shortcuts" | "checklist" }
-  | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace" }
+  | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace"; query?: string }
+  | { type: "sessionCenter"; provider?: AgentProviderId; worktreeId?: string }
+  | { type: "handoff"; source: HandoffSource }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string; initialPath?: string; origin?: TabOrigin }
   | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }
   | { type: "renameEntry"; wt: WorktreeRecord; path: string; directory: boolean }
@@ -41,7 +44,8 @@ export type Overlay =
     }
   | { type: "history"; id: string; title: string }
   | { type: "rename"; wtId: string; tab: Tab }
-  | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean };
+  | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean;
+      alternate?: { label: string; run: () => void } };
 export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));
 export const useMessageTarget = create<{ target?: {
   conversationId: string; messageId: string; query: string;
@@ -101,6 +105,11 @@ export function createWorktree(project?: ProjectRecord) {
   if (!p) return report(addProject());
   if (!p.isGitRepo) return notice("文件夹共享同一目录，可通过新标签页并行工作。");
   show({ type: "newWorktree", project: p });
+}
+
+export function toggleWorkspacePin(id: string) {
+  const { pinned } = desk().prefs;
+  desk().configure({ pinned: pinned.includes(id) ? pinned.filter(key => key !== id) : [...pinned, id] });
 }
 
 export function assertSaved(wtIds: string[]) {
@@ -385,8 +394,8 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
     const { session } = await flow().dispatchCommand({
       type: "session.create", worktreeId: wtId, surface,
       title: tab.title || bot?.name ||
-        (desk().prefs.agentTitles && useBuffers.getState().prompts[tab.id]?.text.trim().split(/\r?\n/)[0].slice(0, 48)) ||
-        providerNames[tab.providerId] + " Chat",
+        (surface === "chat" && desk().prefs.agentTitles && useBuffers.getState().prompts[tab.id]?.text.trim().split(/\r?\n/)[0].slice(0, 48)) ||
+        providerNames[tab.providerId] + (surface === "chat" ? " Chat" : " CLI"),
       providerId: tab.providerId, model: tab.model, policy: tab.policy, effort: tab.effort,
       ...(tab.providerId === "codex" && tab.fast !== undefined ? { fast: tab.fast } : {}),
       botId: tab.botId,
@@ -406,12 +415,13 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
 }
 
 function confirmCliReturn(reason: CliReturnWarning["reason"]) {
-  return new Promise<boolean>(resolve => {
+  return new Promise<boolean | "retry">(resolve => {
     if (useOverlay.getState().overlay) return resolve(false);
     const dialog: Overlay = reason === "unknown" ? {
       type: "confirm", title: "无法确认终端任务状态", neutral: true,
-      message: "原任务可能仍在写入。关闭终端可能会终止任务和子进程，导致未保存的进度丢失。为避免重复写入，新聊天不会带入原对话。取消后会保留终端并停留在 CLI。",
-      accept: "保留终端并新建聊天", run: () => resolve(true),
+      message: "终端或子进程可能仍在启动或写入。稍后重新检查，确认可以安全关闭终端后会返回原聊天。新建聊天不会带入原对话。取消后会保留终端并停留在 CLI。",
+      accept: "重新检查并返回", run: () => resolve("retry"),
+      alternate: { label: "保留终端并新建聊天", run: () => resolve(true) },
     } : {
       type: "confirm", title: "终端中有其他任务正在运行",
       message: "返回聊天将关闭当前终端，可能会同时终止其中的任务和子进程，未保存的进度可能丢失。取消后会保留终端并停留在 CLI。",
@@ -431,11 +441,19 @@ function confirmCliReturn(reason: CliReturnWarning["reason"]) {
 export async function switchSurface(wtId: string, tab: Tab) {
   if (flow().switchingSurface) return;
   if (savingAgents) await savingAgents;
+  if (flow().switchingSurface) return;
   const snap = flow().snapshot;
   const chat = getChat(tab, snap);
   if (!chat) return;
+  if ("worktreeId" in chat && chat.worktreeId !== wtId) return notice("会话所在的工作区已变更，请重新打开。");
   const agent = snap.installedAgents.find(a => a.providerId === chat.providerId);
-  const { target, compatible, separate, label } = surfaceAction(chat, agent);
+  const { ids, reading } = useSending.getState();
+  const prompt = useBuffers.getState().prompts[tab.id];
+  const { target, compatible, separate, label, reason, blocked } = surfaceAction(chat, agent, {
+    sending: starting.has(tab.id) || ids.has(tab.id), reading: !!reading[tab.id],
+    approval: snap.agentApprovals?.some(a => a.sessionId === tab.id), pendingReceipt: !!prompt && !!queueRequest(prompt),
+  });
+  if (blocked) return notice(blocked);
   if (!agent || !canLaunch(agent, target)) {
     notice("当前打开方式不可用，请检查安装状态和智能体设置。");
     return show({ type: "settings", agent: chat.providerId });
@@ -446,12 +464,15 @@ export async function switchSurface(wtId: string, tab: Tab) {
       notice("当前打开方式不支持所选权限，请先修改智能体设置。");
       return show({ type: "settings", agent: chat.providerId });
     }
-    const reason = compatible ? "该智能体不支持从聊天续接终端。" : `目标模式不支持“${permissionLabels[chat.policy]}”。`;
     return show({
       type: "confirm", title: label + "？", accept: label, neutral: policy !== "full-access",
       message: `${reason}保留当前标签页，并以“${permissionLabels[policy]}”开始独立会话。原有对话不会带入。` +
         (policy === "full-access" ? "智能体可以不经询问访问工作区外的文件或执行命令。" : ""),
       run: async () => {
+        const latest = getChat(tab, flow().snapshot);
+        if (!latest || latest.policy !== chat.policy || latest.providerId !== chat.providerId ||
+            "surface" in latest && (latest.surface === target || latest.worktreeId !== wtId))
+          throw new Error("会话状态已变更，请重新切换。");
         const { session } = await flow().dispatchCommand({
           type: "session.create", worktreeId: wtId, providerId: chat.providerId, surface: target, policy,
           model: chat.model, effort: chat.effort,
@@ -459,12 +480,20 @@ export async function switchSurface(wtId: string, tab: Tab) {
           confirmFullAccess: policy === "full-access",
           title: providerNames[chat.providerId] + (target === "cli" ? " CLI" : " Chat"),
         });
-        desk().open(wtId, { kind: "session", id: session.id });
+        if (selected().tab?.id === tab.id) desk().open(wtId, { kind: "session", id: session.id });
+        notice("已创建独立会话，原对话和草稿保留在原标签页。");
       },
     });
   }
   if (tab.kind === "draft") {
-    await materialize(wtId, tab, "cli");
+    useFlowStore.setState({ switchingSurface: true, switchingSessionId: tab.id });
+    try {
+      const id = await materialize(wtId, tab, "cli");
+      if (selected().tab?.id === id) notice(useBuffers.getState().prompts[id]
+        ? "已切换至 CLI，聊天草稿已保留，未发送到终端。" : "已切换至 CLI");
+    } finally {
+      useFlowStore.setState({ switchingSurface: false, switchingSessionId: undefined });
+    }
   } else if (tab.kind === "session") {
     await flow().switchSessionSurface(tab.id, target, confirmCliReturn);
   }

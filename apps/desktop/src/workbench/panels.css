@@ -86,6 +86,10 @@
 .feature-host { overflow: auto; }
 .feature-host > .flex { min-width: 850px; }
 .feature-host > .flex:has(.team-navigation) { min-width: 0; }
+.feature-host:has(.dispatch-hub) { container: team-host / inline-size; }
+@container team-host (max-width: 760px) {
+  .dispatch-hub { flex-direction: column; }
+}
 .workflow-dirty { display: flex; align-items: center; gap: 12px; background: var(--field); border-bottom: 1px solid var(--line); padding: 6px 14px; font-size: 12px; }
 .workflow-dirty button { font-size: 11px; padding: 4px 8px; }
 .feature-host .react-flow { --xy-controls-button-background-color: var(--overlay); --xy-controls-button-color: var(--secondary); --xy-controls-button-background-color-hover: var(--active); --xy-controls-button-border-color: var(--border); }

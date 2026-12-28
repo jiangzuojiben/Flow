@@ -5,7 +5,7 @@ import {
   Network, Palette, PanelLeft, Search, Server, Settings2, Sparkles, SquareTerminal, UserRoundCog, X,
 } from "lucide-react";
 import { AGENT_CATALOG, agentNames, type AgentProviderId } from "@flow/shared";
-import type { AppUpdateState } from "../../types/desktop";
+import { UpdateAction, UpdateDetails, UpdateProgress, useAppUpdate } from "../AppUpdates";
 import { useFlowStore } from "../../store/useFlowStore";
 import { addProject, desk, flow, newBrowser, newTerminal, report, show } from "../actions";
 import { useDesk, defaults } from "../desk";
@@ -13,6 +13,7 @@ import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
 import { TerminalShellSettings } from "../TerminalShells";
 import { matchShortcut } from "../keybindings";
+import { SideQuestionModel } from "../SideQuestionPopover";
 import { inputMethodActive } from "../inputMethod";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
@@ -22,13 +23,13 @@ import { useDraftStatus } from "../promptDrafts";
 import "./settings.css";
 
 const pages = [
-  { id: "general", title: "通用", icon: House, group: "", keywords: "本机 运行时 布局 项目 引导 向导 首次 版本 更新 升级" },
+  { id: "general", title: "通用", icon: House, group: "", keywords: "本机 运行时 布局 项目 引导 向导 首次 版本 更新 升级 通道 稳定版 预发布 stable pre-release 检查更新" },
   { id: "appearance", title: "外观", icon: Palette, group: "", keywords: "主题 浅色 深色 跟随系统 明暗 窗口 缩放 字号 字体 界面字体 聊天字体 代码字体 终端字体 编辑器字号 导航栏 自动换行" },
   { id: "plugins", title: "插件", icon: LayoutGrid, group: "", keywords: "扩展 本机集成 ACP 适配器 接口" },
   { id: "agents", title: "智能体", icon: Bot, group: "智能体", keywords: "打开方式 默认 权限 命令 参数 环境变量 聊天 终端 检测 安装 CLI 自动审批 休眠 模型" },
   { id: "providers", title: "AI 提供商账户", icon: UserRoundCog, group: "智能体", keywords: "登录 账户 环境变量" },
   { id: "bots", title: "机器人", icon: CircleEllipsis, group: "智能体", keywords: "Bots 角色 指令" },
-  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿 附件" },
+  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿 附件 Side Question 旁聊 追问 默认智能体 模型 Agent" },
   { id: "teamwork", title: "编排", icon: Network, group: "智能体", keywords: "团队 协作 流水线" },
   { id: "workflows", title: "自动化", icon: CalendarClock, group: "智能体", keywords: "工作流 DAG" },
   { id: "browser", title: "浏览器", icon: Globe, group: "智能体", keywords: "网页 预览" },
@@ -55,7 +56,7 @@ const agentSections = [
   ["installed", "已安装", "刷新 检测 发现 启用 停用"],
   ["available", "可安装", "安装说明 下载"],
   ["updates", "智能体 CLI 更新", "更新提醒 检查更新 npm 版本 升级"],
-  ["behavior", "智能体行为", "标签页 标题 休眠 屏幕 常亮 隔离 Codex 终端 共享服务 提醒 --no-daemon"],
+  ["behavior", "智能体行为", "标签页 标题 休眠 屏幕 常亮 隔离 工作树 连跑 完全访问 EPERM 子进程 Codex 终端 共享服务 提醒 --no-daemon"],
   ["cache", "提示缓存计时器", "缓存 倒计时 时长 cache"],
 ] as const;
 const agentFields = [
@@ -245,6 +246,41 @@ function LinkRow({ name, icon, detail, onClick }: { name: string; icon?: ReactNo
     <span className="pref-link-name">{name}{detail && <small>{detail}</small>}</span><ChevronRight size={14}/></button>;
 }
 
+function UpdateSettings() {
+  const state = useAppUpdate();
+  const [open, setOpen] = useState(false);
+  if (!state) return null;
+  const { preferences, status } = state;
+  const configure = (patch: Partial<typeof preferences>) => report(window.flowDesktop!.setUpdatePreferences(patch));
+  return <>
+    <div className="pref-row update-actions">
+      <div>
+        <h3>Flow v{state.currentVersion}{state.checkOnly && status !== "unsupported" && " · 仅检查版本"}</h3>
+        <UpdateProgress state={state}/>
+      </div>
+      {state.availableVersion && <button className="secondary" onClick={() => setOpen(true)}>更新详情</button>}
+      <UpdateAction state={state}/>
+    </div>
+    {status !== "unsupported" && <>
+      <ToggleRow title="启动后自动检查 Flow 更新" description="延迟检查 GitHub Releases，仅提醒，不会自动下载或安装。"
+        value={preferences.autoCheck} onChange={autoCheck => configure({ autoCheck })}/>
+      <div className="pref-row">
+        <h3>更新通道</h3>
+        <select aria-label="更新通道" disabled={["checking", "downloading", "installing"].includes(status)}
+          value={preferences.channel} onChange={e => configure({ channel: e.target.value === "stable" ? "stable" : "prerelease" })}>
+          <option value="stable">稳定版 (Stable)</option>
+          <option value="prerelease">含预发布版 (Pre-release)</option>
+        </select>
+      </div>
+      {preferences.skippedVersion && <div className="pref-row">
+        <h3>已跳过 v{preferences.skippedVersion}</h3>
+        <button className="secondary" onClick={() => configure({ skippedVersion: null })}>恢复提醒</button>
+      </div>}
+    </>}
+    {open && <UpdateDetails state={state} close={() => setOpen(false)}/>}
+  </>;
+}
+
 function Preferences({ page, go, projectId }: {
   page: Page; go: (page: Page, agent?: AgentProviderId, projectId?: string) => void; projectId?: string;
 }) {
@@ -254,16 +290,7 @@ function Preferences({ page, go, projectId }: {
   const connected = useFlowStore(s => s.connected);
   const wt = useFlowStore(s => s.selectedWorktreeId);
   const [host, setHost] = useState("本机");
-  const [updateState, setUpdateState] = useState<AppUpdateState | null>(null);
   useEffect(() => { void window.flowDesktop?.getHostname().then(setHost).catch(() => {}); }, []);
-  useEffect(() => {
-    const bridge = window.flowDesktop;
-    if (!bridge?.getUpdateState) return;
-    let active = true;
-    void bridge.getUpdateState().then(s => { if (active) setUpdateState(s); }).catch(() => {});
-    const off = bridge.onUpdateState?.(s => { if (active) setUpdateState(s); });
-    return () => { active = false; off?.(); };
-  }, []);
   const installed = snap.installedAgents.filter(a => a.installed && a.providerId !== "mock");
   const drafts = useDraftStatus(s => s.readError) ? <DraftReadWarning/> : <>
     <ToggleRow title="在本机保留未发送的文字草稿" value={prefs.rememberDrafts}
@@ -280,23 +307,7 @@ function Preferences({ page, go, projectId }: {
   return <div className="pref-card">
     {page === "general" && <>
       <LinkRow icon={<Sparkles/>} name="运行首次设置引导" detail="重新配置外观、智能体、终端和项目" onClick={() => show({ type: "onboarding", replay: true })}/>
-      {updateState && <div className="pref-row">
-        <div>
-          <h3>Flow v{updateState.currentVersion}</h3>
-          <p>{updateState.error ? `${updateState.detail || "更新出错"}：${updateState.error}` : updateState.detail || "应用内更新"}</p>
-        </div>
-        {updateState.status === "available" && <button className="primary" onClick={() => void window.flowDesktop?.downloadUpdate()}>
-          下载 v{updateState.availableVersion}
-        </button>}
-        {updateState.status === "downloaded" && <button className="primary" onClick={() => void window.flowDesktop?.installUpdate()}>
-          重启并安装
-        </button>}
-        {updateState.status !== "unsupported" && updateState.status !== "available" && updateState.status !== "downloaded" &&
-          <button className="secondary" disabled={updateState.status === "checking" || updateState.status === "downloading"}
-            onClick={() => void window.flowDesktop?.checkForUpdates()}>
-            {updateState.status === "checking" ? "检查中…" : updateState.status === "downloading" ? `下载中 ${updateState.progress ?? 0}%` : "检查更新"}
-          </button>}
-      </div>}
+      <UpdateSettings/>
       <LinkRow icon={<Bot/>} name="智能体" detail={installed.length + " 个已检测"} onClick={() => go("agents")}/>
       <LinkRow icon={<Server/>} name={host} detail={connected ? "运行时已连接" : "连接中"} onClick={() => go("runtime")}/>
       <LinkRow icon={<Folder/>} name="添加项目" onClick={() => leave(() => report(addProject()))}/>
@@ -332,7 +343,13 @@ function Preferences({ page, go, projectId }: {
       <label className="pref-row"><h3>发送快捷键</h3>
         <select value={prefs.sendWithMod ? "mod" : "enter"} onChange={e => configure({ sendWithMod: e.target.value === "mod" })}>
           <option value="enter">Enter</option><option value="mod">Ctrl + Enter</option>
-        </select></label>{drafts}
+        </select></label>
+      <div className="pref-row">
+        <div><h3>Side Question 默认智能体与模型</h3>
+          <p>只列出支持只读追问的智能体。模型留空时使用该智能体的默认值。</p></div>
+        <SideQuestionModel settings value={prefs.sideQuestion} change={sideQuestion => configure({ sideQuestion })}/>
+      </div>
+      {drafts}
     </>}
     {page === "notifications" && (window.flowDesktop?.notify ? <>
       <ToggleRow title="任务完成" description="智能体回复或群聊讨论结束时提醒，包括执行失败。"

@@ -1,7 +1,7 @@
 // Shared with Electron's preview input filter. Keep these rules independent of
 // the DOM and the store. Bind physical codes so Shift and keyboard layouts do
 // not change the identity of a shortcut.
-export const scopeNames = { global: "全局", terminal: "终端", editor: "编辑器", browser: "网页" };
+export const scopeNames = { global: "全局", terminal: "终端", editor: "编辑器", browser: "网页", selection: "消息选区" };
 export type ShortcutScope = keyof typeof scopeNames;
 export const shortcutScopes = Object.keys(scopeNames) as ShortcutScope[];
 
@@ -12,6 +12,8 @@ export const shortcuts = {
   search: define("global", "搜索所有内容", "Ctrl+KeyK"),
   openFile: define("global", "按名称打开文件", "Ctrl+KeyP"),
   newWorkspace: define("global", "新建工作区", "Ctrl+KeyN", "Ctrl+Shift+KeyN"),
+  workspaceBoard: define("global", "切换工作区看板"),
+  sessionCenter: define("global", "切换会话中心"),
   workspaceByIndex: define("global", "按序切换工作区", "Ctrl+Digit1"),
   previousWorkspace: define("global", "上一个工作区", "Ctrl+Shift+ArrowUp"),
   nextWorkspace: define("global", "下一个工作区", "Ctrl+Shift+ArrowDown"),
@@ -60,6 +62,8 @@ export const shortcuts = {
   reload: define("browser", "重新加载网页", "Ctrl+KeyR"),
   browserBack: define("browser", "网页后退", "Alt+ArrowLeft"),
   browserForward: define("browser", "网页前进", "Alt+ArrowRight"),
+  quote: define("selection", "Quote 引用回复", "Ctrl+KeyL"),
+  sideQuestion: define("selection", "Side Question 只读追问", "Ctrl+KeyE"),
 };
 export type ShortcutId = keyof typeof shortcuts;
 export const shortcutIds = Object.keys(shortcuts) as ShortcutId[];
@@ -121,7 +125,7 @@ export function shortcutListLabel(id: ShortcutId, overrides: ShortcutOverrides) 
 function activeIn(id: ShortcutId, key: string, scope: ShortcutScope) {
   // These defaults intentionally yield to the address bar and to the editor
   // or shell. Clearing a local binding must not activate a different command.
-  if (id === "toggleRight" && key === "Ctrl+KeyL" && scope === "browser") return false;
+  if (id === "toggleRight" && key === "Ctrl+KeyL" && (scope === "browser" || scope === "selection")) return false;
   if (id === "help" && key === "Ctrl+Slash" && (scope === "editor" || scope === "terminal")) return false;
   return shortcuts[id].scope === "global" || shortcuts[id].scope === scope;
 }

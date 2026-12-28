@@ -1,6 +1,6 @@
 import { create } from "zustand";
-import { ForkReviewRequired, TerminalShellError } from "@flow/shared";
-import { reconcileRemoved, useDesk } from "../workbench/desk";
+import { ForkReviewRequired, HistoryForkRequired, TerminalShellError } from "@flow/shared";
+import { queueRequest, reconcileRemoved, useBuffers, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
   AppStateSnapshot,
@@ -128,6 +128,7 @@ export interface FlowUiState {
   activeDiff: WorktreeDiffSnapshot | null;
   diffLoading: boolean;
   switchingSurface: boolean;
+  switchingSessionId?: string;
   sessionNotice: string | null;
   lastError: string | TerminalShellError | null;
   surfaceError: { sessionId: string; cause: unknown } | null;
@@ -143,8 +144,8 @@ export interface FlowUiState {
   fetchSessionMessages: (sessionId: string) => Promise<void>;
   fetchRoomMessages: (roomId: string) => Promise<void>;
   switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode,
-    confirmClose?: (reason: CliReturnWarning["reason"]) => Promise<boolean>) => Promise<void>;
-  syncSessionTranscript: (sessionId: string) => Promise<void>;
+    confirmClose?: (reason: CliReturnWarning["reason"]) => Promise<boolean | "retry">) => Promise<void>;
+  syncSessionTranscript: (sessionId: string) => Promise<number>;
   refreshDiff: (worktreeId?: string) => Promise<void>;
   fetchBranches: (projectId: string) => Promise<string[]>;
 }
@@ -393,6 +394,8 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     if (!res.ok || !payload.ok || payload.result === undefined) {
       if (cmd.type === "session.fork" && payload.forkReview) throw new ForkReviewRequired(payload.forkReview);
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
+      if (cmd.type === "session.fork" && payload.code === "history-fork") throw new HistoryForkRequired(errMsg);
+      if (cmd.type === "session.rewind" || cmd.type === "session.rewind.preview") throw new Error(errMsg);
       if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);
       if (!cmd.type.startsWith("files.") && !cmd.type.startsWith("worktree.history") && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight") {
         set({ lastError: errMsg, surfaceError: null });
@@ -445,41 +448,76 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   switchSessionSurface: async (sessionId, targetSurface, confirmClose) => {
     if (get().switchingSurface) return;
     const previous = get().surfaceError;
-    set({ switchingSurface: true, sessionNotice: null });
+    const inView = () => {
+      const { selectedWorktreeId, activeNav } = get();
+      const layout = selectedWorktreeId && useDesk.getState().layouts[selectedWorktreeId];
+      return activeNav === "workspace" && layout && layout.groups[layout.focused]?.active === sessionId;
+    };
+    const startedHere = inView();
+    const movedAway = () => startedHere && !inView();
+    set({ switchingSurface: true, switchingSessionId: sessionId, sessionNotice: null });
     try {
       const sourceTerminalId = targetSurface === "chat"
         ? get().snapshot.agentSessions.find(s => s.id === sessionId)?.activeTerminalId
         : undefined;
       const command = { type: "session.switchSurface", sessionId, targetSurface, sourceTerminalId } as const;
       let res = await get().dispatchCommand(command);
-      if (res.terminalWarning) {
+      while (res.terminalWarning) {
         const { reason, token } = res.terminalWarning;
-        if (!await confirmClose?.(reason)) {
+        const choice = !movedAway() && await confirmClose?.(reason);
+        if (!choice || movedAway() || choice === "retry" && reason !== "unknown") {
           const terminalId = sourceTerminalId ?? res.session.activeTerminalId;
           if (reason === "other" && terminalId) {
             await get().dispatchCommand({ type: "session.cancelTerminalClose", sessionId, terminalId, token });
           }
           return;
         }
+        // A transient process snapshot during CLI startup can be unreadable.
+        // A retry checks the same terminal from scratch and never authorizes a
+        // close if another task has since appeared.
+        if (choice === "retry") {
+          const current = get().snapshot.agentSessions.find(s => s.id === sessionId);
+          if (current?.surface !== "cli" || current.activeTerminalId !== sourceTerminalId ||
+              current.providerSessionId !== res.session.providerSessionId) throw new Error("会话状态已变更，请重新打开会话。");
+          res = await get().dispatchCommand(command);
+          continue;
+        }
         if (reason === "other") {
           res = await get().dispatchCommand({ ...command, confirmTerminalClose: token });
           if (res.terminalWarning) throw new Error("终端任务已变更，请重新返回聊天。");
         }
+        break;
       }
+      const draft = useBuffers.getState().prompts[sessionId];
       if (targetSurface === "cli") {
-        set({ sessionNotice: "已切换至 CLI" });
+        if (!movedAway()) set({ sessionNotice: draft ? "已切换至 CLI，聊天草稿已保留，未发送到终端。" : "已切换至 CLI" });
       } else if (res.preservedTerminal || res.terminalWarning?.reason === "unknown") {
         const { providerId, policy, model, effort, fast, botId, worktreeId } = res.session;
+        // There was no server-side transition. Never replace the new foreground
+        // tab, nor transfer its input if the user left during transcript lookup.
+        if (movedAway() || !get().snapshot.agentSessions.some(s => s.id === sessionId && s.worktreeId === worktreeId &&
+            s.surface === "cli" && s.activeTerminalId === sourceTerminalId && s.providerId === providerId)) return;
         const desk = useDesk.getState();
-        const bot = get().snapshot.roleBots.find(b => b.id === botId);
+        const bot = get().snapshot.roleBots.find(b => b.id === botId && b.providerId === providerId);
         const tab = desk.createDraft(get().snapshot, bot, providerId);
         desk.open(worktreeId, { ...tab, policy, model, effort, ...(fast !== undefined ? { fast } : {}) });
-        set({ sessionNotice: res.preservedTerminal ? "无法确认可续接的记录，已保留终端并打开新聊天。" :
-          "已保留终端并打开新聊天。原会话仍在 CLI 中。" });
+        // A fresh CLI may have no transcript at all. Keep the user's unsent
+        // input editable without copying any CLI messages or retry receipts.
+        const restore = draft && !queueRequest(draft) && (!botId || bot);
+        if (restore) {
+          useBuffers.setState(state => {
+            const prompts = { ...state.prompts, [tab.id]: draft };
+            delete prompts[sessionId];
+            return { prompts };
+          });
+        }
+        set({ sessionNotice: (res.preservedTerminal ? "无法确认可续接的记录，已保留终端并打开新聊天。" :
+          "已保留终端并打开新聊天。原会话仍在 CLI 中。") + (restore ? "未发送的草稿已移到新聊天。" : "") });
       } else {
         await get().fetchSessionMessages(sessionId);
         const notice = res.importedCount > 0 ? `已从 CLI 同步 ${res.importedCount} 条消息` : "已返回聊天";
-        set({ sessionNotice: res.detachedTerminal ? notice + "。原智能体已退出，终端已保留。" : notice });
+        if (!movedAway()) set({ sessionNotice: (res.detachedTerminal ? notice + "。原智能体已退出，终端已保留。" : notice) +
+          (draft ? " · 已恢复聊天草稿" : "") });
       }
       // Only a completed retry of this session supersedes its own error.
       if (previous?.sessionId === sessionId && get().surfaceError === previous &&
@@ -490,17 +528,18 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       set({ lastError: cause instanceof Error ? cause.message : String(cause), surfaceError: { sessionId, cause } });
       throw cause;
     } finally {
-      set({ switchingSurface: false });
+      set({ switchingSurface: false, switchingSessionId: undefined });
     }
   },
 
   syncSessionTranscript: async (sessionId) => {
+    const previous = get().messagesBySession[sessionId];
     const res = await get().dispatchCommand({
       type: "session.syncTranscript",
       sessionId,
     });
     set((state) => ({
-      messagesBySession: {
+      messagesBySession: state.messagesBySession[sessionId] !== previous ? state.messagesBySession : {
         ...state.messagesBySession,
         [sessionId]: res.messages,
       },
@@ -509,6 +548,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
           ? `已从本地记录同步 ${res.importedCount} 条新消息`
           : "未发现新的本地消息",
     }));
+    return res.importedCount;
   },
 
   refreshDiff: async (worktreeId) => {

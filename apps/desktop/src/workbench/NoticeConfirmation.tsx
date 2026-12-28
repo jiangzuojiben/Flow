@@ -1,7 +1,6 @@
 import { useLayoutEffect } from "react";
 import { useFlowStore } from "../store/useFlowStore";
-import { expiredNotice, openNotice, useNoticeTarget } from "./notifications";
-import { isLiveNotice } from "./notificationEvents";
+import { expiredNotice, isLiveDestination, openNotice, useNoticeTarget } from "./notifications";
 import { Modal } from "./ui";
 
 // Closing a native dialog restores focus on keydown. Keep swallowing repeats
@@ -34,19 +33,19 @@ export function NoticeConfirmation() {
   const confirmation = useNoticeTarget(s => s.confirmation);
   const synced = useFlowStore(s => !!s.socketSnapshot);
   const live = useFlowStore(s => confirmation && !confirmation.expired && s.socketSnapshot &&
-    isLiveNotice(s.socketSnapshot, confirmation.target));
+    isLiveDestination(s.socketSnapshot, confirmation.target));
   if (!confirmation) return null;
-  const { editors, target } = confirmation;
+  const { editors, target, fromList } = confirmation;
   const titles = editors.map(e => "「" + e.title + "」").join("、");
   const cancel = () => useNoticeTarget.setState({ confirmation: undefined });
-  return <Modal title="前往通知？" close={cancel} backdropClose="click">
+  return <Modal title={fromList ? "离开当前编辑？" : "前往通知？"} close={cancel} backdropClose="click">
     <div className="form-body">
       <p className="confirm-copy" role="status">
         {!synced ? "正在重新连接，暂时无法确认通知状态。" : !live ? expiredNotice(target)
-          : `离开${titles}会丢失未保存的修改。要放弃修改并前往通知吗？`}
+          : `离开${titles}会丢失未保存的修改。` + (fromList ? "要放弃修改并继续吗？" : "要放弃修改并前往通知吗？")}
       </p>
       <footer>
-        <button type="button" className="secondary" data-autofocus onClick={cancel}>继续编辑</button>
+        <button type="button" className="secondary" data-autofocus onClick={cancel}>{fromList ? "返回列表" : "继续编辑"}</button>
         {synced && live && <button type="button" className="destructive"
           onClick={() => openNotice(target, confirmation)}>放弃修改并前往</button>}
       </footer>

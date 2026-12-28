@@ -1,0 +1,196 @@
+// Run after npm run build. Uses the shared, isolated Flow Mock desktop harness.
+import assert from "node:assert/strict";
+import { withDesktopHarness } from "./desktop-check-harness.mjs";
+
+await withDesktopHarness({ failureName: "workspace-board-failure" }, async ctx => {
+  const { app, page, project, notes, server, press, button, resize, shot, count, composer } = ctx;
+  const command = server.executeCommand;
+  const selected = id => page.locator('.wt-top[aria-current=page][data-worktree="' + id + '"]').waitFor();
+  const order = (...wts) => page.waitForFunction(ids => {
+    const rows = [...document.querySelectorAll(".project-list .wt-top")];
+    return rows.length === ids.length && rows.every((row, i) => row.dataset.worktree === ids[i]);
+  }, wts.map(w => w.id), { polling: 50 });
+  await app.evaluate(({ ipcMain }) => {
+    ipcMain.removeHandler("flow:hostname");
+    ipcMain.handle("flow:hostname", () => "Flow Test");
+  });
+  await command({ type: "agents.update", change: { kind: "defaults", patch: { preferred: "mock" } } });
+  const a = await command({ type: "project.import", name: "Flow", repoPath: project });
+  const folder = await command({ type: "project.import", name: "项目笔记", repoPath: notes });
+  const create = async (name, stage, comment) => (await command({
+    type: "worktree.create", projectId: a.project.id, name, stage, comment,
+  })).worktree;
+  const first = await create("编辑器", "in-review", "检查快捷键和中文输入");
+  const second = await create("导航", "in-progress", "侧栏分组与导航");
+  const { session } = await command({ type: "session.create", worktreeId: first.id,
+    providerId: "mock", policy: "plan_readonly", title: "离线检查" });
+  server.store.insertDecisionGate({
+    id: "board-gate", projectId: a.project.id, sourceType: "session", sourceId: session.id, status: "needs_you",
+    title: "确认操作", question: "继续？", options: [{ id: "yes", label: "继续" }], createdAt: new Date().toISOString(),
+  });
+  await composer.waitFor();
+  await page.locator('.wt-top[data-worktree="' + second.id + '"]').click();
+  await composer.fill("保留草稿");
+  await button("筛选工作区").click();
+  for (const name of ["隐藏默认分支", "Flow"]) await page.getByRole("menuitemcheckbox", { name, exact: true }).click();
+  await press("Escape");
+  await order(first, second);
+  await command({ type: "session.send", sessionId: session.id, prompt: "请检查输入框" });
+  await page.locator(".wt-top .message-dot").waitFor();
+  await page.reload();
+  await selected(second.id);
+  await composer.waitFor();
+
+  // Board operations must leave sidebar filters and the selected checkout alone.
+  const board = page.getByRole("dialog", { name: "工作区看板" });
+  const filter = name => board.getByRole("group", { name: "看板筛选" }).getByRole("button", { name, exact: true });
+  const search = board.getByRole("textbox", { name: "搜索看板" });
+  const lane = id => board.locator('.wb-lane[data-stage="' + id + '"]');
+  const card = (wt, parent = board) => parent.locator('.wb-card[data-id="' + wt.id + '"]');
+  const stage = (wt, id) => card(wt, lane(id)).waitFor();
+  const capture = async name => {
+    assert.ok(await page.locator(".host-label").evaluateAll(nodes => nodes.every(n => n.textContent === "Flow Test")));
+    await shot("workspaces-" + name);
+  };
+  await assert.rejects(command({ type: "worktree.create", projectId: a.project.id, name: "bad", stage: "bad" }), /无效/);
+  await command({ type: "worktree.update", worktreeId: folder.mainWorktree.id, stage: "todo", comment: "整理反馈和复现步骤" });
+  await command({ type: "worktree.update", worktreeId: a.mainWorktree.id, stage: "completed" });
+  await resize(1320, 800);
+  await button("工作区看板").click();
+  await stage(first, "in-review");
+  await stage(folder.mainWorktree, "todo");
+  assert.equal(await board.locator(".wb-card").count(), 4);
+  assert.ok(await search.evaluate(el => el === document.activeElement));
+  assert.equal(await card(folder.mainWorktree).locator("strong").textContent(), "项目笔记");
+  await capture("board");
+  await search.fill("flow 快捷");
+  assert.equal(await board.locator(".wb-card").count(), 1);
+  await search.evaluate(input => {
+    input.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "jian" }));
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true, cancelable: true }));
+    input.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+  });
+  assert.ok(await board.isVisible());
+  await press("Escape");
+  await board.getByLabel("看板项目").selectOption(folder.project.id);
+  assert.equal(await board.locator(".wb-card").count(), 1);
+  await filter("待审批").click();
+  await board.getByText("没有匹配的工作区").waitFor();
+  await board.getByRole("button", { name: "清除筛选" }).click();
+  await filter("待审批").click();
+  await stage(first, "in-review");
+  assert.equal(await board.locator(".wb-card").count(), 1);
+  await filter("全部").click();
+
+  await card(first).locator(".wb-open").dragTo(lane("completed"));
+  await stage(first, "completed");
+  await button("撤销").click();
+  await stage(first, "in-review");
+  await card(first).locator(".wb-open").focus();
+  await press("Alt+ArrowLeft");
+  await stage(first, "in-progress");
+  await card(first).locator(".wb-open:focus").waitFor();
+  await press("F2");
+  const editor = page.getByRole("dialog", { name: "编辑工作区" });
+  // A comment edit must neither replace nor offer to undo a move from a different window.
+  await editor.getByLabel("备注").fill("只改备注");
+  await command({ type: "worktree.update", worktreeId: first.id, stage: "todo" });
+  await editor.getByRole("button", { name: "保存" }).click();
+  await stage(first, "todo");
+  await card(first).getByText("只改备注").waitFor();
+  await count(button("撤销", board), 0);
+  await card(first).locator(".wb-open").focus();
+  await press("F2");
+  await editor.getByLabel("备注").fill("二次复核");
+  await editor.getByLabel("看板进度").selectOption("in-review");
+  await editor.getByRole("button", { name: "保存" }).click();
+  await stage(first, "in-review");
+  await card(first).getByText("二次复核").waitFor();
+  await card(first).locator(".wb-pin").click();
+  await filter("置顶").click();
+  assert.equal(await board.locator(".wb-card").count(), 1);
+  await filter("全部").click();
+  await card(second).locator(".stage-menu").click();
+  await page.getByRole("menuitem", { name: "待办" }).click();
+  await stage(second, "todo");
+  await press("Escape");
+  await board.waitFor({ state: "hidden" });
+  await selected(second.id);
+  await order(first, second);
+  await button("分组和排序").click();
+  await page.getByRole("menuitemradio", { name: "按看板进度分组" }).click();
+  await press("Escape");
+  await order(second, first);
+  await press("Control+1");
+  await selected(second.id);
+  await page.reload();
+  // Hidden Electron windows can suspend animation frames across reloads on Windows.
+  await resize(780, 520);
+  await order(second, first);
+  await composer.waitFor();
+  await composer.click();
+  assert.equal(await composer.inputValue(), "保留草稿");
+  await press("Control+k");
+  await page.getByLabel("搜索内容", { exact: true }).fill("工作区看板");
+  await press("Enter");
+  await stage(first, "in-review");
+  await stage(second, "todo");
+  await capture("narrow");
+  assert.ok(await board.evaluate(el => el.scrollWidth === el.clientWidth && el.scrollHeight === el.clientHeight));
+  assert.ok(await board.locator(".wb-grid").evaluate(el => el.scrollWidth === el.clientWidth));
+  await search.fill("评审中");
+  await press("ArrowDown");
+  await press("Alt+ArrowRight");
+  await board.getByText("没有匹配的工作区").waitFor();
+  await button("撤销", board).click();
+  await stage(first, "in-review");
+  await press("Control+f");
+  assert.ok(await search.evaluate(el => el === document.activeElement && el.selectionEnd === el.value.length));
+  await search.fill("编辑器 离线");
+  await card(first).locator(".wb-session").filter({ hasText: "离线检查" }).waitFor();
+  await search.fill("二次复核");
+  await press("Enter");
+  await selected(first.id);
+  assert.equal(server.store.getWorktree(first.id).comment, "二次复核");
+  await button("工作区看板").click();
+  await card(first).locator(".wb-decision").click();
+  await page.locator(".decision:focus").filter({ hasText: "确认操作" }).waitFor();
+  await button("工作区看板").click();
+  await card(first).locator(".wb-session").click();
+  await page.locator(".message-body").filter({ hasText: "请检查输入框" }).first().waitFor();
+  await button("工作区看板").click();
+  await button("在「待办」新建工作区", board).click();
+  const createDialog = page.getByRole("dialog", { name: "新建工作区" });
+  assert.equal(await createDialog.getByLabel("看板进度").inputValue(), "todo");
+  await createDialog.getByPlaceholder("工作区名称").fill("布局检查");
+  await button("创建工作区", createDialog).click();
+  await lane("todo").getByText("布局检查").waitFor();
+  await count(board.locator(".wb-card"), 5);
+  await press("Escape");
+  await selected(first.id);
+  await resize(1160, 720);
+  await press("Control+,");
+  await button("外观").click();
+  await page.getByRole("radio", { name: "浅色", exact: true }).click();
+  await page.locator("html[data-theme=light]").waitFor();
+  await button("键盘快捷键").click();
+  const recordKey = button("录制「切换工作区看板」的快捷键");
+  await recordKey.click();
+  await press("Control+Shift+k");
+  assert.equal(await recordKey.getAttribute("aria-pressed"), "false");
+  await press("Escape");
+  await page.locator(".settings-window").waitFor({ state: "hidden" });
+  await press("Control+Shift+k");
+  await stage(first, "in-review");
+  await capture("light");
+  await press("Control+Shift+k");
+  await board.waitFor({ state: "hidden" });
+  const sidebarRow = page.locator(".wt-card").filter({ hasText: "布局检查" });
+  await sidebarRow.locator(".stage-menu").click();
+  await page.getByRole("menuitem", { name: "已完成" }).click();
+  await sidebarRow.getByRole("button", { name: "布局检查 的看板进度 · 已完成" }).waitFor();
+  await press("Control+Shift+k");
+  await lane("completed").getByText("布局检查").waitFor();
+  await press("Escape");
+  console.log("Workspace board filters, drag, undo, keyboard moves, editing, pinning, persistence and navigation passed");
+});

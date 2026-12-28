@@ -2,17 +2,17 @@ import { useEffect, useRef, useState } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
-import { ArrowDown, ArrowUp, Columns2, Maximize2, MessageSquare, Minimize2, Minus, PanelTop, RefreshCw, Search, SquareTerminal, X } from "lucide-react";
+import { ArrowDown, ArrowUp, Columns2, History, Maximize2, Minimize2, Minus, PanelTop, RefreshCw, Search, SquareTerminal, X } from "lucide-react";
 import { sendWsFrame, subscribePtyStream, useFlowStore } from "../store/useFlowStore";
-import { closeTab, desk, dockFloating, fail, flow, notice, openFile, overlayOpen, report, split, switchSurface, toggleFloating } from "./actions";
+import { closeTab, desk, dockFloating, fail, flow, notice, openFile, overlayOpen, report, show, split, toggleFloating } from "./actions";
 import { openPreview } from "./BrowserTab";
 import { matchShortcut } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { shortcutBlocked } from "./shortcuts";
 import { registerTerminalLinks } from "./terminalLinkProvider";
-import { surfaceAction } from "./tabs";
+import { SurfaceSwitch } from "./SurfaceSwitch";
 import { observeTerminalInput, replayTerminalHistory } from "./terminalHistory";
-import { useDesk } from "./desk";
+import { useBuffers, useDesk } from "./desk";
 import { fontStack } from "./appearance";
 import { terminalThemes } from "./terminalThemes";
 import { useColorScheme } from "./useAppearance";
@@ -34,7 +34,7 @@ export function TerminalView({ id, sessionId, focused, floating }: {
   const record = useFlowStore(s => s.snapshot.terminals.find(t => t.id === id));
   const root = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === record?.worktreeId)?.path);
   const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === sessionId));
-  const agent = useFlowStore(s => s.snapshot.installedAgents.find(a => a.providerId === session?.providerId));
+  const retained = useBuffers(s => !!sessionId && !!s.prompts[sessionId]);
   const fontSize = useDesk(s => s.prefs.terminalFont);
   const fontFamily = fontStack(useDesk(s => s.prefs.terminalFontFamily), true);
   const scheme = useColorScheme();
@@ -168,10 +168,16 @@ export function TerminalView({ id, sessionId, focused, floating }: {
     <div className="pane-actions">
       {record?.launchWarning && <span className="terminal-launch-warning" role="status"
         title={record.launchWarning} aria-label={record.launchWarning}>未确认隔离</span>}
-      {session && agent?.supportsStructuredChat && <button className="back-chat" disabled={switching || !connected} onClick={() =>
-        report(switchSurface(session.worktreeId, { kind: "session", id: session.id }))}>
-        <MessageSquare size={13}/>{surfaceAction(session, agent).label}
-      </button>}
+      {session && <>
+        <button type="button" className="back-chat cli-history" aria-label="查看聊天记录"
+          title="查看或同步本地聊天记录，保持当前终端运行"
+          onClick={() => show({ type: "history", id: session.id, title: session.title })}>
+          <History size={13}/><span>聊天记录</span>
+          {retained && <small>有草稿</small>}
+          {!!session.queue?.items.length && <small>{session.queue.items.length} 条待发</small>}
+        </button>
+        <SurfaceSwitch chat={session} wtId={session.worktreeId}/>
+      </>}
       {id && !sessionId && !record?.linkedAgentSessionId && connected && running && attached === id &&
         <TerminalQuickCommands key={id} id={id} floating={!!floating} focus={() => termRef.current?.focus()}/>}
       <IconButton label="查找" shortcut="find" onClick={() => setFind(true)}><Search/></IconButton>

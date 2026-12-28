@@ -385,6 +385,36 @@ describe("launch settings and isolated CLI processes", () => {
     expect(agent().supportsImageInput).toBeUndefined();
   }, 10000);
 
+  it("restores a probed Antigravity catalog and re-selects thought_level after changing models", async () => {
+    const { cmd, file, snap, worktreeId, server, log, dataDir } = await prepare();
+    const id = "antigravity";
+    await cmd({ type: "agents.update", change: { kind: "profile", id, patch: {
+      command: file, args: "--test-dynamic-effort", permission: "ask",
+    } } });
+    const probe = { type: "agents.probeModels", id, binaryPath: file } as const;
+    await expect(cmd({ ...probe, binaryPath: "unknown" })).rejects.toThrow("路径");
+    expect(await Promise.all([cmd(probe), cmd(probe)])).toEqual([{ found: true }, { found: true }]);
+    const initial = snap().installedAgents.find(a => a.providerId === id)!;
+    expect(initial.models?.[1]).toEqual({ id: "test-pro", label: "Test Pro", efforts: ["low", "high"] });
+    expect(snap().agentSessions).toHaveLength(0);
+    expect(log()).toEqual([]);
+    const { session } = await cmd({ type: "session.create", providerId: id, worktreeId, model: "test-pro", effort: "low" });
+    await cmd({ type: "session.send", sessionId: session.id, prompt: "测试" });
+    await vi.waitFor(() => expect(snap().agentApprovals?.length).toBe(1), { timeout: 6000 });
+    expect(log().filter(l => l.method === "session/set_config_option").map(l => [l.params.configId, l.params.value]))
+      .toEqual([["model", "test-pro"], ["thought_level", "low"]]);
+    await cmd({ type: "agents.respond", id: snap().agentApprovals![0].id, optionId: "no" });
+    await vi.waitFor(() => expect(server.store.getAgentSession(session.id)?.status).toBe("idle"), { timeout: 6000 });
+    await server.close();
+    runtime = await createFlowServer({ port: 0, dataDir });
+    const restored = () => runtime!.store.getSnapshot().installedAgents.find(a => a.providerId === id)!;
+    expect(restored()).toMatchObject({ defaultModel: "offline", defaultEffort: "low",
+      models: [{ id: "offline", efforts: ["low", "high"] }, { id: "test-pro", efforts: ["none", "low", "max"] }] });
+    await runtime.executeCommand({ type: "agents.update", change: { kind: "profile", id, patch: { args: null } } });
+    await runtime.executeCommand({ type: "agents.refresh" });
+    expect(restored().models).toBeUndefined();
+  });
+
   it("uses an ACP server for Antigravity, enforces the selected mode and mediates tool approvals", async () => {
     const { cmd, file, snap, worktreeId, server, log } = await prepare();
     await cmd({ type: "agents.update", change: { kind: "profile", id: "antigravity", patch: {

@@ -10,14 +10,17 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { askQuestions } from "./agentQuestions.js";
 import { CatalogAdapter } from "./acpAdapter.js";
-import { reportedCatalog } from "./composerCatalog.js";
+import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
 import { forkCodex } from "./codexFork.js";
+import { forkClaude } from "./claudeFork.js";
 import { ClaudeContext } from "./contextUsage.js";
+import { withClaudePrompt } from "./claudePrompt.js";
 import { record, stringValue, type ObjectValue } from "./agentRpc.js";
 import { AGENT_IDS } from "@flow/shared";
 import { withImagePaths } from "../sessions/chatImages.js";
+import { nativePrompt } from "../sessions/nativePrompt.js";
 import { createFile, readOrSaveFile } from "../git/workspaceFiles.js";
 import { exampleProposal } from "../tickets/ticketData.js";
 
@@ -188,6 +191,10 @@ export class ClaudeCliAdapter implements AgentAdapter {
   readonly providerId: AgentProviderId = "claude";
   constructor(private settings?: AgentSettingsService, private approvals?: AgentApprovals) {}
 
+  async forkSession(req: ForkRequest) {
+    return forkClaude(req, this.settings?.getEnv("claude"));
+  }
+
   async runTurn(
     req: AgentTurnRequest,
     onEvent: (event: AgentStreamEvent) => void,
@@ -215,10 +222,6 @@ export class ClaudeCliAdapter implements AgentAdapter {
       args.push("--model", req.model);
     }
     if (req.effort) args.push("--effort", req.effort);
-    if (req.systemPrompt) {
-      args.push("--append-system-prompt", req.systemPrompt);
-    }
-
     let capturedSessionId = req.providerSessionId;
     let outputText = "";
     let thinkingText = "";
@@ -226,9 +229,9 @@ export class ClaudeCliAdapter implements AgentAdapter {
     const context = new ClaudeContext();
     let failure = "";
 
-    const { exitCode, stderr } = await runJsonlProcess({
+    const { exitCode, stderr } = await withClaudePrompt(req.systemPrompt, promptArgs => runJsonlProcess({
       command: program.file, env: program.env,
-      args,
+      args: [...args, ...promptArgs],
       cwd: req.cwd,
       stdinText: interactive ? JSON.stringify({
         type: "user", session_id: req.providerSessionId ?? "", parent_tool_use_id: null,
@@ -335,7 +338,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
         outputText += (outputText ? "\n" : "") + line;
         onEvent({ type: "text_delta", text: line + "\n" });
       },
-    });
+    }));
 
     const durationMs = Date.now() - start;
     if (exitCode !== 0 || failure) {
@@ -413,9 +416,7 @@ export class CodexCliAdapter implements AgentAdapter {
     if (req.providerSessionId) args.push(req.providerSessionId);
     args.push("-");
 
-    const fullPrompt = req.systemPrompt
-      ? `[System Instructions]\n${req.systemPrompt}\n\n[User Request]\n${req.prompt}`
-      : req.prompt;
+    const fullPrompt = nativePrompt(req);
 
     let capturedSessionId = req.providerSessionId;
     let outputText = "";
@@ -552,9 +553,7 @@ export class GeminiCliAdapter implements AgentAdapter {
       args.push("-m", req.model);
     }
 
-    const fullPrompt = req.systemPrompt
-      ? `${req.systemPrompt}\n\n${req.prompt}`
-      : req.prompt;
+    const fullPrompt = await cliPrompt(req);
 
     let capturedSessionId = req.providerSessionId;
     let outputText = "";

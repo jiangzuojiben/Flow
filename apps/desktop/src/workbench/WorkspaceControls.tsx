@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import { ArrowDownWideNarrow, Bell, Check, Folder, GitBranch, Layers, ListFilter, Search } from "lucide-react";
+import { Activity, ArrowDownWideNarrow, Bell, Check, Folder, GitBranch, Layers, ListFilter, Search } from "lucide-react";
 import type { ProjectRecord } from "@flow/shared";
 import { desk } from "./actions";
 import { Action, Popup } from "./ui";
@@ -48,6 +48,9 @@ function ProjectFilter({ projects, view, clear }: FilterProps) {
       <Choice checked={view.status === "pending"} onClick={() => configure({ status: "pending" })}>
         <Bell/><span className="truncate">仅看待审批</span>
       </Choice>
+      <Choice checked={view.status === "running"} onClick={() => configure({ status: "running" })}>
+        <Activity/><span className="truncate">仅看运行中的会话</span>
+      </Choice>
     </div>
     {(projects.length > 1 || !!ids.length) && <>
       <hr/>
@@ -93,7 +96,7 @@ export function WorkspaceControls(props: FilterProps) {
       className={"icon-btn" + (view.groupBy !== "project" || view.sortBy !== "default" ? " workspace-option-active" : "")}>
       <div role="group" aria-label="分组">
         <div className="menu-title">分组</div>
-        {([["project", "按项目分组"], ["status", "按状态分组"], ["none", "不分组"]] as const).map(([groupBy, label]) =>
+        {([["project", "按项目分组"], ["stage", "按看板进度分组"], ["status", "按状态分组"], ["none", "不分组"]] as const).map(([groupBy, label]) =>
           <Choice key={groupBy} checked={view.groupBy === groupBy} onClick={() => configure({ groupBy })}>
             <span className="truncate">{label}</span>
           </Choice>)}
@@ -119,6 +122,7 @@ export function FilterSummary({ projects, view, hidden, clear }: FilterProps & {
     view.hideDefaultBranch && "隐藏默认分支",
     view.status === "unread" && "未读",
     view.status === "pending" && "待审批",
+    view.status === "running" && "会话运行中",
   ].filter(Boolean).join(" · ");
   return <div className="workspace-filter-summary">
     <span className="truncate" title={summary}>{hidden ? "当前项已隐藏 · " : ""}{summary}</span>

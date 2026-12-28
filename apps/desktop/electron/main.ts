@@ -127,30 +127,32 @@ function closeSplashWindow(): void {
   win.close();
 }
 
-function stopManagedServerNow(): Promise<void> {
+function stopManagedServerNow(forUpdate = false): Promise<void> {
   const child = managedServerProcess;
   if (!child?.pid || child.exitCode !== null || child.signalCode !== null) {
     managedServerProcess = null;
     return Promise.resolve();
   }
-  return new Promise((done) => {
-    const force = setTimeout(() => {
-      try { child.kill(); } catch { /* ignore */ }
-    }, 3000);
-    child.once("exit", () => {
-      clearTimeout(force);
+  return new Promise((done, reject) => {
+    const onExit = () => {
+      clearTimeout(timeout);
       if (managedServerProcess === child) managedServerProcess = null;
       done();
-    });
-    if (child.connected) {
-      child.send("flow:shutdown", (err) => {
-        if (err) {
-          try { child.kill(); } catch { /* ignore */ }
-        }
-      });
-    } else {
+    };
+    const fallback = () => {
+      if (forUpdate) {
+        clearTimeout(timeout);
+        child.off("exit", onExit);
+        reject(new Error("本地运行时未正常停止，已取消安装。请稍后重试。"));
+        return;
+      }
       try { child.kill(); } catch { /* ignore */ }
-    }
+    };
+    const timeout = setTimeout(fallback, forUpdate ? 10_000 : 3000);
+    child.once("exit", onExit);
+    if (child.connected) {
+      child.send("flow:shutdown", err => { if (err) fallback(); });
+    } else fallback();
   });
 }
 
@@ -380,7 +382,7 @@ function registerIpcHandlers(): void {
     app.quit();
   });
 
-  registerAppUpdater(() => mainWindow);
+  registerAppUpdater(() => mainWindow, () => stopManagedServerNow(true));
 
   ipcMain.handle("flow:list-orca-projects", event => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {

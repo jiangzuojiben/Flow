@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { zstdDecompressSync } from "node:zlib";
 import type { AgentProviderId } from "@flow/shared";
 import type { ParsedTranscriptTurn, ResolvedTranscript } from "./transcriptResolver.js";
+import { nativeUserText } from "./nativePrompt.js";
 
 type Entry = Record<string, unknown>;
 function obj(value: unknown): Entry {
@@ -61,7 +62,7 @@ function history(search: Search, id: string, path: string) {
     const when = typeof time === "number" ? new Date(time).getTime() : Date.parse(str(time));
     const externalId = [search.providerId, id, turns.length, role].join(":");
     turns.push({
-      externalId, role, content: text.trim(), toolEvents: [],
+      externalId, role, content: role === "user" ? nativeUserText(text.trim()) : text.trim(), toolEvents: [],
       timestamp: new Date(Number.isFinite(when) ? when : timestamp).toISOString(),
     });
   };

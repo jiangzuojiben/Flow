@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { canLaunch, supportsEffort } from "@flow/shared";
+import { ANTIGRAVITY_EFFORTS, canLaunch, supportsEffort } from "@flow/shared";
 import type {
   AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
@@ -13,6 +13,7 @@ import { AgentIcon, Avatar } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import { textLogs } from "./TicketAttachments";
 import { useTicketReview } from "./TicketReview";
+import { useAgentModels } from "../../workbench/useAgentModels";
 
 export const STATUS_LABELS: Record<TicketStatus, string> = {
   open: "待认领",
@@ -148,9 +149,11 @@ export function ProjectBadge({ projectId }: { projectId: string }) {
 
 function candidateEfforts(providerId: AgentProviderId, agent?: AgentCliHealth, modelId?: string, currentEffort?: string): string[] {
   if (!supportsEffort(providerId)) return [];
-  const matched = modelId ? agent?.models?.find(m => m.id === modelId) : undefined;
+  const matched = agent?.models?.find(m => m.id === (modelId || agent.defaultModel));
   let base: string[] = [];
-  if (matched?.efforts?.length) {
+  if (providerId === "antigravity") {
+    base = matched?.efforts ?? ANTIGRAVITY_EFFORTS;
+  } else if (matched?.efforts?.length) {
     base = matched.efforts;
   } else {
     const observed = [...new Set(agent?.models?.flatMap(m => m.efforts) ?? [])];
@@ -216,6 +219,7 @@ export function TicketAgentField({
     : undefined;
 
   const currentAgent = value ? installedAgents.find(a => a.providerId === value.providerId) : undefined;
+  useAgentModels(currentAgent);
   const knownModels = currentAgent?.models ?? [];
   const modelInList = !value?.model || knownModels.some(m => m.id === value.model);
   const showCustomInput = Boolean(value) && (manualModel || !knownModels.length || !modelInList);
@@ -288,6 +292,7 @@ export function TicketAgentField({
               onChange({
                 ...value,
                 model: e.target.value ? m || undefined : undefined,
+                effort: undefined,
               });
             }}
           />
@@ -300,7 +305,7 @@ export function TicketAgentField({
               onClick={() => {
                 setManualModel(false);
                 if (value.model && !knownModels.some(m => m.id === value.model)) {
-                  onChange({ ...value, model: undefined });
+                  onChange({ ...value, model: undefined, effort: undefined });
                 }
               }}
             >
@@ -323,7 +328,7 @@ export function TicketAgentField({
             onChange({
               ...value,
               model: v || undefined,
-              effort: picked?.defaultEffort ?? value.effort,
+              effort: picked?.defaultEffort,
             });
           }}
         >

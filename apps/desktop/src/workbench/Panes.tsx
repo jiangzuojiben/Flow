@@ -11,9 +11,10 @@ import { useDraftStatus } from "./promptDrafts";
 import { useActivity } from "./activity";
 import {
   closeTab, deleteChat, desk, flow, merge, newAgent, newBrowser, newChat, newFile, newTerminal, reopen, report, restartTerminal,
-  show, split, switchPane, switchSurface, toggleExpanded,
+  show, split, switchPane, toggleExpanded,
 } from "./actions";
-import { activeTab, getChat, moveTab, moveToSplit, providerNames, surfaceAction, tabName, worktreeName, type Group, type Tab } from "./tabs";
+import { activeTab, getChat, moveTab, moveToSplit, providerNames, tabName, worktreeName, type Group, type Tab } from "./tabs";
+import { SurfaceSwitch } from "./SurfaceSwitch";
 import { shortcutLabel } from "./keybindings";
 import { PaneCanvas } from "./PaneCanvas";
 import { PaneDrop, tabDragType } from "./PaneDrop";
@@ -72,7 +73,6 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
   wt: WorktreeRecord; groups: Group[]; index: number; top: boolean; topRight: boolean; setDrag: (id?: string) => void;
 }) {
   const snap = useFlowStore(s => s.snapshot);
-  const switching = useFlowStore(s => s.switchingSurface);
   const prefs = useDesk(s => s.prefs);
   const closed = useDesk(s => s.layouts[wt.id]?.closed.length);
   const expanded = useDesk(s => s.layouts[wt.id]?.expanded);
@@ -84,8 +84,6 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
   const group = groups[index];
   const tab = activeTab(group);
   const chat = getChat(tab, snap);
-  const cli = chat && "surface" in chat && chat.surface === "cli";
-  const agent = chat && snap.installedAgents.find(a => a.providerId === chat.providerId);
   useLayoutEffect(() => {
     strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [group.active, tab.pinned, expanded]);
@@ -164,10 +162,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
     {expanded && <IconButton label="还原窗格" shortcut="expandPane" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>
       <Popup label="窗格操作" trigger={<Ellipsis/>} align="end" width={244}>
-        {chat && agent?.supportsStructuredChat && agent.supportsInteractiveCli && <Action icon={cli ? <MessageSquare/> : <SquareTerminal/>} shortcut="switchSurface"
-          disabled={switching || "status" in chat && chat.status === "running"} onClick={() => report(switchSurface(wt.id, tab))}>
-          {surfaceAction(chat, agent).label}
-        </Action>}
+        {chat && <SurfaceSwitch chat={chat} wtId={wt.id} menu/>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
         <TabOptions wtId={wt.id} tab={tab}/>
         <hr/>

@@ -52,6 +52,9 @@ try {
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"],
   });
   const page = await app.firstWindow();
+  // Leave space for the queue and response so the timeline doesn't move
+  // under the pointer between measuring a range and releasing the drag.
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setContentSize(1460, 1080));
   page.setDefaultTimeout(8500);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -90,6 +93,35 @@ try {
   assert.equal(await preview.count(), 0);
   await right.press("Control+w");
   await right.waitFor({ state: "hidden" });
+  const anchor = page.locator('[data-message="answer"] .message-body strong');
+  const sideQuestion = async (shortcut = "Control+e") => {
+    await anchor.selectText();
+    await button("Side Question").waitFor();
+    await page.keyboard.press(shortcut);
+    const question = page.getByLabel("只读追问", { exact: true });
+    await question.fill("为什么？");
+    await question.press("Enter");
+    await page.locator(".side-author").first().waitFor();
+    return question;
+  };
+  const side = await sideQuestion();
+  const model = page.getByLabel("Side Question 模型", { exact: true });
+  await model.fill("temporary-model");
+  await side.fill("继续解释");
+  await side.press("Enter");
+  await page.locator(".side-author").nth(1).waitFor();
+  assert.match(await page.locator(".side-author").nth(1).innerText(), /temporary-model/);
+  assert.equal(server.store.listSessionMessages(session.id).length, 1);
+  await button("引用最新回答").click();
+  await preview.getByText(/引用 Side Question/).waitFor();
+  await anchor.selectText();
+  await button("引用回复").waitFor();
+  await page.keyboard.press("Control+l");
+  await preview.nth(1).waitFor();
+  await button("取消引用").first().click();
+  assert.equal(await preview.locator("strong").innerText(), "引用 Flow Mock");
+  await button("取消引用").click();
+  assert.equal(await input.inputValue(), "已有草稿继续写");
   await select("answer", "只选这段");
   await input.press("Enter");
   const sent = page.locator(".from-user .message-body");
@@ -112,6 +144,22 @@ try {
   await page.locator(".queued-row").filter({ hasText: "下一轮" }).waitFor();
   assert.equal(server.store.getSnapshot().agentSessions[0].queue.items.at(-1).preview, "> 引用 Flow Mock\n> 只选这段\n\n下一轮");
   assert.equal(await preview.count(), 0);
+  await page.keyboard.press("Control+,");
+  await button("聊天与输入").click();
+  await page.getByLabel("Side Question 智能体", { exact: true }).selectOption("mock");
+  assert.equal(await model.inputValue(), "");
+  await model.fill("saved-model");
+  await button("键盘快捷键").click();
+  await button("录制「Side Question 只读追问」的快捷键").click();
+  await page.keyboard.press("Alt+e");
+  await button("关闭设置").click();
+  await sideQuestion("Alt+e");
+  assert.equal(await model.inputValue(), "saved-model");
+  await button("升级为新聊天").click();
+  await sent.filter({ hasText: "为什么？" }).waitFor();
+  assert.equal(server.store.getSnapshot().agentSessions.length, 2);
+  assert.equal(server.store.getSnapshot().agentSessions.find(s => s.id !== session.id).model, "saved-model");
+  assert.equal(server.store.listSessionMessages(session.id).length, 3);
   await page.locator(".bot-main").filter({ hasText: "选区群聊" }).click();
   await button("讨论模式").click();
   await page.getByRole("menuitem", { name: "仅发消息" }).click();

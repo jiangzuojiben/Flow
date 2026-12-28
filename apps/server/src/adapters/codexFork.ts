@@ -1,5 +1,6 @@
 import { isAbsolute, relative } from "node:path";
 import type { SessionMessageRecord } from "@flow/shared";
+import { nativeUserText } from "../sessions/nativePrompt.js";
 import { resolveProgram } from "./agentLaunch.js";
 import { record, records, startAgentRpc, stringValue, type AgentRpc, type ObjectValue } from "./agentRpc.js";
 import type { AgentSettingsService } from "./agentSettings.js";
@@ -17,7 +18,11 @@ function matchesText(turn: ObjectValue, prompts: SessionMessageRecord[], reply: 
   const answers = items.filter(item => item.type === "agentMessage" || item.type === "plan");
   return users.length === prompts.length && users.every((user, i) => {
     const blocks = records(user.content);
-    return blocks.filter(b => b.type === "text").map(b => b.text).join("") === prompts[i].content &&
+    // codex exec receives Flow's workspace instructions inline on Git projects.
+    const text = blocks.filter(b => b.type === "text").map(b => b.text).join("");
+    const unwrapped = nativeUserText(text);
+    const legacy = text.replace(/^\[System Instructions\]\r?\n[\s\S]*?\r?\n\r?\n\[User Request\]\r?\n/, "");
+    return (text === prompts[i].content || unwrapped === prompts[i].content || legacy === prompts[i].content) &&
       blocks.filter(b => b.type === "image" || b.type === "localImage").length === (prompts[i].imageCount ?? 0);
   }) && answers.map(item => item.text).join("\n") === reply.content;
 }

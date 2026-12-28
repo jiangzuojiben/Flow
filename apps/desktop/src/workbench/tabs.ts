@@ -8,6 +8,7 @@ import { insertPane, normalizePanes, type PaneSplit } from "./paneLayout";
 import { pinnedFirst, tabAppearance, type TabAppearance } from "./tabAppearance";
 export const providerNames = agentNames;
 export const effortNames: Record<string, string> = {
+  none: "无",
   minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高", ultra: "极高", persistent: "持续",
 };
 
@@ -59,7 +60,9 @@ export function draft(agents: AgentCliHealth[], settings: AgentSettings, bot?: R
 }
 
 export function worktreeName(wt: WorktreeRecord) {
-  return wt.isMainCheckout && wt.name.endsWith(" (main)") ? wt.branch : wt.name;
+  if (!wt.isMainCheckout || !wt.name.endsWith(" (main)")) return wt.name;
+  // The synthetic "folder" branch is identical for all non-Git projects.
+  return wt.baseCommit === "NONE" ? wt.name.slice(0, -" (main)".length) : wt.branch;
 }
 
 export { workspaceShortcuts } from "./workspaceList";
@@ -74,7 +77,10 @@ export function tabName(tab: Tab, snap: AppStateSnapshot) {
   }
   const chat = tab.kind === "draft" ? tab : snap.agentSessions.find(s => s.id === tab.id);
   if (!chat) return "聊天";
-  const bot = snap.roleBots.find(b => b.id === chat.botId);
+  return chatTitle(chat, snap.roleBots.find(b => b.id === chat.botId));
+}
+
+export function chatTitle(chat: DraftTab | AgentSessionRecord, bot?: RoleBotRecord) {
   const cli = "surface" in chat && chat.surface === "cli";
   const provider = providerNames[chat.providerId];
   if (chat.title && chat.title !== provider + " CLI" && chat.title !== provider + " Chat") return chat.title;
@@ -86,14 +92,31 @@ export function getChat(tab: Tab, snap: AppStateSnapshot): DraftTab | AgentSessi
   return tab.kind === "session" ? snap.agentSessions.find(s => s.id === tab.id) : undefined;
 }
 
-export function surfaceAction(chat: DraftTab | AgentSessionRecord, agent?: AgentCliHealth) {
+export function surfaceAction(chat: DraftTab | AgentSessionRecord, agent?: AgentCliHealth, state: {
+  sending?: boolean; reading?: boolean; approval?: boolean; pendingReceipt?: boolean;
+} = {}) {
   const fromCli = "surface" in chat && chat.surface === "cli";
   const target = fromCli ? "chat" : "cli";
   const compatible = agentPermissions(chat.providerId, target).includes(chat.policy);
-  const noResume = !fromCli && "providerSessionId" in chat && !!chat.providerSessionId && !agent?.supportsSessionResume;
-  const separate = !compatible || noResume;
+  const session = "surface" in chat ? chat : undefined;
+  const native = !!session?.providerSessionId;
+  const noResume = !fromCli && native && !agent?.supportsSessionResume;
+  const missingId = !fromCli && !native && !!(session?.lastMessage || session?.lastMessageStatus || session?.lastTurnCompletedAt);
+  const reason = !compatible ? `目标模式不支持“${permissionLabels[chat.policy]}”。` :
+    noResume ? "该智能体不支持从聊天续接终端。" : missingId ? "聊天已有记录，但没有可续接的原生会话 ID。" : "";
+  const separate = !!reason;
+  const blocked = state.sending ? "正在发送，请稍后切换。" : state.reading ? "请等待附件读取完成。" :
+    state.approval ? "请先处理智能体的提问或审批。" :
+    fromCli ? "" : state.pendingReceipt && !separate ? "有未确认的发送，请先在聊天中核对草稿和待发队列。" :
+    session?.status === "running" || session?.turn ? "请等本轮完成或停止后再切换。" :
+    session?.status === "waiting_gate" ? "请先处理当前会话的待决事项。" :
+    session?.queue?.items.length && !session.queue.paused ? "队列正在发送，请先暂停队列或等待发送完成。" : "";
+  const detail = separate ? reason + "将保留当前标签页，另开独立会话。" : fromCli ?
+    native ? "同步本地记录，结束关联的 CLI 并返回同一聊天。" : "先查找可续接的记录。无法确认时保留终端并打开新聊天。" :
+    (native ? "使用原生会话 ID 续接当前对话。" : "在当前标签页启动 CLI。") +
+    (chat.botId ? "Bot 角色设置仅用于聊天。" : "");
   return {
-    target, separate, compatible,
+    target, separate, compatible, reason, blocked, detail,
     label: fromCli ? separate ? "新建聊天" : "返回聊天" : separate ? "新建 CLI 标签页" : "切换至 CLI",
   } as const;
 }
@@ -201,6 +224,14 @@ export function reconcile(layout: Layout | undefined, wtId: string, snap: AppSta
   return target;
 }
 
+// Editing metadata from a session list must not reopen a closed draft,
+// activate a background tab or bring its old configuration back.
+export function renameLocalTab(layout: Layout, id: string, title: string): Layout {
+  const rename = (tab: Tab) => tab.id === id && (tab.kind === "draft" || tab.kind === "terminal")
+    ? { ...tab, title: title.trim() } : tab;
+  return { ...layout, groups: layout.groups.map(g => ({ ...g, tabs: g.tabs.map(rename) })), closed: layout.closed.map(rename) };
+}
+
 export function openTab(layout: Layout, tab: Tab, groupIndex = layout.focused): Layout {
   if (layout.floating) {
     const visible = tab.id === layout.floating.id;
@@ -229,6 +260,18 @@ export function splitTab(layout: Layout, tab: Tab, direction: Direction, paneId?
   if (index < 0) return openTab(cleaned, tab);
   const next = insertPane(cleaned, makeGroup(tab), direction, index);
   return { ...next, closed: next.closed.filter(t => t.id !== tab.id) };
+}
+
+/** Reveal both conversations without cloning a tab or disturbing an existing split. */
+export function openBeside(layout: Layout, sourceId: string, tab: Tab): Layout {
+  const source = layout.groups.find(g => g.tabs.some(t => t.id === sourceId));
+  if (!source || sourceId === tab.id) return openTab(layout, tab);
+  const original = source.tabs.find(t => t.id === sourceId)!;
+  const next = openTab({ ...layout, expanded: false }, original);
+  const existing = layout.groups.find(g => g.tabs.some(t => t.id === tab.id));
+  if (existing && source !== existing) return openTab(next, tab);
+  const target = [...source.tabs, ...layout.closed].find(t => t.id === tab.id) ?? tab;
+  return splitTab(next, target, "right");
 }
 
 export function moveToSplit(layout: Layout, id: string, to: number, direction: Direction): Layout {

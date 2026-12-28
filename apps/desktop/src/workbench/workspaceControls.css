@@ -24,3 +24,9 @@
 .wt-meta .workspace-project { max-width: 45%; color: var(--muted); margin-right: 3px; }
 .project-title .project-id { min-width: max-content; white-space: nowrap; }
 .project-title.workspace-status-heading { height: 30px; color: var(--muted); }
+.stage-icon.stage-todo { color: var(--muted); }
+.stage-icon.stage-in-progress { color: var(--accent); }
+.stage-icon.stage-in-review { color: light-dark(#7b49af, #c8a6fa); }
+.stage-icon.stage-completed { color: light-dark(#167452, #76cca0); }
+.wt-meta .stage-menu { width: 18px; height: 18px; margin-left: -2px; }
+.wt-meta .stage-menu svg { width: 13px; height: 13px; }

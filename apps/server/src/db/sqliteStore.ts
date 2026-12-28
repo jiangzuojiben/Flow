@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { contextUsage, UI_REVIEW_DECISIONS } from "@flow/shared";
+import { contextUsage, defaultWorkspaceStage, isWorkspaceStage, UI_REVIEW_DECISIONS } from "@flow/shared";
 import type {
   AgentSessionRecord,
   AppStateSnapshot,
@@ -98,11 +98,12 @@ export class FlowSqliteStore {
   readonly db: DatabaseSync;
   private listeners = new Set<StoreListener>();
   private pendingEvents?: DomainEventRecord[];
-  private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals"> =
+  private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals" | "agentQuotas"> =
     () => ({ installedAgents: [] });
   teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
   private epicAutoRunsProvider: () => EpicAutoRunRecord[] = () => [];
+  private dispatchesProvider: () => NonNullable<AppStateSnapshot["dispatches"]> = () => [];
   private liveTurn: (sessionId: string) => AgentSessionRecord["turn"] = () => undefined;
 
   constructor(dbPath: string) {
@@ -122,6 +123,15 @@ export class FlowSqliteStore {
         revision INTEGER NOT NULL,
         prefs TEXT NOT NULL,
         environment TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS agent_catalog (
+        provider TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        executable TEXT NOT NULL,
+        metadata TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY(provider, scope)
       );
 
       CREATE TABLE IF NOT EXISTS domain_events (
@@ -206,7 +216,25 @@ export class FlowSqliteStore {
         request_id TEXT NOT NULL UNIQUE,
         source_session_id TEXT NOT NULL,
         source_message_id TEXT NOT NULL,
-        inherited_message_id TEXT NOT NULL
+        inherited_message_id TEXT NOT NULL,
+        history_only INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE TABLE IF NOT EXISTS session_checkpoints (
+        message_id TEXT PRIMARY KEY REFERENCES session_messages(id) ON DELETE CASCADE,
+        before_json TEXT NOT NULL,
+        after_json TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS session_rewinds (
+        request_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES agent_sessions(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        restore_files INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        native_id TEXT,
+        restored_count INTEGER
       );
 
       -- A missing verified ID means that the request may have reached Codex.
@@ -498,11 +526,17 @@ export class FlowSqliteStore {
     `);
 
     initReviewNotes(this.db);
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('worktrees') WHERE name = 'stage'").get()) {
+      this.db.exec("ALTER TABLE worktrees ADD COLUMN stage TEXT NOT NULL DEFAULT 'in-progress'");
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
       this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
     }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'memory_rules_json'").get()) {
       this.db.exec("ALTER TABLE projects ADD COLUMN memory_rules_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_forks') WHERE name = 'history_only'").get()) {
+      this.db.exec("ALTER TABLE session_forks ADD COLUMN history_only INTEGER NOT NULL DEFAULT 0");
     }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('agent_sessions') WHERE name = 'fast'").get()) {
       this.db.exec("ALTER TABLE agent_sessions ADD COLUMN fast INTEGER");
@@ -605,6 +639,10 @@ export class FlowSqliteStore {
 
   setEpicAutoRunsProvider(provider: () => EpicAutoRunRecord[]): void {
     this.epicAutoRunsProvider = provider;
+  }
+
+  setDispatchesProvider(provider: FlowSqliteStore["dispatchesProvider"]): void {
+    this.dispatchesProvider = provider;
   }
 
   setLiveTurnProvider(provider: FlowSqliteStore["liveTurn"]): void {
@@ -717,8 +755,8 @@ export class FlowSqliteStore {
           .prepare(
             `INSERT INTO worktrees (
                id, project_id, name, branch, path, base_ref, base_commit,
-               is_main_checkout, parent_worktree_id, status, comment, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               is_main_checkout, parent_worktree_id, status, comment, stage, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(path) DO UPDATE SET
                branch = excluded.branch,
                base_commit = excluded.base_commit,
@@ -736,6 +774,7 @@ export class FlowSqliteStore {
             null,
             mainWorktree.status,
             mainWorktree.comment ?? null,
+            mainWorktree.stage ?? defaultWorkspaceStage,
             mainWorktree.createdAt,
             mainWorktree.updatedAt
           );
@@ -782,14 +821,15 @@ export class FlowSqliteStore {
         name: worktree.name,
         branch: worktree.branch,
         path: worktree.path,
+        stage: worktree.stage ?? defaultWorkspaceStage,
       },
       () => {
         this.db
           .prepare(
             `INSERT INTO worktrees (
                id, project_id, name, branch, path, base_ref, base_commit,
-               is_main_checkout, parent_worktree_id, status, comment, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+               is_main_checkout, parent_worktree_id, status, comment, stage, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             worktree.id,
@@ -803,6 +843,7 @@ export class FlowSqliteStore {
             worktree.parentWorktreeId ?? null,
             worktree.status,
             worktree.comment ?? null,
+            worktree.stage ?? defaultWorkspaceStage,
             worktree.createdAt,
             worktree.updatedAt
           );
@@ -810,16 +851,22 @@ export class FlowSqliteStore {
     );
   }
 
-  updateWorktree(worktreeId: string, name?: string, comment?: string): WorktreeRecord {
+  updateWorktree({ worktreeId, name, comment, stage, expectedStage }: Command<"worktree.update">): WorktreeRecord {
     const current = this.getWorktree(worktreeId);
     if (!current) throw new Error("找不到这个工作区");
+    if (stage !== undefined && !isWorkspaceStage(stage)) throw new Error("无效的工作区进度");
+    if (expectedStage !== undefined && expectedStage !== current.stage) {
+      throw new Error("工作区进度已变化，请核对最新进度后再操作。");
+    }
     const next = {
       name: name?.trim() || current.name,
-      comment: comment === undefined ? current.comment : comment.trim(),
+      comment: comment === undefined ? current.comment : comment.trim() || undefined,
+      stage: stage ?? current.stage ?? defaultWorkspaceStage,
     };
+    if (next.name === current.name && next.comment === current.comment && next.stage === current.stage) return current;
     this.appendEvent("worktree.updated", worktreeId, next, () => {
-      this.db.prepare("UPDATE worktrees SET name = ?, comment = ?, updated_at = ? WHERE id = ?")
-        .run(next.name, next.comment || null, new Date().toISOString(), worktreeId);
+      this.db.prepare("UPDATE worktrees SET name = ?, comment = ?, stage = ?, updated_at = ? WHERE id = ?")
+        .run(next.name, next.comment ?? null, next.stage, new Date().toISOString(), worktreeId);
     });
     return this.getWorktree(worktreeId)!;
   }
@@ -963,7 +1010,7 @@ export class FlowSqliteStore {
 
   getAgentSession(sessionId: string): AgentSessionRecord | undefined {
     const row = this.db
-      .prepare(`SELECT s.*, f.source_session_id, f.source_message_id, f.inherited_message_id
+      .prepare(`SELECT s.*, f.source_session_id, f.source_message_id, f.inherited_message_id, f.history_only
         FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id WHERE s.id = ?`)
       .get(sessionId) as Record<string, unknown> | undefined;
     return row ? this.mapSession(row) : undefined;
@@ -2370,7 +2417,7 @@ export class FlowSqliteStore {
         AS last_message,
         (SELECT m.status FROM session_messages m
           WHERE m.session_id = s.id AND m.role = 'assistant' ORDER BY m.created_at DESC, m.rowid DESC LIMIT 1)
-        AS last_message_status, f.source_session_id, f.source_message_id, f.inherited_message_id
+        AS last_message_status, f.source_session_id, f.source_message_id, f.inherited_message_id, f.history_only
         FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id ORDER BY s.updated_at DESC`)
       .all() as Array<Record<string, unknown>>;
     const planRows = this.db
@@ -2408,6 +2455,7 @@ export class FlowSqliteStore {
 
     const queues = queuePreviews(this.db);
     const epicAutoRuns = this.epicAutoRunsProvider();
+    const dispatches = this.dispatchesProvider();
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
@@ -2428,6 +2476,7 @@ export class FlowSqliteStore {
       uiReviewItems: this.db.prepare(`${uiReviewQuery} ORDER BY r.created_at DESC, r.rowid DESC`).all()
         .map(r => this.mapUiReview(r)),
       ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
+      ...(dispatches.length ? { dispatches } : {}),
       teamHub: this.teamHub,
       localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()
         .map(r => JSON.parse(String(r.record_json)) as LocalTempTicketRecord),
@@ -2487,6 +2536,7 @@ export class FlowSqliteStore {
       isMainCheckout: Boolean(r.is_main_checkout),
       parentWorktreeId: r.parent_worktree_id ? String(r.parent_worktree_id) : undefined,
       status: String(r.status) as WorktreeRecord["status"],
+      stage: isWorkspaceStage(r.stage) ? r.stage : defaultWorkspaceStage,
       comment: r.comment ? String(r.comment) : undefined,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
@@ -2508,6 +2558,7 @@ export class FlowSqliteStore {
       forkedFrom: r.source_session_id ? {
         sessionId: String(r.source_session_id), messageId: String(r.source_message_id),
         inheritedMessageId: String(r.inherited_message_id),
+        ...(r.history_only ? { historyOnly: true } : {}),
       } : undefined,
       lastMessageStatus: r.last_message_status
         ? (String(r.last_message_status) as import("@flow/shared").SessionMessageRecord["status"])

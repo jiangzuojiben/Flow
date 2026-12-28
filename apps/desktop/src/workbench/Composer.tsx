@@ -1,11 +1,11 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
 } from "lucide-react";
 import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type SendNow, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { useBuffers, useDesk, blankPrompt, queueRequest, reserveQueueRequest, updatePrompt, type Attachment } from "./desk";
+import { useBuffers, useDesk, blankPrompt, markReading, markSending, queueRequest, reserveQueueRequest, updatePrompt, useSending, type Attachment } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
@@ -13,9 +13,10 @@ import { DraftAttachment } from "./DraftAttachment";
 import { checkLimits, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
-  notice, report, show, splitFromChat, switchSurface,
+  notice, report, show, splitFromChat,
 } from "./actions";
-import { providerNames, surfaceAction, type DraftTab } from "./tabs";
+import { providerNames, type DraftTab } from "./tabs";
+import { SurfaceSwitch } from "./SurfaceSwitch";
 import { Action, IconButton, Popup } from "./ui";
 import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
@@ -29,7 +30,7 @@ import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
-import { completionToken, slashChoices, type ComposerChoice } from "./composerChoices";
+import { agentDeclares, choiceGroup, completionToken, slashChoices, type ComposerChoice } from "./composerChoices";
 import { useComposerCatalog } from "./useComposerCatalog";
 import { matchingFiles, useFiles } from "./useFiles";
 
@@ -41,9 +42,10 @@ export function Composer({ wt, chat, focused }: Props) {
   const connected = useFlowStore(s => s.connected);
   const prompt = useBuffers(s => s.prompts[chat.id] ?? blankPrompt);
   const sendWithMod = useDesk(s => s.prefs.sendWithMod);
-  const [sending, setSending] = useState(false);
+  const switching = useFlowStore(s => s.switchingSessionId === chat.id);
+  const sending = useSending(s => s.ids.has(chat.id)) || switching;
   const submitting = useRef(false);
-  const [reading, setReading] = useState(0);
+  const reading = useSending(s => s.reading[chat.id] ?? 0);
   const [index, setIndex] = useState(0);
   const [dragging, setDragging] = useState(false);
   const [host, setHost] = useState("本机");
@@ -77,7 +79,8 @@ export function Composer({ wt, chat, focused }: Props) {
   const token = completionToken(prefix);
   const mention = !recoveryOnly && token.startsWith("@");
   const files = useFiles(mention ? wt.id : undefined);
-  const catalog = useComposerCatalog(!recoveryOnly && token.startsWith("/") && connected && !unavailable, wt,
+  const split = /^\/split(?:\s|$)/i.test(text.trimStart());
+  const catalog = useComposerCatalog(!recoveryOnly && (token.startsWith("/") || split) && connected && !unavailable, wt,
     chat.providerId, draft ? undefined : chat.id, snapshot.agentSettings?.revision);
   const choices: ComposerChoice[] = mention
     ? matchingFiles(files.paths, token.slice(1), 10).map(token => ({ kind: "file", token, source: "" }))
@@ -105,7 +108,8 @@ export function Composer({ wt, chat, focused }: Props) {
   }, [selected, token]);
 
   const attach = async (list: FileList, replace?: Attachment) => {
-    setReading(n => n + 1);
+    if (useFlowStore.getState().switchingSessionId === chat.id) return;
+    markReading(chat.id, true);
     try {
       const next = await readAttachments([...list], allowImages);
       const current = useBuffers.getState().prompts[chat.id]?.attachments ?? [];
@@ -114,7 +118,7 @@ export function Composer({ wt, chat, focused }: Props) {
       checkLimits(attachments);
       update({ attachments });
       input.current?.focus();
-    } finally { setReading(n => n - 1); }
+    } finally { markReading(chat.id, false); }
   };
 
   const choose = (choice: ComposerChoice) => {
@@ -139,24 +143,29 @@ export function Composer({ wt, chat, focused }: Props) {
     }
   };
   const send = async (sendNow?: SendNow) => {
-    if (!sendNow && /^\/split(?:\s|$)/i.test(text.trim())) {
+    if (catalog.loading && (split || token === text)) return;
+    const declared = agentDeclares(text, catalog.entries);
+    if (!sendNow && split && !declared) {
       update({ text: text.trim().replace(/^\/split\s*/i, "") });
       return splitFromChat(wt, chat);
     }
     if (disabled || submitting.current) return;
     const builtin = choices.find(choice => choice.kind === "builtin" && choice.token === token && token === text);
-    if (builtin) return choose(builtin);
+    if (builtin && !declared) return choose(builtin);
     input.current?.focus({ preventScroll: true });
     submitting.current = true;
-    setSending(true);
+    markSending(chat.id, true);
     let id = chat.id;
     try {
       const images = prompt.attachments.flatMap(a => a.image ? [a.image] : []);
       const reviewRefs = reviewsForSend(prompt, useReviews.getState().notes);
       const body = prompt.pastes?.length ? text : text.trim();
-      const content = [formatReply(body, prompt.quote), ...prompt.attachments.filter(a => !a.image)
+      const content = [formatReply(body, prompt.quotes), ...prompt.attachments.filter(a => !a.image)
         .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
-      if (draft) id = await materialize(wt.id, chat, "chat");
+      if (draft) {
+        id = await materialize(wt.id, chat, "chat");
+        markSending(id, true);
+      }
       if (useBuffers.getState().prompts[id] !== prompt) {
         if (sendNow?.kind === "interrupt") throw new Error("草稿已更新，请检查后再发送。");
         notice("草稿已更新，请检查后再发送。");
@@ -186,7 +195,8 @@ export function Composer({ wt, chat, focused }: Props) {
       fail(failure);
     } finally {
       submitting.current = false;
-      setSending(false);
+      markSending(chat.id, false);
+      if (id !== chat.id) markSending(id, false);
     }
   };
   const stop = () => {
@@ -195,8 +205,10 @@ export function Composer({ wt, chat, focused }: Props) {
   };
   const keyDown = (e: KeyboardEvent<HTMLElement>) => {
     if (composing || inputMethodActive(e.nativeEvent)) return;
+    if (useFlowStore.getState().switchingSessionId === chat.id) return;
     if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
     if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
+    if (catalog.loading && !mention && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -209,7 +221,6 @@ export function Composer({ wt, chat, focused }: Props) {
         return;
       }
     }
-    if (catalog.loading && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
       if (e.repeat) return;
@@ -260,18 +271,22 @@ export function Composer({ wt, chat, focused }: Props) {
         {choices.map((choice, i) => {
           const origin = choice.kind === "builtin" ? "Flow 内置" :
             providerNames[chat.providerId] + (choice.kind === "skill" ? " 技能" : " 命令");
-          return <button key={choice.kind + ":" + choice.token} role="option" className="menu-row"
-            title={mention ? choice.token : [choice.token, origin, choice.source].join(" · ")}
-            aria-selected={i === selected} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
-            {mention ? <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
-            <span className="truncate">{choice.token}</span>
-            {!mention && <><small className="truncate">{choice.source}</small><small className="choice-origin">{origin}</small></>}
-          </button>;
+          const group = choiceGroup(choice);
+          return <Fragment key={choice.kind + ":" + choice.token}>
+            {group && (!i || choiceGroup(choices[i - 1]) !== group) && <div className="menu-title">{group}</div>}
+            <button role="option" className="menu-row"
+              title={mention ? choice.token : [choice.token, origin, choice.description, choice.source].filter(Boolean).join(" · ")}
+              aria-selected={i === selected} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
+              {mention ? <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
+              <span className="truncate">{choice.token}</span>
+              {!mention && <><small className="truncate">{choice.description || choice.source}</small><small className="choice-origin">{origin}</small></>}
+            </button>
+          </Fragment>;
         })}
         {!choices.length && !catalog.loading && <div className="empty-note">{mention
           ? files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件" : "未找到匹配的命令或技能"}</div>}
       </div>}
-      {prompt.quote && <QuotePreview id={chat.id} quote={prompt.quote} input={input}/>}
+      <QuotePreview id={chat.id} quotes={prompt.quotes} input={input}/>
       {attachments}
       <ComposerInput aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
         clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
@@ -312,10 +327,9 @@ export function Composer({ wt, chat, focused }: Props) {
       <div className="spacer"/>
       {connected && !draft && <ContextUsage session={chat}/>}
       <Popup label="当前智能体" align="end" above className="context-provider"
-        trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} CLI</span><ChevronDown/></>}>
+        trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} Chat</span><ChevronDown/></>}>
         <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>
-        <Action icon={<SquareTerminal/>} shortcut="switchSurface" disabled={running || sending || unavailable || !agent?.supportsInteractiveCli}
-          onClick={() => report(switchSurface(wt.id, tab))}>{surfaceAction(chat, agent).label}</Action>
+        <SurfaceSwitch chat={chat} wtId={wt.id} menu/>
         <Action icon={<LockKeyhole/>} onClick={() => show({ type: "settings", agent: chat.providerId })}>智能体设置</Action>
         <Action icon={<CircleHelp/>} shortcut="help" onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
       </Popup>

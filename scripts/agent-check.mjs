@@ -96,6 +96,7 @@ try {
   page.setDefaultTimeout(8500);
   const composer = page.getByRole("textbox", { name: "聊天输入框" });
   await composer.waitFor();
+  await composer.click();
   await composer.fill("保留未发送的草稿");
   await page.keyboard.press("Control+,");
   const window = page.getByRole("dialog", { name: "设置", exact: true });
@@ -237,6 +238,12 @@ async function questions(composer) {
   await composer.press("Enter");
   const form = page.getByRole("form", { name: "智能体提问" });
   await form.waitFor();
+  assert.ok(await button("切换至 CLI").isDisabled());
+  await button("会话中心").click();
+  const center = page.getByRole("dialog", { name: "会话中心" });
+  await center.getByRole("button", { name: /^待回答 · / }).click();
+  await form.waitFor();
+  assert.equal(snap().agentApprovals.length, 1, "Navigating to a question must not submit an answer");
   await button("1 项待处理").click();
   await page.locator(".activity-row").filter({ hasText: "等待回答" }).click();
   const submit = button("提交回答", form);
@@ -308,7 +315,9 @@ async function configureAgent(window) {
   await menu("与所有智能体相同").waitFor();
   await page.keyboard.press("Escape");
   await page.locator(".popup").waitFor({ state: "hidden" });
-  await change("默认模型", "model", "offline");
+  await until(() => antigravity().models?.some(m => m.id === "offline"), "models were not discovered before first turn");
+  await field("默认模型").selectOption("offline");
+  await until(() => prefs().profiles.antigravity?.model === "offline", "model did not save");
   await change("启动参数", "args", '--tag "Flow Agent"');
   await button("添加变量", row).click();
   await field("变量名").fill("DEMO_COLOR");

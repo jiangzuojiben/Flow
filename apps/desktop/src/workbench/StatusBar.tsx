@@ -1,21 +1,37 @@
 import { useEffect, useState } from "react";
-import { Activity, Coffee, GitBranch, Hand, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { Activity, Coffee, GitBranch, GitFork, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { dispatchActive, dispatchCounts, dispatchLabels } from "@flow/shared";
+import { openDispatch } from "../components/teamwork/dispatchDesk";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
 import { Action, AgentIcon, IconButton, Popup } from "./ui";
-import { providerNames } from "./tabs";
+import { QuotaPanel, quotaLevel, quotaRows } from "./QuotaPanel";
+import { UpdateBadge } from "./AppUpdates";
 
 export function StatusBar() {
   const snap = useFlowStore(s => s.snapshot);
   const diff = useFlowStore(s => s.activeDiff);
   const connected = useFlowStore(s => s.connected);
   const current = useFlowStore(s => s.selectedWorktreeId);
+  const activeDispatches = snap.dispatches?.filter(r => dispatchActive(r.state)) ?? [];
+  const recentDispatches = snap.dispatches?.filter(r => !dispatchActive(r.state)).slice(0, 3) ?? [];
   const floating = useDesk(s => current ? s.layouts[current]?.floating : undefined);
   const [awake, setAwake] = useState(false);
   const preventAgentSleep = useDesk(s => s.prefs.preventAgentSleep);
   const display = useDesk(s => s.prefs.keepScreenOn);
   const autoAwake = preventAgentSleep && connected && snap.agentSessions.some(a => a.status === "running");
+  const rows = quotaRows(snap);
+  const inventory = rows.filter(row => row.agent.enabled !== false).map(row => row.agent.providerId).join(",");
+  const canRefresh = connected && !!inventory && snap.agentQuotas !== undefined;
+  useEffect(() => {
+    if (!canRefresh) return;
+    // The runtime deduplicates requests from multiple windows and enforces the per-account TTL.
+    const refresh = () => report(flow().dispatchCommand({ type: "agents.refreshQuotas" }));
+    refresh();
+    const timer = window.setInterval(refresh, 60_000);
+    return () => window.clearInterval(timer);
+  }, [canRefresh, inventory, snap.agentSettings?.revision]);
   useEffect(() => {
     if (window.flowDesktop?.keepAwake) report(window.flowDesktop.keepAwake(awake || autoAwake, display));
   }, [autoAwake, awake, display]);
@@ -25,6 +41,20 @@ export function StatusBar() {
   };
   const terminals = snap.terminals.filter(t => t.status === "running");
   return <footer className="status-bar" data-connected={connected}>
+    <IconButton label="会话中心" shortcut="sessionCenter" className="session-center-trigger"
+      onClick={() => show({ type: "sessionCenter" })}><MessagesSquare/><span>会话中心</span></IconButton>
+    {current && <Popup label="任务分派" className="status-item dispatch-trigger" above width={320}
+      trigger={<><GitFork/><span>分派</span>{activeDispatches.length > 0 && <b>{activeDispatches.length}</b>}</>}>
+      <Action icon={<GitFork/>} onClick={() => openDispatch()}>当前项目的任务分派</Action>
+      {[...activeDispatches, ...recentDispatches].map(r => {
+        const counts = dispatchCounts(r);
+        const needs = snap.agentApprovals?.some(a => r.tasks.some(t => t.sessionId === a.sessionId && t.state === "running"));
+        return <Action key={r.id} icon={needs ? <Hand/> : <GitBranch/>}
+          hint={(needs ? "待处理" : dispatchLabels[r.state]) + " · " + counts.succeeded + "/" + counts.total}
+          title={snap.projects.find(p => p.id === r.projectId)?.name + " · " + r.title}
+          onClick={() => openDispatch(r)}>{r.title}</Action>;
+      })}
+    </Popup>}
     <Popup label="本机智能体" className="status-item" above trigger={<span>本机</span>} width={265}>
       <div className="menu-title">本机智能体</div>
       {snap.installedAgents.filter(a => a.installed).map(agent =>
@@ -32,15 +62,24 @@ export function StatusBar() {
           hint={agent.enabled === false ? "已停用" : "已安装"} onClick={() => show({ type: "settings", agent: agent.providerId })}>{agent.displayName}</Action>)}
       <hr/><Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
     </Popup>
-    {snap.installedAgents.filter(a => a.installed && a.enabled !== false && a.providerId !== "mock").map(a => {
-      const count = snap.agentSessions.filter(s => s.providerId === a.providerId && s.status === "running").length;
-      return <button className="status-item" key={a.providerId} onClick={() => show({ type: "search", scope: "chats" })}
-        title={`${providerNames[a.providerId]} · ${count} 个聊天回合运行中`}>
-        <AgentIcon id={a.providerId} size={12}/>{count}
-      </button>;
-    })}
+    {!!rows.length && <div className="quota-strip">
+      {rows.map(({ agent, quota, sessions }) => {
+        const used = quota?.usedPercent;
+        const summary = agent.enabled === false ? "已停用" : used == null ? "暂无已用比例" : "最高已用 " + used + "%";
+        return <Popup key={agent.providerId} className="status-item quota-pill" above width={442}
+          label={`${agent.displayName} · ${summary} · ${sessions.length} 个运行中 · 智能体调度`}
+          trigger={<>
+            <AgentIcon id={agent.providerId} size={12}/>
+            <span data-level={quotaLevel(used)}>{used == null ? "—" : used + "%"}</span>
+            {!!sessions.length && <sup>{sessions.length}</sup>}
+          </>}>
+          <QuotaPanel selected={agent.providerId} rows={rows}/>
+        </Popup>;
+      })}
+    </div>}
     <IconButton label="刷新工作区变更" onClick={() => void flow().refreshDiff()}><RefreshCw/></IconButton>
     <div className="spacer"/>
+    <UpdateBadge/>
     {!!snap.agentApprovals?.length && <button className="status-item" title="查看智能体提问和工具审批"
       onClick={() => flow().setActiveNav("inbox")}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
     {current && <IconButton label="浮动终端" shortcut="floating" className="icon-btn floating-toggle"

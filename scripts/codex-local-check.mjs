@@ -18,6 +18,7 @@ const cwd = join(root, "workspace");
 mkdirSync(home);
 mkdirSync(cwd);
 const calls = [];
+let receivedExecInstructions = false;
 let planProbe = false, questionSent = false, answerSeen = false;
 const endpoint = createServer(async (req, res) => {
   if (req.method !== "POST" || !req.url?.endsWith("/responses")) {
@@ -27,6 +28,8 @@ const endpoint = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const request = JSON.parse(Buffer.concat(chunks));
+  if (request.input.some(item => item.role === "user" && JSON.stringify(item.content).includes("Local exec check") &&
+    JSON.stringify(item.content).includes("[Flow 单子驱动工作流（软约束）]"))) receivedExecInstructions = true;
   const id = "resp_local_" + (calls.length + 1);
   calls.push(id);
   const probe = calls.length === 3;
@@ -181,6 +184,7 @@ trust_level = "trusted"
     assert.equal(get().providerSessionId, directId);
     assert.equal(runtime.sessions.listMessages(direct.id).at(-1).content.trim(), "Flow local reply " + expected);
   }
+  assert.ok(receivedExecInstructions, "Codex exec must receive the project instructions");
   console.log("Installed Codex CLI · exec and resume with explicit model and effort passed");
   checkCliHistory(runtime, home, cwd);
   await checkNativeTerminal(runtime, session.id, /Flow-Approval-Test|Flowlocalreply|Localprotocolcheck/);

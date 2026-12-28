@@ -21,10 +21,19 @@ export type AppUpdateStatus =
   | "not-available"
   | "downloading"
   | "downloaded"
+  | "installing"
   | "error";
+
+export type AppUpdatePreferences = {
+  autoCheck: boolean;
+  channel: "stable" | "prerelease";
+  skippedVersion: string | null;
+};
 
 export type AppUpdateState = {
   status: AppUpdateStatus;
+  preferences: AppUpdatePreferences;
+  checkOnly: boolean;
   currentVersion: string;
   availableVersion?: string;
   releaseNotes?: string;
@@ -61,9 +70,11 @@ export interface FlowDesktopBridge {
   onOpenProjectPath: (callback: (dirPath: string) => void) => () => void;
   getAppVersion: () => Promise<string>;
   getUpdateState: () => Promise<AppUpdateState>;
+  setUpdatePreferences: (patch: Partial<AppUpdatePreferences>) => Promise<AppUpdateState>;
+  openUpdateRelease: () => Promise<void>;
   checkForUpdates: () => Promise<AppUpdateState>;
   downloadUpdate: () => Promise<AppUpdateState>;
-  installUpdate: () => Promise<boolean>;
+  installUpdate: (runningTasks: number) => Promise<boolean>;
   onUpdateState: (callback: (state: AppUpdateState) => void) => () => void;
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;

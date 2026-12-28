@@ -27,13 +27,27 @@ const CONTROL_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 const DIVIDER_LINE_PATTERN = /^[\u23af\u2500\u2501\-=_*\s[\]0-9/]+$/;
 const FAILURE_LINE_PATTERN = /(?:^FAIL\b|AssertionError|TypeError|ReferenceError|SyntaxError|\berror TS\d+|\bError:|\bERR_)/;
 
+export function cleanVerifyOutput(text: string): string {
+  return text
+    .replace(/\r\n?/g, "\n")
+    .replace(ANSI_PATTERN, "")
+    .replace(CONTROL_PATTERN, "");
+}
+
+export function formatVerifyFailureLog(stderr: string, stdout: string, maxChars = 3000): string {
+  const errText = cleanVerifyOutput(stderr).trim();
+  const outText = cleanVerifyOutput(stdout).trim();
+  const sections: string[] = [];
+  if (errText) sections.push(`[stderr]\n${errText}`);
+  if (outText) sections.push(`[stdout]\n${outText}`);
+  const combined = sections.join("\n\n").trim();
+  if (!combined) return "(命令未输出详细错误日志)";
+  if (combined.length <= maxChars) return combined;
+  return `…[前文已截断]\n${combined.slice(-maxChars)}`;
+}
+
 export function summarizeVerifyFailure(stderr: string, stdout: string, maxChars = 240): string {
-  const clean = (text: string) =>
-    text
-      .replace(/\r\n?/g, "\n")
-      .replace(ANSI_PATTERN, "")
-      .replace(CONTROL_PATTERN, "");
-  const raw = clean(stderr).trim() || clean(stdout).trim();
+  const raw = cleanVerifyOutput(stderr).trim() || cleanVerifyOutput(stdout).trim();
   if (!raw) return "";
   const lines = raw
     .split("\n")
@@ -46,7 +60,24 @@ export function summarizeVerifyFailure(stderr: string, stdout: string, maxChars 
   return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
 }
 
+export function isWindowsCodexSandboxed(
+  providerId: AgentProviderId,
+  policy: AgentPermission,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return platform === "win32" && providerId === "codex" && (policy === "worktree_write" || policy === "auto");
+}
+
+const WINDOWS_CODEX_SANDBOX_HINT =
+  "Windows 沙箱提示：当前会话运行在受限的 workspace-write 沙箱内，Vitest / esbuild / Git / Playwright 等嵌套子进程命令可能会触发 spawn EPERM。若遇到 spawn EPERM，请勿编写临时配置文件或在工作树中新增绕过脚本；请先确保代码实现和单进程类型检查（如 npm run typecheck）无误，直接结束本轮，由 Flow 宿主机自动执行验收命令并在失败时回传错误日志。";
+
 const MAX_ATTACHMENT_TEXT_CHARS = 12_000;
+const DEFAULT_MAX_VERIFY_RETRIES = 2;
+
+export interface EpicAutoRunnerOptions {
+  maxVerifyRetries?: number;
+  runVerifyCommand?: typeof runCommand;
+}
 
 export class EpicAutoRunner {
   private readonly records = new Map<string, EpicAutoRunRecord>();
@@ -55,6 +86,9 @@ export class EpicAutoRunner {
     { controller: AbortController; promise: Promise<void> }
   >();
   private closing = false;
+
+  private readonly maxVerifyRetries: number;
+  private readonly runVerifyCommand: typeof runCommand;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -65,8 +99,11 @@ export class EpicAutoRunner {
     private readonly events: {
       onStateChanged: () => void;
       onWorktreeChanged?: (worktreeId: string) => void;
-    }
+    },
+    options?: EpicAutoRunnerOptions,
   ) {
+    this.maxVerifyRetries = Math.max(0, options?.maxVerifyRetries ?? DEFAULT_MAX_VERIFY_RETRIES);
+    this.runVerifyCommand = options?.runVerifyCommand ?? runCommand;
     this.reloadFromStore();
   }
 
@@ -426,8 +463,9 @@ export class EpicAutoRunner {
     epic: TicketEpicRecord;
     ticket: TeamTicketRecord;
     epicWt: WorktreeRecord;
+    windowsCodexSandboxed?: boolean;
   }): Promise<string> {
-    const { project, epic, ticket, epicWt } = params;
+    const { project, epic, ticket, epicWt, windowsCodexSandboxed } = params;
     const attachmentBlock = await this.readTextAttachments(project.id, ticket);
     const lines: string[] = [
       `[${ticket.id} · ${ticket.priority}] ${ticket.title}`,
@@ -451,6 +489,9 @@ export class EpicAutoRunner {
       "",
       `当前处于母单 ${epic.id} 共享隔离工作树${project.isGitRepo ? `（分支 ${epicWt.branch}）` : ""}自动接力连跑模式：前序子单的改动已保存在当前工作树中，请直接在此基础上完成本单范围内的最小实现与自检。严禁执行 git commit、git push 或切换分支，保持改动留在工作树中供后续子单接力及最终统一总验收。`
     );
+    if (windowsCodexSandboxed) {
+      lines.push("", WINDOWS_CODEX_SANDBOX_HINT);
+    }
     return lines.join("\n") + attachmentBlock;
   }
 
@@ -459,8 +500,9 @@ export class EpicAutoRunner {
     epic: TicketEpicRecord;
     ticket: TeamTicketRecord;
     epicWt: WorktreeRecord;
+    windowsCodexSandboxed?: boolean;
   }): string {
-    const { project, epic, ticket, epicWt } = params;
+    const { project, epic, ticket, epicWt, windowsCodexSandboxed } = params;
     const lines: string[] = [
       `[${ticket.id}] 上次执行因中断已停止，请继续完成本单。`,
       `请先核对当前工作树${project.isGitRepo ? `（分支 ${epicWt.branch}）` : ""}已有改动与进度，避免重复劳动，在此基础上完成剩余实现与自检。`,
@@ -471,6 +513,36 @@ export class EpicAutoRunner {
     lines.push(
       `严禁执行 git commit、git push 或切换分支，保持改动留在母单 ${epic.id} 共享隔离工作树中供后续子单接力及最终统一总验收。`
     );
+    if (windowsCodexSandboxed) {
+      lines.push("", WINDOWS_CODEX_SANDBOX_HINT);
+    }
+    return lines.join("\n");
+  }
+
+  private buildVerifyRetryPrompt(params: {
+    epic: TicketEpicRecord;
+    ticket: TeamTicketRecord;
+    verifyCmd: string;
+    exitCode: number;
+    stderr: string;
+    stdout: string;
+    attempt: number;
+    maxRetries: number;
+    windowsCodexSandboxed?: boolean;
+  }): string {
+    const { epic, ticket, verifyCmd, exitCode, stderr, stdout, attempt, maxRetries, windowsCodexSandboxed } = params;
+    const lines: string[] = [
+      `[${ticket.id}] Flow 宿主机执行验收命令失败（退出码 ${exitCode}），进入第 ${attempt}/${maxRetries} 次自动修复。`,
+      `验收命令：${verifyCmd}`,
+      "",
+      "宿主机真实错误日志如下：",
+      formatVerifyFailureLog(stderr, stdout),
+      "",
+      `请直接定位并修复上述报错根因，不要改动无关文件；严禁执行 git commit、git push 或切换分支，保持改动留在母单 ${epic.id} 共享隔离工作树中。修复完成后结束本轮，Flow 宿主机将自动重新执行验收命令。`,
+    ];
+    if (windowsCodexSandboxed) {
+      lines.push("", WINDOWS_CODEX_SANDBOX_HINT);
+    }
     return lines.join("\n");
   }
 
@@ -585,6 +657,11 @@ export class EpicAutoRunner {
         }
 
         const agentConfig = this.resolveTicketAgent(nextTicket);
+        const allowIsolatedFullAccess =
+          agentConfig.policy === "full-access" &&
+          (agentConfig.defaultPolicy === "full-access" ||
+            Boolean(this.adapters.settings.settings.isolatedAutoFullAccess));
+        const windowsCodexSandboxed = isWindowsCodexSandboxed(agentConfig.providerId, agentConfig.policy);
         let session = nextTicket.sessionId
           ? this.store.getAgentSession(nextTicket.sessionId)
           : undefined;
@@ -604,9 +681,7 @@ export class EpicAutoRunner {
                 type: "session.update",
                 sessionId: session.id,
                 policy: agentConfig.policy,
-                confirmFullAccess:
-                  agentConfig.policy === "full-access" &&
-                  agentConfig.defaultPolicy === "full-access",
+                confirmFullAccess: allowIsolatedFullAccess,
               });
             } catch {
               // Keep existing valid session policy
@@ -623,6 +698,7 @@ export class EpicAutoRunner {
               ...(agentConfig.fast !== undefined ? { fast: agentConfig.fast } : {}),
               botId: agentConfig.botId,
               policy: agentConfig.policy,
+              confirmFullAccess: allowIsolatedFullAccess,
               surface: "chat",
             })
           ).session;
@@ -664,12 +740,13 @@ export class EpicAutoRunner {
           const priorAssistant = [...priorMessages].reverse().find(m => m.role === "assistant");
           const prompt =
             reusableSession && priorMessages.length > 0 && priorAssistant?.status === "aborted"
-              ? this.buildResumePrompt({ project, epic, ticket: claimedTicket, epicWt })
+              ? this.buildResumePrompt({ project, epic, ticket: claimedTicket, epicWt, windowsCodexSandboxed })
               : await this.buildTicketPrompt({
                   project,
                   epic,
                   ticket: claimedTicket,
                   epicWt,
+                  windowsCodexSandboxed,
                 });
 
           if (signal.aborted || this.closing) {
@@ -688,29 +765,35 @@ export class EpicAutoRunner {
           return;
         }
 
-        const messages = this.sessions.listMessages(session.id);
-        const lastMsg = [...messages].reverse().find(m => m.role === "assistant");
-        const pendingApproval = (this.store.getSnapshot().agentApprovals ?? []).find(
-          a => a.sessionId === session!.id
-        );
+        const verifyTurnCompleted = (turnSession: AgentSessionRecord | undefined) => {
+          const messages = this.sessions.listMessages(session!.id);
+          const lastMsg = [...messages].reverse().find(m => m.role === "assistant");
+          const pendingApproval = (this.store.getSnapshot().agentApprovals ?? []).find(
+            a => a.sessionId === session!.id
+          );
+          if (
+            !turnSession ||
+            turnSession.status === "error" ||
+            pendingApproval ||
+            !lastMsg ||
+            lastMsg.status !== "completed"
+          ) {
+            const errReason =
+              turnSession?.lastError ||
+              (pendingApproval
+                ? `${claimedTicket.id} 等待人工确认：${pendingApproval.title}`
+                : undefined) ||
+              `${claimedTicket.id} 执行未完成`;
+            this.patchRun(key, controller, {
+              status: "failed",
+              lastError: errReason,
+            });
+            return false;
+          }
+          return true;
+        };
 
-        if (
-          !finishedSession ||
-          finishedSession.status === "error" ||
-          pendingApproval ||
-          !lastMsg ||
-          lastMsg.status !== "completed"
-        ) {
-          const errReason =
-            finishedSession?.lastError ||
-            (pendingApproval
-              ? `${claimedTicket.id} 等待人工确认：${pendingApproval.title}`
-              : undefined) ||
-            `${claimedTicket.id} 执行未完成`;
-          this.patchRun(key, controller, {
-            status: "failed",
-            lastError: errReason,
-          });
+        if (!verifyTurnCompleted(finishedSession)) {
           return;
         }
 
@@ -719,19 +802,46 @@ export class EpicAutoRunner {
           latestContext?.siblings.find(t => t.id === claimedTicket.id) ?? claimedTicket;
         const verifyCmd = freshTicket.verifyCommand?.trim();
         if (verifyCmd) {
-          const cmdRes = await runCommand(epicWt.path, verifyCmd, signal, 180_000);
-          this.events.onWorktreeChanged?.(epicWt.id);
-          if (signal.aborted || this.closing) {
-            this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
-            return;
-          }
-          if (!cmdRes.ok) {
+          for (let attempt = 0; attempt <= this.maxVerifyRetries; attempt += 1) {
+            const cmdRes = await this.runVerifyCommand(epicWt.path, verifyCmd, signal, 180_000);
+            this.events.onWorktreeChanged?.(epicWt.id);
+            if (signal.aborted || this.closing) {
+              this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
+              return;
+            }
+            if (cmdRes.ok) {
+              break;
+            }
             const summary = summarizeVerifyFailure(cmdRes.stderr, cmdRes.stdout);
-            this.patchRun(key, controller, {
-              status: "failed",
-              lastError: `${claimedTicket.id} 验收命令失败 (exit ${cmdRes.exitCode})${summary ? `: ${summary}` : ""}`,
+            if (attempt >= this.maxVerifyRetries) {
+              this.patchRun(key, controller, {
+                status: "failed",
+                lastError: `${claimedTicket.id} 验收命令失败 (exit ${cmdRes.exitCode})${summary ? `: ${summary}` : ""}`,
+              });
+              return;
+            }
+            const retryPrompt = this.buildVerifyRetryPrompt({
+              epic,
+              ticket: claimedTicket,
+              verifyCmd,
+              exitCode: cmdRes.exitCode,
+              stderr: cmdRes.stderr,
+              stdout: cmdRes.stdout,
+              attempt: attempt + 1,
+              maxRetries: this.maxVerifyRetries,
+              windowsCodexSandboxed,
             });
-            return;
+            await this.sessions.sendMessage(session.id, retryPrompt);
+            const healedSession = await this.sessions.waitForTurnIdle(session.id, signal);
+            if (signal.aborted || this.closing) {
+              this.sessions.abortTurn(session.id);
+              await this.sessions.waitForTurnIdle(session.id);
+              this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
+              return;
+            }
+            if (!verifyTurnCompleted(healedSession)) {
+              return;
+            }
           }
         }
 

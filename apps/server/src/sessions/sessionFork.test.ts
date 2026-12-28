@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ForkReviewRequired, isForkReply, supportsSessionFork, type AgentPermission, type ChatImage, type SessionMessageRecord } from "@flow/shared";
+import { ForkReviewRequired, HistoryForkRequired, isForkReply, supportsSessionFork, type AgentPermission, type ChatImage, type SessionMessageRecord } from "@flow/shared";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 import { throughReply } from "./sessionFork.js";
+import { encodeClaudeCwd } from "./transcriptResolver.js";
+import { GeminiCliAdapter } from "../adapters/cliAdapters.js";
 
 let runtime: FlowServerHandle | undefined;
 let root: string;
@@ -15,6 +17,7 @@ let root: string;
 afterEach(async () => {
   await runtime?.close();
   runtime = undefined;
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   if (root) rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
 });
@@ -77,6 +80,134 @@ async function review(result: Promise<unknown>, action: "recover" | "retry") {
 }
 
 describe("session.fork", () => {
+  it("copies the selected Claude turn with its tool exchange, without rewriting the parent or inheriting a suffix", async () => {
+    const { session, store, cmd } = await setup();
+    const cwd = store.getWorktree(session.worktreeId)!.path;
+    const home = join(root, "claude"), folder = join(home, "projects", encodeClaudeCwd(cwd));
+    mkdirSync(folder, { recursive: true });
+    vi.stubEnv("CLAUDE_CONFIG_DIR", home);
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "claude", patch: { command: process.execPath } } });
+    const first = await send(session.id, "重复");
+    const selected = await send(session.id, "重复");
+    const providerSessionId = randomUUID(), transcriptPath = join(folder, providerSessionId + ".jsonl");
+    store.updateAgentSession(session.id, { providerId: "claude", providerSessionId, transcriptPath });
+    const line = (type: string, content: unknown) => JSON.stringify({
+      sessionId: providerSessionId, cwd, type, uuid: randomUUID(), message: { content },
+    });
+    const log = [line("user", "重复"), line("assistant", first.content), line("user", "重复"),
+      line("assistant", [{ type: "tool_use", id: "test" }]), line("user", [{ type: "tool_result", tool_use_id: "test" }]),
+      line("assistant", [{ type: "text", text: selected.content }]), line("user", "后续"), line("assistant", "后续回复")].join("\n");
+    writeFileSync(transcriptPath, log);
+    const { session: child } = await cmd(fork(selected));
+    expect(child.providerSessionId).not.toBe(providerSessionId);
+    const raw = readFileSync(child.transcriptPath!, "utf8");
+    expect(raw).not.toContain("后续");
+    expect(raw).toContain("tool_result");
+    expect(raw.trim().split("\n").map(l => JSON.parse(l).sessionId)).toEqual(Array(6).fill(child.providerSessionId));
+    expect(readFileSync(transcriptPath, "utf8")).toBe(log);
+    store.updateSessionMessage(first.id, { content: "不匹配" });
+    await expect(cmd(fork(selected))).rejects.toBeInstanceOf(HistoryForkRequired);
+    store.updateSessionMessage(first.id, { content: first.content });
+    const target = { sessionId: session.id, messageId: store.listSessionMessages(session.id)[2].id };
+    const { revision } = await cmd({ type: "session.rewind.preview", ...target });
+    const result = await cmd({ type: "session.rewind", ...target, requestId: randomUUID(), revision, restoreFiles: false });
+    expect(readFileSync(result.session.transcriptPath!, "utf8").trim().split("\n")).toHaveLength(2);
+    expect(readFileSync(transcriptPath, "utf8")).toBe(log);
+  });
+
+  it("uses session/fork only at the Antigravity tip, passing no prompt or tools", async () => {
+    const { session, store, cmd } = await setup();
+    const first = await send(session.id, "第一轮");
+    const second = await send(session.id, "后续");
+    const log = join(root, "acp.jsonl");
+    vi.stubEnv("TEST_INVOCATIONS", log);
+    const win = process.platform === "win32";
+    const file = join(root, "offline-agy" + (win ? ".cmd" : ""));
+    const script = fileURLToPath(new URL("../../../../scripts/fixtures/agent.mjs", import.meta.url));
+    writeFileSync(file, win ? `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+    const update = (args: string) => cmd({ type: "agents.update", change: {
+      kind: "profile", id: "antigravity", patch: { command: file, args },
+    } });
+    await update("--test-fork");
+    store.updateAgentSession(session.id, { providerId: "antigravity", policy: "ask", providerSessionId: "parent" });
+    await expect(cmd(fork(first))).rejects.toBeInstanceOf(HistoryForkRequired);
+    const { session: child } = await cmd(fork(second));
+    expect(child.providerSessionId).toBe("offline-fork");
+    expect(child.transcriptPath).toBeUndefined();
+    await update("");
+    await expect(cmd(fork(second))).rejects.toBeInstanceOf(HistoryForkRequired);
+    const calls = readFileSync(log, "utf8").trim().split("\n").map(l => JSON.parse(l)).filter(c => c.method);
+    expect(calls.filter(c => c.method !== "initialize")).toEqual([
+      { method: "session/fork", params: { sessionId: "parent", cwd: store.getWorktree(session.worktreeId)!.path, mcpServers: [] } },
+    ]);
+  });
+
+  it("requires explicit downgrade and seeds just the allowed text once on a fresh transport", async () => {
+    const { session, store, cmd } = await setup();
+    const first = await send(session.id, "保留的问题");
+    await send(session.id, "绝不能复制");
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "gemini", patch: { command: process.execPath } } });
+    store.updateAgentSession(session.id, { providerId: "gemini" });
+    const request = fork(first);
+    await expect(cmd(request)).rejects.toBeInstanceOf(HistoryForkRequired);
+    const { session: child } = await cmd({ ...request, historyOnly: true });
+    expect(child.forkedFrom?.historyOnly).toBe(true);
+    expect(child.providerSessionId).toBeUndefined();
+    expect(child.transcriptPath).toBeUndefined();
+    const run = vi.spyOn(GeminiCliAdapter.prototype, "runTurn").mockResolvedValue({
+      outputText: "reply", providerSessionId: "gemini-child", exitCode: 0, durationMs: 0,
+    });
+    await send(child.id, "新问题");
+    await send(child.id, "又一轮");
+    const [seed, resumed] = run.mock.calls.map(c => c[0]);
+    expect(seed.providerSessionId).toBeUndefined();
+    expect(seed.prompt).toContain("保留的问题");
+    expect(seed.prompt).not.toContain("绝不能复制");
+    expect(seed.prompt).not.toContain(first.thinking);
+    expect(resumed.providerSessionId).toBe("gemini-child");
+    expect(resumed.prompt).toBe("又一轮");
+    const target = { sessionId: child.id, messageId: store.listSessionMessages(child.id)[4].id };
+    const { revision, context } = await cmd({ type: "session.rewind.preview", ...target });
+    expect(context).toBe("history");
+    await cmd({ type: "session.rewind", ...target, requestId: randomUUID(), revision, restoreFiles: false });
+    await send(child.id, "替换");
+    expect(run.mock.calls[2][0].providerSessionId).toBeUndefined();
+    expect(run.mock.calls[2][0].prompt).toContain("新问题");
+    expect(run.mock.calls[2][0].prompt).not.toContain("又一轮");
+  });
+
+  it("matches the exact prompt inside the Flow system envelope when rewinding a Codex exec transcript", async () => {
+    const { session, cmd, store, calls } = await setup("codex", "worktree_write");
+    const project = store.getProject(session.projectId)!;
+    store.updateProject(project.id, { memoryRules: ["检查本地规则"] });
+    await send(session.id, "保留");
+    await send(session.id, "移除");
+    const target = { sessionId: session.id, messageId: store.listSessionMessages(session.id)[2].id };
+    const { revision } = await cmd({ type: "session.rewind.preview", ...target });
+    await cmd({ type: "session.rewind", ...target, requestId: randomUUID(), revision, restoreFiles: false });
+    await send(session.id, "替换");
+    expect(calls().at(-1).before).toEqual([expect.stringContaining("[Flow User Request]\n保留")]);
+  });
+
+  it("rewinds Codex by resuming the verified prefix, even after a failed SQLite commit", async () => {
+    const { session, cmd, store, calls, saved } = await setup("codex", "ask");
+    await send(session.id, "保留");
+    await send(session.id, "丢弃");
+    const target = { sessionId: session.id, messageId: store.listSessionMessages(session.id)[2].id };
+    const { revision } = await cmd({ type: "session.rewind.preview", ...target });
+    const request = { ...target, type: "session.rewind" as const, requestId: randomUUID(), revision, restoreFiles: false };
+    store.db.exec("CREATE TEMP TRIGGER fail_rewind BEFORE DELETE ON session_messages BEGIN SELECT RAISE(ABORT,'fail'); END");
+    await expect(cmd(request)).rejects.toThrow("fail");
+    expect(store.listSessionMessages(session.id)).toHaveLength(4);
+    store.db.exec("DROP TRIGGER fail_rewind");
+    const result = await cmd(request);
+    expect(saved()).toHaveLength(1);
+    expect(result.session.providerSessionId).toBe(saved()[0].id);
+    await send(session.id, "替换");
+    expect(calls().at(-1)).toEqual({ threadId: saved()[0].id, prompt: "替换", before: ["保留"] });
+  });
+
   it("copies a committed prefix including images and tools, keeping both independent across restart and deletion", async () => {
     const { server, store, cmd, session, dataDir } = await setup();
     const image: ChatImage = { mime: "image/png", name: "图片.png",
@@ -179,7 +310,9 @@ describe("session.fork", () => {
     const reply = await send(session.id, "原消息");
     const [user] = store.listSessionMessages(session.id);
     expect(supportsSessionFork({ ...session, surface: "cli" })).toBe(false);
-    expect(supportsSessionFork({ ...session, providerId: "claude" })).toBe(false);
+    expect(supportsSessionFork({ ...session, providerId: "claude" })).toBe(true);
+    expect(supportsSessionFork({ ...session, providerId: "antigravity", policy: "ask" })).toBe(true);
+    expect(supportsSessionFork({ ...session, providerId: "gemini" })).toBe(true);
     expect(supportsSessionFork({ ...session, providerId: "codex", policy: "full-access" })).toBe(false);
     expect(isForkReply({ ...reply, content: "" })).toBe(false);
     expect(isForkReply({ ...reply, source: "cli_imported" })).toBe(false);

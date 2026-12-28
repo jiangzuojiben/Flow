@@ -27,17 +27,23 @@ export function useShortcuts() {
       const target = e.target instanceof Element ? e.target : undefined;
       const floating = layout?.floating?.visible && target?.closest(".floating-terminal") ? layout.floating : undefined;
       const inPane = workspace && !target?.closest(".inspector-host, .left, .status-bar");
-      const scope: ShortcutScope = floating || target?.closest(".terminal-pane") ? "terminal" :
+      const toolbar = inPane && !window.getSelection()?.isCollapsed &&
+        document.querySelector<HTMLElement>(".selection-reply");
+      const scope: ShortcutScope = toolbar ? "selection" : floating || target?.closest(".terminal-pane") ? "terminal" :
         inPane && tab?.kind === "browser" ? "browser" :
         (inPane && tab?.kind === "file" || flow().activeNav === "workflows") ? "editor" : "global";
       const action = matchShortcut(e, scope, prefs.shortcuts);
       // Leave local actions to xterm and the editor that owns the selection.
       if (!action || shortcuts[action].scope === "terminal" || shortcuts[action].scope === "editor") return;
       const claim = (run: () => void) => { e.preventDefault(); e.stopPropagation(); if (!e.repeat) run(); };
+      if (toolbar && (action === "quote" || action === "sideQuestion"))
+        return claim(() => toolbar.querySelector<HTMLButtonElement>(`[data-action="${action}"]`)?.click());
       if (action === "newAgent") return claim(() => newAgent());
       if (action === "settings") return claim(() => show({ type: "settings" }));
       if (action === "floating") return claim(() => report(toggleFloating()));
       if (action === "search") return claim(() => show({ type: "search" }));
+      if (action === "workspaceBoard") return claim(() => show({ type: "workspaceBoard" }));
+      if (action === "sessionCenter") return claim(() => show({ type: "sessionCenter" }));
       if (action === "newTerminal") return claim(() => report(newTerminal()));
       if (wt && floating) {
         if (action === "closeTab") return claim(() => closeTab(wt.id, { kind: "terminal", id: floating.id }));

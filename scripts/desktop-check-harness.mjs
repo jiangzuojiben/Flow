@@ -43,6 +43,12 @@ export async function withDesktopHarness({ failureName = "failure" } = {}, run) 
   const port = await bindTestPort(reservation);
   await new Promise(resolve => reservation.close(resolve));
   const server = await createFlowServer({ port, dataDir: join(dir, "runtime") });
+  // The isolated Mock profile must not start quota polling for installed
+  // providers on the host. Keep the live approval stream and agent picker.
+  const { settings, approvals } = server.sessions.adapters;
+  server.store.setAgentStateProvider(() => ({
+    installedAgents: settings.agents, agentSettings: settings.settings, agentApprovals: approvals.list(),
+  }));
   // Fail a settings or tab-selection regression before any installed CLI
   // can be started by the desktop test.
   const createAgentSession = server.sessions.createSession.bind(server.sessions);
@@ -80,7 +86,10 @@ export async function withDesktopHarness({ failureName = "failure" } = {}, run) 
     }
   };
   const shot = async name => {
-    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    // A hidden Electron window may not paint a frame after a reload. Let the
+    // native capture wake it rather than hanging the whole check on a failure.
+    await Promise.race([page.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())))), pause(700)]);
     const png = await app.evaluate(async ({ BrowserWindow }) => {
       const win = BrowserWindow.getAllWindows()[0];
       const capture = await win.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
@@ -157,6 +166,7 @@ export async function withDesktopHarness({ failureName = "failure" } = {}, run) 
     await count(page.getByRole("alert"), 0);
     assert.deepEqual(errors, []);
   } catch (error) {
+    console.error(error);
     if (page) {
       console.error((await page.locator("body").innerText({ timeout: 1000 }).catch(() => "")).slice(0, 900));
       await shot(failureName).catch(() => {});

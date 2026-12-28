@@ -1,15 +1,17 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, GitBranch } from "lucide-react";
-import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorktreeRecord } from "@flow/shared";
+import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorkspaceStage, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, importProject, notice, openFile, openFileInPane, openRoom, selected, show, useOverlay, type Overlay } from "./actions";
 import { renameFileEntry } from "./fileRename";
 import { originPane } from "./tabSearch";
-import { AGENT_CATALOG, canLaunch } from "@flow/shared";
-import { providerNames, tabName, worktreeName } from "./tabs";
+import { AGENT_CATALOG, canLaunch, defaultWorkspaceStage, workspaceStages } from "@flow/shared";
+import { stageLabels, revealWorkspace } from "./workspaceList";
+import { useActivity } from "./activity";
+import { providerNames, renameLocalTab, tabName, worktreeName } from "./tabs";
 import { Avatar, mascotCount, Modal } from "./ui";
 import { Search } from "./Search";
-import { Timeline } from "./Chat";
+import { SessionHistory } from "./SessionHistory";
 import { OrcaProjects } from "./OrcaProjects";
 import { GitCommit } from "./GitCommit";
 import { TicketSplitDialog } from "../components/teamwork/TicketSplitDialog";
@@ -21,17 +23,21 @@ import { scopeNames, shortcutIds, shortcutListLabel, shortcuts, shortcutScopes }
 import { useNoticeEditor } from "./notifications";
 
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
+const WorkspaceBoard = lazy(() => import("./WorkspaceBoard"));
+const SessionCenter = lazy(() => import("./SessionCenter"));
+const Handoff = lazy(() => import("./HandoffDialog"));
 const OnboardingWizard = lazy(() => import("./onboarding/OnboardingWizard").then(m => ({ default: m.OnboardingWizard })));
 const close = () => show(null);
-function Form({ title, children, accept, submit, danger = false, disabled, width }: {
+function Form({ title, children, accept, submit, danger = false, disabled, width, dismiss = close, alternate }: {
   title: string; children: ReactNode; accept: string; submit: () => void | Promise<void>;
-  danger?: boolean; disabled?: boolean; width?: number;
+  danger?: boolean; disabled?: boolean; width?: number; dismiss?: () => void;
+  alternate?: { label: string; run: () => void };
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [edited, setEdited] = useState(false);
   useNoticeEditor(edited ? title : undefined, busy);
-  return <Modal title={title} width={width} close={() => { if (!busy) close(); }}>
+  return <Modal title={title} width={width} close={() => { if (!busy) dismiss(); }}>
     <form className="form-body" onChangeCapture={() => setEdited(true)} onClickCapture={e => {
       if ((e.target as Element).closest("button[aria-pressed]")) setEdited(true);
     }} onSubmit={async e => {
@@ -40,7 +46,7 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
       setBusy(true);
       try {
         await submit();
-        close();
+        dismiss();
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
         flow().clearError();
@@ -51,7 +57,9 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
       {children}
       {error && <p className="error-text" role="alert">{error}</p>}
       <footer>
-        <button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>
+        <button type="button" className="secondary" disabled={busy} onClick={dismiss}>取消</button>
+        {alternate && <button type="button" className="secondary" disabled={busy}
+          onClick={() => { alternate.run(); dismiss(); }}>{alternate.label}</button>}
         <button type="submit" className={danger ? "destructive" : "primary"} disabled={busy || disabled}>
           {busy ? "请稍候…" : accept}
         </button>
@@ -60,9 +68,13 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
   </Modal>;
 }
 
-function WorktreeForm({ project, wt, initialBase }: { project: ProjectRecord; wt?: WorktreeRecord; initialBase?: string }) {
+function WorktreeForm({ project, wt, initialBase, initialStage, dismiss, onSaved }: {
+  project: ProjectRecord; wt?: WorktreeRecord; initialBase?: string; initialStage?: WorkspaceStage; dismiss?: () => void;
+  onSaved?: (updated: WorktreeRecord, previousStage?: WorkspaceStage) => void;
+}) {
   const [name, setName] = useState(wt ? worktreeName(wt) : "");
   const [comment, setComment] = useState(wt?.comment ?? "");
+  const [stage, setStage] = useState(wt?.stage ?? initialStage ?? defaultWorkspaceStage);
   const [branches, setBranches] = useState<string[]>([]);
   const [baseRef, setBaseRef] = useState(initialBase || project.defaultBranch);
   useEffect(() => {
@@ -72,25 +84,37 @@ function WorktreeForm({ project, wt, initialBase }: { project: ProjectRecord; wt
       if (list.length) setBaseRef(base => list.includes(base) ? base : list[0]);
     });
   }, [project, wt]);
-  return <Form title={wt ? "编辑工作区" : "新建工作区"} accept={wt ? "保存" : "创建工作区"} disabled={!name.trim()}
+  return <Form title={wt ? "编辑工作区" : "新建工作区"} accept={wt ? "保存" : "创建工作区"} disabled={!name.trim()} dismiss={dismiss}
     submit={async () => {
       if (wt) {
-        await flow().dispatchCommand({ type: "worktree.update", worktreeId: wt.id, name, comment });
+        // Leave the automatic main checkout name and unrelated concurrent updates intact.
+        const previousStage = wt.stage ?? defaultWorkspaceStage;
+        const changed = stage !== previousStage;
+        const { worktree } = await flow().dispatchCommand({ type: "worktree.update", worktreeId: wt.id,
+          name: name.trim() === worktreeName(wt) ? undefined : name,
+          comment: comment === (wt.comment ?? "") ? undefined : comment,
+          ...(changed ? { stage, expectedStage: previousStage } : {}),
+        });
+        onSaved?.(worktree, changed ? previousStage : undefined);
         return;
       }
       const { worktree } = await flow().dispatchCommand({
-        type: "worktree.create", projectId: project.id, name: name.trim(), comment: comment.trim(), baseRef,
+        type: "worktree.create", projectId: project.id, name: name.trim(), comment: comment.trim(), baseRef, stage,
       });
-      desk().configure({ leftOpen: true, collapsed: desk().prefs.collapsed.filter(id => id !== project.id && id !== "projects") });
+      if (onSaved) return onSaved(worktree);
+      desk().configure(revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, worktree.id));
       flow().selectWorktree(worktree.id);
     }}>
-    <p className="modal-sub"><GitBranch size={14}/>{project.name} · {wt?.branch || "Git 工作树"}</p>
+    <p className="modal-sub"><GitBranch size={14}/>{project.name} · {project.isGitRepo ? wt?.branch || "Git 工作树" : "本地文件夹"}</p>
     <label>名称<input data-autofocus required maxLength={100} value={name} placeholder="工作区名称" onChange={e => setName(e.target.value)}/></label>
     {!wt && <label>基于分支
       {branches.length ? <select value={baseRef} onChange={e => setBaseRef(e.target.value)}>
         {branches.map(b => <option key={b}>{b}</option>)}
       </select> : <input value={baseRef} onChange={e => setBaseRef(e.target.value)}/>}
     </label>}
+    <label>看板进度<select value={stage} onChange={e => setStage(e.target.value as WorkspaceStage)}>
+      {workspaceStages.map(id => <option key={id} value={id}>{stageLabels[id]}</option>)}
+    </select></label>
     <label>备注<textarea rows={2} value={comment} placeholder="可选" onChange={e => setComment(e.target.value)}/></label>
   </Form>;
 }
@@ -166,12 +190,17 @@ function ImportForm() {
   </Form>;
 }
 
-function Rename({ tab, wtId }: Extract<Overlay, { type: "rename" }>) {
+function Rename({ tab, wtId, dismiss }: Extract<Overlay, { type: "rename" }> & { dismiss?: () => void }) {
   const [title, setTitle] = useState(tabName(tab, flow().snapshot));
-  return <Form title="重命名标签页" accept="保存" disabled={!title.trim()} submit={async () => {
+  return <Form title="重命名标签页" accept="保存" dismiss={dismiss} disabled={!title.trim()} submit={async () => {
     if (tab.kind === "session") {
       await flow().dispatchCommand({ type: "session.update", sessionId: tab.id, title });
-    } else if (tab.kind === "draft" || tab.kind === "terminal") desk().open(wtId, { ...tab, title: title.trim() });
+    } else if (tab.kind === "draft" || tab.kind === "terminal") {
+      const layout = desk().layouts[wtId];
+      if (!layout || ![...layout.groups.flatMap(g => g.tabs), ...layout.closed].some(t => t.id === tab.id && t.kind === tab.kind))
+        throw new Error("标签页已移除，请重新选择。");
+      desk().update(wtId, l => renameLocalTab(l, tab.id, title));
+    }
   }}>
     <label>标题<input data-autofocus value={title} maxLength={100} onFocus={e => e.target.select()} onChange={e => setTitle(e.target.value)}/></label>
   </Form>;
@@ -271,17 +300,6 @@ function RoomForm({ wt }: { wt: WorktreeRecord }) {
   </Form>;
 }
 
-function SessionHistory({ id, title }: { id: string; title: string }) {
-  const messages = useFlowStore(s => s.messagesBySession[id]);
-  const [find, setFind] = useState(false);
-  useEffect(() => { void flow().fetchSessionMessages(id); }, [id]);
-  return <Modal title={"聊天记录 · " + title} width={820} close={close}>
-    <div className="history-preview">
-      {messages ? <Timeline messages={messages} find={find} setFind={setFind}/> : <p className="empty-note">正在读取聊天记录…</p>}
-    </div>
-  </Modal>;
-}
-
 function ShortcutList() {
   const prefs = useDesk(s => s.prefs);
   return <Modal title="键盘快捷键" close={close} width={520}>
@@ -303,8 +321,11 @@ export function Dialogs() {
   const overlay = useOverlay(s => s.overlay);
   if (!overlay) return null;
   switch (overlay.type) {
-    case "search": return <Search scope={overlay.scope}/>;
-    case "history": return <SessionHistory id={overlay.id} title={overlay.title}/>;
+    case "search": return <Search scope={overlay.scope} initialQuery={overlay.query}/>;
+    case "workspaceBoard": return <Suspense fallback={null}><WorkspaceBoard Editor={WorktreeForm}/></Suspense>;
+    case "sessionCenter": return <Suspense fallback={null}><SessionCenter {...overlay} Editor={Rename}/></Suspense>;
+    case "handoff": return <Suspense fallback={null}><Handoff source={overlay.source}/></Suspense>;
+    case "history": return <SessionHistory key={overlay.id} id={overlay.id} title={overlay.title}/>;
     case "bot": return <BotForm bot={overlay.bot}/>;
     case "room": return <RoomForm wt={overlay.wt}/>;
     case "projectMemory": return <ProjectMemoryDialog projectId={overlay.projectId}/>;
@@ -327,7 +348,8 @@ export function Dialogs() {
       return project && <WorktreeForm project={project} wt={overlay.wt}/>;
     }
     case "rename": return <Rename {...overlay}/>;
-    case "confirm": return <Form title={overlay.title} accept={overlay.accept} submit={overlay.run} danger={!overlay.neutral}>
+    case "confirm": return <Form title={overlay.title} accept={overlay.accept} submit={overlay.run} danger={!overlay.neutral}
+      alternate={overlay.alternate}>
       <p className="confirm-copy">{overlay.message}</p>
     </Form>;
     case "shortcuts": return <ShortcutList/>;

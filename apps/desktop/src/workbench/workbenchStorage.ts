@@ -1,4 +1,4 @@
-import { agentNames, permissionLabels, type AppStateSnapshot } from "@flow/shared";
+import { agentNames, isAgentId, permissionLabels, type AppStateSnapshot } from "@flow/shared";
 import { restoreAppearance, type Appearance } from "./appearance";
 import type { Preferences, PromptDraft } from "./desk";
 import { ownersOf, readDraftSnapshot, sameOwners } from "./draftCommit";
@@ -74,10 +74,15 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
         (raw !== null && typeof state.prefs.rememberDrafts !== "boolean")) throw new Error("工作台数据无效");
     if (state.prefs.workspaceView !== undefined && !record(state.prefs.workspaceView)) throw new Error("偏好设置无效");
     if (state.prefs.shortcuts !== undefined && !record(state.prefs.shortcuts)) throw new Error("偏好设置无效");
+    const side = state.prefs.sideQuestion;
     const prefs = {
       ...defaults, ...state.prefs,
+      sideQuestion: record(side) && isAgentId(side.providerId) ?
+        { providerId: side.providerId, model: typeof side.model === "string" ? side.model : undefined } : undefined,
       ...restoreAppearance(state.prefs as Partial<Appearance>),
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
+      roomModes: (record(state.prefs.roomModes) ? Object.fromEntries(Object.entries(state.prefs.roomModes)
+        .filter(([, mode]) => mode === "single" || mode === "message" || mode === "all")) : {}) as Preferences["roomModes"],
       shortcuts: readShortcuts(state.prefs.shortcuts),
     };
     if (!validPreferences(prefs, defaults)) throw new Error("偏好设置无效");
@@ -148,6 +153,7 @@ export function recoverEdits(saved: Workbench & { prompts: Buffers }, live: Work
         const pasteMissing = edit.pasteMissing || old.pasteMissing;
         prompts[tab.id] = {
           ...edit, text: edit.text + "\n\n" + old.text,
+          ...(old.quotes ? { quotes: [...edit.quotes ?? [], ...old.quotes] } : {}),
           ...(pastes.length ? { pastes } : {}),
           ...(pasteMissing ? { pasteMissing } : {}),
         };

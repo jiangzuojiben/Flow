@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { _electron as electron } from "playwright-core";
 import { bindTestPort } from "./test-port.mjs";
 
@@ -36,11 +38,28 @@ function assertPackagedLayout() {
     join(unpackedDir, "resources/server/dist/index.js"),
     join(unpackedDir, "resources/server/node_modules/@flow/shared/dist/index.js"),
     join(unpackedDir, "resources/server/node_modules/node-pty/prebuilds/win32-x64/conpty.node"),
+    join(unpackedDir, "resources/server/node_modules/koffi/index.cjs"),
+    join(unpackedDir, "resources/server/node_modules/koffi/src/koffi/index.cjs"),
     join(unpackedDir, "resources/server/node_modules/@koromix/koffi-win32-x64/package.json"),
   ];
   for (const file of required) {
     assert.ok(existsSync(file), `Missing packaged file: ${file}`);
   }
+}
+
+async function verifyPackagedWindowsShell() {
+  const serverPkg = join(unpackedDir, "resources/server/package.json");
+  const packagedRequire = createRequire(serverPkg);
+  const koffi = packagedRequire("koffi");
+  assert.equal(typeof koffi?.load, "function", "Packaged koffi module missing load()");
+  koffi.load("kernel32.dll");
+
+  const runCommandUrl = pathToFileURL(join(unpackedDir, "resources/server/dist/workflow/runCommand.js")).href;
+  const { runCommand } = await import(runCommandUrl);
+  const res = await runCommand(unpackedDir, "echo flow-koffi-ok", new AbortController().signal, 15_000);
+  assert.equal(res.ok, true, `Packaged runCommand failed: ${res.stderr}`);
+  assert.ok(res.stdout.includes("flow-koffi-ok"), `Unexpected packaged runCommand stdout: ${res.stdout}`);
+  console.log("[package-check] Packaged koffi + windowsShell runCommand verified.");
 }
 
 async function verifyPackagedSmokeTest() {
@@ -127,6 +146,7 @@ async function verifyMissingNodeSplashInPackage() {
 }
 
 assertPackagedLayout();
+await verifyPackagedWindowsShell();
 await verifyPackagedSmokeTest();
 await verifyMissingNodeSplashInPackage();
 console.log("All packaged Flow.exe verification checks passed!");

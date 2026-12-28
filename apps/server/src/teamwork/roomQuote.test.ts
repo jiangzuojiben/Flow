@@ -37,6 +37,14 @@ it("uses the original room speaker and ignores quoted mentions, system notes and
     expect(messages.at(-1)).toMatchObject({
       content: "> 引用 原名\n> 请 @qa 核对\n\n@reviewer 继续", mentionedBotIds: ["bot-reviewer"],
     });
+    const handoff = await run({
+      type: "team.room.send", roomId: room.id, triggerRounds: false,
+      message: "> 引用 main / 项目\n> 请 @qa 核对\n\n@reviewer 继续",
+    });
+    expect(handoff.messages.at(-1)?.mentionedBotIds).toEqual(["bot-reviewer"]);
+    await expect(run({ type: "team.room.send", roomId: room.id, message: "n/a", singleRound: 1 as never }))
+      .rejects.toThrow("无效的讨论模式");
+    expect(server.store.listTeamRoomMessages(room.id)).toHaveLength(4);
   } finally {
     await server.close();
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });

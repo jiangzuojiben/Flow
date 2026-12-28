@@ -7,6 +7,7 @@ import type {
   LocalTempTicketRecord,
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
+import { modelRoster } from "../adapters/cliHealth.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { runGit } from "../git/runGit.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
@@ -455,16 +456,7 @@ export class TicketService {
     const project = this.store.getProject(cmd.projectId);
     const availableAgents = snap.installedAgents
       .filter(a => canLaunch(a, "chat") && a.providerId !== "mock")
-      .map(a => {
-        const models = a.models?.length
-          ? a.models.slice(0, 10).map(m =>
-              m.id +
-              (m.efforts.length ? `[efforts:${m.efforts.join("/")}]` : "") +
-              (m.supportsFast ? '[supports "fast":true]' : "")
-            ).join(", ")
-          : (a.defaultModel || "默认模型");
-        return `- ${a.providerId} (${a.displayName}): ${models}`;
-      })
+      .map(a => `- ${a.providerId} (${a.displayName}): ${modelRoster(a)}`)
       .join("\n");
     const botsLine = snap.roleBots.length
       ? `\n可用 Bot：${snap.roleBots.slice(0, 10).map(b => `${b.name}(botId:"${b.id}",providerId:"${b.providerId}")`).join("、")}`

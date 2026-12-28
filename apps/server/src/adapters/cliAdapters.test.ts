@@ -51,7 +51,7 @@ describe("local CLI handoff", () => {
       { type: "item.started", item: { type: "command_execution", id: "cmd", command: "git status" } },
       { type: "item.completed", item: { type: "command_execution", id: "cmd", exit_code: 1, aggregated_output: "failed" } },
       { type: "item.completed", item: { type: "agent_message", text: "操作完成" } },
-    ], 0, "[System Instructions]\n本地评审\n\n[User Request]\n" + request.prompt);
+    ], 0, "[Flow System Instructions]\n本地评审\n\n[Flow User Request]\n" + request.prompt);
     const adapter = new CodexCliAdapter();
     const result = await adapter.runTurn({
       ...request, images: [png], providerSessionId: "thread-1", effort: "high", systemPrompt: "本地评审",

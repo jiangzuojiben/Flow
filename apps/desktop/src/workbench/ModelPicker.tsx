@@ -3,11 +3,12 @@ import { Check, ChevronDown } from "lucide-react";
 import { PermissionMenu, fullAccessWarning } from "./AgentPermissionMenu";
 import { show } from "./actions";
 import { agentPreferences } from "./desk";
-import { agentPermissions, agentPolicy, canLaunch, permissionLabels, type AgentCliHealth } from "@flow/shared";
+import { ANTIGRAVITY_EFFORTS, agentPermissions, agentPolicy, canLaunch, permissionLabels, type AgentCliHealth } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { type ChatConfig, effortNames, providerNames } from "./tabs";
 import { Action, AgentIcon, Popup } from "./ui";
 import { useNoticeEditor } from "./notifications";
+import { useAgentModels } from "./useAgentModels";
 
 type Props = {
   config: ChatConfig;
@@ -31,7 +32,7 @@ export function PermissionPicker({ config, change, busy }: Omit<Props, "draft">)
 function modelInfo(config: ChatConfig, agent?: AgentCliHealth) {
   const id = config.model || agent?.defaultModel;
   const model = agent?.models?.find(m => m.id === id);
-  const effort = config.effort || agent?.defaultEffort || model?.defaultEffort;
+  const effort = config.effort || model?.defaultEffort || (id === agent?.defaultModel ? agent?.defaultEffort : undefined);
   return { model, effort, name: model?.label || id || providerNames[config.providerId] + " 默认" };
 }
 
@@ -40,7 +41,9 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
   const settings = agentPreferences(snap);
   const agents = snap.installedAgents.filter(a => canLaunch(a, "chat"));
   const agent = agents.find(a => a.providerId === config.providerId);
+  const loading = useAgentModels(agent);
   const { model, effort, name } = modelInfo(config, agent);
+  const levels = model?.efforts ?? (config.providerId === "antigravity" && config.model ? ANTIGRAVITY_EFFORTS : []);
   const isFast = config.providerId === "codex" && Boolean(config.fast);
   const showFast = config.providerId === "codex" && (
     Boolean(model?.supportsFast) ||
@@ -80,9 +83,11 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
         </div>
         <Action onClick={() => show({ type: "settings" })}>管理智能体</Action><hr/></>}
       <div className="menu-title">{agent?.displayName} · 模型</div>
+      {loading && <div className="empty-note" role="status">正在读取模型和推理强度…</div>}
       <div className="model-list">
         <Action checked={!config.model} onClick={() => change({ model: "", effort: "" })}>使用 CLI 默认值</Action>
         {agent?.models?.map(m => <Action key={m.id} checked={m.id === config.model}
+          keepOpen={config.providerId === "antigravity" && !!m.efforts.length}
           onClick={() => change({ model: m.id, effort: m.defaultEffort ?? "" })}>{m.label}</Action>)}
       </div>
       {config.providerId !== "mock" && <form className="filter-input model-input" onSubmit={e => {
@@ -94,10 +99,10 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
         <input aria-label="指定模型" placeholder="输入模型 ID" value={custom} maxLength={128} onChange={e => setCustom(e.target.value)}/>
         <button type="submit" title="使用此模型" disabled={!custom.trim()} className="icon-btn"><Check/></button>
       </form>}
-      {model && model.efforts.length > 0 && <>
+      {levels.length > 0 && <>
         <hr/><div className="menu-title">推理强度</div>
         <div className="effort-list">
-          {model.efforts.map(level => <button key={level} aria-pressed={level === effort} data-close
+          {levels.map(level => <button key={level} title={level} aria-pressed={level === effort} data-close
             onClick={() => change({ effort: level })}>{effortNames[level] ?? level}</button>)}
         </div>
       </>}

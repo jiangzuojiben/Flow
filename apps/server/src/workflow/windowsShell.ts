@@ -33,12 +33,20 @@ function jobApi() {
 }
 
 let api: ReturnType<typeof jobApi> | undefined;
+let warnedJobFallback = false;
+
+function warnJobFallback(error: unknown) {
+  if (warnedJobFallback) return;
+  warnedJobFallback = true;
+  const detail = error instanceof Error ? error.message : String(error);
+  console.warn(`[flow-server] Windows Job Object 不可用，已降级为标准子进程执行: ${detail}`);
+}
 
 // Both launchers wait for input. Never send it if the job couldn't be set up.
-export function attachWindowsJob(child: ChildProcess): () => boolean {
+export function attachWindowsJob(child: ChildProcess, loadApi: () => ReturnType<typeof jobApi> = () => (api ??= jobApi())): () => boolean {
   if (!child.pid) return () => false; // spawn will emit its error asynchronously
   try {
-    const jobs = api ??= jobApi();
+    const jobs = loadApi();
     const job = jobs.create(null, null);
     if (!job) throw new Error("无法为命令创建独立进程组。");
     let closed = false;
@@ -61,9 +69,23 @@ export function attachWindowsJob(child: ChildProcess): () => boolean {
   }
 }
 
-export function startWindowsShell(cwd: string, command: string) {
+export function startWindowsShell(
+  cwd: string,
+  command: string,
+  attach: (child: ChildProcess) => () => boolean = attachWindowsJob,
+) {
   const child = spawn(process.execPath, [launcher], { cwd, windowsHide: true, stdio: "pipe" });
-  const stop = attachWindowsJob(child);
+  let stop: () => boolean;
+  try {
+    stop = attach(child);
+  } catch (error) {
+    // Release builds with missing native FFI or restricted Windows Job limits
+    // should degrade to standard shell spawn + killProcessTree instead of crashing.
+    warnJobFallback(error);
+    child.stdin?.destroy();
+    child.kill();
+    return undefined;
+  }
   if (child.pid) {
     child.stdin.on("error", () => { /* canceled before the launcher read the command */ });
     child.stdin.end(command);

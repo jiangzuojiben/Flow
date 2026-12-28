@@ -103,7 +103,7 @@ export function ShortcutSettings({ openChat }: { openChat: () => void }) {
         <div className="pref-card">{rows.map(id => {
           const { label } = shortcuts[id];
           const key = shortcutLabel(id, overrides);
-          const defaults = shortcutListLabel(id, {});
+          const defaults = shortcutListLabel(id, {}) || "未设置";
           const active = recording === id;
           const modified = overrides[id] !== undefined;
           const message = error?.id === id ? error.text : undefined;
@@ -112,7 +112,7 @@ export function ShortcutSettings({ openChat }: { openChat: () => void }) {
               <div>{label}
                 {modified && <small>默认 {defaults}</small>}
                 {!modified && shortcuts[id].keys.length > 1 && <small>也可使用 {shortcuts[id].keys.slice(1).map(k => formatKey(k)).join(" / ")}</small>}
-                {!modified && id === "toggleRight" && <small>在网页中保留给地址栏</small>}
+                {!modified && id === "toggleRight" && <small>在网页中保留给地址栏，选中消息正文时保留给引用操作</small>}
                 {!modified && id === "help" && <small>在终端和编辑器中保留给当前应用</small>}
                 {id === "save" && <small>也用于保存工作流</small>}
               </div>

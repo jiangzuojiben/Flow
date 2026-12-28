@@ -12,6 +12,8 @@ import { loadAutoStartMinePref, saveAutoStartMinePref, TicketAgentBadge } from "
 import { IconButton } from "./ui";
 import { copyText, flow, notice, openChat, openFile, show } from "./actions";
 import { fileLink } from "./fileLink";
+import { openDispatchDraft } from "../components/teamwork/dispatchDesk";
+import { splitDispatch } from "../components/teamwork/dispatchPlan";
 
 function extractText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -456,6 +458,12 @@ function FlowTicketProposalCard({
               <span>自动开工我的单子</span>
             </label>
             <span className="spacer"/>
+            <button type="button" className="secondary" disabled={publishing}
+              title="复制提案和依赖到分派草稿，不入池、不自动开工" onClick={() => {
+                try {
+                  openDispatchDraft(fullWt, splitDispatch(fullWt, proposal, flow().snapshot));
+                } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
+              }}>转为分派草稿</button>
             <button
               type="button"
               className="secondary"

@@ -5,9 +5,8 @@ import { killProcessTree } from "./processTree.js";
 
 export interface ProgramProbe { file: string; env: NodeJS.ProcessEnv; cwd: string }
 
-// Metadata commands are run only on an explicit version check or as part
-// of an actual launch. Automatic discovery never runs a CLI or its shim.
-async function probe(program: ProgramProbe, flag: "--version" | "--help", signal: AbortSignal, timeout = 35_000) {
+// Never run a CLI just to index installed executables.
+export async function probe(program: ProgramProbe, flag: "--version" | "--help" | "models", signal: AbortSignal, timeout = 35_000) {
   signal.throwIfAborted();
   const { file, env, cwd } = program;
   return new Promise<string>((resolve, reject) => {
@@ -18,7 +17,9 @@ async function probe(program: ProgramProbe, flag: "--version" | "--help", signal
     let output = "";
     const append = (chunk: string) => { if (output.length < 131072) output += chunk.slice(0, 131072); };
     proc.stdout!.setEncoding("utf8").on("data", append);
-    proc.stderr!.setEncoding("utf8").on("data", append);
+    // agy may log diagnostics and paths to stderr alongside its TSV catalog.
+    if (flag === "models") proc.stderr!.resume();
+    else proc.stderr!.setEncoding("utf8").on("data", append);
     const stop = () => {
       if (proc.exitCode === null && proc.signalCode === null) killProcessTree(proc.pid);
       reject(new Error(signal.aborted ? "检测已停止" : "智能体检测超时"));

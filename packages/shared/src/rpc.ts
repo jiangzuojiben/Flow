@@ -1,5 +1,6 @@
 import type {
   AgentProviderId,
+  AgentQuota,
   AgentSessionRecord,
   AgentStreamEvent,
   AppStateSnapshot,
@@ -43,6 +44,7 @@ import type {
   WorkflowRunRecord,
   WorkspaceFile,
   WorkspaceMatch,
+  WorkspaceStage,
   GitIndexSnapshot,
   WorktreeDiffSnapshot,
   WorktreeRecord,
@@ -51,6 +53,7 @@ import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } f
 import type { TerminalShellId, TerminalShellOption } from "./terminalShells.js";
 import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
+import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
 
 export interface WorkspaceSearchOptions {
   caseSensitive?: boolean;
@@ -77,12 +80,31 @@ export type CliReturnWarning =
   | { reason: "other"; token: string }
   | { reason: "unknown"; token?: never };
 
+export type SideQuestionTurn = { question: string; answer: string };
+export type SideQuestionContext = {
+  sessionId: string;
+  messageId: string;
+  excerpt: string;
+  providerId: AgentProviderId;
+  model?: string;
+  history: SideQuestionTurn[];
+};
+export type SideQuestionFrame = { delta: string } | { result: { answer: string } } | { error: string };
+
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | { type: "team.tasks.start"; plan: DispatchPlan }
+  | { type: "team.tasks.control"; command: DispatchControl }
+  | { type: "team.tasks.get"; runId: string }
+  | { type: "team.tasks.history"; projectId: string }
+  | ({ type: "session.sideQuestion"; question: string } & SideQuestionContext)
+  | ({ type: "session.promoteSideQuestion" } & SideQuestionContext)
   | { type: "system.preflight" }
   | { type: "review.notes"; worktreeId: string; operation: ReviewOperation }
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
   | { type: "agents.refresh" }
+  | { type: "agents.refreshQuotas"; manual?: boolean }
+  | { type: "agents.probeModels"; id: "antigravity"; binaryPath: string }
   | { type: "agents.discover"; worktreeId: string; providerId: AgentProviderId; sessionId?: string }
   | { type: "agents.checkUpdates"; manual: boolean }
   | { type: "agents.version"; id: AgentProviderId; surface: SessionSurfaceMode; binaryPath: string }
@@ -106,6 +128,7 @@ export type FlowCommand =
   | {
       type: "worktree.create";
       projectId: string;
+      stage?: WorkspaceStage;
       name: string;
       baseRef?: string;
       parentWorktreeId?: string;
@@ -128,6 +151,8 @@ export type FlowCommand =
   | {
       type: "worktree.update";
       worktreeId: string;
+      stage?: WorkspaceStage;
+      expectedStage?: WorkspaceStage;
       name?: string;
       comment?: string;
     }
@@ -252,6 +277,17 @@ export type FlowCommand =
       requestId: string;
       /** One-use acknowledgement of a previous, possibly orphaned native copy. */
       retryToken?: string;
+      /** Explicit consent to start a separate chat seeded with the visible text. */
+      historyOnly?: true;
+    }
+  | { type: "session.rewind.preview"; sessionId: string; messageId: string }
+  | {
+      type: "session.rewind";
+      sessionId: string;
+      messageId: string;
+      requestId: string;
+      revision: string;
+      restoreFiles: boolean;
     }
   | {
       type: "session.update";
@@ -598,7 +634,10 @@ export type FlowCommand =
       roomId: string;
       message: string;
       quote?: { messageId: string; text: string };
+      quotes?: { messageId: string; text: string }[];
       triggerRounds?: boolean;
+      /** Stop after the next round, even when no member was mentioned. */
+      singleRound?: boolean;
     }
   | {
       type: "team.room.stop";
@@ -622,12 +661,12 @@ export interface MessageMatch {
   preview: string;
 }
 
-// Only insertion tokens and their public origins cross the wire. Flow actions
-// are defined by the composer and cannot be registered through discovery.
+// Descriptions are plain display text. Only the composer defines Flow actions.
 export interface ComposerEntry {
   kind: "command" | "skill";
   token: string;
   source: string;
+  description?: string;
 }
 
 export interface ComposerCatalog {
@@ -649,9 +688,15 @@ export interface LocalServiceScan {
 }
 
 export type FlowCommandResultMap = {
+  "team.tasks.start": { run: TaskDispatch };
+  "team.tasks.control": { run: TaskDispatch };
+  "team.tasks.get": { run: TaskDispatch };
+  "team.tasks.history": { runs: DispatchSummary[] };
   "review.notes": { notes: ReviewNote[] };
   "agents.update": { settings: AgentSettings; agents: AppStateSnapshot["installedAgents"] };
   "agents.refresh": { detected: number };
+  "agents.refreshQuotas": { quotas: AgentQuota[] };
+  "agents.probeModels": { found: boolean };
   "agents.discover": ComposerCatalog;
   "agents.checkUpdates": { releases: AgentCliRelease[] };
   "agents.version": { version: string };
@@ -686,7 +731,16 @@ export type FlowCommandResultMap = {
   "terminal.close": { closedId: string };
   "services.list": LocalServiceScan;
   "session.create": { session: AgentSessionRecord; terminal?: TerminalSessionRecord };
+  "session.sideQuestion": { answer: string };
+  "session.promoteSideQuestion": { session: AgentSessionRecord };
   "session.fork": { session: AgentSessionRecord };
+  "session.rewind.preview": {
+    revision: string;
+    context: "fresh" | "native" | "history";
+    files: string[];
+    conflict?: string;
+  };
+  "session.rewind": { session: AgentSessionRecord; restoredFiles: number };
   "session.update": { session: AgentSessionRecord };
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
   "session.queue": { prompt?: string; deliveryError?: string; duplicate?: boolean };

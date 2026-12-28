@@ -10,6 +10,9 @@ import { useNoticeEditor } from "../../workbench/notifications";
 import { useTicketReview } from "./TicketReview";
 import { worktreeForProject } from "./ticketShared";
 import { UiReviewHub } from "../ui-review/UiReviewHub";
+import { DispatchHub } from "./DispatchHub";
+import { useDispatchDesk } from "./dispatchDesk";
+import { dispatchActive } from "@flow/shared";
 
 interface TeamWorkHubProps {
   worktree: WorktreeRecord;
@@ -37,7 +40,7 @@ export function TeamWorkHub({
   } = useFlowStore();
   const { projects, worktrees, decisionGates } = snapshot;
 
-  const [activeTab, setActiveTab] = useState<"tickets" | "ui-review" | "pipeline" | "rooms" | "bots">("tickets");
+  const [activeTab, setActiveTab] = useState<"tickets" | "dispatch" | "ui-review" | "pipeline" | "rooms" | "bots">("tickets");
   const [ticketId, setTicketId] = useState<string>();
   function setSubTab(tab: typeof activeTab, id?: string) {
     setTicketId(id);
@@ -47,7 +50,14 @@ export function TeamWorkHub({
   // Consume it once the correct project's review hub has mounted with its initial filter.
   const target = useTicketReview(s => s.uiTarget);
   const reviewTarget = target?.projectId === worktree.projectId ? target : undefined;
-  const subTab = reviewTarget ? "ui-review" : activeTab;
+  const dispatchTarget = useDispatchDesk(s => s.targetProject) === worktree.projectId;
+  const subTab = reviewTarget ? "ui-review" : dispatchTarget ? "dispatch" : activeTab;
+  const running = snapshot.dispatches?.filter(r => r.projectId === worktree.projectId && dispatchActive(r.state)).length;
+  useLayoutEffect(() => {
+    if (!dispatchTarget) return;
+    setSubTab("dispatch");
+    useDispatchDesk.setState({ targetProject: undefined });
+  }, [dispatchTarget]);
   useLayoutEffect(() => {
     if (!target) return;
     if (!reviewTarget) {
@@ -145,6 +155,8 @@ export function TeamWorkHub({
         <button onClick={() => setSubTab("tickets")} aria-pressed={subTab === "tickets"}>
           单子 ({scopedTickets.length + scopedTemps.filter(t => t.status !== "done").length})
         </button>
+        <button onClick={() => { useTicketScope.getState().setScope("project"); setSubTab("dispatch"); }}
+          aria-pressed={subTab === "dispatch"}>任务分派{running ? " (" + running + ")" : ""}</button>
         <button onClick={() => setSubTab("ui-review")} aria-pressed={subTab === "ui-review"}>
           UI 评审 ({reviews.length})
         </button>
@@ -159,6 +171,7 @@ export function TeamWorkHub({
         </button>
       </div>
 
+      {subTab === "dispatch" && <DispatchHub key={worktree.projectId} worktree={worktree}/>}
       {subTab === "tickets" && <TicketBoard wt={worktree} scope={ticketScope} tickets={scopedTickets}
         temps={scopedTemps} epics={scopedEpics} initialTicketId={ticketId}/>}
       {subTab === "ui-review" && <UiReviewHub key={worktree.projectId} projectId={worktree.projectId} items={reviews}
