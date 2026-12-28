@@ -564,8 +564,6 @@ export type FlowCommand =
       epicTitle: string;
       epicSummary: string;
       tickets: TicketSplitDraftItem[];
-      autoStartMine?: boolean;
-      baseWorktreeId?: string;
     }
   | {
       type: "ticket.create";
@@ -584,8 +582,6 @@ export type FlowCommand =
       uiVerify?: TicketUiVerifySlot;
       targetPaths?: string[];
       attachments?: TicketAttachmentInput[];
-      autoStartMine?: boolean;
-      baseWorktreeId?: string;
     }
   | {
       type: "ticket.epic.delivery.inspect";
@@ -847,8 +843,8 @@ export type FlowCommandResultMap = IntegrationResults & {
   "ticket.temp.spawnFormal": { tempTicket: LocalTempTicketRecord; epic: TicketEpicRecord; formalTicket: TeamTicketRecord };
   "ticket.attachment.read": { attachment: TicketAttachmentPayload };
   "ticket.split.propose": { proposal: TicketSplitProposal };
-  "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[]; autoRun?: EpicAutoRunRecord };
-  "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord; autoRun?: EpicAutoRunRecord };
+  "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
+  "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
   "ticket.epic.land": { delivery: EpicDeliveryState };

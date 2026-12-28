@@ -6,7 +6,7 @@ import { Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { useTicketFiles } from "./TicketAttachments";
 import { TicketCriteria } from "./TicketSplitDialog";
-import { loadAutoStartMinePref, PRIORITIES, saveAutoStartMinePref, TicketAgentField, worktreeForProject } from "./ticketShared";
+import { PRIORITIES, TicketAgentField } from "./ticketShared";
 
 export interface QuickTicketSeed {
   projectId?: string;
@@ -57,10 +57,8 @@ export function QuickTicketDialog({
   }>({ acceptance: ["完成功能实现并通过验收"] });
 
   const [busy, setBusy] = useState(false);
-  const [autoStartMine, setAutoStartMine] = useState(loadAutoStartMinePref);
   const [error, setError] = useState("");
   const files = useTicketFiles();
-  const targetWt = worktreeForProject(projectId, wt) ?? wt;
 
   const epicSiblings = epicId
     ? snap.teamTickets
@@ -95,7 +93,7 @@ export function QuickTicketDialog({
       if (paired && !(assignee.trim() || snap.teamHub.self?.name)) {
         throw new Error("请指定负责人");
       }
-      const { ticket, autoRun } = await flow().dispatchCommand({
+      const { ticket } = await flow().dispatchCommand({
         type: "ticket.create",
         projectId,
         epicId: epicId || undefined,
@@ -111,10 +109,8 @@ export function QuickTicketDialog({
         verifyCommand: criteria.verifyCommand?.trim() || undefined,
         uiVerify: criteria.uiVerify,
         attachments: files.attachments,
-        autoStartMine,
-        baseWorktreeId: targetWt.id,
       });
-      notice(autoRun ? `已新建正式单 ${ticket.id} · 正在后台自动连跑` : `已新建正式单 ${ticket.id}`);
+      notice(`已新建正式单 ${ticket.id}`);
       onCreated?.(ticket);
       close();
     } catch (err) {
@@ -201,22 +197,6 @@ export function QuickTicketDialog({
       {files.picker}
       {error && <span className="error-text" role="alert">{error}</span>}
       <footer>
-        <label
-          className="ticket-autostart-check"
-          title="入池后在共享隔离分支按依赖顺序自动接力执行指派给我的单子"
-        >
-          <input
-            type="checkbox"
-            checked={autoStartMine}
-            disabled={busy}
-            onChange={e => {
-              const next = e.target.checked;
-              setAutoStartMine(next);
-              saveAutoStartMinePref(next);
-            }}
-          />
-          <span>自动开工我的单子</span>
-        </label>
         <span className="spacer"/>
         <button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>
         <button type="submit" className="primary" disabled={busy || files.reading || !title.trim()}>
