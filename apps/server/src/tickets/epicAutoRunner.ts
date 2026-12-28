@@ -4,6 +4,7 @@ import { agentPolicy, canLaunch, chooseAgent } from "@flow/shared";
 import type {
   AgentPermission,
   AgentProviderId,
+  AgentSessionRecord,
   EpicAutoRunRecord,
   ProjectRecord,
   TeamTicketRecord,
@@ -19,6 +20,30 @@ import type { TicketService } from "./ticketService.js";
 
 function epicKey(projectId: string, epicId: string): string {
   return `${projectId}:${epicId}`;
+}
+
+const ANSI_PATTERN = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
+const CONTROL_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const DIVIDER_LINE_PATTERN = /^[\u23af\u2500\u2501\-=_*\s[\]0-9/]+$/;
+const FAILURE_LINE_PATTERN = /(?:^FAIL\b|AssertionError|TypeError|ReferenceError|SyntaxError|\berror TS\d+|\bError:|\bERR_)/;
+
+export function summarizeVerifyFailure(stderr: string, stdout: string, maxChars = 240): string {
+  const clean = (text: string) =>
+    text
+      .replace(/\r\n?/g, "\n")
+      .replace(ANSI_PATTERN, "")
+      .replace(CONTROL_PATTERN, "");
+  const raw = clean(stderr).trim() || clean(stdout).trim();
+  if (!raw) return "";
+  const lines = raw
+    .split("\n")
+    .map(line => line.replace(/\s+/g, " ").trim())
+    .filter(line => line.length > 0 && !DIVIDER_LINE_PATTERN.test(line));
+  if (!lines.length) return "";
+  const hitIndex = lines.findIndex(line => FAILURE_LINE_PATTERN.test(line));
+  const picked = hitIndex >= 0 ? lines.slice(hitIndex, hitIndex + 3) : lines.slice(-3);
+  const joined = picked.join(" | ");
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
 }
 
 const MAX_ATTACHMENT_TEXT_CHARS = 12_000;
@@ -41,7 +66,34 @@ export class EpicAutoRunner {
       onStateChanged: () => void;
       onWorktreeChanged?: (worktreeId: string) => void;
     }
-  ) {}
+  ) {
+    this.reloadFromStore();
+  }
+
+  reloadFromStore(): void {
+    const persisted = this.store.listEpicAutoRuns();
+    for (const key of [...this.records.keys()]) {
+      if (!this.runningTasks.has(key)) {
+        this.records.delete(key);
+      }
+    }
+    for (const record of persisted) {
+      const key = epicKey(record.projectId, record.epicId);
+      if (!this.runningTasks.has(key)) {
+        this.records.set(key, record);
+      }
+    }
+  }
+
+  private persistRecord(record: EpicAutoRunRecord): void {
+    const key = epicKey(record.projectId, record.epicId);
+    this.records.set(key, record);
+    try {
+      this.store.upsertEpicAutoRun(record);
+    } catch {
+      // Ignore if parent project was concurrently removed
+    }
+  }
 
   list(): EpicAutoRunRecord[] {
     return Array.from(this.records.values()).sort((a, b) =>
@@ -132,7 +184,7 @@ export class EpicAutoRunner {
       lastError: undefined,
       updatedAt: now,
     };
-    this.records.set(key, record);
+    this.persistRecord(record);
 
     const promise = (async () => {
       if (priorPromise) {
@@ -173,7 +225,7 @@ export class EpicAutoRunner {
       lastError: undefined,
       updatedAt: new Date().toISOString(),
     };
-    this.records.set(key, updated);
+    this.persistRecord(updated);
     this.events.onStateChanged();
     return { ...updated };
   }
@@ -215,11 +267,15 @@ export class EpicAutoRunner {
     if ("lastError" in patch && patch.lastError === undefined) {
       delete next.lastError;
     }
-    this.records.set(key, next);
+    this.persistRecord(next);
     if (!this.closing) {
       this.events.onStateChanged();
     }
     return next;
+  }
+
+  private interruptedError(): string | undefined {
+    return this.closing ? "服务重启，连跑已中断，请点击继续连跑" : undefined;
   }
 
   private resolveReusableIsolatedWorktree(
@@ -398,6 +454,26 @@ export class EpicAutoRunner {
     return lines.join("\n") + attachmentBlock;
   }
 
+  private buildResumePrompt(params: {
+    project: ProjectRecord;
+    epic: TicketEpicRecord;
+    ticket: TeamTicketRecord;
+    epicWt: WorktreeRecord;
+  }): string {
+    const { project, epic, ticket, epicWt } = params;
+    const lines: string[] = [
+      `[${ticket.id}] 上次执行因中断已停止，请继续完成本单。`,
+      `请先核对当前工作树${project.isGitRepo ? `（分支 ${epicWt.branch}）` : ""}已有改动与进度，避免重复劳动，在此基础上完成剩余实现与自检。`,
+    ];
+    if (ticket.verifyCommand?.trim()) {
+      lines.push(`验收命令：${ticket.verifyCommand.trim()}`);
+    }
+    lines.push(
+      `严禁执行 git commit、git push 或切换分支，保持改动留在母单 ${epic.id} 共享隔离工作树中供后续子单接力及最终统一总验收。`
+    );
+    return lines.join("\n");
+  }
+
   private async runLoop(
     key: string,
     controller: AbortController,
@@ -513,20 +589,16 @@ export class EpicAutoRunner {
           ? this.store.getAgentSession(nextTicket.sessionId)
           : undefined;
 
-        if (
+        const reusableSession = Boolean(
           session &&
           session.worktreeId === epicWt.id &&
           session.providerId === agentConfig.providerId &&
           session.surface === "chat"
-        ) {
-          if (this.sessions.isTurnRunning(session.id)) {
-            await this.sessions.waitForTurnIdle(session.id, signal);
-            if (signal.aborted || this.closing) {
-              this.patchRun(key, controller, { status: "paused", lastError: undefined });
-              return;
-            }
-          }
-          if (session.policy !== agentConfig.policy) {
+        );
+        const alreadyRunning = Boolean(reusableSession && session && this.sessions.isTurnRunning(session.id));
+
+        if (reusableSession && session) {
+          if (!alreadyRunning && session.policy !== agentConfig.policy) {
             try {
               session = this.sessions.updateSession({
                 type: "session.update",
@@ -557,7 +629,7 @@ export class EpicAutoRunner {
         }
 
         if (signal.aborted || this.closing) {
-          this.patchRun(key, controller, { status: "paused", lastError: undefined });
+          this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
           return;
         }
 
@@ -571,7 +643,7 @@ export class EpicAutoRunner {
         });
 
         if (signal.aborted || this.closing) {
-          this.patchRun(key, controller, { status: "paused", lastError: undefined });
+          this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
           return;
         }
 
@@ -584,25 +656,35 @@ export class EpicAutoRunner {
           lastError: undefined,
         });
 
-        const prompt = await this.buildTicketPrompt({
-          project,
-          epic,
-          ticket: claimedTicket,
-          epicWt,
-        });
+        let finishedSession: AgentSessionRecord | undefined;
+        if (alreadyRunning) {
+          finishedSession = await this.sessions.waitForTurnIdle(session.id, signal);
+        } else {
+          const priorMessages = reusableSession ? this.sessions.listMessages(session.id) : [];
+          const priorAssistant = [...priorMessages].reverse().find(m => m.role === "assistant");
+          const prompt =
+            reusableSession && priorMessages.length > 0 && priorAssistant?.status === "aborted"
+              ? this.buildResumePrompt({ project, epic, ticket: claimedTicket, epicWt })
+              : await this.buildTicketPrompt({
+                  project,
+                  epic,
+                  ticket: claimedTicket,
+                  epicWt,
+                });
 
-        if (signal.aborted || this.closing) {
-          this.patchRun(key, controller, { status: "paused", lastError: undefined });
-          return;
+          if (signal.aborted || this.closing) {
+            this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
+            return;
+          }
+
+          await this.sessions.sendMessage(session.id, prompt);
+          finishedSession = await this.sessions.waitForTurnIdle(session.id, signal);
         }
-
-        await this.sessions.sendMessage(session.id, prompt);
-        const finishedSession = await this.sessions.waitForTurnIdle(session.id, signal);
 
         if (signal.aborted || this.closing) {
           this.sessions.abortTurn(session.id);
           await this.sessions.waitForTurnIdle(session.id);
-          this.patchRun(key, controller, { status: "paused", lastError: undefined });
+          this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
           return;
         }
 
@@ -640,14 +722,14 @@ export class EpicAutoRunner {
           const cmdRes = await runCommand(epicWt.path, verifyCmd, signal, 180_000);
           this.events.onWorktreeChanged?.(epicWt.id);
           if (signal.aborted || this.closing) {
-            this.patchRun(key, controller, { status: "paused", lastError: undefined });
+            this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
             return;
           }
           if (!cmdRes.ok) {
-            const tail = (cmdRes.stderr || cmdRes.stdout).slice(-240);
+            const summary = summarizeVerifyFailure(cmdRes.stderr, cmdRes.stdout);
             this.patchRun(key, controller, {
               status: "failed",
-              lastError: `${claimedTicket.id} 验收命令失败 (exit ${cmdRes.exitCode})${tail ? `: ${tail}` : ""}`,
+              lastError: `${claimedTicket.id} 验收命令失败 (exit ${cmdRes.exitCode})${summary ? `: ${summary}` : ""}`,
             });
             return;
           }
@@ -667,7 +749,7 @@ export class EpicAutoRunner {
       }
     } catch (err) {
       if (signal.aborted || this.closing) {
-        this.patchRun(key, controller, { status: "paused", lastError: undefined });
+        this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);

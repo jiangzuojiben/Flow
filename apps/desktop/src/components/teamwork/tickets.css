@@ -25,6 +25,21 @@
 .ticket-status[data-status=done] { color: #9adeb3; background: #1d3d2c; }
 .ticket-status[data-status=in_review] { color: #d9bfff; background: #3e2f52; }
 .ticket-block { color: #ffbe73; background: #4f341c; font-weight: 600; flex: none; }
+.ticket-session-badge {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  height: 20px; padding: 0 7px; border-radius: 99px; font-size: 11px; font-weight: 600;
+  white-space: nowrap; cursor: pointer;
+}
+.ticket-session-badge.is-running {
+  color: #b8dcff; background: #1c3452; box-shadow: inset 0 0 0 1px #6ea8ff44;
+}
+.ticket-session-badge.is-interrupted {
+  color: #ffd694; background: #473215; box-shadow: inset 0 0 0 1px #ffb95248;
+}
+.ticket-session-badge.is-error {
+  color: #ffb7b3; background: #4b2020; box-shadow: inset 0 0 0 1px #ff7e794d;
+}
+.ticket-session-badge:hover { filter: brightness(1.15); color: #fff; }
 .ticket-priority { font-weight: 650; color: var(--priority); background: color-mix(in srgb, var(--priority) 15%, transparent); flex: none; }
 .ticket-split select.ticket-priority { color: var(--priority); font-weight: 620; }
 [data-priority=P0] { --priority: #ff8b8b; }

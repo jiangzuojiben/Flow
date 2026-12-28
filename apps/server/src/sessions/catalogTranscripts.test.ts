@@ -96,7 +96,9 @@ describe("CLI history for locally installed agents", () => {
 
   it("uses DSH's latest canonical log, respects workspace escaping and omits generated messages", () => {
     const search = { providerId: "dsh" as const, cwd, cliStartedAt: new Date().toISOString(), env: { DSH_HOME: root } };
-    const bucket = "--" + cwd.replace(/[\\/:]+/g, "-").replace(/^-+/, "").replace(/ /g, "~0020") + "--";
+    const slug = cwd.replace(/[\\/:]+/g, "-").replace(/[^A-Za-z0-9._-]/g, char =>
+      "~" + char.charCodeAt(0).toString(16).toUpperCase().padStart(4, "0")).replace(/^-+/, "") || "root";
+    const bucket = "--" + slug.slice(0, 251) + "--";
     const dir = join(root, "sessions", bucket, "main-1");
     const header = { type: "session", version: 4, cwd, id: "main-1" };
     const question = { type: "user/message", data: { content: [{ type: "input_text", text: "你好" }] } };

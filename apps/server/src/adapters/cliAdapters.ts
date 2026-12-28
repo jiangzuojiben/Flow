@@ -356,6 +356,8 @@ export class ClaudeCliAdapter implements AgentAdapter {
   }
 }
 
+const codexConfigEffortBins = new Set<string>();
+
 /**
  * OpenAI Codex CLI Adapter (`codex exec --json` + `codex resume <thread_id>`)
  */
@@ -395,7 +397,18 @@ export class CodexCliAdapter implements AgentAdapter {
     for (const image of paths) args.push("--image", image);
     args.push("--json", "--skip-git-repo-check");
     if (req.model) args.push("-m", req.model);
-    if (req.effort) args.push("--effort", req.effort);
+    const useConfigEffort =
+      codexConfigEffortBins.has(program.file) ||
+      this.settings?.agents.find((a) => a.providerId === "codex")?.npmPackage === "@openai/codex";
+    let effortFlagIdx = -1;
+    if (req.effort) {
+      if (useConfigEffort) {
+        args.push("-c", "model_reasoning_effort=" + req.effort);
+      } else {
+        effortFlagIdx = args.length;
+        args.push("--effort", req.effort);
+      }
+    }
     if (req.fast === true) args.push("-c", "service_tier=fast");
     if (req.providerSessionId) args.push(req.providerSessionId);
     args.push("-");
@@ -410,9 +423,9 @@ export class CodexCliAdapter implements AgentAdapter {
 
     let wrongThread = false;
     let failure = "";
-    const { exitCode, stderr } = await runJsonlProcess({
+    const runOnce = (currentArgs: string[]) => runJsonlProcess({
       command: program.file, env: program.env,
-      args,
+      args: currentArgs,
       cwd: req.cwd,
       stdinText: fullPrompt,
       signal, onInput: req.onInput,
@@ -477,6 +490,22 @@ export class CodexCliAdapter implements AgentAdapter {
         onEvent({ type: "text_delta", text: line + "\n" });
       },
     });
+
+    let { exitCode, stderr } = await runOnce(args);
+    if (
+      effortFlagIdx !== -1 &&
+      req.effort &&
+      exitCode !== 0 &&
+      !outputText &&
+      /unexpected argument '--effort'/i.test(stderr)
+    ) {
+      codexConfigEffortBins.add(program.file);
+      const retryArgs = [...args];
+      retryArgs.splice(effortFlagIdx, 2, "-c", "model_reasoning_effort=" + req.effort);
+      failure = "";
+      thinkingText = "";
+      ({ exitCode, stderr } = await runOnce(retryArgs));
+    }
 
     const durationMs = Date.now() - start;
     if (wrongThread) throw new Error("Codex 未返回对应的会话，请检查本地聊天记录。");

@@ -96,6 +96,68 @@ export function TicketBoard({
     [snap.projects]
   );
 
+  const sessionsById = useMemo(
+    () => new Map(snap.agentSessions.map(s => [s.id, s])),
+    [snap.agentSessions]
+  );
+
+  const getTicketSessionHealth = (ticket: TeamTicketRecord) => {
+    if (ticket.status !== "in_progress" || !ticket.sessionId) return undefined;
+    const session = sessionsById.get(ticket.sessionId);
+    if (!session) return undefined;
+    if (session.status === "running") return { kind: "running" as const, session };
+    if (session.lastMessageStatus === "aborted") return { kind: "interrupted" as const, session };
+    if (session.status === "error" || session.lastMessageStatus === "error") {
+      return { kind: "error" as const, session };
+    }
+    return undefined;
+  };
+
+  const renderSessionHealthBadge = (ticket: TeamTicketRecord) => {
+    const health = getTicketSessionHealth(ticket);
+    if (!health) return null;
+    if (health.kind === "running") {
+      return <button
+        type="button"
+        className="ticket-session-badge is-running"
+        title="智能体正在该单子会话中执行（点击查看）"
+        onClick={e => {
+          e.stopPropagation();
+          openChat(health.session.worktreeId, health.session.id);
+        }}
+      >
+        <LoaderCircle size={11} className="animate-spin"/>
+        <span>执行中</span>
+      </button>;
+    }
+    if (health.kind === "interrupted") {
+      return <button
+        type="button"
+        className="ticket-session-badge is-interrupted"
+        title="单子处于开发中，但后台对话已停止（点击打开会话，或点母单「继续连跑」自动续跑）"
+        onClick={e => {
+          e.stopPropagation();
+          openChat(health.session.worktreeId, health.session.id);
+        }}
+      >
+        <AlertTriangle size={11}/>
+        <span>对话已停止</span>
+      </button>;
+    }
+    return <button
+      type="button"
+      className="ticket-session-badge is-error"
+      title={health.session.lastError || "单子会话执行出错（点击打开会话排障）"}
+      onClick={e => {
+        e.stopPropagation();
+        openChat(health.session.worktreeId, health.session.id);
+      }}
+    >
+      <AlertTriangle size={11}/>
+      <span>对话异常</span>
+    </button>;
+  };
+
   // Preset counts (before text/dropdown filters)
   const mineCount = useMemo(
     () => tickets.filter(t => isAssignedTo(t.assignee, hub.self)).length,
@@ -395,17 +457,23 @@ export function TicketBoard({
     const activeTicketObj = autoRun?.activeTicketId
       ? siblings.find(t => t.id === autoRun.activeTicketId)
       : undefined;
-    const sessionWtId = autoRun?.worktreeId ?? activeTicketObj?.worktreeId;
-    const sessionTargetId = autoRun?.activeSessionId ?? activeTicketObj?.sessionId;
+    const interruptedEntry = siblings
+      .map(t => ({ ticket: t, health: getTicketSessionHealth(t) }))
+      .find(entry => entry.health?.kind === "interrupted" || entry.health?.kind === "error");
+    const sessionWtId = autoRun?.worktreeId ?? activeTicketObj?.worktreeId ?? interruptedEntry?.health?.session.worktreeId;
+    const sessionTargetId = autoRun?.activeSessionId ?? activeTicketObj?.sessionId ?? interruptedEntry?.health?.session.id;
     const canJumpSession = Boolean(
       sessionWtId &&
       sessionTargetId &&
       snap.worktrees.some(w => w.id === sessionWtId && w.status !== "archived") &&
       snap.agentSessions.some(s => s.id === sessionTargetId)
     );
+    const hasRunAlert = autoRun?.status === "paused" || autoRun?.status === "failed";
+    const showInterruptedAlert = !hasRunAlert && Boolean(interruptedEntry);
+    const shouldResumeLabel = hasRunAlert || showInterruptedAlert;
 
     return <div className="epic-autorun-controls" onClick={e => e.stopPropagation()}>
-      {(autoRun?.status === "paused" || autoRun?.status === "failed") && (
+      {hasRunAlert && (
         canJumpSession ? (
           <button
             type="button"
@@ -413,7 +481,7 @@ export function TicketBoard({
             title={`${autoRun.lastError || "连跑已暂停"}（点击打开执行会话排障）`}
             onClick={() => openChat(sessionWtId!, sessionTargetId!)}
           >
-            {autoRun.status === "failed" && <AlertTriangle size={11}/>}
+            {(autoRun.status === "failed" || autoRun.lastError) && <AlertTriangle size={11}/>}
             <span className="truncate">{autoRun.lastError || "连跑已暂停"}</span>
           </button>
         ) : (
@@ -421,10 +489,24 @@ export function TicketBoard({
             className={"epic-autorun-pill " + (autoRun.status === "failed" ? "is-failed" : "is-paused")}
             title={autoRun.lastError || "连跑已暂停"}
           >
-            {autoRun.status === "failed" && <AlertTriangle size={11}/>}
+            {(autoRun.status === "failed" || autoRun.lastError) && <AlertTriangle size={11}/>}
             <span className="truncate">{autoRun.lastError || "连跑已暂停"}</span>
           </span>
         )
+      )}
+
+      {showInterruptedAlert && interruptedEntry && (
+        <button
+          type="button"
+          className={"epic-autorun-pill " + (interruptedEntry.health?.kind === "error" ? "is-failed" : "is-paused")}
+          title={`${interruptedEntry.ticket.id} 后台对话已停止（点击打开会话，或点「继续连跑」自动续跑）`}
+          onClick={() => openChat(interruptedEntry.health!.session.worktreeId, interruptedEntry.health!.session.id)}
+        >
+          <AlertTriangle size={11}/>
+          <span className="truncate">
+            {interruptedEntry.ticket.id} {interruptedEntry.health?.kind === "error" ? "对话异常" : "对话已停止"}
+          </span>
+        </button>
       )}
 
       {unfinishedMine.length > 0 && (
@@ -439,7 +521,7 @@ export function TicketBoard({
           <span>
             {busy
               ? "启动中…"
-              : (autoRun?.status === "paused" || autoRun?.status === "failed")
+              : shouldResumeLabel
                 ? "继续连跑"
                 : "自动连跑我的单子"}
           </span>
@@ -826,6 +908,7 @@ export function TicketBoard({
                           <td className="col-title">
                             <div className="bitable-title-cell">
                               <span className="bitable-title-text truncate" title={ticket.title}>{ticket.title}</span>
+                              {renderSessionHealthBadge(ticket)}
                               {ticket.agentSpec && <TicketAgentBadge spec={ticket.agentSpec}/>}
                               {!!ticket.attachments?.length && (
                                 <span className="bitable-meta-tag" title={`${ticket.attachments.length} 个附件`}>
@@ -1135,6 +1218,7 @@ export function TicketBoard({
                                 阻塞
                               </span>
                             )}
+                            {renderSessionHealthBadge(ticket)}
                           </div>
 
                           <strong className="kanban-card-title">{ticket.title}</strong>
