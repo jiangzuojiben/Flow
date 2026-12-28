@@ -94,6 +94,18 @@ export interface WorktreeRecord {
   updatedAt: string;
 }
 
+export interface MainPreviewRecord {
+  projectId: string;
+  mainWorktreeId: string;
+  sourceWorktreeId: string;
+  sourceBranch: string;
+  originalBranch?: string;
+  originalHead: string;
+  snapshotCommit: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
 export interface ChangedFileEntry {
   path: string;
   status: "M" | "A" | "D" | "R" | "U" | "?";
@@ -724,6 +736,7 @@ export interface EpicAutoRunRecord {
 export interface AppStateSnapshot {
   projects: ProjectRecord[];
   worktrees: WorktreeRecord[];
+  mainPreviews?: MainPreviewRecord[];
   terminals: TerminalSessionRecord[];
   agentSessions: AgentSessionRecord[];
   plans: PlanRecord[];

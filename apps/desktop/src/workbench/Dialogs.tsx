@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, GitBranch } from "lucide-react";
+import { AlertTriangle, Check, FileWarning, GitBranch } from "lucide-react";
 import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorkspaceStage, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, importProject, notice, openFile, openFileInPane, openRoom, selected, show, useOverlay, type Overlay } from "./actions";
@@ -325,6 +325,85 @@ function ShortcutList() {
   </Modal>;
 }
 
+function MainPreviewDirtyDialog({
+  projectId,
+  title,
+  message,
+  dirtyFiles,
+  canForce,
+  acceptLabel,
+  runForce,
+}: Extract<Overlay, { type: "mainPreviewDirty" }>) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const mainWt = useFlowStore(s =>
+    s.snapshot.worktrees.find(w => w.projectId === projectId && w.isMainCheckout)
+  );
+
+  const inspectMain = () => {
+    if (!mainWt) return;
+    flow().selectWorktree(mainWt.id);
+    desk().showPanel("diff", false);
+    void flow().refreshDiff(mainWt.id);
+    close();
+  };
+
+  return <Modal title={title} width={520} close={() => { if (!busy) close(); }}>
+    <form className="form-body preview-dirty-dialog" onSubmit={async e => {
+      e.preventDefault();
+      if (!canForce || !runForce || busy) return;
+      setBusy(true);
+      setError("");
+      try {
+        await runForce();
+        close();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        flow().clearError();
+      } finally {
+        setBusy(false);
+      }
+    }}>
+      <div className="preview-dirty-alert" role="alert">
+        <AlertTriangle size={16}/>
+        <div>
+          <p className="confirm-copy">{message}</p>
+          <p className="preview-dirty-hint">
+            {canForce
+              ? "取消将保留主工程当前现场；确认后将丢弃以下未提交改动（保留 .godot/ 等被 .gitignore 忽略的缓存目录）。"
+              : "为保护主工程原有未提交工作，Flow 不会自动丢弃这些改动。请先在主工程中提交、暂存或手动清理后再试玩。"}
+          </p>
+        </div>
+      </div>
+      <div className="preview-dirty-files-wrap">
+        <div className="preview-dirty-files-head">
+          <FileWarning size={13}/>
+          <span>改动文件列表（共 {dirtyFiles.length} 个）</span>
+        </div>
+        <ul className="preview-dirty-list" aria-label="主工程未提交改动文件">
+          {dirtyFiles.map(file => <li key={file}><code>{file}</code></li>)}
+        </ul>
+      </div>
+      {error && <p className="error-text" role="alert">{error}</p>}
+      <footer>
+        {mainWt && (
+          <button type="button" className="secondary preview-dirty-inspect" disabled={busy} onClick={inspectMain}>
+            查看主工程更改
+          </button>
+        )}
+        <button type="button" className={canForce ? "secondary" : "primary"} disabled={busy} onClick={close}>
+          {canForce ? "取消（保留现场）" : "知道了"}
+        </button>
+        {canForce && runForce && (
+          <button type="submit" className="destructive" disabled={busy}>
+            {busy ? "处理中…" : acceptLabel}
+          </button>
+        )}
+      </footer>
+    </form>
+  </Modal>;
+}
+
 export function Dialogs() {
   const overlay = useOverlay(s => s.overlay);
   if (!overlay) return null;
@@ -359,6 +438,7 @@ export function Dialogs() {
       return project && <WorktreeForm project={project} wt={overlay.wt}/>;
     }
     case "rename": return <Rename {...overlay}/>;
+    case "mainPreviewDirty": return <MainPreviewDirtyDialog {...overlay}/>;
     case "confirm": return <Form title={overlay.title} accept={overlay.accept} submit={overlay.run} danger={!overlay.neutral}
       alternate={overlay.alternate}>
       <p className="confirm-copy">{overlay.message}</p>

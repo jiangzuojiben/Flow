@@ -1,11 +1,14 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { CircleAlert, FolderOpen, LoaderCircle, Plus, X } from "lucide-react";
-import { TerminalShellError } from "@flow/shared";
+import { CircleAlert, FolderOpen, GitBranch, LoaderCircle, Play, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
+import { TerminalShellError, type WorktreeRecord } from "@flow/shared";
 import type { StartupContext } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
 import { DraftReadWarning } from "./DraftWarning";
 import { addProject, desk, flow, importProject, report, show, useOverlay } from "./actions";
+import {
+  findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview, stopMainPreview,
+} from "./mainPreview";
 import { shouldAutoShowOnboarding, shouldMarkExistingUserOnboarded } from "./onboarding";
 import { IconButton, ResizeHandle } from "./ui";
 import { AppMenu, Rail, Sidebar, SideHeader } from "./Sidebar";
@@ -94,6 +97,64 @@ function openOrImportProjectPath(dirPath: string) {
     }
   }
   report(importProject(dirPath));
+}
+
+export function MainPreviewBanner({ wt }: { wt: WorktreeRecord }) {
+  const snap = useFlowStore(s => s.snapshot);
+  const preview = wt.isMainCheckout ? findProjectPreview(snap, wt.projectId) : undefined;
+  const [busy, setBusy] = useState<"refresh" | "stop" | null>(null);
+  if (!preview) return null;
+  const source = previewSourceInfo(snap, preview);
+  const restoreTarget = previewRestoreTargetLabel(preview);
+  const run = async (kind: "refresh" | "stop", fn: () => Promise<unknown>) => {
+    if (busy) return;
+    setBusy(kind);
+    try { await fn(); }
+    finally { setBusy(null); }
+  };
+  return <section
+    aria-label="主工程临时试玩横幅"
+    className="main-preview-banner native-inset"
+    role="status"
+  >
+    <div className="main-preview-banner-info">
+      <span className="main-preview-banner-pill">
+        <Play size={11}/>主工程试玩中
+      </span>
+      <span className="main-preview-banner-source truncate" title={`${source.label} · ${source.branch} (${preview.snapshotCommit})`}>
+        正在试玩 <strong>{source.label}</strong>
+        {source.label !== source.branch && (
+          <code className="main-preview-branch"><GitBranch size={11}/>{source.branch}</code>
+        )}
+      </span>
+      <code className="main-preview-sha" title={`快照提交：${preview.snapshotCommit}`}>{source.shortSha}</code>
+      {!source.worktree && (
+        <span className="main-preview-missing">（源工作树已移除）</span>
+      )}
+    </div>
+    <div className="main-preview-banner-actions">
+      <button
+        type="button"
+        className="main-preview-btn"
+        disabled={Boolean(busy) || !source.worktree}
+        title={source.worktree ? "重新打包源工作树最新改动并更新主工程试玩快照" : "源工作树已不存在，无法刷新快照"}
+        onClick={() => report(run("refresh", () => refreshMainPreview(preview.projectId)))}
+      >
+        <RefreshCw size={12} className={busy === "refresh" ? "animate-spin" : ""}/>
+        <span>{busy === "refresh" ? "刷新中…" : "刷新试玩"}</span>
+      </button>
+      <button
+        type="button"
+        className="main-preview-btn is-stop"
+        disabled={Boolean(busy)}
+        title={`结束临时试玩并还原主工程到 ${restoreTarget}`}
+        onClick={() => report(run("stop", () => stopMainPreview(preview.projectId)))}
+      >
+        <RotateCcw size={12}/>
+        <span>{busy === "stop" ? "还原中…" : `结束试玩 · 还原 ${restoreTarget}`}</span>
+      </button>
+    </div>
+  </section>;
 }
 
 export function Workspace() {
@@ -221,6 +282,7 @@ export function Workspace() {
           reset={() => desk().configure({ leftWidth: 344 })}/>}
       </div>}
       {active !== "workspace" ? <Features wt={wt}/> : wt ? <div className="ticket-workspace">
+        <MainPreviewBanner wt={wt}/>
         <TicketReview wt={wt}/>
         <Panes wt={wt} key={wt.id + wt.branch}/>
       </div> : <Welcome/>}

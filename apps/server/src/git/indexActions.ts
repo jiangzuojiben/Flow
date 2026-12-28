@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
-import type { FlowCommand, GitIndexSnapshot, WorktreeRecord } from "@flow/shared";
+import type { FlowCommand, GitIndexSnapshot, MainPreviewRecord, WorktreeRecord } from "@flow/shared";
 import { runGit } from "./runGit.js";
+import { assertMainCheckoutNotInPreview } from "./worktreeManager.js";
 
 const changed = "暂存区、分支或工作区状态已变化，请刷新后重新核对。";
 const unsupported = "当前仓库有冲突、合并或变基操作，请先在终端处理。";
@@ -12,7 +13,7 @@ async function checkRoot(wt: WorktreeRecord) {
     throw new Error("当前环境指定了外部 Git 目录或暂存区，请在终端处理。");
   const root = await runGit(wt.path, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
   const [top, gitDir] = root.stdout.trimEnd().split(/\r?\n/);
-  if (!gitDir || realpathSync(top) !== realpathSync(wt.path)) throw new Error("工作区的 Git 根目录已变化。");
+  if (!gitDir || realpathSync.native(top) !== realpathSync.native(wt.path)) throw new Error("工作区的 Git 根目录已变化。");
   if (["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer"]
     .some(marker => existsSync(join(gitDir, marker)))) throw new Error(unsupported);
 }
@@ -48,7 +49,8 @@ async function status(wt: WorktreeRecord) {
   return { branch, revision: createHash("sha256").update(stdout).digest("hex"), files: [...files.values()] };
 }
 
-export async function readIndex(wt: WorktreeRecord): Promise<GitIndexSnapshot> {
+export async function readIndex(wt: WorktreeRecord, activePreview?: MainPreviewRecord): Promise<GitIndexSnapshot> {
+  await assertMainCheckoutNotInPreview(wt, "查看暂存区与提交", activePreview);
   await checkRoot(wt);
   const current = await status(wt);
   let stagedDiff = "";
@@ -61,7 +63,12 @@ export async function readIndex(wt: WorktreeRecord): Promise<GitIndexSnapshot> {
   return { ...current, stagedDiff };
 }
 
-export async function changeStage(wt: WorktreeRecord, cmd: Extract<FlowCommand, { type: "worktree.stage" }>) {
+export async function changeStage(
+  wt: WorktreeRecord,
+  cmd: Extract<FlowCommand, { type: "worktree.stage" }>,
+  activePreview?: MainPreviewRecord
+) {
+  await assertMainCheckoutNotInPreview(wt, cmd.staged ? "暂存文件" : "取消暂存文件", activePreview);
   if (!cmd.path || typeof cmd.path !== "string" || typeof cmd.staged !== "boolean") throw new Error("请选择文件。");
   await checkRoot(wt);
   const current = await status(wt);
@@ -78,7 +85,12 @@ export async function changeStage(wt: WorktreeRecord, cmd: Extract<FlowCommand, 
   return { path: file.path, staged: cmd.staged };
 }
 
-export async function commitIndex(wt: WorktreeRecord, cmd: Extract<FlowCommand, { type: "worktree.commit" }>) {
+export async function commitIndex(
+  wt: WorktreeRecord,
+  cmd: Extract<FlowCommand, { type: "worktree.commit" }>,
+  activePreview?: MainPreviewRecord
+) {
+  await assertMainCheckoutNotInPreview(wt, "提交改动", activePreview);
   if (typeof cmd.message !== "string" || !cmd.message.trim() || cmd.message.length > 4000 || cmd.message.includes("\0")) {
     throw new Error("请输入 1 到 4,000 个字符的提交说明。");
   }

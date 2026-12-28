@@ -45,6 +45,17 @@ export type Overlay =
     }
   | { type: "history"; id: string; title: string }
   | { type: "rename"; wtId: string; tab: Tab }
+  | {
+      type: "mainPreviewDirty";
+      projectId: string;
+      action: "start" | "refresh" | "stop";
+      title: string;
+      message: string;
+      dirtyFiles: string[];
+      canForce: boolean;
+      acceptLabel: string;
+      runForce?: () => Promise<void>;
+    }
   | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean;
       alternate?: { label: string; run: () => void } };
 export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));
