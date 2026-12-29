@@ -154,6 +154,7 @@ export class EpicAutoRunner {
     epicId: string;
     baseWorktreeId?: string;
     ifHasMineOnly?: boolean;
+    checkpointDirty?: boolean;
   }): EpicAutoRunRecord | undefined {
     if (this.closing) return undefined;
     const key = epicKey(params.projectId, params.epicId);
@@ -187,7 +188,21 @@ export class EpicAutoRunner {
       snap.worktrees.some(w => w.id === prev.worktreeId && w.status !== "archived" && existsSync(w.path)) &&
       siblings.some(t => t.id === prev.completedTicketIds.at(-1) && this.isMine(t) &&
         t.worktreeId === prev.worktreeId && (t.status === "in_review" || t.status === "done"));
-    if (!hasPendingMine && !retryDelivery) {
+    const reusableWt = !hasPendingMine && !retryDelivery && !params.ifHasMineOnly && params.checkpointDirty === true && project.isGitRepo
+      ? this.resolveReusableIsolatedWorktree(project, siblings, prev?.worktreeId)
+      : undefined;
+    const canCheckpointCompleted = Boolean(
+      reusableWt &&
+      this.tickets.findDirtyCheckpointCandidate({
+        wt: reusableWt,
+        epicId: params.epicId,
+        siblings,
+        completedTicketIds: prev?.completedTicketIds,
+        isMine: t => this.isMine(t),
+        allowCommittedFallback: true,
+      })
+    );
+    if (!hasPendingMine && !retryDelivery && !canCheckpointCompleted) {
       if (params.ifHasMineOnly) return undefined;
       throw new Error("当前母单没有待执行的本人子单");
     }
@@ -219,7 +234,8 @@ export class EpicAutoRunner {
         controller,
         params.projectId,
         params.epicId,
-        params.baseWorktreeId
+        params.baseWorktreeId,
+        params.checkpointDirty
       );
     })().finally(() => {
       if (this.runningTasks.get(key)?.controller === controller) {
@@ -590,15 +606,97 @@ export class EpicAutoRunner {
     });
   }
 
+  private async checkpointDirtyPriorTicket(params: {
+    key: string;
+    controller: AbortController;
+    epic: TicketEpicRecord;
+    epicWt: WorktreeRecord;
+    siblings: TeamTicketRecord[];
+    checkout: { head: string; dirty: boolean };
+    checkpointDirty?: boolean;
+  }): Promise<{ head: string; dirty: boolean }> {
+    const { key, controller, epic, epicWt, siblings, checkout, checkpointDirty } = params;
+    const { signal } = controller;
+
+    if (!checkout.dirty) return checkout;
+    if (checkpointDirty === false) {
+      throw new Error("母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。");
+    }
+
+    const currentRun = this.records.get(key);
+    const priorTicket = this.tickets.findDirtyCheckpointCandidate({
+      wt: epicWt,
+      epicId: epic.id,
+      siblings,
+      completedTicketIds: currentRun?.completedTicketIds,
+      isMine: t => this.isMine(t),
+      allowCommittedFallback: checkpointDirty === true,
+    });
+
+    if (!priorTicket) {
+      throw new Error(
+        checkpointDirty === true
+          ? "母单隔离工作树存在未提交改动，但找不到可收口的前序已完成子单，请先手动核对或提交。"
+          : "母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。"
+      );
+    }
+
+    const priorCheckout = await this.tickets.checkAutoCheckout(epicWt, priorTicket);
+    signal.throwIfAborted();
+    if (!priorCheckout.dirty) return priorCheckout;
+
+    const priorVerifyFailure = await this.verify(
+      epicWt,
+      priorTicket.verifyCommand,
+      `${priorTicket.id} 收口前校验`,
+      signal,
+    );
+    signal.throwIfAborted();
+    if (priorVerifyFailure) {
+      throw new Error(`${priorVerifyFailure}，已拒绝自动收口提交。`);
+    }
+
+    const latestContext = await this.tickets.loadEpicContext(epic.projectId, epic.id);
+    signal.throwIfAborted();
+    const freshPrior = latestContext.siblings.find(t => t.id === priorTicket.id);
+    if (!freshPrior || (freshPrior.status !== "done" && freshPrior.status !== "in_review")) {
+      throw new Error(`${priorTicket.id} 状态已变化，已取消自动收口提交，请先核对。`);
+    }
+
+    const checkpointHead = await this.tickets.commitAutoTicket(
+      epicWt,
+      freshPrior,
+      priorCheckout.head,
+      signal,
+      { allowCompleted: true },
+    );
+    this.events.onWorktreeChanged?.(epicWt.id);
+    signal.throwIfAborted();
+
+    const prevCompleted = this.records.get(key)?.completedTicketIds ?? [];
+    const completedTicketIds = prevCompleted.includes(freshPrior.id)
+      ? prevCompleted
+      : [...prevCompleted, freshPrior.id];
+    this.patchRun(key, controller, {
+      completedTicketIds,
+      verifiedHead: checkpointHead,
+      lastError: undefined,
+    });
+
+    return { head: checkpointHead, dirty: false };
+  }
+
   private async runLoop(
     key: string,
     controller: AbortController,
     projectId: string,
     epicId: string,
-    baseWorktreeId?: string
+    baseWorktreeId?: string,
+    checkpointDirty?: boolean
   ): Promise<void> {
     const { signal } = controller;
     const processedInRun = new Set<string>();
+    let checkpointedDirty = false;
 
     try {
       const initial = await this.tickets.loadEpicContext(projectId, epicId);
@@ -690,9 +788,59 @@ export class EpicAutoRunner {
                 : "等待其他成员完成前置单",
             });
           } else {
+            if (project.isGitRepo && processedInRun.size === 0 && !checkpointedDirty && checkpointDirty !== false) {
+              const currentRun = this.records.get(key);
+              const candidate = this.tickets.findDirtyCheckpointCandidate({
+                wt: epicWt,
+                epicId: epic.id,
+                siblings,
+                completedTicketIds: currentRun?.completedTicketIds,
+                isMine: t => this.isMine(t),
+                allowCommittedFallback: checkpointDirty === true,
+              });
+              if (candidate) {
+                const candidateCheckout = await this.tickets.checkAutoCheckout(epicWt, candidate);
+                signal.throwIfAborted();
+                if (candidateCheckout.dirty) {
+                  await this.checkpointDirtyPriorTicket({
+                    key,
+                    controller,
+                    epic,
+                    epicWt,
+                    siblings,
+                    checkout: candidateCheckout,
+                    checkpointDirty,
+                  });
+                  checkpointedDirty = true;
+                }
+              }
+            }
             await this.finishEpic(key, controller, epicWt, siblings);
           }
           return;
+        }
+
+        let checkout = project.isGitRepo ? await this.tickets.checkAutoCheckout(epicWt, nextTicket) : undefined;
+        signal.throwIfAborted();
+        if (checkout && processedInRun.size && checkout.head !== this.records.get(key)?.verifiedHead) {
+          throw new Error("母单隔离工作树在两张子单之间出现了其他提交，请先核对。");
+        }
+        const resumingInProgress = nextTicket.status === "in_progress" && nextTicket.worktreeId === epicWt.id;
+        if (checkout?.dirty && !resumingInProgress) {
+          if (processedInRun.size === 0 && !checkpointedDirty) {
+            checkout = await this.checkpointDirtyPriorTicket({
+              key,
+              controller,
+              epic,
+              epicWt,
+              siblings,
+              checkout,
+              checkpointDirty,
+            });
+            checkpointedDirty = true;
+          } else {
+            throw new Error("母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。");
+          }
         }
 
         const agentConfig = this.resolveTicketAgent(nextTicket);
@@ -748,14 +896,6 @@ export class EpicAutoRunner {
           return;
         }
 
-        const checkout = project.isGitRepo ? await this.tickets.checkAutoCheckout(epicWt, nextTicket) : undefined;
-        signal.throwIfAborted();
-        if (checkout && processedInRun.size && checkout.head !== this.records.get(key)?.verifiedHead) {
-          throw new Error("母单隔离工作树在两张子单之间出现了其他提交，请先核对。");
-        }
-        if (checkout?.dirty && !(nextTicket.status === "in_progress" && nextTicket.worktreeId === epicWt.id)) {
-          throw new Error("母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。");
-        }
         const claimedTicket = await this.tickets.bindAutoTicket({
           projectId,
           ticketId: nextTicket.id,

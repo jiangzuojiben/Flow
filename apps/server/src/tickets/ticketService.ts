@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { canLaunch, DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND } from "@flow/shared";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { canLaunch, DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND, operationNames } from "@flow/shared";
 import type {
   AgentProviderId, AgentSessionRecord, FlowCommand, ProjectRecord, TeamTicketRecord,
   TicketCommentRecord, TicketEpicRecord, WorktreeRecord, LocalTempTicketRecord,
@@ -9,6 +9,7 @@ import type {
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { modelRoster } from "../adapters/cliHealth.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
+import { operationAt } from "../git/integrationStatus.js";
 import { runGit } from "../git/runGit.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import type { AgentSessionService } from "../sessions/agentSessionService.js";
@@ -30,6 +31,38 @@ function findTicket(data: TicketData, id: string) {
   const ticket = data.tickets.find(t => t.id === id);
   if (!ticket) throw new Error(`找不到单子 ${id}`);
   return ticket;
+}
+
+function resolveWorktreeGitDir(wtPath: string, hint?: string): string | undefined {
+  if (hint && existsSync(hint)) return hint;
+  const dotGit = join(wtPath, ".git");
+  if (!existsSync(dotGit)) return undefined;
+  try {
+    const stat = statSync(dotGit);
+    if (stat.isDirectory()) return dotGit;
+    if (stat.isFile()) {
+      const raw = readFileSync(dotGit, "utf8");
+      const match = /^gitdir:\s*(.+)$/m.exec(raw);
+      if (match?.[1]) {
+        const resolved = resolve(wtPath, match[1].trim());
+        if (existsSync(resolved)) return resolved;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function assertNoGitOperation(wt: WorktreeRecord, gitDir?: string): void {
+  if (!gitDir) return;
+  const op = operationAt(gitDir);
+  if (op) {
+    throw new Error(`${wt.branch} 处于未完成的${operationNames[op]}中间态，已拒绝自动提交，请先解决冲突或中止操作。`);
+  }
+  if (existsSync(join(gitDir, "index.lock"))) {
+    throw new Error(`${wt.branch} 存在未释放的 Git 锁文件，已拒绝自动提交，请稍后重试。`);
+  }
 }
 
 function assertDependenciesDone(data: TicketData, dependsOn: string[]) {
@@ -863,6 +896,80 @@ export class TicketService {
     });
   }
 
+  listCommittedAutoTicketIds(worktreeId: string, epicId: string): Set<string> {
+    const rows = this.store.db
+      .prepare(
+        "SELECT payload_json FROM domain_events WHERE entity_id = ? AND type = 'worktree.committed' ORDER BY seq DESC"
+      )
+      .all(worktreeId) as Array<{ payload_json: string }>;
+    const committed = new Set<string>();
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json) as { epicId?: unknown; ticketId?: unknown };
+        if (payload.epicId === epicId && typeof payload.ticketId === "string" && payload.ticketId) {
+          committed.add(payload.ticketId);
+        }
+      } catch {
+        // Ignore malformed event payload
+      }
+    }
+    return committed;
+  }
+
+  findDirtyCheckpointCandidate(params: {
+    wt: WorktreeRecord;
+    epicId: string;
+    siblings: TeamTicketRecord[];
+    completedTicketIds?: string[];
+    isMine?: (ticket: TeamTicketRecord) => boolean;
+    allowCommittedFallback?: boolean;
+  }): TeamTicketRecord | undefined {
+    const { wt, epicId, siblings, completedTicketIds = [], isMine, allowCommittedFallback = false } = params;
+    const completed = siblings.filter(
+      t =>
+        t.epicId === epicId &&
+        (t.status === "done" || t.status === "in_review") &&
+        (!t.worktreeId || t.worktreeId === wt.id) &&
+        (!t.branch || t.branch === wt.branch)
+    );
+    if (!completed.length) return undefined;
+
+    const committedIds = this.listCommittedAutoTicketIds(wt.id, epicId);
+    const completedSet = new Set(completedTicketIds);
+    const completedIndex = new Map(completedTicketIds.map((id, idx) => [id, idx]));
+
+    const compareRecency = (a: TeamTicketRecord, b: TeamTicketRecord): number => {
+      const ta = Date.parse(a.updatedAt);
+      const tb = Date.parse(b.updatedAt);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      if (a.updatedAt !== b.updatedAt) return a.updatedAt.localeCompare(b.updatedAt);
+      const ia = completedIndex.get(a.id) ?? -1;
+      const ib = completedIndex.get(b.id) ?? -1;
+      if (ia !== ib) return ia - ib;
+      return a.id.localeCompare(b.id, "en", { numeric: true });
+    };
+    const pickLatest = (list: TeamTicketRecord[]): TeamTicketRecord | undefined =>
+      list.length ? [...list].sort(compareRecency).at(-1) : undefined;
+
+    const associated = completed.filter(t => t.worktreeId === wt.id || completedSet.has(t.id));
+    const latestAssociated = pickLatest(associated);
+    if (latestAssociated && !committedIds.has(latestAssociated.id)) {
+      return latestAssociated;
+    }
+
+    if (!allowCommittedFallback) return undefined;
+
+    const unboundUncommitted = completed.filter(
+      t => !committedIds.has(t.id) && !t.worktreeId && (!isMine || isMine(t))
+    );
+    const latestUnbound = pickLatest(unboundUncommitted);
+    if (latestUnbound && (!latestAssociated || compareRecency(latestAssociated, latestUnbound) <= 0)) {
+      return latestUnbound;
+    }
+
+    return latestAssociated;
+  }
+
   async checkAutoCheckout(wt: WorktreeRecord, ticket: TeamTicketRecord): Promise<{ head: string; dirty: boolean }> {
     if (wt.isMainCheckout || wt.projectId !== ticket.projectId || !wt.branch.startsWith("flow/") ||
         (ticket.worktreeId === wt.id && ticket.branch && ticket.branch !== wt.branch) ||
@@ -870,14 +977,32 @@ export class TicketService {
         this.store.hasRunningTasks(wt.id)) {
       throw new Error("请确认母单使用的是独占且空闲的 Flow 隔离工作树。");
     }
-    return this.worktrees.deliveryCheckout(wt);
+    const gitDir = resolveWorktreeGitDir(wt.path);
+    assertNoGitOperation(wt, gitDir);
+    const checkout = await this.worktrees.deliveryCheckout(wt);
+    if (checkout.gitDir && checkout.gitDir !== gitDir) {
+      assertNoGitOperation(wt, checkout.gitDir);
+    }
+    return checkout;
   }
 
   // Keep Git outside mutateAutoTicket: a hub conflict can replay its callback.
-  async commitAutoTicket(wt: WorktreeRecord, ticket: TeamTicketRecord, head: string, signal: AbortSignal) {
+  async commitAutoTicket(
+    wt: WorktreeRecord,
+    ticket: TeamTicketRecord,
+    head: string,
+    signal: AbortSignal,
+    options?: { allowCompleted?: boolean },
+  ) {
     const before = await this.checkAutoCheckout(wt, ticket);
     signal.throwIfAborted();
-    if (before.head !== head || ticket.worktreeId !== wt.id || ticket.status !== "in_progress") {
+    const statusValid = options?.allowCompleted
+      ? (ticket.status === "done" || ticket.status === "in_review")
+      : ticket.status === "in_progress";
+    const worktreeValid = options?.allowCompleted
+      ? (!ticket.worktreeId || ticket.worktreeId === wt.id)
+      : ticket.worktreeId === wt.id;
+    if (before.head !== head || !worktreeValid || !statusValid) {
       throw new Error(`${ticket.id} 的提交或单子绑定已变化，请先核对。`);
     }
     if (!before.dirty) return head;

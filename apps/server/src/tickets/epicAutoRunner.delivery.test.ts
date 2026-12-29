@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_AGENTS, type TeamTicketRecord, type WorktreeRecord } from "@flow/shared";
@@ -101,8 +101,8 @@ function setup(items: Partial<TeamTicketRecord>[] = [{}], git = true) {
     store.close();
     rmSync(root, { recursive: true, force: true });
   });
-  const start = async () => {
-    runner.start(target);
+  const start = async (options?: { checkpointDirty?: boolean }) => {
+    runner.start({ ...target, ...options });
     await vi.waitFor(() => {
       expect(runner.list()[0].status).not.toBe("running");
       expect(runner.isWorktreeBusy(git ? wt.id : main.id)).toBe(false);
@@ -325,5 +325,111 @@ describe("EpicAutoRunner", () => {
     expect(await folder.start()).toMatchObject({ status: "completed", delivery: { status: "unavailable" } });
     expect(runGit).not.toHaveBeenCalled();
     expect(folder.worktrees.deliveryCheckout).not.toHaveBeenCalled();
+  });
+
+  it("verifies and checkpoints dirty changes from the latest completed uncommitted prior ticket before seamlessly starting the next ticket", async () => {
+    const { store, state, log, start, wt } = setup([
+      { status: "done", title: "前序子单", verifyCommand: "test 1" },
+      { status: "open", title: "续跑子单", dependsOn: ["E-03-T1"], verifyCommand: "test 2" },
+    ]);
+    state.dirty = true;
+    const result = await start();
+    expect(result).toMatchObject({
+      status: "completed",
+      completedTicketIds: ["E-03-T1", "E-03-T2"],
+      verifiedHead: "base+1+1",
+    });
+    expect(log).toEqual([
+      "test 1",
+      "add -A",
+      "commit -m feat(E-03-T1): 前序子单",
+      "test 2",
+      "add -A",
+      "commit -m feat(E-03-T2): 续跑子单",
+    ]);
+    const commitEvents = store.db
+      .prepare("SELECT payload_json FROM domain_events WHERE entity_id = ? AND type = 'worktree.committed' ORDER BY seq ASC")
+      .all(wt.id)
+      .map(row => JSON.parse(String(row.payload_json)));
+    expect(commitEvents).toEqual([
+      { branch: wt.branch, commitSha: "base+1", epicId: "E-03", ticketId: "E-03-T1" },
+      { branch: wt.branch, commitSha: "base+1+1", epicId: "E-03", ticketId: "E-03-T2" },
+    ]);
+    expect(store.getSnapshot().teamTickets.map(t => t.status)).toEqual(["done", "in_review"]);
+  });
+
+  it("rejects unexplained dirty changes after a committed prior ticket unless checkpointDirty is explicitly enabled", async () => {
+    const { store, state, log, start, sessions, wt } = setup([
+      { status: "done", title: "已提交前序", verifyCommand: "test 1" },
+      { status: "open", title: "下一张", dependsOn: ["E-03-T1"], verifyCommand: "test 2" },
+    ]);
+    store.appendEvent("worktree.committed", wt.id, {
+      branch: wt.branch, commitSha: "base", epicId: "E-03", ticketId: "E-03-T1",
+    });
+    state.dirty = true;
+
+    expect(await start()).toMatchObject({ status: "failed", lastError: expect.stringContaining("已有未提交") });
+    expect(sessions.sendMessage).not.toHaveBeenCalled();
+    expect(runGit).not.toHaveBeenCalled();
+
+    expect(await start({ checkpointDirty: true })).toMatchObject({
+      status: "completed",
+      completedTicketIds: ["E-03-T1", "E-03-T2"],
+      verifiedHead: "base+1+1",
+    });
+    expect(log).toEqual([
+      "test 1",
+      "add -A",
+      "commit -m feat(E-03-T1): 已提交前序",
+      "test 2",
+      "add -A",
+      "commit -m feat(E-03-T2): 下一张",
+    ]);
+  });
+
+  it("refuses to commit dirty prior changes when the prior ticket verifyCommand fails", async () => {
+    const { store, state, start, sessions, wt } = setup([
+      { status: "done", title: "前序子单", verifyCommand: "test 1" },
+      { status: "open", title: "下一张", dependsOn: ["E-03-T1"], verifyCommand: "test 2" },
+    ]);
+    state.dirty = true;
+    vi.mocked(runCommand).mockResolvedValueOnce(fail);
+
+    const result = await start({ checkpointDirty: true });
+    expect(result).toMatchObject({
+      status: "failed",
+      lastError: expect.stringContaining("E-03-T1 收口前校验失败"),
+    });
+    expect(result.verifiedHead).toBeUndefined();
+    expect(runGit).not.toHaveBeenCalled();
+    expect(sessions.sendMessage).not.toHaveBeenCalled();
+    const commitEvents = store.db
+      .prepare("SELECT payload_json FROM domain_events WHERE entity_id = ? AND type = 'worktree.committed'")
+      .all(wt.id);
+    expect(commitEvents).toHaveLength(0);
+    expect(store.getSnapshot().teamTickets[1].status).toBe("open");
+  });
+
+  it.each(["rebase", "merge"] as const)("refuses blind dirty checkpointing when worktree has an unfinished %s operation", async op => {
+    const { store, state, start, sessions, wt } = setup([
+      { status: "done", title: "前序子单", verifyCommand: "test 1" },
+      { status: "open", title: "下一张", dependsOn: ["E-03-T1"], verifyCommand: "test 2" },
+    ]);
+    state.dirty = true;
+    if (op === "rebase") {
+      mkdirSync(join(wt.path, ".git", "rebase-merge"), { recursive: true });
+    } else {
+      writeFileSync(join(wt.path, ".git", "MERGE_HEAD"), "deadbeef\n");
+    }
+
+    const result = await start({ checkpointDirty: true });
+    expect(result).toMatchObject({
+      status: "failed",
+      lastError: expect.stringContaining(op === "rebase" ? "变基" : "合并"),
+    });
+    expect(runCommand).not.toHaveBeenCalled();
+    expect(runGit).not.toHaveBeenCalled();
+    expect(sessions.sendMessage).not.toHaveBeenCalled();
+    expect(store.getSnapshot().teamTickets[1].status).toBe("open");
   });
 });

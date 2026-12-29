@@ -1225,6 +1225,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
               projectId: cmd.projectId,
               epicId: cmd.epicId,
               baseWorktreeId: cmd.baseWorktreeId,
+              ...(cmd.checkpointDirty !== undefined ? { checkpointDirty: cmd.checkpointDirty === true } : {}),
             });
         return { autoRun } as FlowCommandResultMap[C["type"]];
       }

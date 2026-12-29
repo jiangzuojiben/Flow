@@ -408,4 +408,95 @@ describe("Epic delivery", () => {
     expect(readFileSync(join(main, file), "utf8")).toBe("epic change");
     expect(readFileSync(join(main, "rewritten.txt"), "utf8")).toBe("synced from origin/main");
   });
+
+  it("checkpoints dirty prior completed ticket changes via ticket.epic.autorun and seamlessly runs the next ticket, while rejecting conflict states", async () => {
+    const { project, main, initial, source, wt } = await prepare(true);
+    const run = server!.executeCommand;
+    const { ticketEpics, teamTickets: [first] } = store.getSnapshot();
+    const tickets = [
+      {
+        ...first,
+        id: "E-03-T1",
+        title: "前序有效改动",
+        status: "done" as const,
+        dependsOn: [],
+        verifyCommand: `node -e "require('fs').accessSync('part-1.txt')"`,
+      },
+      {
+        ...first,
+        id: "E-03-T2",
+        title: "后续待办子单",
+        status: "open" as const,
+        agentSpec: { providerId: "mock" as const },
+        dependsOn: ["E-03-T1"],
+        verifyCommand: `node -e "require('fs').accessSync('part-2.txt')"`,
+      },
+    ];
+    await new GitTicketRepository(root).save(project, { epics: [], tickets: [] }, { epics: ticketEpics, tickets });
+    store.replaceTickets(project.id, ticketEpics, tickets, "test.setup");
+
+    const turns = vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockImplementation(async (req, emit) => {
+      expect(req.cwd).toBe(source);
+      expect(req.prompt).toContain("[E-03-T2");
+      writeFileSync(join(req.cwd, "part-2.txt"), "part 2\n");
+      const result = { outputText: "done", exitCode: 0, durationMs: 1 };
+      emit({ type: "text_delta", text: result.outputText });
+      emit({ type: "turn_done", ...result });
+      return result;
+    });
+
+    // Leave uncommitted changes from E-03-T1 in the shared isolated worktree
+    writeFileSync(join(source, "part-1.txt"), "part 1\n");
+
+    await run({ type: "ticket.epic.autorun", ...target, action: "start", checkpointDirty: true });
+    await vi.waitFor(() => expect(store.getSnapshot().epicAutoRuns?.[0]?.status).not.toBe("running"), { timeout: 45_000 });
+    const finished = store.getSnapshot().epicAutoRuns![0];
+    expect(finished).toMatchObject({
+      status: "completed",
+      completedTicketIds: ["E-03-T1", "E-03-T2"],
+      verifiedHead: git(source, "rev-parse", "HEAD"),
+    });
+    expect(turns).toHaveBeenCalledTimes(1);
+    expect(git(source, "log", "--reverse", "--format=%s", `${initial}..HEAD`).split(/\r?\n/)).toEqual([
+      "feat(E-03-T1): 前序有效改动",
+      "feat(E-03-T2): 后续待办子单",
+    ]);
+    expect(git(source, "status", "--porcelain")).toBe("");
+    const committedEvents = store.db
+      .prepare("SELECT payload_json FROM domain_events WHERE entity_id = ? AND type = 'worktree.committed' ORDER BY seq ASC")
+      .all(wt.id)
+      .map(row => JSON.parse(String(row.payload_json)));
+    expect(committedEvents.map(e => e.ticketId)).toEqual(["E-03-T1", "E-03-T2"]);
+
+    // Now create a real merge conflict in the isolated worktree and add E-03-T3; autorun must refuse blind commit
+    commitFile(main, file, "main-conflict\n");
+    commitFile(source, file, "epic-conflict\n");
+    expect(() => git(source, "merge", "--no-edit", "main")).toThrow();
+    const headBeforeConflict = git(source, "rev-parse", "HEAD");
+    const updatedTickets = [
+      ...store.getSnapshot().teamTickets.map(t => ({ ...t, status: "done" as const })),
+      {
+        ...first,
+        id: "E-03-T3",
+        title: "冲突拦截子单",
+        status: "open" as const,
+        agentSpec: { providerId: "mock" as const },
+        dependsOn: ["E-03-T2"],
+      },
+    ];
+    const repo = new GitTicketRepository(root);
+    const prevData = await repo.load(project);
+    await repo.save(project, prevData, { epics: ticketEpics, tickets: updatedTickets });
+    store.replaceTickets(project.id, ticketEpics, updatedTickets, "test.setup");
+
+    await run({ type: "ticket.epic.autorun", ...target, action: "start", checkpointDirty: true });
+    await vi.waitFor(() => expect(store.getSnapshot().epicAutoRuns?.[0]?.status).not.toBe("running"), { timeout: 15_000 });
+    const blocked = store.getSnapshot().epicAutoRuns![0];
+    expect(blocked).toMatchObject({
+      status: "failed",
+      lastError: expect.stringMatching(/合并|冲突/),
+    });
+    expect(git(source, "rev-parse", "HEAD")).toBe(headBeforeConflict);
+    expect(turns).toHaveBeenCalledTimes(1);
+  }, 60_000);
 });

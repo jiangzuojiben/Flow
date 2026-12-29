@@ -789,6 +789,7 @@ export type FlowCommand =
       epicId: string;
       action: "start" | "stop";
       baseWorktreeId?: string;
+      checkpointDirty?: boolean;
     }
   | {
       type: "ticket.claim";
