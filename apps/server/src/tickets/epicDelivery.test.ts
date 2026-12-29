@@ -374,4 +374,38 @@ describe("Epic delivery", () => {
     expect(readFileSync(join(source, file), "utf8")).toBe("late edit");
     expect(store.getWorktree(wt.id)).toBeDefined();
   });
+
+  it("allows landing when the base branch was rewritten but the epic branch is already rebased onto it", async () => {
+    const { main, source, service, wt, initial } = await prepare();
+    // Simulate a local-only commit on main that the epic recorded as baseCommit,
+    // followed by resetting main to a rewritten origin/main sharing the same root.
+    writeFileSync(join(main, "local-before-sync.txt"), "before sync");
+    git(main, "add", "-A");
+    git(main, "commit", "-m", "local main commit");
+    const staleBase = git(main, "rev-parse", "HEAD");
+    store.db.prepare("UPDATE worktrees SET base_commit = ? WHERE id = ?").run(staleBase, wt.id);
+
+    git(main, "reset", "--hard", initial);
+    writeFileSync(join(main, "rewritten.txt"), "synced from origin/main");
+    git(main, "add", "-A");
+    git(main, "commit", "-m", "rewritten main");
+    const rewrittenMain = git(main, "rev-parse", "HEAD");
+    expect(rewrittenMain).not.toBe(staleBase);
+
+    // Before rebasing the epic onto the rewritten main, delivery must still block
+    writeFileSync(join(source, file), "epic change");
+    git(source, "commit", "-am", "epic work");
+    expect(await service.inspect(target)).toMatchObject({
+      status: "blocked",
+      reason: expect.stringContaining("基准分支历史已改写"),
+    });
+
+    // Once the epic branch is rebased onto the rewritten main, inspect and land must succeed
+    git(source, "rebase", rewrittenMain);
+    expect(await service.inspect(target)).toMatchObject({ status: "ready", baseCommit: rewrittenMain });
+    const landed = await service.land({ ...target, mode: "squash" });
+    expect(landed).toMatchObject({ status: "landed", baseCommit: rewrittenMain });
+    expect(readFileSync(join(main, file), "utf8")).toBe("epic change");
+    expect(readFileSync(join(main, "rewritten.txt"), "utf8")).toBe("synced from origin/main");
+  });
 });
