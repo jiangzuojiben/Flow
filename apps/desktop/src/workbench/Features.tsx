@@ -222,7 +222,7 @@ export function Features({ wt }: { wt?: WorktreeRecord }) {
           active === "plans" ? <Plans key={wt.id} worktree={wt} plans={snap.plans} installedAgents={snap.installedAgents}/> :
           active === "workflows" ? <Workflows key={wt.id} worktree={wt} workflows={snap.workflows}
             workflowRuns={snap.workflowRuns} decisionGates={snap.decisionGates}/> :
-          <Team worktree={wt} roleBots={snap.roleBots} teamPipelines={snap.teamPipelines}
+          <Team key={wt.projectId} worktree={wt} roleBots={snap.roleBots} teamPipelines={snap.teamPipelines}
             teamRooms={snap.teamRooms}/>}
       </Suspense>
     </div>

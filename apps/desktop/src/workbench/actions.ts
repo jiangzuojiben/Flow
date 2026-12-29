@@ -1,8 +1,8 @@
 import { create } from "zustand";
 import { agentPermissions, agentPolicy, agentSurface, canLaunch, chooseAgent, permissionLabels, TerminalShellError } from "@flow/shared";
-import type { AgentMutation, AgentProviderId, CliReturnWarning, ProjectRecord, RoleBotRecord, TeamRoomRecord, TerminalShellId, TicketSplitProposal, WorktreeRecord } from "@flow/shared";
+import type { AgentMutation, AgentProviderId, CliReturnWarning, ProjectFlowPreview, ProjectRecord, RoleBotRecord, TeamRoomRecord, TerminalShellId, TicketSplitProposal, WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
-import { agentPreferences, blankPrompt, queueRequest, useBuffers, useDesk, useSending } from "./desk";
+import { agentPreferences, blankPrompt, botForWorktree, queueRequest, useBuffers, useDesk, useSending } from "./desk";
 import { previewAddress } from "./browserPreview";
 import { usePreviews } from "./previews";
 import { originPane, tabOrigin, type TabOrigin } from "./tabSearch";
@@ -14,6 +14,8 @@ import {
   type ChatConfig, type Direction, type DraftTab, type FileSelection, type Layout, type Tab,
 } from "./tabs";
 import { cyclePane, expandPane } from "./paneLayout";
+
+export type PendingProjectConfig = { project: ProjectRecord; preview: ProjectFlowPreview };
 
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" | "teamHub" | "workspaceBoard" }
@@ -40,6 +42,7 @@ export type Overlay =
   | { type: "bot"; bot?: RoleBotRecord }
   | { type: "room"; wt: WorktreeRecord }
   | { type: "projectMemory"; projectId?: string }
+  | { type: "projectConfigImport"; pending: PendingProjectConfig[]; failures?: string[] }
   | {
       type: "ticketSplit";
       wt: WorktreeRecord;
@@ -102,8 +105,8 @@ export function keepFeatureNav() {
   return nav === "teamwork" || nav === "plans" || nav === "workflows";
 }
 
-export async function importProject(path: string, name?: string, onImported?: (id: string) => void) {
-  const { mainWorktree } = await flow().dispatchCommand({ type: "project.import", repoPath: path.trim(), name });
+export async function importProject(path: string, name?: string, onImported?: (id: string) => void): Promise<PendingProjectConfig | undefined> {
+  const { mainWorktree, project, preview } = await flow().dispatchCommand({ type: "project.import", repoPath: path.trim(), name });
   const keep = keepFeatureNav();
   if (flow().activeNav === "teamwork") useTicketScope.getState().setScope("project");
   onImported?.(mainWorktree.id);
@@ -111,12 +114,20 @@ export async function importProject(path: string, name?: string, onImported?: (i
   desk().configure({
     leftOpen: true, collapsed: desk().prefs.collapsed.filter(id => id !== "projects" && id !== mainWorktree.projectId),
   });
+  if (preview && (preview.files.length || preview.skipped.length || preview.truncated)) return { project, preview };
 }
 
-export async function addProject() {
-  if (!window.flowDesktop) return show({ type: "import" });
-  const path = await window.flowDesktop.pickDirectory();
-  if (path) await importProject(path);
+export async function addProject(path?: string) {
+  if (!path && !window.flowDesktop) return show({ type: "import" });
+  const directory = path ?? await window.flowDesktop?.pickDirectory();
+  if (!directory) return;
+  const item = await importProject(directory);
+  if (item) show({ type: "projectConfigImport", pending: [item] });
+}
+
+export async function scanProjectConfig(project: ProjectRecord) {
+  const { preview } = await flow().dispatchCommand({ type: "project.flow.scan", projectId: project.id });
+  return { project, preview };
 }
 
 export function createWorktree(project?: ProjectRecord) {
@@ -275,7 +286,10 @@ export function newChat(providerId?: AgentProviderId, bot?: RoleBotRecord, group
   if (savingAgents) return report(savingAgents.then(() => newChat(providerId, bot, group)));
   const { wt } = selected();
   if (!wt) return report(addProject());
-  const tab = desk().createDraft(flow().snapshot, bot, providerId);
+  const snap = flow().snapshot;
+  const current = botForWorktree(snap, wt.id, bot?.id);
+  if (bot && !current) return notice("当前项目不可使用这个 Bot");
+  const tab = desk().createDraft(snap, current, providerId);
   flow().setActiveNav("workspace");
   desk().open(wt.id, tab, group);
 }
@@ -295,6 +309,7 @@ export function newBrowser(group?: number, value?: string) {
 export function botChat(bot: RoleBotRecord) {
   const { wt } = selected();
   if (!wt) return report(addProject());
+  if (!botForWorktree(flow().snapshot, wt.id, bot.id)) return notice("当前项目不可使用这个 Bot");
   if (desk().prefs.collapsed.includes(bot.id)) desk().toggleCollapsed(bot.id);
   const session = flow().snapshot.agentSessions.filter(s => s.worktreeId === wt.id && s.botId === bot.id)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
@@ -425,8 +440,9 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
   if (starting.has(tab.id)) throw new Error("聊天正在启动");
   starting.add(tab.id);
   try {
-    const bot = flow().snapshot.roleBots.find(b => b.id === tab.botId);
-    const { session } = await flow().dispatchCommand({
+    const bot = botForWorktree(flow().snapshot, wtId, tab.botId);
+    if (tab.botId && !bot) throw new Error("当前项目不可使用这个 Bot");
+    const { session, warning } = await flow().dispatchCommand({
       type: "session.create", worktreeId: wtId, surface,
       title: tab.title || bot?.name ||
         (surface === "chat" && desk().prefs.agentTitles && useBuffers.getState().prompts[tab.id]?.text.trim().split(/\r?\n/)[0].slice(0, 48)) ||
@@ -443,6 +459,7 @@ export async function materialize(wtId: string, tab: DraftTab, surface: "chat" |
       buffers.setPrompt(tab.id, blankPrompt);
     }
     desk().update(wtId, layout => replaceDraft(layout, tab.id, session.id));
+    if (warning) notice(warning);
     return session.id;
   } finally {
     starting.delete(tab.id);
@@ -481,6 +498,7 @@ export async function switchSurface(wtId: string, tab: Tab) {
   const chat = getChat(tab, snap);
   if (!chat) return;
   if ("worktreeId" in chat && chat.worktreeId !== wtId) return notice("会话所在的工作区已变更，请重新打开。");
+  if (chat.botId && !botForWorktree(snap, wtId, chat.botId)) return notice("当前项目不可使用这个 Bot");
   const agent = snap.installedAgents.find(a => a.providerId === chat.providerId);
   const { ids, reading } = useSending.getState();
   const prompt = useBuffers.getState().prompts[tab.id];
@@ -494,6 +512,7 @@ export async function switchSurface(wtId: string, tab: Tab) {
     return show({ type: "settings", agent: chat.providerId });
   }
   if (separate) {
+    if (chat.botId && !compatible) return notice("目标模式不支持当前 Bot 的权限，请保留当前会话。");
     const policy = compatible ? chat.policy : agentPolicy(agentPreferences(snap), chat.providerId, target);
     if (!agentPermissions(chat.providerId, target).includes(policy)) {
       notice("当前打开方式不支持所选权限，请先修改智能体设置。");
@@ -508,15 +527,15 @@ export async function switchSurface(wtId: string, tab: Tab) {
         if (!latest || latest.policy !== chat.policy || latest.providerId !== chat.providerId ||
             "surface" in latest && (latest.surface === target || latest.worktreeId !== wtId))
           throw new Error("会话状态已变更，请重新切换。");
-        const { session } = await flow().dispatchCommand({
-          type: "session.create", worktreeId: wtId, providerId: chat.providerId, surface: target, policy,
+        const { session, warning } = await flow().dispatchCommand({
+          type: "session.create", worktreeId: wtId, providerId: chat.providerId, botId: chat.botId, surface: target, policy,
           model: chat.model, effort: chat.effort,
           ...(chat.providerId === "codex" && chat.fast !== undefined ? { fast: chat.fast } : {}),
           confirmFullAccess: policy === "full-access",
           title: providerNames[chat.providerId] + (target === "cli" ? " CLI" : " Chat"),
         });
         if (selected().tab?.id === tab.id) desk().open(wtId, { kind: "session", id: session.id });
-        notice("已创建独立会话，原对话和草稿保留在原标签页。");
+        notice(warning || "已创建独立会话，原对话和草稿保留在原标签页。");
       },
     });
   }

@@ -24,7 +24,6 @@ import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import {
-  cleanProjectGitDeliveryPolicy,
   inspectTicketGitStatus,
   pushTicketChanges,
 } from "./git/ticketPush.js";
@@ -51,6 +50,7 @@ import { SessionForks } from "./sessions/sessionFork.js";
 import { SessionRewinds } from "./sessions/sessionRewind.js";
 import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
+import { ProjectSpaceService } from "./projectSpace/projectSpaceService.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
 import { TaskDispatcher } from "./teamwork/taskDispatcher.js";
 import { GitTicketRepository } from "./tickets/ticketRepository.js";
@@ -167,6 +167,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   // open after shutdown on Windows.
   const pendingDiffs = new Map<string, Promise<void>>();
   const refreshAgain = new Set<string>();
+  const shutdown = new AbortController();
   let closing = false;
   const refreshWorktree = (id: string) => {
     if (closing || !clients.size) return;
@@ -236,6 +237,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       broadcastWs({ kind: "team.room.messages", roomId, messages });
     },
   });
+  const projectSpace = new ProjectSpaceService(store, workflows, teamwork);
   const sessions = new AgentSessionService(store, ptys, adapters, dataDir, {
     assertAgentStart: (id, policy) => {
       ensureGitIdle(id);
@@ -380,7 +382,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   }
 
   async function executeCommand<C extends FlowCommand>(
-    cmd: C, signal?: AbortSignal, onSideText?: (delta: string) => void
+    cmd: C, signal: AbortSignal = shutdown.signal, onSideText?: (delta: string) => void
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
     if (cmd.type === "workflow.save" || cmd.type === "workflow.seedTemplates" || cmd.type === "workflow.fromPlan") {
@@ -501,30 +503,16 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
         store.upsertProjectWithMainWorktree(project, mainWorktree);
         await tickets.reload(project.id);
-        return { project: store.getProject(project.id) ?? project, mainWorktree } as FlowCommandResultMap[C["type"]];
+        const saved = store.getProject(project.id) ?? project;
+        return { project: saved, mainWorktree, preview: projectSpace.preview(saved) } as FlowCommandResultMap[C["type"]];
       }
 
-      case "project.update": {
-        if (cmd.memoryRules !== undefined && !Array.isArray(cmd.memoryRules)) {
-          throw new Error("项目记忆规则格式无效");
-        }
-        const cleanedRules = cmd.memoryRules?.map(line => {
-          if (typeof line !== "string") throw new Error("项目记忆规则必须是文本");
-          return line.trim();
-        }).filter(Boolean);
-        const gitDeliveryPolicy =
-          cmd.gitDeliveryPolicy === undefined
-            ? undefined
-            : cmd.gitDeliveryPolicy === null
-              ? null
-              : cleanProjectGitDeliveryPolicy(cmd.gitDeliveryPolicy);
-        const project = store.updateProject(cmd.projectId, {
-          name: cmd.name,
-          memoryRules: cleanedRules ? [...new Set(cleanedRules)] : undefined,
-          gitDeliveryPolicy,
-        });
-        return { project } as FlowCommandResultMap[C["type"]];
-      }
+      case "project.flow.scan":
+        return { preview: projectSpace.scan(cmd.projectId) } as FlowCommandResultMap[C["type"]];
+      case "project.flow.apply":
+        return projectSpace.apply(cmd) as FlowCommandResultMap[C["type"]];
+      case "project.update":
+        return projectSpace.updateProject(cmd) as FlowCommandResultMap[C["type"]];
 
       case "project.remove": {
         const wts = store.listWorktreesForProject(cmd.projectId);
@@ -1164,9 +1152,8 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return { run: await workflows.cancelRun(cmd.runId) } as FlowCommandResultMap[C["type"]];
       }
 
-      case "bot.save": {
-        return { bot: teamwork.saveBot(cmd) } as FlowCommandResultMap[C["type"]];
-      }
+      case "bot.save":
+        return projectSpace.saveBot(cmd) as FlowCommandResultMap[C["type"]];
 
       case "bot.delete": {
         teamwork.deleteBot(cmd.botId);
@@ -1219,9 +1206,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "ticket.create":
         return await tickets.createTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.claim":
-        return await tickets.claimTicket(cmd) as FlowCommandResultMap[C["type"]];
+        return await tickets.claimTicket(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "ticket.claim.batch":
-        return await tickets.claimTicketsBatch(cmd) as FlowCommandResultMap[C["type"]];
+        return await tickets.claimTicketsBatch(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "ticket.update":
         return await tickets.updateTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.delete":
@@ -1492,15 +1479,20 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
+        const isClaim = cmd.type === "ticket.claim" || cmd.type === "ticket.claim.batch";
         const controller =
           cmd.type === "files.symbols" ||
           cmd.type === "files.find" ||
           cmd.type === "files.search" ||
           cmd.type === "session.sideQuestion" ||
-          cmd.type === "ticket.verify.run"
+          cmd.type === "ticket.verify.run" ||
+          isClaim
             ? new AbortController()
             : undefined;
-        if (controller) res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+        if (controller) res.once("close", () => {
+          if (!res.writableEnded) controller.abort(isClaim ? new Error("认领请求已取消") : undefined);
+        });
+        const reqSignal = controller ? AbortSignal.any([shutdown.signal, controller.signal]) : shutdown.signal;
         // Side answers belong only to this request, never the shared WS feed.
         if (cmd.type === "session.sideQuestion" && req.headers.accept === "application/x-ndjson") {
           setCors(res);
@@ -1509,7 +1501,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
             if (!res.destroyed) res.write(JSON.stringify(frame) + "\n");
           };
           try {
-            const result = await executeCommand(cmd, controller?.signal, delta => emit({ delta }));
+            const result = await executeCommand(cmd, reqSignal, delta => emit({ delta }));
             emit({ result });
           } catch (error) {
             emit({ error: error instanceof Error ? error.message : "追问失败" });
@@ -1517,7 +1509,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           res.end();
           return;
         }
-        const result = await executeCommand(cmd, controller?.signal);
+        const result = await executeCommand(cmd, reqSignal);
         sendJson(res, 200, { ok: true, result });
         return;
       }
@@ -1662,6 +1654,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     executeCommand,
     close: async () => {
       closing = true;
+      shutdown.abort(new Error("服务正在关闭"));
       indexes.close();
       await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);

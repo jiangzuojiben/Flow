@@ -1,7 +1,7 @@
 import { invalidateFiles } from "../workbench/fileCache";
 import { create } from "zustand";
 import { applyTurnDelta, ForkReviewRequired, HistoryForkRequired, TerminalShellError } from "@flow/shared";
-import { queueRequest, reconcileRemoved, useBuffers, useDesk } from "../workbench/desk";
+import { botForWorktree, queueRequest, reconcileRemoved, useBuffers, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
   AppStateSnapshot,
@@ -496,9 +496,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         if (movedAway() || !get().snapshot.agentSessions.some(s => s.id === sessionId && s.worktreeId === worktreeId &&
             s.surface === "cli" && s.activeTerminalId === sourceTerminalId && s.providerId === providerId)) return;
         const desk = useDesk.getState();
-        const bot = get().snapshot.roleBots.find(b => b.id === botId && b.providerId === providerId);
+        const bot = botForWorktree(get().snapshot, worktreeId, botId);
+        if (botId && !bot) {
+          set({ sessionNotice: "当前项目不可使用这个 Bot，已保留终端。" });
+          return;
+        }
         const tab = desk.createDraft(get().snapshot, bot, providerId);
-        desk.open(worktreeId, { ...tab, policy, model, effort, ...(fast !== undefined ? { fast } : {}) });
+        desk.open(worktreeId, { ...tab, providerId, policy, model, effort, ...(fast !== undefined ? { fast } : {}) });
         // A fresh CLI may have no transcript at all. Keep the user's unsent
         // input editable without copying any CLI messages or retry receipts.
         const restore = draft && !queueRequest(draft) && (!botId || bot);

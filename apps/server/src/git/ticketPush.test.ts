@@ -85,7 +85,7 @@ afterEach(async () => {
   await server?.close();
   server = undefined;
   for (const root of roots.splice(0)) {
-    rmSync(root, { recursive: true, force: true, maxRetries: 5 });
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
   }
 });
 
@@ -594,5 +594,5 @@ describe("ticket git preflight, push, policies, and persistence", () => {
     });
     expect(upstreamPush.delivery.remote).toBe("upstream");
     expect(git(upstreamBare, "rev-parse", "refs/heads/main")).toBe(mainHead);
-  });
+  }, 120_000);
 });

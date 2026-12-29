@@ -15,6 +15,15 @@ const snapshot = (...ids: string[]) => ({
 const ids = (l: Layout) => l.groups.map(g => g.tabs.map(t => t.id));
 
 describe("workbench tabs", () => {
+  test("only restores Bot drafts authorized for the tab's worktree", () => {
+    const snap = {
+      ...snapshot(), worktrees: [{ id: "work", projectId: "a" }],
+      roleBots: [{ id: "global" }, { id: "both", projectIds: ["a", "b"] }, { id: "other", projectIds: ["b"] }],
+    } as AppStateSnapshot;
+    const layout = snap.roleBots.reduce((l, bot) => openTab(l, { ...draft(bot.id), botId: bot.id }), emptyLayout());
+    expect(ids(reconcile(layout, "work", snap, draft))).toEqual([["global", "both"]]);
+  });
+
   test("renames open and closed drafts without moving them or replacing current settings", () => {
     const group = openTab(openTab(emptyLayout(), { ...draft("draft1"), pinned: true, model: "current" }), session("s"));
     const open = renameLocalTab(group, "draft1", " 检查 ");

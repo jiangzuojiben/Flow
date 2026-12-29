@@ -25,7 +25,7 @@ import {
   batchClaimTickets, enterTicket, getTicketClaimState, InlineAssigneeCell, InlineReviewerCell, isMineTicket, PRIORITIES,
   ProjectBadge, resolveTicketKind, resolveTicketReporter, resolveTicketReviewer, startTicket, STATUS_KEYS,
   STATUS_LABELS, TICKET_KIND_KEYS, TICKET_KIND_KEYWORDS, TICKET_KIND_LABELS, TicketAgentBadge, TicketKindBadge,
-  ticketKey, worktreeForProject,
+  ticketKey, useProjectVerifyCommand, worktreeForProject,
 } from "./ticketShared";
 
 function TriCheckbox({
@@ -726,6 +726,7 @@ export function TicketBoard({
   }, [epics, inlineTargetProjectId]);
 
   const validInlineEpicId = inlineProjectEpics.some(e => e.id === inlineEpicId) ? inlineEpicId : "";
+  const inlineVerifyCommand = useProjectVerifyCommand(inlineTargetProjectId);
 
   const submitInlineCreate = async () => {
     const cleanTitle = inlineTitle.trim();
@@ -744,6 +745,7 @@ export function TicketBoard({
         reporter: hub.self?.name || undefined,
         reviewer: hub.self?.name || undefined,
         acceptance: ["完成功能实现并通过验收"],
+        verifyCommand: inlineVerifyCommand,
       });
       setInlineTitle("");
       notice(`已快速创建 ${ticket.id}`);
@@ -983,7 +985,7 @@ export function TicketBoard({
     const busy = busyTicketKey === key;
     const project = projectsById.get(ticket.projectId);
     const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
-    const localCheckout = snap.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
+    const localCheckout = snap.worktrees.some(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived");
     const previewWt = resolveTicketPreviewWorktree(ticket, snap);
     const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
     const isPreviewingThis = Boolean(previewWt && activePreview?.sourceWorktreeId === previewWt.id);
@@ -1177,7 +1179,7 @@ export function TicketBoard({
               }
             />
           )}
-          {ticket.agentSpec && <TicketAgentBadge spec={ticket.agentSpec}/>}
+          {ticket.agentSpec && <TicketAgentBadge projectId={ticket.projectId} spec={ticket.agentSpec}/>}
           {!!ticket.attachments?.length && (
             <span className="bitable-meta-tag" title={`${ticket.attachments.length} 个附件`}>
               <Paperclip size={11}/>{ticket.attachments.length}
@@ -2117,7 +2119,7 @@ export function TicketBoard({
                           )}
                           {ticket.agentSpec && (
                             <div className="kanban-card-agent">
-                              <TicketAgentBadge spec={ticket.agentSpec}/>
+                              <TicketAgentBadge projectId={ticket.projectId} spec={ticket.agentSpec}/>
                             </div>
                           )}
                           {ticket.gitDelivery && (
@@ -2191,6 +2193,7 @@ export function TicketBoard({
       {/* Feishu-style Right Details Side Drawer */}
       {activeTicket && (
         <TicketDrawer
+          key={ticketKey(activeTicket)}
           ticket={activeTicket}
           epic={activeEpic}
           siblings={activeSiblings}

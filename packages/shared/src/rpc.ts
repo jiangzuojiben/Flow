@@ -76,6 +76,37 @@ import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory
 import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
 import type { IntegrationCommand, IntegrationResults } from "./integration.js";
 import type { DeliveryCommand, DeliveryResults } from "./delivery.js";
+import type { FlowConfigFile, ProjectConfig, WorktreeSetup } from "./projectSpace.js";
+
+export type FlowPreviewFile = Pick<FlowConfigFile, "relativePath" | "contentHash"> & {
+  executable: boolean;
+  executionReasons: ("defaultVerifyCommand" | "worktreeSetup" | "dag" | "ts")[];
+  status: "new" | "changed" | "unchanged";
+  trusted: boolean;
+  writeBackAllowed: boolean;
+} & (
+  | { kind: "project"; config: ProjectConfig }
+  | { kind: "bot"; bot: Pick<RoleBotRecord,
+      "name" | "role" | "providerId" | "model" | "effort" | "policy" | "systemPrompt" | "memoryRules"> }
+  | { kind: "workflow"; workflow:
+      | ({ kind: "json_dag" } & Pick<WorkflowDefinitionRecord, "name" | "description" | "version" | "nodes">)
+      | { kind: "ts_code"; tsSource: string } }
+);
+
+export interface ProjectFlowPreview {
+  projectId: string;
+  scanId: string;
+  files: FlowPreviewFile[];
+  skipped: string[];
+  truncated: boolean;
+}
+
+export interface ProjectFlowSelection {
+  relativePath: string;
+  contentHash: string;
+  /** Authorizes executable settings only for this revision. Never grants write-back. */
+  allowExecution?: boolean;
+}
 
 export interface WorkspaceSearchOptions {
   caseSensitive?: boolean;
@@ -189,8 +220,14 @@ export type FlowCommand =
       projectId: string;
       name?: string;
       memoryRules?: string[];
+      defaultVerifyCommand?: string | null;
+      worktreeSetup?: WorktreeSetup | null;
+      shareConfig?: boolean;
+      confirmDeleteMirror?: boolean;
       gitDeliveryPolicy?: ProjectGitDeliveryPolicy | null;
     }
+  | { type: "project.flow.scan"; projectId: string }
+  | { type: "project.flow.apply"; projectId: string; scanId: string; selections: ProjectFlowSelection[] }
   | {
       type: "project.remove";
       projectId: string;
@@ -564,10 +601,14 @@ export type FlowCommand =
   | {
       type: "bot.save";
       id?: string;
+      projectIds?: string[];
+      shareState?: RoleBotRecord["shareState"];
+      confirmDeleteMirror?: boolean;
       name: string;
       role: BotRoleType;
       providerId: AgentProviderId;
       model?: string;
+      effort?: string;
       policy: PermissionPolicy;
       systemPrompt: string;
       memoryRules?: string[];
@@ -1012,8 +1053,10 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "agents.version": { version: string };
   "agents.respond": { resolved: boolean };
   "agents.answer": { resolved: boolean };
-  "project.import": { project: ProjectRecord; mainWorktree: WorktreeRecord };
-  "project.update": { project: ProjectRecord };
+  "project.import": { project: ProjectRecord; mainWorktree: WorktreeRecord; preview: ProjectFlowPreview };
+  "project.flow.scan": { preview: ProjectFlowPreview };
+  "project.flow.apply": { project: ProjectRecord; applied: string[]; skippedExecution: string[] };
+  "project.update": { project: ProjectRecord; warning?: string };
   "project.remove": { removedId: string };
   "worktree.create": { worktree: WorktreeRecord };
   "worktree.update": { worktree: WorktreeRecord };
@@ -1070,7 +1113,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
   "services.list": LocalServiceScan;
-  "session.create": { session: AgentSessionRecord; terminal?: TerminalSessionRecord };
+  "session.create": { session: AgentSessionRecord; terminal?: TerminalSessionRecord; warning?: string };
   "session.sideQuestion": { answer: string };
   "session.promoteSideQuestion": { session: AgentSessionRecord };
   "session.fork": { session: AgentSessionRecord };
@@ -1120,7 +1163,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "workflow.run.start": { run: WorkflowRunRecord };
   "workflow.run.resume": { run: WorkflowRunRecord };
   "workflow.run.cancel": { run: WorkflowRunRecord };
-  "bot.save": { bot: RoleBotRecord };
+  "bot.save": { bot: RoleBotRecord; warning?: string };
   "bot.delete": { deletedId: string };
   "team.hub.pair": { hub: TeamHubStatus };
   "team.hub.disconnect": { hub: TeamHubStatus };
@@ -1157,9 +1200,9 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
     strategy: EpicGitPushStrategy;
     rebased: boolean;
   };
-  "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
+  "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord; warning?: string };
   "ticket.claim.batch": {
-    claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord }>;
+    claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord; warning?: string }>;
     failed: Array<{ ticketId: string; reason: string }>;
   };
   "ticket.update": { ticket: TeamTicketRecord };
@@ -1172,7 +1215,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
     committed: boolean;
   };
   "ticket.verify.run": { verification?: TicketVerificationRecord; cancelled?: boolean };
-  "team.pipeline.start": { pipeline: TeamReviewPipelineRecord };
+  "team.pipeline.start": { pipeline: TeamReviewPipelineRecord & { warning?: string } };
   "team.room.create": { room: TeamRoomRecord };
   "team.room.send": { room: TeamRoomRecord; messages: TeamRoomMessageRecord[] };
   "team.room.stop": { stopped: boolean };

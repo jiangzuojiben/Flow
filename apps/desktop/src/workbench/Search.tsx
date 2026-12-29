@@ -1,9 +1,9 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AGENT_CATALOG, agentSurface, canLaunch, defaultWorkspaceStage, type WorktreeRecord } from "@flow/shared";
+import { AGENT_CATALOG, agentSurface, botsForProject, canLaunch, defaultWorkspaceStage, isBotVisibleInProject, type WorktreeRecord } from "@flow/shared";
 import { ChevronDown, ChevronRight, CornerDownLeft, FileText, FolderOpen, GitBranch, Globe, House, Kanban, MessageSquare, MessagesSquare, Plus, Search as SearchIcon, SquareTerminal, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { addProject, botChat, createRoom, createWorktree, desk, flow, newAgent, newBrowser, newChat, newTerminal, openChat, openFileAt, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
-import { agentPreferences, useDesk } from "./desk";
+import { agentPreferences, botScopeLabel, botsForWorktree, useDesk } from "./desk";
 import { shortcutLabel, shortcuts } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { worktreeName } from "./tabs";
@@ -71,6 +71,12 @@ export function Search({ scope: start, initialQuery = "", range: initialRange = 
   const checking = useFileOpen(fileId, query, JSON.stringify([scope, range, content]));
   const history = useMessageMatches(!symbol && !expired && (!scope || scope === "chats") ? q : "", projectId, treeId, resume);
   const needsTree = local ? undefined : "请先选择范围内的工作区";
+  const bots = local ? botsForWorktree(snap, local.id) : botsForProject(snap.roleBots, projectId);
+  const botAllowedInSession = (botId: string | undefined, sessionProjectId: string) => {
+    if (!botId) return true;
+    const bot = snap.roleBots.find(b => b.id === botId);
+    return Boolean(bot && isBotVisibleInProject(bot, sessionProjectId));
+  };
   const rows: Row[] = [];
   if (!scope || scope === "workspace") {
     for (const wt of snap.worktrees) {
@@ -84,8 +90,9 @@ export function Search({ scope: start, initialQuery = "", range: initialRange = 
     }
   }
   if (!scope || scope === "bots") {
-    for (const bot of snap.roleBots) rows.push({
-      label: bot.name, disabled: needsTree, icon: <Avatar bot={bot} size={21}/>, hint: "Bot · " + bot.providerId, run: () => botChat(bot),
+    for (const bot of bots) rows.push({
+      label: bot.name, disabled: needsTree, icon: <Avatar bot={bot} size={21}/>,
+      hint: `Bot · ${bot.providerId} · ${botScopeLabel(bot)}`, run: () => botChat(bot),
     });
   }
   if (!scope || scope === "chats") {
@@ -93,7 +100,7 @@ export function Search({ scope: start, initialQuery = "", range: initialRange = 
       label: room.name, hint: (projectNames.get(room.projectId) ?? "") + " · 群聊 · " + room.topic, icon: <Users/>, run: () => openRoom(room),
     });
     for (const session of snap.agentSessions) {
-      if (!allowed(session.worktreeId)) continue;
+      if (!allowed(session.worktreeId) || !botAllowedInSession(session.botId, session.projectId)) continue;
       const wt = snap.worktrees.find(w => w.id === session.worktreeId);
       rows.push({
         label: session.title, hint: (wt ? location(wt) : "") + " · " + session.surface.toUpperCase(),
@@ -168,6 +175,7 @@ export function Search({ scope: start, initialQuery = "", range: initialRange = 
     const room = kind === "room" ? snap.teamRooms.find(r => r.id === conversationId) : undefined;
     const source = session ?? room;
     if (!source || !allowed(source.worktreeId) || projectId && projectId !== source.projectId) continue;
+    if (session && !botAllowedInSession(session.botId, session.projectId)) continue;
     const key = kind + ":" + messageId;
     const project = projectNames.get(source.projectId);
     filtered.push({

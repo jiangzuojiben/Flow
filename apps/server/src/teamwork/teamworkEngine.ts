@@ -1,10 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { formatReply, roomParticipants, type FlowCommand } from "@flow/shared";
 import type {
-  AgentProviderId,
-  BotRoleType,
   DecisionGateRecord,
-  PermissionPolicy,
   PlanRecord,
   RoleBotRecord,
   TeamDeliverableKind,
@@ -17,6 +14,7 @@ import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { runCommand } from "../workflow/runCommand.js";
+import { requireProjectBot, resolveBotRuntime } from "../projectSpace/botRuntime.js";
 
 type RoomSend = Omit<Extract<FlowCommand, { type: "team.room.send" }>, "type">;
 
@@ -154,26 +152,29 @@ export class TeamWorkEngine {
     }
   }
 
-  saveBot(params: {
-    id?: string;
-    name: string;
-    role: BotRoleType;
-    providerId: AgentProviderId;
-    model?: string;
-    policy: PermissionPolicy;
-    systemPrompt: string;
-    memoryRules?: string[];
-  }): RoleBotRecord {
+  saveBot(params: Omit<Extract<FlowCommand, { type: "bot.save" }>, "type">): RoleBotRecord {
     if (params.policy !== "plan_readonly" && params.policy !== "worktree_write")
       throw new Error("Bot 只支持只读规划或工作区可写权限");
     const existing = params.id ? this.store.getRoleBot(params.id) : undefined;
+    const ids = params.projectIds === undefined ? existing?.projectIds ?? [] : params.projectIds;
+    if (!Array.isArray(ids) || ids.some(id => typeof id !== "string" || !id.trim()))
+      throw new Error("Bot 项目范围无效");
+    const projectIds = [...new Set(ids.map(id => id.trim()))];
+    if (projectIds.some(id => !existing?.projectIds?.includes(id) && !this.store.getProject(id)))
+      throw new Error("Bot 所选项目不存在");
+    const shareState = params.shareState === undefined ? existing?.shareState ?? "private" : params.shareState;
+    if (shareState !== "private" && shareState !== "shared") throw new Error("Bot 共享状态无效");
+    const previous = existing?.providerId === params.providerId ? existing : undefined;
     const now = new Date().toISOString();
     const bot: RoleBotRecord = {
       id: existing?.id ?? `bot-${randomUUID().slice(0, 8)}`,
       name: params.name.trim(),
       role: params.role,
       providerId: params.providerId,
-      model: params.model?.trim() || undefined,
+      model: (params.model ?? previous?.model)?.trim() || undefined,
+      effort: (params.effort ?? previous?.effort)?.trim() || undefined,
+      projectIds,
+      shareState,
       policy: params.policy,
       systemPrompt: params.systemPrompt.trim(),
       memoryRules: (params.memoryRules ?? existing?.memoryRules ?? []).filter((r) => r.trim().length > 0),
@@ -237,7 +238,7 @@ export class TeamWorkEngine {
     writerBotId: string;
     reviewerBotId: string;
     maxReworkRounds?: number;
-  }): Promise<TeamReviewPipelineRecord> {
+  }): Promise<TeamReviewPipelineRecord & { warning?: string }> {
     const project = this.store.getProject(params.projectId);
     if (!project) throw new Error(`Project not found: ${params.projectId}`);
     const baseWt = this.store.getWorktree(params.worktreeId);
@@ -246,14 +247,15 @@ export class TeamWorkEngine {
       throw new Error("团队评审需要有提交记录的 Git 仓库，无法在此项目创建独立工作树。");
     }
 
-    const coordinator = this.store.getRoleBot(params.coordinatorBotId);
-    const writer = this.store.getRoleBot(params.writerBotId);
-    const reviewer = this.store.getRoleBot(params.reviewerBotId);
-    if (!coordinator || !writer || !reviewer) {
-      throw new Error("Coordinator, Writer, and Reviewer bots must all exist.");
-    }
+    const coordinator = requireProjectBot(this.store, params.coordinatorBotId, project.id);
+    const writer = requireProjectBot(this.store, params.writerBotId, project.id);
+    const reviewer = requireProjectBot(this.store, params.reviewerBotId, project.id);
 
     if (writer.policy !== "worktree_write") throw new Error("实现者需要工作区可写权限，请选择可写的 Bot。");
+    const warning = [
+      resolveBotRuntime(writer, this.adapters.settings).warning,
+      resolveBotRuntime(reviewer, this.adapters.settings, { policy: "plan_readonly" }).warning,
+    ].filter(Boolean).join("\n");
     const workWt = await this.worktrees.createIsolatedWorktree({
       project,
       name: `team-${params.title.slice(0, 24)}`,
@@ -272,7 +274,7 @@ export class TeamWorkEngine {
       title: params.title.trim(),
       objective: params.objective.trim(),
       allowedScope: params.allowedScope?.trim() || undefined,
-      verifyCommand: params.verifyCommand?.trim() || "npm test",
+      verifyCommand: params.verifyCommand?.trim() || project.defaultVerifyCommand?.trim() || "npm test",
       coordinatorBotId: coordinator.id,
       writerBotId: writer.id,
       reviewerBotId: reviewer.id,
@@ -289,7 +291,8 @@ export class TeamWorkEngine {
     const done = this.executePipelineLoop(pipeline.id, controller.signal)
       .finally(() => this.pipelines.delete(pipeline.id));
     this.pipelines.set(pipeline.id, { controller, done });
-    return this.store.getTeamPipeline(pipeline.id) ?? pipeline;
+    const started = this.store.getTeamPipeline(pipeline.id) ?? pipeline;
+    return warning ? { ...started, warning } : started;
   }
 
   private async executePipelineLoop(pipelineId: string, signal: AbortSignal): Promise<void> {
@@ -298,21 +301,23 @@ export class TeamWorkEngine {
     const wt = this.store.getWorktree(initial.worktreeId);
     if (!wt) return;
 
-    const reviewer = this.store.getRoleBot(initial.reviewerBotId)!;
-    const coordinator = this.store.getRoleBot(initial.coordinatorBotId)!;
-
     let priorBlockers: string[] = [];
     const rounds: TeamPipelineRoundRecord[] = [];
 
     try {
+      if (wt.projectId !== initial.projectId) throw new Error("评审工作区与项目不匹配");
+      const getBot = (id: string) => requireProjectBot(this.store, id, wt.projectId);
       for (let round = 1; round <= initial.maxReworkRounds; round++) {
         this.store.updateTeamPipeline(pipelineId, { currentRound: round });
 
         // 1. Writer implements or reworks inside isolated worktree
         // Permissions may have changed while provisioning the checkout or reviewing a previous round.
-        const writer = this.store.getRoleBot(initial.writerBotId);
-        if (writer?.policy !== "worktree_write") throw new Error("实现者已不可用或失去工作区写入权限，评审已停止。");
-        const writerAdapter = this.adapters.get(writer.providerId);
+        getBot(initial.coordinatorBotId);
+        getBot(initial.reviewerBotId);
+        const writer = getBot(initial.writerBotId);
+        if (writer.policy !== "worktree_write") throw new Error("实现者已不可用或失去工作区写入权限，评审已停止。");
+        const { warning: writerWarning, ...writerConfig } = resolveBotRuntime(writer, this.adapters.settings);
+        const writerAdapter = this.adapters.get(writerConfig.providerId);
         const writerPrompt = [
           "[FLOW_TEAM_WRITER]",
           `[ROUND:${round}]`,
@@ -330,10 +335,8 @@ export class TeamWorkEngine {
         const writerRes = await writerAdapter.runTurn(
           {
             sessionId: `team-writer-${pipelineId}-r${round}`,
-            providerId: writer.providerId,
-            model: writer.model,
+            ...writerConfig,
             cwd: wt.path,
-            policy: writer.policy,
             systemPrompt: writer.systemPrompt,
             prompt: writerPrompt,
           },
@@ -354,7 +357,10 @@ export class TeamWorkEngine {
         const fingerprintBefore = await this.computeWorktreeFingerprint(wt.id);
 
         // 4. Independent Read-Only Reviewer audits exact Unified Diff + Test Evidence
-        const reviewerAdapter = this.adapters.get(reviewer.providerId);
+        const reviewer = getBot(initial.reviewerBotId);
+        const { warning: reviewerWarning, ...reviewerConfig } =
+          resolveBotRuntime(reviewer, this.adapters.settings, { policy: "plan_readonly" });
+        const reviewerAdapter = this.adapters.get(reviewerConfig.providerId);
         const reviewerPrompt = [
           "[FLOW_TEAM_REVIEWER]",
           `[ROUND:${round}]`,
@@ -370,11 +376,9 @@ export class TeamWorkEngine {
         const reviewerRes = await reviewerAdapter.runTurn(
           {
             sessionId: `team-reviewer-${pipelineId}-r${round}`,
-            providerId: reviewer.providerId,
-            model: reviewer.model,
+            ...reviewerConfig,
             cwd: wt.path,
-            policy: "plan_readonly",
-            systemPrompt: reviewer.systemPrompt,
+            systemPrompt: [reviewer.systemPrompt, ...reviewer.memoryRules].join("\n"),
             prompt: reviewerPrompt,
           },
           () => {},
@@ -387,7 +391,7 @@ export class TeamWorkEngine {
         if (fingerprintAfter !== fingerprintBefore) {
           const violationRound: TeamPipelineRoundRecord = {
             roundNumber: round,
-            writerSummary: writerRes.outputText.slice(0, 400),
+            writerSummary: [writerWarning, writerRes.outputText.slice(0, 400)].filter(Boolean).join("\n"),
             verifyCommand: initial.verifyCommand,
             verifyPassed: verify.passed,
             verifyOutput: verify.output,
@@ -396,7 +400,7 @@ export class TeamWorkEngine {
             blockers: [
               `Read-Only Policy Violation: Reviewer "${reviewer.name}" modified files inside worktree "${wt.branch}"!`,
             ],
-            reviewerReport: reviewerRes.outputText.slice(0, 400),
+            reviewerReport: [reviewerWarning, reviewerRes.outputText.slice(0, 400)].filter(Boolean).join("\n"),
             completedAt: new Date().toISOString(),
           };
           rounds.push(violationRound);
@@ -432,20 +436,21 @@ export class TeamWorkEngine {
 
         rounds.push({
           roundNumber: round,
-          writerSummary: writerRes.outputText.slice(0, 500),
+          writerSummary: [writerWarning, writerRes.outputText.slice(0, 500)].filter(Boolean).join("\n"),
           verifyCommand: initial.verifyCommand,
           verifyPassed: verify.passed,
           verifyOutput: verify.output,
           diffSummary,
           reviewerVerdict: finalVerdict,
           blockers,
-          reviewerReport: parsedReview.summary,
+          reviewerReport: [reviewerWarning, parsedReview.summary].filter(Boolean).join("\n"),
           completedAt: new Date().toISOString(),
         });
 
         this.store.updateTeamPipeline(pipelineId, { rounds });
 
         if (finalVerdict === "approved") {
+          const coordinator = getBot(initial.coordinatorBotId);
           const finalReport = [
             `[${coordinator.name} 汇总报告 · PASSED on Round ${round}/${initial.maxReworkRounds}]`,
             `- 隔离分支: ${wt.branch}`,
@@ -465,6 +470,7 @@ export class TeamWorkEngine {
       }
 
       // Circuit Breaker Tripped: Reached maxReworkRounds without approval -> Escalate to Needs You!
+      const reviewer = getBot(initial.reviewerBotId);
       const gate: DecisionGateRecord = {
         id: randomUUID(),
         projectId: initial.projectId,
@@ -522,15 +528,8 @@ export class TeamWorkEngine {
     const wt = this.store.getWorktree(params.worktreeId);
     if (!wt || wt.projectId !== params.projectId) throw new Error("群聊需要有效的项目工作区。");
     if (!params.name.trim() || !params.topic.trim()) throw new Error("请填写群聊名称与讨论主题。");
-    const moderator = this.store.getRoleBot(params.moderatorBotId);
-    if (!moderator) throw new Error(`Moderator bot not found: ${params.moderatorBotId}`);
-
     const uniqueMembers = Array.from(new Set([params.moderatorBotId, ...params.memberBotIds]));
-    for (const id of uniqueMembers) {
-      if (!this.store.getRoleBot(id)) {
-        throw new Error(`Room member bot not found: ${id}`);
-      }
-    }
+    const [moderator] = uniqueMembers.map(id => requireProjectBot(this.store, id, wt.projectId));
 
     const now = new Date().toISOString();
     const room: TeamRoomRecord = {
@@ -672,11 +671,10 @@ export class TeamWorkEngine {
     const wt = this.store.getWorktree(room.worktreeId);
     if (!wt) throw new Error(`Worktree not found: ${room.worktreeId}`);
 
-    const members = room.memberBotIds
-      .map((id) => this.store.getRoleBot(id))
-      .filter((b): b is RoleBotRecord => Boolean(b));
-    const moderator = this.store.getRoleBot(room.moderatorBotId);
-    if (!moderator) throw new Error("群聊主持人不存在。");
+    if (wt.projectId !== room.projectId) throw new Error("群聊工作区与项目不匹配");
+    const getBot = (id: string) => requireProjectBot(this.store, id, wt.projectId);
+    const members = room.memberBotIds.map(getBot);
+    const moderator = getBot(room.moderatorBotId);
     if (room.status === "escalated_gate" && params.triggerRounds !== false) throw new Error("请先处理群聊的待决事项。");
     // Attribute the selection to the stored speaker. Only the new message can mention members.
     let content = params.message.trim();
@@ -721,27 +719,39 @@ export class TeamWorkEngine {
 
     // Execute bounded discussion rounds up to `room.maxRounds`
     let roundCounter = room.currentRound;
+    const warnings = new Set<string>();
+    const roomRuntime = (bot: RoleBotRecord) => {
+      const { warning, ...config } = resolveBotRuntime(bot, this.adapters.settings, { policy: "plan_readonly" });
+      if (warning && !warnings.has(warning)) {
+        warnings.add(warning);
+        this.store.insertTeamRoomMessage({
+          id: randomUUID(), roomId: room.id, round: roundCounter, senderType: "system", senderName: "Flow",
+          mentionedBotIds: [], content: warning, createdAt: new Date().toISOString(),
+        });
+      }
+      return config;
+    };
 
     for (let step = 0; step < roundsToRun && roundCounter < room.maxRounds; step++) {
       roundCounter += 1;
       this.store.updateTeamRoom(room.id, { currentRound: roundCounter });
 
-      for (const bot of speakers) {
+      for (const speaker of speakers) {
+        const bot = getBot(speaker.id);
         const transcriptSoFar = this.store
           .listTeamRoomMessages(room.id)
           .slice(-8)
           .map((m) => `[R${m.round} ${m.senderName}]: ${m.content}`)
           .join("\n");
 
-        const adapter = this.adapters.get(bot.providerId);
+        const config = roomRuntime(bot);
+        const adapter = this.adapters.get(config.providerId);
         signal.throwIfAborted();
         const res = await adapter.runTurn(
           {
             sessionId: `team-room-${room.id}-${bot.id}-r${roundCounter}`,
-            providerId: bot.providerId,
-            model: bot.model,
+            ...config,
             cwd: wt.path,
-            policy: "plan_readonly",
             systemPrompt: [bot.systemPrompt, ...bot.memoryRules].join("\n"),
             prompt: [
               "[FLOW_TEAM_GROUP]",
@@ -782,15 +792,15 @@ export class TeamWorkEngine {
         .map((m) => `[R${m.round} ${m.senderName}]: ${m.content}`)
         .join("\n");
 
-      const modAdapter = this.adapters.get(moderator.providerId);
+      const moderator = getBot(room.moderatorBotId);
+      const config = roomRuntime(moderator);
+      const modAdapter = this.adapters.get(config.providerId);
       signal.throwIfAborted();
       const synthRes = await modAdapter.runTurn(
         {
           sessionId: `team-room-synth-${room.id}`,
-          providerId: moderator.providerId,
-          model: moderator.model,
+          ...config,
           cwd: wt.path,
-          policy: "plan_readonly",
           systemPrompt: [moderator.systemPrompt, ...moderator.memoryRules].join("\n"),
           prompt: [
             "[FLOW_TEAM_GROUP]",
@@ -876,7 +886,7 @@ export class TeamWorkEngine {
             version: 1,
             title: parsedTitle,
             prompt: room.topic,
-            providerId: moderator.providerId,
+            providerId: config.providerId,
             strategyLabel: `Team Room (${room.name})`,
             baseCommit: wt.baseCommit,
             summary: parsedSummary,

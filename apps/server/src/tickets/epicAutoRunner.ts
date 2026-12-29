@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { agentPolicy, canLaunch, chooseAgent } from "@flow/shared";
+import { agentPolicy } from "@flow/shared";
 import type {
   AgentPermission,
   AgentProviderId,
@@ -17,6 +17,8 @@ import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions/agentSessionService.js";
+import { requireProjectBot, resolveBotRuntime } from "../projectSpace/botRuntime.js";
+import { createTicketWorktree } from "../projectSpace/worktreeSetup.js";
 import { runCommand } from "../workflow/runCommand.js";
 import { EpicDeliveryService } from "./epicDeliveryService.js";
 import type { TicketService } from "./ticketService.js";
@@ -355,11 +357,12 @@ export class EpicAutoRunner {
     project: ProjectRecord,
     epic: TicketEpicRecord,
     siblings: TeamTicketRecord[],
+    signal: AbortSignal,
     currentWorktreeId?: string,
     baseWorktreeId?: string
-  ): Promise<WorktreeRecord> {
+  ): Promise<{ worktree: WorktreeRecord; created: boolean }> {
     const reusable = this.resolveReusableIsolatedWorktree(project, siblings, currentWorktreeId);
-    if (reusable) return reusable;
+    if (reusable) return { worktree: reusable, created: false };
 
     const checkouts = this.store.listWorktreesForProject(project.id);
     const base =
@@ -373,21 +376,20 @@ export class EpicAutoRunner {
     }
 
     if (!project.isGitRepo) {
-      return base;
+      return { worktree: base, created: false };
     }
 
-    const epicWt = await this.worktrees.createIsolatedWorktree({
+    const worktree = await createTicketWorktree(this.store, this.worktrees, {
       project,
       name: `epic-${epic.id.toLowerCase()}`,
       parentWorktreeId: base.id,
       baseRef: base.branch,
       comment: `${epic.id} · ${epic.title}`,
-    });
-    this.store.insertWorktree(epicWt);
-    return epicWt;
+    }, signal);
+    return { worktree, created: true };
   }
 
-  private resolveTicketAgent(ticket: TeamTicketRecord): {
+  private resolveTicketAgent(ticket: TeamTicketRecord, projectId: string): {
     providerId: AgentProviderId;
     model?: string;
     effort?: string;
@@ -397,42 +399,21 @@ export class EpicAutoRunner {
     defaultPolicy: AgentPermission;
   } {
     const spec = ticket.agentSpec;
-    const bot = spec?.botId ? this.store.getRoleBot(spec.botId) : undefined;
     const settings = this.adapters.settings.settings;
-    const available = this.adapters.settings.agents.filter(a => canLaunch(a, "chat"));
-    const targetProvider = spec?.providerId ?? bot?.providerId;
-
-    let providerId: AgentProviderId;
-    let providerMatched: boolean;
-    if (targetProvider && available.some(a => a.providerId === targetProvider)) {
-      providerId = targetProvider;
-      providerMatched = true;
-    } else {
-      providerId =
-        chooseAgent(available, settings.preferred, "chat")?.providerId ??
-        available.find(a => a.providerId !== "mock")?.providerId ??
-        available[0]?.providerId ??
-        "mock";
-      providerMatched = !targetProvider;
+    if (spec?.botId) {
+      const bot = requireProjectBot(this.store, spec.botId, projectId);
+      const runtime = resolveBotRuntime(bot, this.adapters.settings, spec);
+      return { ...runtime, botId: bot.id, defaultPolicy: agentPolicy(settings, runtime.providerId, "chat") };
     }
-
-    const policy = resolveIsolatedAutoPolicy(settings, providerId);
-    const defaultPolicy = agentPolicy(settings, providerId, "chat");
-    const model = providerMatched
-      ? (spec?.model ?? (bot?.providerId === providerId ? bot.model : undefined))
-      : undefined;
-    const effort = providerMatched ? spec?.effort : undefined;
-    const fast = providerId === "codex" && providerMatched ? spec?.fast : undefined;
-    const botId = bot && bot.providerId === providerId ? bot.id : undefined;
-
+    const providerId = this.tickets.resolveTicketProvider(spec?.providerId);
+    const assigned = spec?.providerId === providerId ? spec : undefined;
     return {
       providerId,
-      model,
-      effort,
-      fast,
-      botId,
-      policy,
-      defaultPolicy,
+      model: assigned?.model,
+      effort: assigned?.effort,
+      fast: providerId === "codex" ? assigned?.fast : undefined,
+      policy: resolveIsolatedAutoPolicy(settings, providerId),
+      defaultPolicy: agentPolicy(settings, providerId, "chat"),
     };
   }
 
@@ -704,42 +685,12 @@ export class EpicAutoRunner {
     let checkpointedDirty = false;
 
     try {
-      const initial = await this.tickets.loadEpicContext(projectId, epicId);
-      if (signal.aborted || this.closing) {
-        this.patchRun(key, controller, { status: "paused", lastError: undefined });
-        return;
-      }
-      if (!initial.epic) {
-        this.patchRun(key, controller, {
-          status: "failed",
-          lastError: `找不到母单 ${epicId}`,
-        });
-        return;
-      }
-
-      const currentRecord = this.records.get(key);
-      let epicWt = await this.prepareEpicWorktree(
-        initial.project,
-        initial.epic,
-        initial.siblings,
-        currentRecord?.worktreeId,
-        baseWorktreeId
-      );
-      if (signal.aborted || this.closing) {
-        this.patchRun(key, controller, { status: "paused", lastError: undefined });
-        return;
-      }
-
-      this.patchRun(key, controller, {
-        worktreeId: epicWt.id,
-        branch: initial.project.isGitRepo ? epicWt.branch : undefined,
-      });
-
-      let firstContext: typeof initial | undefined = initial;
+      let epicWt: WorktreeRecord | undefined;
+      let firstLoad = true;
       while (!signal.aborted && !this.closing) {
-        const { project, epic, siblings } =
-          firstContext ?? (await this.tickets.loadEpicContext(projectId, epicId));
-        firstContext = undefined;
+        const { project, epic, siblings } = await this.tickets.loadEpicContext(projectId, epicId);
+        const isFirstLoad = firstLoad;
+        firstLoad = false;
         if (signal.aborted || this.closing) {
           this.patchRun(key, controller, { status: "paused", lastError: undefined });
           return;
@@ -749,16 +700,10 @@ export class EpicAutoRunner {
             status: "failed",
             activeTicketId: undefined,
             activeSessionId: undefined,
-            lastError: `母单 ${epicId} 已被移除`,
+            lastError: isFirstLoad ? `找不到母单 ${epicId}` : `母单 ${epicId} 已被移除`,
           });
           return;
         }
-
-        const latestWt = this.store.getWorktree(epicWt.id);
-        if (!latestWt || latestWt.status === "archived" || !existsSync(latestWt.path)) {
-          throw new Error("母单共享隔离工作树不可用或已被移除");
-        }
-        epicWt = latestWt;
 
         const byId = new Map(siblings.map(t => [t.id, t]));
         const depsDone = (t: TeamTicketRecord) =>
@@ -793,6 +738,27 @@ export class EpicAutoRunner {
                 : "等待其他成员完成前置单",
             });
           } else {
+            if (!epicWt) {
+              const prepared = await this.prepareEpicWorktree(
+                project,
+                epic,
+                siblings,
+                signal,
+                this.records.get(key)?.worktreeId,
+                baseWorktreeId
+              );
+              epicWt = prepared.worktree;
+              signal.throwIfAborted();
+              this.patchRun(key, controller, {
+                worktreeId: epicWt.id,
+                branch: project.isGitRepo ? epicWt.branch : undefined,
+              });
+            }
+            const latestWt = this.store.getWorktree(epicWt.id);
+            if (!latestWt || latestWt.status === "archived" || !existsSync(latestWt.path)) {
+              throw new Error("母单共享隔离工作树不可用或已被移除");
+            }
+            epicWt = latestWt;
             if (project.isGitRepo && processedInRun.size === 0 && !checkpointedDirty && checkpointDirty !== false) {
               const currentRun = this.records.get(key);
               const candidate = this.tickets.findDirtyCheckpointCandidate({
@@ -825,13 +791,39 @@ export class EpicAutoRunner {
           return;
         }
 
+        // A blocked epic or an invalid Bot must not start setup commands.
+        const agentConfig = this.resolveTicketAgent(nextTicket, project.id);
+        let justCreatedEpicWt = false;
+        if (!epicWt) {
+          const prepared = await this.prepareEpicWorktree(
+            project,
+            epic,
+            siblings,
+            signal,
+            this.records.get(key)?.worktreeId,
+            baseWorktreeId
+          );
+          epicWt = prepared.worktree;
+          justCreatedEpicWt = prepared.created;
+          signal.throwIfAborted();
+          this.patchRun(key, controller, {
+            worktreeId: epicWt.id,
+            branch: project.isGitRepo ? epicWt.branch : undefined,
+          });
+        }
+        const latestWt = this.store.getWorktree(epicWt.id);
+        if (!latestWt || latestWt.status === "archived" || !existsSync(latestWt.path)) {
+          throw new Error("母单共享隔离工作树不可用或已被移除");
+        }
+        epicWt = latestWt;
+
         let checkout = project.isGitRepo ? await this.tickets.checkAutoCheckout(epicWt, nextTicket) : undefined;
         signal.throwIfAborted();
         if (checkout && processedInRun.size && checkout.head !== this.records.get(key)?.verifiedHead) {
           throw new Error("母单隔离工作树在两张子单之间出现了其他提交，请先核对。");
         }
         const resumingInProgress = nextTicket.status === "in_progress" && nextTicket.worktreeId === epicWt.id;
-        if (checkout?.dirty && !resumingInProgress) {
+        if (checkout?.dirty && !resumingInProgress && !justCreatedEpicWt) {
           if (processedInRun.size === 0 && !checkpointedDirty) {
             checkout = await this.checkpointDirtyPriorTicket({
               key,
@@ -848,7 +840,6 @@ export class EpicAutoRunner {
           }
         }
 
-        const agentConfig = this.resolveTicketAgent(nextTicket);
         const allowIsolatedFullAccess =
           agentConfig.policy === "full-access" &&
           (agentConfig.defaultPolicy === "full-access" ||
@@ -862,12 +853,13 @@ export class EpicAutoRunner {
           session &&
           session.worktreeId === epicWt.id &&
           session.providerId === agentConfig.providerId &&
+          session.botId === agentConfig.botId &&
           session.surface === "chat"
         );
         const alreadyRunning = Boolean(reusableSession && session && this.sessions.isTurnRunning(session.id));
 
         if (reusableSession && session) {
-          if (!alreadyRunning && session.policy !== agentConfig.policy) {
+          if (!alreadyRunning && session.policy !== agentConfig.policy && !(session.botId && session.policy === "plan_readonly")) {
             try {
               session = this.sessions.updateSession({
                 type: "session.update",
@@ -880,20 +872,33 @@ export class EpicAutoRunner {
             }
           }
         } else {
-          session = (
-            await this.sessions.createSession({
-              worktreeId: epicWt.id,
-              providerId: agentConfig.providerId,
-              title: `[${nextTicket.id}] ${nextTicket.title}`,
-              model: agentConfig.model,
-              effort: agentConfig.effort,
-              ...(agentConfig.fast !== undefined ? { fast: agentConfig.fast } : {}),
-              botId: agentConfig.botId,
-              policy: agentConfig.policy,
-              confirmFullAccess: allowIsolatedFullAccess,
-              surface: "chat",
-            })
-          ).session;
+          // Let session creation resolve the original recommendation and report any fallback.
+          const config = nextTicket.agentSpec?.botId ? nextTicket.agentSpec : agentConfig;
+          const created = await this.sessions.createSession({
+            worktreeId: epicWt.id,
+            providerId: config.providerId,
+            title: `[${nextTicket.id}] ${nextTicket.title}`,
+            model: config.model,
+            effort: config.effort,
+            ...(config.fast !== undefined ? { fast: config.fast } : {}),
+            botId: config.botId,
+            policy: agentConfig.policy,
+            confirmFullAccess: allowIsolatedFullAccess,
+            surface: "chat",
+          });
+          session = created.session;
+          if (created.warning) {
+            this.store.insertSessionMessage({
+              id: randomUUID(),
+              sessionId: session.id,
+              role: "system",
+              source: "chat",
+              content: created.warning,
+              toolEvents: [],
+              status: "completed",
+              createdAt: session.createdAt,
+            });
+          }
         }
 
         if (signal.aborted || this.closing) {

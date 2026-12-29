@@ -3,6 +3,7 @@
 
 import type { AgentProviderId } from "./agentCatalog.js";
 import type { AgentApproval, AgentPermission, AgentSettings } from "./agents.js";
+import type { BotShareState, ProjectConfig, ProjectConfigSyncState } from "./projectSpace.js";
 export type { AgentProviderId } from "./agentCatalog.js";
 export type SessionSurfaceMode = "chat" | "cli";
 export type PermissionPolicy = "plan_readonly" | "worktree_write";
@@ -65,13 +66,13 @@ export interface ProjectGitDeliveryPolicy {
   branchPrefix?: string;
 }
 
-export interface ProjectRecord {
+export interface ProjectRecord extends ProjectConfig {
   id: string;
   name: string;
   repoPath: string;
   defaultBranch: string;
   isGitRepo: boolean;
-  memoryRules?: string[];
+  configSync?: ProjectConfigSyncState;
   gitDeliveryPolicy?: ProjectGitDeliveryPolicy;
   createdAt: string;
   updatedAt: string;
@@ -482,9 +483,14 @@ export interface RoleBotRecord {
   role: BotRoleType;
   providerId: AgentProviderId;
   model?: string;
+  effort?: string;
   policy: PermissionPolicy;
   systemPrompt: string;
   memoryRules: string[];
+  /** Missing or empty means global. Scope is independent of repository sharing. */
+  projectIds?: string[];
+  /** Defaults to private for legacy records and new bots. */
+  shareState?: BotShareState;
   isBuiltin: boolean;
   createdAt: string;
   updatedAt: string;

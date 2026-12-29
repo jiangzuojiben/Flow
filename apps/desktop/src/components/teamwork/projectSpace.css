@@ -1,0 +1,139 @@
+.form-body.project-space {
+  --inset: 18px;
+  padding: var(--inset);
+  gap: 12px;
+  overflow-wrap: anywhere;
+}
+.project-space :is(section, .project-space-actions, .project-sharing) {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.project-space h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.project-space h3 svg { color: #a6bedc; }
+.project-space-note, .project-file-path { color: var(--muted); font-size: 12px; }
+.project-space-row, .project-space footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.project-space-row label { min-width: 0; flex: 1 1 200px; }
+.project-space-row .secondary { padding: 4px 9px; }
+.project-space label.project-space-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  color: #ededed;
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+}
+.project-space-check input { flex: none; accent-color: #a4cef9; width: 15px; height: 15px; }
+.project-space-check:has(:disabled) { cursor: default; }
+.project-space-check:has(:disabled) > span { color: var(--muted); }
+.project-contract { border-top: 1px solid var(--line); padding-top: 12px; }
+.project-contract textarea { font-family: var(--font-mono); line-height: 1.5; }
+.project-contract .project-space-row { font-size: 12px; color: #ccc; }
+.project-sharing, .project-space-warning, .project-trust {
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #ffffff08;
+  font-size: 12px;
+}
+.project-sharing input[role=switch] {
+  appearance: none;
+  width: 28px;
+  height: 16px;
+  padding: 2px;
+  border-radius: 12px;
+  background: #595959;
+}
+.project-sharing input[role=switch]::before {
+  content: "";
+  display: block;
+  background: white;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+}
+.project-sharing input[role=switch]:checked { background: #467dc5; }
+.project-sharing input[role=switch]:checked::before { transform: translateX(12px); }
+.bot-scope {
+  display: grid;
+  gap: 12px;
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  overflow-wrap: anywhere;
+  grid-template-columns: minmax(0, 1fr);
+}
+.bot-scope .member-chip[aria-pressed=true] { background: #467dc52a; border-color: #7299c9; color: #d1e6ff; }
+.bot-scope .project-space-row label { flex: 0 1 auto; }
+.bot-scope .row { width: auto; color: var(--muted); }
+.bot-mirror { display: grid; gap: 2px; }
+.bot-mirror .project-file-path { margin: 0; }
+.modal:has(.bot-scope) { scroll-padding-block-start: 54px; }
+.project-space-warning, .project-trust {
+  background: #f7c3720d;
+  border: 1px solid #f7c37230;
+  color: #ecc38a;
+}
+.project-file {
+  padding: 10px 12px;
+  border: 1px solid #ffffff1a;
+  background: #222;
+  border-radius: 9px;
+}
+.project-file:has(:checked) { border-color: #7196c3; }
+.project-file small { flex: none; color: var(--muted); font-weight: 450; margin-left: auto; }
+.project-file small.changed { color: #edbf7d; }
+.project-file small.new { color: #9ed4b7; }
+.project-file-path {
+  user-select: text;
+  margin-top: 4px;
+  font: 11.5px/1.5 var(--font-mono);
+}
+.project-file .project-space-note { margin-top: 6px; }
+.project-import pre {
+  margin: 6px 0 0;
+  padding: 8px 10px;
+  max-height: min(210px, 32vh);
+  overflow: auto;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 12px/1.6 var(--font-mono);
+  background: #181818;
+  color: #ddd;
+  border-radius: 6px;
+}
+.project-trust svg { color: #edbf7d; }
+.project-trust .project-space-note { margin-top: 4px; }
+.project-space-actions .error-text { max-height: 12vh; overflow: auto; }
+.project-space-actions {
+  margin: 0 calc(-1 * var(--inset)) calc(-1 * var(--inset));
+  padding: 12px var(--inset);
+  border-top: 1px solid var(--line);
+  background: #262626;
+}
+@media (min-height: 560px) {
+  .project-space-actions { position: sticky; bottom: 0; }
+  .modal:has(.project-memory-form) { scroll-padding-block: 52px 110px; }
+  .modal:has(.project-import) { scroll-padding-block: 52px 170px; }
+}
+@media (max-width: 490px) {
+  .form-body.project-space { --inset: 12px; }
+  .project-space footer .spacer, .orca-picker footer .spacer { display: none; }
+  .project-import footer > .project-space-note { width: 100%; }
+  .project-space footer button, .orca-picker footer button { flex: 1 0 auto; padding-inline: 8px; }
+  .form-body.orca-picker footer { flex-wrap: wrap; }
+  .project-memory-toolbar .spacer { display: none; }
+  .project-memory-toolbar .drawer-field-label { width: 100%; }
+}

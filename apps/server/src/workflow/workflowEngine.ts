@@ -211,7 +211,7 @@ export class WorkflowEngine {
     nodes?: WorkflowNodeDef[];
     tsSource?: string;
     sourcePlanId?: string;
-  }): WorkflowDefinitionRecord {
+  }, origin: "local" | "repository" = "local"): WorkflowDefinitionRecord {
     const project = this.store.getProject(params.projectId);
     if (!project) {
       throw new Error(`Project not found: ${params.projectId}`);
@@ -226,9 +226,17 @@ export class WorkflowEngine {
     const nodes = params.kind === "json_dag" ? params.nodes ?? [] : [];
     const tsSource = params.kind === "ts_code" ? params.tsSource ?? DEFAULT_TS_WORKFLOW_TEMPLATE : undefined;
 
+    // A first scan can discover a workflow already saved by this checkout.
+    // Retain its local name, revision and mirror path when the definition matches.
+    if (origin === "repository" && existing && (params.kind === "ts_code"
+      ? existing.tsSource === tsSource
+      : existing.name === params.name && existing.description === params.description &&
+        JSON.stringify(existing.nodes) === JSON.stringify(nodes))) return existing;
+
     if (params.kind === "json_dag") {
       validationError = validateDagNodes(nodes);
-    } else {
+    } else if (origin === "local") {
+      // Validation invokes the TS factory. Repository imports only store source.
       const check = validateTsWorkflowSource(tsSource ?? "");
       if (!check.ok) {
         validationError = check.error;
@@ -251,7 +259,7 @@ export class WorkflowEngine {
       updatedAt: now,
     };
 
-    record.filePath = mirrorWorkflow(project.repoPath, record, existing);
+    if (origin === "local") record.filePath = mirrorWorkflow(project.repoPath, record, existing);
     this.store.upsertWorkflowDef(record);
     return record;
   }

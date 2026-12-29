@@ -59,8 +59,8 @@ export function ProjectSetupDialog() {
           return;
         }
         setPhase("import");
-        await importProject(path);
-        if (operation.current === id) show(null);
+        const pending = await importProject(path);
+        if (operation.current === id) show(pending ? { type: "projectConfigImport", pending: [pending] } : null);
       } catch (e) {
         if (operation.current !== id) return;
         flow().clearError();

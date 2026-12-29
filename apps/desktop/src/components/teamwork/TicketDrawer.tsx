@@ -578,7 +578,7 @@ export function TicketDrawer({
   const hub = useFlowStore(s => s.snapshot.teamHub);
   const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === ticket.projectId));
   const localCheckout = useFlowStore(s =>
-    s.snapshot.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived")
+    s.snapshot.worktrees.some(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived")
   );
   const mine = isAssignedTo(ticket.assignee, hub.self);
   const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
@@ -1048,6 +1048,7 @@ export function TicketDrawer({
         <div className="drawer-prop-row">
           <span className="drawer-prop-key">执行模型</span>
           <TicketAgentField
+            projectId={ticket.projectId}
             compact
             value={ticket.agentSpec}
             disabled={busy}
@@ -1142,8 +1143,10 @@ export function TicketDrawer({
         <div className="drawer-section-head">
           <span>验收命令</span>
         </div>
-        <input
+        <textarea
           aria-label="验收命令"
+          rows={1}
+          spellCheck={false}
           className="drawer-mono-input"
           value={verifyCommand}
           placeholder="例如：npm test 或 vitest run（可选）"

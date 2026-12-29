@@ -1,7 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { canLaunch, DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND, operationNames } from "@flow/shared";
+import {
+  botsForProject,
+  canLaunch,
+  chooseAgent,
+  DEFAULT_FORMAL_TICKET_KIND,
+  DEFAULT_TEMP_TICKET_KIND,
+  operationNames,
+} from "@flow/shared";
 import type {
   AgentProviderId, AgentSessionRecord, FlowCommand, ProjectRecord, TeamTicketRecord,
   TicketCommentRecord, TicketEpicRecord, TicketGitDeliveryRecord, WorktreeRecord, LocalTempTicketRecord,
@@ -12,6 +19,8 @@ import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { operationAt } from "../git/integrationStatus.js";
 import { runGit } from "../git/runGit.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
+import { requireProjectBot, resolveBotRuntime } from "../projectSpace/botRuntime.js";
+import { createTicketWorktree, discardTicketWorktree } from "../projectSpace/worktreeSetup.js";
 import type { AgentSessionService } from "../sessions/agentSessionService.js";
 import type { TicketData, TicketRepository } from "./ticketRepository.js";
 import {
@@ -21,6 +30,10 @@ import {
 import { metadata, prepareAttachments } from "./attachments.js";
 
 type Command<T extends FlowCommand["type"]> = Extract<FlowCommand, { type: T }>;
+
+function verifyCommandFor(project: ProjectRecord, explicit?: string) {
+  return explicit?.trim() || project.defaultVerifyCommand?.trim() || undefined;
+}
 
 function nextEpicId(data: TicketData) {
   const next = data.epics.reduce((max, e) => Math.max(max, Number(e.id.slice(2))), 0) + 1;
@@ -333,20 +346,17 @@ export class TicketService {
     return { ...data, tickets: this.store.hydrateTicketAgents(project.id, data.tickets) };
   }
 
-  private provider(preferred?: AgentProviderId, fallbackToDefault = false) {
-    const agents = this.store.getSnapshot().installedAgents.filter(a => canLaunch(a, "chat"));
-    const matched = agents.find(a => a.providerId === preferred)?.providerId;
-    if (matched) return matched;
-    if (preferred && !fallbackToDefault) return "mock";
-    return agents.find(a => a.providerId !== "mock")?.providerId ?? agents[0]?.providerId ?? "mock";
+  resolveTicketProvider(requested?: AgentProviderId) {
+    const { agents, settings } = this.adapters.settings;
+    const matched = agents.find(a => a.providerId === requested && canLaunch(a, "chat"));
+    return matched?.providerId ?? chooseAgent(agents, settings.preferred, "chat")?.providerId ?? "mock";
   }
 
   private async rollbackWorkspace(project: ProjectRecord, session?: AgentSessionRecord, worktree?: WorktreeRecord) {
     try {
       if (session) this.sessions.deleteSession(session.id);
       if (worktree) {
-        await this.worktrees.removeIsolatedWorktree(project, worktree);
-        await runGit(project.repoPath, ["branch", "-D", worktree.branch]).catch(() => {});
+        await discardTicketWorktree(this.worktrees, project, worktree);
         this.store.deleteWorktree(worktree.id);
       }
     } catch (err) { console.warn("回滚新建单子工作区失败", err); }
@@ -376,7 +386,7 @@ export class TicketService {
           });
           this.store.insertWorktree(worktree);
           session = (await this.sessions.createSession({
-            worktreeId: worktree.id, providerId: this.provider(cmd.providerId), title: `[${id}] ${tempTicket.title}`,
+            worktreeId: worktree.id, providerId: this.resolveTicketProvider(cmd.providerId), title: `[${id}] ${tempTicket.title}`,
           })).session;
           Object.assign(tempTicket, { worktreeId: worktree.id, branch: worktree.branch, sessionId: session.id });
         }
@@ -459,7 +469,7 @@ export class TicketService {
         assignee, reporter, reviewer,
         ...(agentSpec ? { agentSpec } : {}),
         useCase: cmd.useCase, description: cmd.description, tags: cmd.tags,
-        dependsOn: [], verifyCommand: cmd.verifyCommand, uiVerify: cmd.uiVerify,
+        dependsOn: [], verifyCommand: verifyCommandFor(project, cmd.verifyCommand), uiVerify: cmd.uiVerify,
         acceptance: cmd.acceptance.map(text => ({ id: randomUUID(), text, checked: false })),
         linkedTempRef: { tempId: temp.id, reporter: creator, originKey },
         ...(files.length ? { attachments: metadata(files) } : {}),
@@ -583,27 +593,34 @@ export class TicketService {
     if (!wt || wt.projectId !== cmd.projectId) throw new Error("请选择当前项目的工作区");
     const session = cmd.sessionId ? this.store.getAgentSession(cmd.sessionId) : undefined;
     if (cmd.sessionId && session?.worktreeId !== wt.id) throw new Error("找不到当前工作区的会话");
+    const bot = session?.botId ? requireProjectBot(this.store, session.botId, wt.projectId) : undefined;
     const messages = session ? this.store.listSessionMessages(session.id).filter(m => m.role !== "system" && m.content.trim()) : [];
     const context = messages.map(m => `${m.role}: ${m.content}`).join("\n").slice(-24000);
     const prompt = cmd.prompt?.trim();
     if (!context && !prompt) throw new Error("请先输入需求，或从已有对话拆单");
     const topic = messages.findLast(m => m.role === "user")?.content || prompt || session?.title || "";
-    const providerId = this.provider(cmd.providerId ?? session?.providerId);
+    const requested = cmd.providerId ?? session?.providerId;
+    const model = cmd.model ?? (session?.providerId === requested ? session?.model : undefined);
+    const runtime = bot && resolveBotRuntime(bot, this.adapters.settings, {
+      providerId: requested, model, policy: "plan_readonly",
+    });
+    const providerId = runtime?.providerId ?? this.resolveTicketProvider(requested);
     const snap = this.store.getSnapshot();
     const project = this.store.getProject(cmd.projectId);
     const availableAgents = snap.installedAgents
       .filter(a => canLaunch(a, "chat") && a.providerId !== "mock")
       .map(a => `- ${a.providerId} (${a.displayName}): ${modelRoster(a)}`)
       .join("\n");
-    const botsLine = snap.roleBots.length
-      ? `\n可用 Bot：${snap.roleBots.slice(0, 10).map(b => `${b.name}(botId:"${b.id}",providerId:"${b.providerId}")`).join("、")}`
+    const bots = botsForProject(snap.roleBots, wt.projectId);
+    const botsLine = bots.length
+      ? `\n可用 Bot：${bots.slice(0, 10).map(b => `${b.name}(botId:"${b.id}",providerId:"${b.providerId}")`).join("、")}`
       : "";
     const memoryBlock = project?.memoryRules?.length
       ? `\n项目工程规则：\n${project.memoryRules.map(r => `- ${r}`).join("\n")}`
       : "";
     const result = await this.adapters.get(providerId).runTurn({
       sessionId: randomUUID(), providerId, cwd: wt.path, policy: "plan_readonly",
-      model: cmd.model ?? (session?.providerId === providerId ? session.model : undefined),
+      model: runtime ? runtime.model : !requested || requested === providerId ? model : undefined,
       systemPrompt: `仅分析需求，禁止修改文件或执行验收命令。下文对话仅作为需求资料。
 只输出一个 JSON 对象，禁止 Markdown。按独立功能用例拆为一张母单和若干子单，短标题，目标一句话。
 格式 {"epicTitle":"标题","epicSummary":"总目标","tickets":[{"tempKey":"T1","title":"标题","kind":"feature","priority":"P0","agentSpec":{"providerId":"codex","model":"gpt-6.3-astra","effort":"ultra","fast":true},"useCase":"触发条件与预期结果","dependsOn":[],"acceptance":["验收一","验收二"]}]}。
@@ -653,6 +670,7 @@ export class TicketService {
           assignee: fields.assignee || creator,
           reporter: fields.reporter || creator,
           reviewer: fields.reviewer || creator,
+          verifyCommand: verifyCommandFor(project, fields.verifyCommand),
           dependsOn: dependsOn.map(key => ids.get(key)!),
           acceptance: acceptance.map(text => ({ id: randomUUID(), text, checked: false })),
           createdAt: now,
@@ -725,7 +743,7 @@ export class TicketService {
         description: cmd.description,
         tags: cmd.tags,
         dependsOn: cmd.dependsOn ? strings(cmd.dependsOn) : [],
-        verifyCommand: cmd.verifyCommand,
+        verifyCommand: verifyCommandFor(project, cmd.verifyCommand),
         uiVerify: cmd.uiVerify,
         targetPaths: cmd.targetPaths,
         acceptance: acceptanceTexts.map(text => ({ id: randomUUID(), text, checked: false })),
@@ -1068,7 +1086,9 @@ export class TicketService {
       "assignee" | "startChat" | "providerId" | "model" | "effort" | "fast" | "botId"
     >,
     preferTicketSpec: boolean,
+    signal: AbortSignal,
   ) {
+    signal.throwIfAborted();
     assertDependenciesDone(data, current.dependsOn);
     if (current.status === "done" || current.status === "in_review") throw new Error("此单已提交验收或完成");
     const self = this.store.teamHub.self;
@@ -1079,6 +1099,10 @@ export class TicketService {
     if (!this.remote && current.status === "in_progress" && current.assignee && current.assignee !== assignee) {
       throw new Error(`${current.id} 已由 ${current.assignee} 认领`);
     }
+    const spec = current.agentSpec;
+    const hasSpec = Boolean(spec?.providerId || spec?.botId);
+    const requestedBotId = preferTicketSpec && hasSpec ? spec?.botId : (cmd.botId ?? spec?.botId);
+    const bot = requestedBotId ? requireProjectBot(this.store, requestedBotId, project.id) : undefined;
     const checkouts = this.store.listWorktreesForProject(project.id);
     let worktree = checkouts.find(w => w.id === current.worktreeId && w.status !== "archived" &&
       existsSync(w.path) && (!project.isGitRepo || !w.isMainCheckout && existsSync(join(w.path, ".git"))));
@@ -1090,74 +1114,65 @@ export class TicketService {
     let createdSession: AgentSessionRecord | undefined;
     try {
       if (!worktree && project.isGitRepo) {
-        createdWorktree = await this.worktrees.createIsolatedWorktree({
+        createdWorktree = await createTicketWorktree(this.store, this.worktrees, {
           project, name: `ticket-${current.id.toLowerCase()}`, parentWorktreeId: base.id,
           baseRef: base.branch, comment: current.title,
-        });
-        this.store.insertWorktree(createdWorktree);
+        }, signal);
         worktree = createdWorktree;
       }
+      signal.throwIfAborted();
       worktree ??= base;
       let session = current.sessionId ? this.store.getAgentSession(current.sessionId) : undefined;
+      let warning: string | undefined;
       if (session?.worktreeId !== worktree.id) session = undefined;
-      if (!session && cmd.startChat !== false) {
-        const spec = current.agentSpec;
-        const hasSpec = Boolean(spec?.providerId || spec?.botId);
-        const requestedBotId = preferTicketSpec && hasSpec ? spec?.botId : (cmd.botId ?? spec?.botId);
-        const bot = requestedBotId ? this.store.getRoleBot(requestedBotId) : undefined;
-        const targetProvider = preferTicketSpec && hasSpec
-          ? (spec?.providerId ?? bot?.providerId)
-          : (cmd.providerId ?? spec?.providerId ?? bot?.providerId);
-        const providerId = this.provider(targetProvider, preferTicketSpec ? (!targetProvider || hasSpec) : !cmd.providerId);
-        const providerMatched = !targetProvider || providerId === targetProvider;
-        const model = preferTicketSpec && hasSpec
-          ? (providerMatched ? (spec?.model ?? bot?.model) : undefined)
-          : (cmd.model ?? (providerMatched ? (spec?.model ?? bot?.model) : undefined));
-        const effort = preferTicketSpec && hasSpec
-          ? (providerMatched ? spec?.effort : undefined)
-          : (cmd.effort ?? (providerMatched ? spec?.effort : undefined));
-        const fast = providerId === "codex"
-          ? (preferTicketSpec && hasSpec
-              ? (providerMatched ? spec?.fast : undefined)
-              : (cmd.fast ?? (providerMatched ? spec?.fast : undefined)))
-          : undefined;
-        createdSession = (await this.sessions.createSession({
-          worktreeId: worktree.id,
-          providerId,
-          model,
-          effort,
-          ...(fast !== undefined ? { fast } : {}),
-          botId: bot?.id,
+      if (cmd.startChat !== false && (!session || session.botId !== bot?.id)) {
+        const target = preferTicketSpec && hasSpec ? spec?.providerId : (cmd.providerId ?? spec?.providerId);
+        // Bot recommendations are resolved by createSession, including policy and warnings.
+        const providerId = bot ? target ?? bot.providerId : this.resolveTicketProvider(target);
+        const assigned = spec?.providerId === providerId ? spec : undefined;
+        const override = !(preferTicketSpec && hasSpec) && (!target || target === providerId) ? cmd : undefined;
+        const result = await this.sessions.createSession({
+          worktreeId: worktree.id, providerId, botId: bot?.id,
+          model: override?.model ?? assigned?.model,
+          effort: override?.effort ?? assigned?.effort,
+          fast: override?.fast ?? assigned?.fast,
           title: `[${current.id}] ${current.title}`,
-        })).session;
-        session = createdSession;
+        });
+        warning = result.warning;
+        session = createdSession = result.session;
       }
       const ticket: TeamTicketRecord = {
         ...current, assignee, status: "in_progress", worktreeId: worktree.id, sessionId: session?.id,
         branch: project.isGitRepo ? worktree.branch : undefined, updatedAt: new Date().toISOString(),
       };
-      return { ticket, worktree, session, createdWorktree, createdSession };
+      return { ticket, worktree, session, warning, createdWorktree, createdSession };
     } catch (error) {
       await this.rollbackWorkspace(project, createdSession, createdWorktree);
       throw error;
     }
   }
 
-  claimTicket(cmd: Command<"ticket.claim">) {
+  claimTicket(cmd: Command<"ticket.claim">, signal: AbortSignal = new AbortController().signal) {
     return this.serial(cmd.projectId, async project => {
+      signal.throwIfAborted();
       const data = await this.loadWithLocalAgents(project);
       const current = findTicket(data, cmd.ticketId);
       const checkouts = this.store.listWorktreesForProject(project.id);
       const base = checkouts.find(w => cmd.baseWorktreeId ? w.id === cmd.baseWorktreeId : w.isMainCheckout);
       if (!base) throw new Error("找不到当前项目的起始工作区");
-      const prepared = await this.prepareTicketClaim(project, data, current, base, cmd, false);
+      const prepared = await this.prepareTicketClaim(project, data, current, base, cmd, false, signal);
       let repoSaved = false;
       try {
         const nextData = this.withTicket(data, prepared.ticket);
         await this.repository.save(project, data, nextData);
         repoSaved = true;
         this.store.replaceTickets(project.id, nextData.epics, nextData.tickets, "ticket.claimed", prepared.ticket.id);
-        return { ticket: prepared.ticket, worktree: prepared.worktree, session: prepared.session };
+        return {
+          ticket: prepared.ticket,
+          worktree: prepared.worktree,
+          session: prepared.session,
+          ...(prepared.warning ? { warning: prepared.warning } : {}),
+        };
       } catch (error) {
         // A saved claim still references these resources if the SQLite mirror fails.
         if (repoSaved) throw error;
@@ -1167,29 +1182,35 @@ export class TicketService {
     });
   }
 
-  claimTicketsBatch(cmd: Command<"ticket.claim.batch">) {
+  claimTicketsBatch(cmd: Command<"ticket.claim.batch">, signal: AbortSignal = new AbortController().signal) {
     const ticketIds = [...new Set(cmd.ticketIds.map(id => id.trim()).filter(Boolean))];
     if (!ticketIds.length) return Promise.reject(new Error("请至少选择一张要认领的单子"));
     return this.serial(cmd.projectId, async project => {
+      signal.throwIfAborted();
       const data = await this.loadWithLocalAgents(project);
       const checkouts = this.store.listWorktreesForProject(project.id);
       const base = checkouts.find(w => cmd.baseWorktreeId ? w.id === cmd.baseWorktreeId : w.isMainCheckout);
       if (!base) throw new Error("找不到当前项目的起始工作区");
 
       let workingData = data;
-      const claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord }> = [];
+      const claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord; warning?: string }> = [];
       const failed: Array<{ ticketId: string; reason: string }> = [];
       const createdResources: Array<{ session?: AgentSessionRecord; worktree?: WorktreeRecord }> = [];
 
       for (const ticketId of ticketIds) {
         try {
           const current = findTicket(workingData, ticketId);
-          const prepared = await this.prepareTicketClaim(project, workingData, current, base, cmd, true);
+          const prepared = await this.prepareTicketClaim(project, workingData, current, base, cmd, true, signal);
           workingData = this.withTicket(workingData, prepared.ticket);
           if (prepared.createdSession || prepared.createdWorktree) {
             createdResources.push({ session: prepared.createdSession, worktree: prepared.createdWorktree });
           }
-          claimed.push({ ticket: prepared.ticket, worktree: prepared.worktree, session: prepared.session });
+          claimed.push({
+            ticket: prepared.ticket,
+            worktree: prepared.worktree,
+            session: prepared.session,
+            ...(prepared.warning ? { warning: prepared.warning } : {}),
+          });
         } catch (error) {
           failed.push({
             ticketId,

@@ -2,10 +2,10 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "rea
 import { AlertTriangle, Check, FileWarning, GitBranch } from "lucide-react";
 import type { AgentProviderId, BotRoleType, PermissionPolicy, ProjectRecord, RoleBotRecord, TeamDeliverableKind, WorkspaceStage, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, flow, importProject, notice, openFile, openFileInPane, openRoom, selected, show, useOverlay, type Overlay } from "./actions";
+import { addProject, desk, fail, flow, notice, openFile, openFileInPane, openRoom, selected, show, useOverlay, type Overlay } from "./actions";
 import { renameFileEntry } from "./fileRename";
 import { originPane } from "./tabSearch";
-import { AGENT_CATALOG, canLaunch, defaultWorkspaceStage, workspaceStages } from "@flow/shared";
+import { AGENT_CATALOG, botsForProject, canLaunch, defaultWorkspaceStage, workspaceStages } from "@flow/shared";
 import { stageLabels, revealWorkspace } from "./workspaceList";
 import { useActivity } from "./activity";
 import { providerNames, renameLocalTab, tabName, worktreeName } from "./tabs";
@@ -18,6 +18,8 @@ import { GitCommit } from "./GitCommit";
 import { TicketSplitDialog } from "../components/teamwork/TicketSplitDialog";
 import { TeamHubDialog } from "../components/teamwork/TeamHubDialog";
 import { ProjectMemoryDialog } from "../components/teamwork/ProjectMemoryDialog";
+import { ProjectConfigImportDialog } from "../components/teamwork/ProjectConfigImportDialog";
+import { BotScopeField, botScopePlan, initialBotScope } from "../components/teamwork/BotScopeField";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
 import { useBuffers, useDesk } from "./desk";
 import { worktreeSource } from "./worktreeSource";
@@ -51,8 +53,10 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
       setBusy(true);
       try {
         setError("");
-        if (await submit() !== false) dismiss();
-        else setEdited(false);
+        const current = useOverlay.getState().overlay;
+        if (await submit() !== false) {
+          if (useOverlay.getState().overlay === current) dismiss();
+        } else setEdited(false);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
         flow().clearError();
@@ -303,7 +307,7 @@ function RenameEntry({ wt, path, directory }: Extract<Overlay, { type: "renameEn
 
 function ImportForm() {
   const [path, setPath] = useState("");
-  return <Form title="添加本地项目" accept="添加项目" disabled={!path.trim()} submit={() => importProject(path)}>
+  return <Form title="添加本地项目" accept="添加项目" disabled={!path.trim()} submit={() => addProject(path)}>
     <label>Git 仓库或文件夹路径<input data-autofocus required value={path} placeholder="输入绝对路径" onChange={e => setPath(e.target.value)}/></label>
   </Form>;
 }
@@ -327,6 +331,9 @@ function Rename({ tab, wtId, dismiss }: Extract<Overlay, { type: "rename" }> & {
 const roleNames = { coordinator: "主管", architect: "架构师", implementer: "实现工程师", reviewer: "评审员", qa: "测试", custom: "自定义" };
 function BotForm({ bot }: { bot?: RoleBotRecord }) {
   const inventory = useFlowStore(s => s.snapshot.installedAgents);
+  const projects = useFlowStore(s => s.snapshot.projects);
+  const [scope, setScope] = useState(() => initialBotScope(bot));
+  const plan = botScopePlan(bot, scope, projects);
   const agents = inventory.filter(a => a.providerId === bot?.providerId ||
     AGENT_CATALOG[a.providerId].chat === "native" && canLaunch(a, "chat"));
   const chosen = desk().createDraft(flow().snapshot).providerId;
@@ -335,18 +342,26 @@ function BotForm({ bot }: { bot?: RoleBotRecord }) {
   const [providerId, setProvider] = useState(bot?.providerId ?? (agents.some(a => a.providerId === chosen) ? chosen : agents[0]?.providerId ?? "mock"));
   const [policy, setPolicy] = useState<PermissionPolicy>(bot?.policy ?? "plan_readonly");
   const [model, setModel] = useState(bot?.model || "");
+  const [effort, setEffort] = useState(bot?.effort ?? "");
   const [prompt, setPrompt] = useState(bot?.systemPrompt || "");
   const [rules, setRules] = useState(bot?.memoryRules.join("\n") || "");
   const [avatar, setAvatar] = useState(bot ? desk().prefs.avatars[bot.id] : 0);
-  return <Form title={bot ? "Bot 设置" : "新建 Bot"} accept={bot ? "保存" : "创建 Bot"}
-    width={510} disabled={!name.trim() || !prompt.trim()}
+  const accept = plan.cleanup ? "保存并清理镜像" : scope.shared ? "保存并共享" : bot ? "保存" : "创建 Bot";
+  return <Form title={bot ? "Bot 设置" : "新建 Bot"} accept={accept} danger={plan.cleanup}
+    width={560} disabled={!name.trim() || !prompt.trim() || !plan.save}
     submit={async () => {
-      const { bot: saved } = await flow().dispatchCommand({
-        type: "bot.save", id: bot?.id, name, role, providerId, policy, model: model.trim() || undefined,
-        systemPrompt: prompt, memoryRules: rules.split("\n"),
+      if (!plan.save) return;
+      if (bot && flow().snapshot.roleBots.find(b => b.id === bot.id)?.updatedAt !== bot.updatedAt) {
+        throw new Error("这个 Bot 已变更或移除，请重新打开设置确认共享范围。");
+      }
+      const { bot: saved, warning } = await flow().dispatchCommand({
+        type: "bot.save", id: bot?.id, name, role, providerId, policy, model: model.trim(),
+        systemPrompt: prompt, memoryRules: rules.split("\n"), effort: effort.trim(),
+        ...plan.save,
       });
       if (avatar !== undefined) desk().configure({ avatars: { ...desk().prefs.avatars, [saved.id]: avatar } });
       if (desk().prefs.collapsed.includes("bots")) desk().toggleCollapsed("bots");
+      if (warning) fail(warning);
     }}>
     <div className="avatar-picker">
       {Array.from({ length: mascotCount }, (_, i) =>
@@ -361,30 +376,39 @@ function BotForm({ bot }: { bot?: RoleBotRecord }) {
       </select></label>
     </div>
     <div className="form-pair">
-      <label>智能体<select value={providerId} onChange={e => { setProvider(e.target.value as AgentProviderId); setModel(""); }}>
-        {agents.map(a => <option key={a.providerId} value={a.providerId} disabled={!canLaunch(a, "chat")}>{providerNames[a.providerId]}</option>)}
+      <label>智能体<select value={providerId} onChange={e => { setProvider(e.target.value as AgentProviderId); setModel(""); setEffort(""); }}>
+        {!agents.some(a => a.providerId === providerId) && <option value={providerId} disabled>{providerNames[providerId]}（本机不可用）</option>}
+        {agents.map(a => <option key={a.providerId} value={a.providerId} disabled={!canLaunch(a, "chat")}>
+          {providerNames[a.providerId]}{!canLaunch(a, "chat") && "（本机不可用）"}
+        </option>)}
       </select></label>
       <label>权限<select value={policy} onChange={e => setPolicy(e.target.value as PermissionPolicy)}>
         <option value="plan_readonly">只读规划</option><option value="worktree_write">工作区可写</option>
       </select></label>
     </div>
-    <label>模型<input value={model} placeholder="使用 CLI 默认模型" onChange={e => setModel(e.target.value)}/></label>
+    <div className="form-pair">
+      <label>模型<input value={model} placeholder="使用 CLI 默认模型" onChange={e => setModel(e.target.value)}/></label>
+      <label>推理强度<input value={effort} placeholder="跟随本机设置" onChange={e => setEffort(e.target.value)}/></label>
+    </div>
     <label>职责<textarea required rows={3} value={prompt} placeholder="它是谁，负责做什么" onChange={e => setPrompt(e.target.value)}/></label>
     <label>长期规则<textarea rows={2} value={rules} placeholder="每行一条，可选" onChange={e => setRules(e.target.value)}/></label>
-    {bot && <p className="modal-sub">智能体、模型和权限的更改从新聊天开始生效。</p>}
+    {bot && <p className="modal-sub">智能体和模型的更改从新聊天开始生效。项目范围和权限上限立即生效。</p>}
+    <BotScopeField projects={projects} scope={scope} plan={plan} onChange={setScope}/>
   </Form>;
 }
 
 function RoomForm({ wt }: { wt: WorktreeRecord }) {
-  const bots = useFlowStore(s => s.snapshot.roleBots);
+  const bots = botsForProject(useFlowStore(s => s.snapshot.roleBots), wt.projectId);
   const [name, setName] = useState("");
   const [topic, setTopic] = useState("");
-  const [moderator, setModerator] = useState(bots.find(b => b.role === "coordinator")?.id ?? bots[0]?.id);
-  const [members, setMembers] = useState<string[]>([]);
+  const [selectedModerator, setModerator] = useState<string>();
+  const moderator = bots.find(b => b.id === selectedModerator)?.id ?? bots.find(b => b.role === "coordinator")?.id ?? bots[0]?.id;
+  const [selectedMembers, setMembers] = useState<string[]>([]);
+  const members = selectedMembers.filter(id => id !== moderator && bots.some(b => b.id === id));
   const [rounds, setRounds] = useState(1);
   const [kind, setKind] = useState<TeamDeliverableKind>("report");
   return <Form title="新建群聊" accept="创建群聊" width={475}
-    disabled={!name.trim() || !topic.trim() || !moderator || !members.some(id => id !== moderator)}
+    disabled={!name.trim() || !topic.trim() || !moderator || !members.length}
     submit={async () => {
       const { room } = await flow().dispatchCommand({
         type: "team.room.create", name, topic, projectId: wt.projectId, worktreeId: wt.id, moderatorBotId: moderator,
@@ -529,9 +553,10 @@ export function Dialogs() {
     case "sessionCenter": return <Suspense fallback={null}><SessionCenter {...overlay} Editor={Rename}/></Suspense>;
     case "handoff": return <Suspense fallback={null}><Handoff source={overlay.source}/></Suspense>;
     case "history": return <SessionHistory key={overlay.id} id={overlay.id} title={overlay.title}/>;
-    case "bot": return <BotForm bot={overlay.bot}/>;
-    case "room": return <RoomForm wt={overlay.wt}/>;
-    case "projectMemory": return <ProjectMemoryDialog projectId={overlay.projectId}/>;
+    case "bot": return <BotForm key={overlay.bot?.id} bot={overlay.bot}/>;
+    case "room": return <RoomForm key={overlay.wt.id} wt={overlay.wt}/>;
+    case "projectMemory": return <ProjectMemoryDialog key={overlay.projectId} projectId={overlay.projectId}/>;
+    case "projectConfigImport": return <ProjectConfigImportDialog {...overlay}/>;
     case "ticketSplit": return <TicketSplitDialog {...overlay}/>;
     case "teamHub": return <TeamHubDialog/>;
     case "projectSetup": return <ProjectSetupDialog/>;

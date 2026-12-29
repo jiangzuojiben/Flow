@@ -9,9 +9,10 @@ import type { ChatImage, FlowCommand } from "@flow/shared";
 import { createFlowServer, type FlowServerHandle } from "./server.js";
 import { createFile, readOrSaveFile } from "./git/workspaceFiles.js";
 import { validateImages, withImagePaths } from "./sessions/chatImages.js";
-import { readCodexModels } from "./adapters/cliHealth.js";
-import { MockAgentAdapter } from "./adapters/cliAdapters.js";
+import * as cliHealth from "./adapters/cliHealth.js";
+import { CodexCliAdapter, MockAgentAdapter } from "./adapters/cliAdapters.js";
 import { TranscriptResolver } from "./sessions/transcriptResolver.js";
+import { GitTicketRepository } from "./tickets/ticketRepository.js";
 
 const image: ChatImage = {
   mime: "image/png", name: "截图.png",
@@ -418,6 +419,76 @@ describe("follow-up queue", () => {
   });
 });
 
+describe("project memory and ticket assignments", () => {
+  it("keeps normalized rules across restart and reimport, and clears them for the next chat turn", async () => {
+    const dataDir = temp();
+    const repoPath = temp();
+    server = await createFlowServer({ port: 0, dataDir });
+    const { project } = await server.executeCommand({ type: "project.import", repoPath });
+    const projectId = project.id;
+    await server.executeCommand({
+      type: "project.update", projectId, memoryRules: [" Use cents. ", "", "Use cents.", "Keep UTC."],
+    });
+    await server.close();
+    server = await createFlowServer({ port: 0, dataDir });
+    const run = server.executeCommand;
+    const reimported = await run({ type: "project.import", repoPath });
+    expect(reimported.project).toMatchObject({ id: projectId, memoryRules: ["Use cents.", "Keep UTC."] });
+
+    const { session } = await run({
+      type: "session.create", worktreeId: reimported.mainWorktree.id, providerId: "mock", surface: "chat",
+    });
+    const turn = vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockResolvedValue({
+      outputText: "ok", exitCode: 0, durationMs: 1,
+    });
+    await run({ type: "session.send", sessionId: session.id, prompt: "Plan" });
+    expect(turn.mock.calls[0][0].systemPrompt).toContain("Use cents.");
+    expect(turn.mock.calls[0][0].systemPrompt).toContain("Keep UTC.");
+    await server.sessions.waitForTurnIdle(session.id);
+    await run({ type: "project.update", projectId, memoryRules: [] });
+    await run({ type: "session.send", sessionId: session.id, prompt: "Revise" });
+    expect(turn.mock.calls[1][0].systemPrompt ?? "").not.toContain("Use cents.");
+  });
+
+  it("recovers the local assignment when a published ticket lacks it and applies it to the claimed turn", async () => {
+    vi.spyOn(cliHealth, "detectInstalledAgentClis").mockResolvedValue([{
+      providerId: "codex", displayName: "Codex", installed: true, supportsStructuredChat: true,
+      supportsInteractiveCli: false, supportsSessionResume: true,
+    }]);
+    const turn = vi.spyOn(CodexCliAdapter.prototype, "runTurn").mockResolvedValue({
+      outputText: "ok", exitCode: 0, durationMs: 1,
+    });
+    server = await createFlowServer({ port: 0, dataDir: temp() });
+    const run = server.executeCommand;
+    const { project } = await run({ type: "project.import", repoPath: temp() });
+    const projectId = project.id;
+    await run({ type: "project.update", projectId, memoryRules: ["Use cents.", "Keep UTC."] });
+    const { bot } = await run({
+      type: "bot.save", name: "Check", role: "custom", providerId: "codex", policy: "plan_readonly",
+      systemPrompt: "Check totals.", memoryRules: ["Use cents."],
+    });
+    const agentSpec = { providerId: "codex", model: "test-model", effort: "high", fast: true, botId: bot.id } as const;
+    const { epic, tickets: [ticket] } = await run({
+      type: "ticket.split.publish", projectId, epicTitle: "Invoices", epicSummary: "Check invoice totals",
+      tickets: [{ tempKey: "T1", title: "Check tax", priority: "P0", useCase: "Review tax",
+        dependsOn: [], acceptance: ["Totals match"], agentSpec }],
+    });
+    expect(ticket.agentSpec).toEqual(agentSpec);
+    // Simulate a ticket source that does not round-trip the local assignment.
+    vi.spyOn(GitTicketRepository.prototype, "load").mockResolvedValueOnce({
+      epics: [epic], tickets: [{ ...ticket, agentSpec: undefined }],
+    });
+    const { session } = await run({ type: "ticket.claim", projectId, ticketId: ticket.id });
+    expect(session).toMatchObject(agentSpec);
+    await run({ type: "session.send", sessionId: session!.id, prompt: "Start" });
+    const request = turn.mock.calls[0][0];
+    expect(request).toMatchObject({ model: agentSpec.model, effort: "high", fast: true, policy: "plan_readonly" });
+    expect(request.systemPrompt).toContain("Check totals.");
+    expect(request.systemPrompt).toContain("Keep UTC.");
+    expect(request.systemPrompt?.match(/Use cents\./g)).toHaveLength(1);
+  });
+});
+
 describe("chat attachments", () => {
   it("keeps images out of snapshots, applies the selected bot, persists and cascades on deletion", async () => {
     const dataDir = temp();
@@ -441,6 +512,8 @@ describe("chat attachments", () => {
     await expect(run({ type: "project.remove", projectId: project.id })).rejects.toThrow(/正在进行/);
     await expect(run({ type: "session.update", sessionId, model: "other" })).rejects.toThrow();
     await vi.waitFor(() => expect(runtime.store.getAgentSession(sessionId)?.status).toBe("idle"), { timeout: 4000 });
+    await expect(run({ type: "session.update", sessionId, policy: "worktree_write" })).rejects.toThrow(/权限上限/);
+    await run({ ...bot, type: "bot.save", policy: "worktree_write" });
     await run({ type: "session.update", sessionId, title: "审查", model: "local-test", policy: "worktree_write" });
     expect(JSON.stringify(runtime.store.getSnapshot())).not.toContain(image.base64);
     expect(runtime.sessions.listMessages(sessionId)[0].imageCount).toBe(1);
@@ -514,7 +587,7 @@ describe("local CLI integration", () => {
         supported_reasoning_levels: [{ effort: "high", description: "private" }] },
       { slug: "hidden", visibility: "hide" },
     ] }));
-    expect(await readCodexModels(home)).toEqual({
+    expect(await cliHealth.readCodexModels(home)).toEqual({
       defaultModel: "local", defaultEffort: "high", models: [{ id: "local", label: "Local", efforts: ["high"] }],
     });
   });

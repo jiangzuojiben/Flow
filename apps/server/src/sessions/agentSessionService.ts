@@ -34,14 +34,9 @@ import { captureCheckpoint } from "./workspaceCheckpoint.js";
 import {
   liveTurn, prepareImmediate, steerPrompt, userInput, validatePrompt, type ImmediateOperation, type RunningTurn,
 } from "./followUp.js";
+import { assertBotPolicy, requireProjectBot, resolveBotRuntime, validModel } from "../projectSpace/botRuntime.js";
 
 const sideOrigin = "flow:side-question";
-
-function validModel(value: string | undefined) {
-  const model = value?.trim();
-  if (model && (model.length > 256 || /^-|[\x00-\x1f]/.test(model))) throw new Error("无效的模型名称");
-  return model || undefined;
-}
 
 // Keep inherited messages at user priority. Only seed a *new* transport, and
 // only with visible text, never private reasoning, launch settings or tools.
@@ -211,46 +206,53 @@ export class AgentSessionService {
     policy?: AgentPermission;
     confirmFullAccess?: boolean;
     surface?: SessionSurfaceMode;
-  }): Promise<{ session: AgentSessionRecord; terminal?: TerminalSessionRecord }> {
+  }): Promise<{ session: AgentSessionRecord; terminal?: TerminalSessionRecord; warning?: string }> {
     const wt = this.store.getWorktree(params.worktreeId);
     if (!wt) {
       throw new Error(`Worktree not found: ${params.worktreeId}`);
     }
 
-    const bot = params.botId ? this.store.getRoleBot(params.botId) : undefined;
-    if (params.botId && !bot) throw new Error("这个 Bot 已被移除");
+    const bot = params.botId ? requireProjectBot(this.store, params.botId, wt.projectId) : undefined;
     const settings = this.adapters.settings;
-    const agent = settings.getAgent(params.providerId);
-    const defaults = settings.settings.profiles[params.providerId];
-    const model = validModel(params.model === undefined ? bot?.model ?? defaults?.model : params.model);
+    const runtime = bot && resolveBotRuntime(bot, settings, params);
+    const providerId = runtime?.providerId ?? params.providerId;
+    const agent = settings.getAgent(providerId);
+    const defaults = settings.settings.profiles[providerId];
+    const model = runtime ? runtime.model : validModel(params.model ?? defaults?.model);
     const inheritedEffort = model === defaults?.model ? defaults?.effort : undefined;
-    const effort = supportsEffort(params.providerId) ? (params.effort ?? inheritedEffort)?.trim() || undefined : undefined;
+    const effort = runtime
+      ? runtime.effort
+      : supportsEffort(providerId)
+        ? (params.effort ?? inheritedEffort)?.trim() || undefined
+        : undefined;
     if (effort && !/^[\w-]{1,48}$/.test(effort)) throw new Error("无效的推理强度");
-    const fast = params.providerId === "codex"
-      ? (params.fast ?? (agent.defaultFast ? true : undefined))
-      : undefined;
+    const fast = runtime
+      ? runtime.fast
+      : providerId === "codex"
+        ? (params.fast ?? (agent.defaultFast ? true : undefined))
+        : undefined;
     const now = new Date().toISOString();
     const surface = params.surface ?? (bot ? "chat" : agentSurface(settings.settings, agent));
     if (!["cli", "chat"].includes(surface)) throw new Error("无效的会话类型");
     if (params.initialPrompt !== undefined && (surface !== "cli" || typeof params.initialPrompt !== "string" ||
       !params.initialPrompt.trim() || params.initialPrompt.includes("\0") || params.initialPrompt.length > 16000))
       throw new Error("终端首条消息应为 1 至 16000 个字符的文本。");
-    const defaultPolicy = agentPolicy(settings.settings, params.providerId, surface);
-    const policy = params.policy ?? bot?.policy ?? defaultPolicy;
+    const defaultPolicy = agentPolicy(settings.settings, providerId, surface);
+    const policy = runtime?.policy ?? params.policy ?? defaultPolicy;
     if (policy === "full-access" && defaultPolicy !== policy && params.confirmFullAccess !== true)
       throw new Error("完全访问需要单独确认");
-    settings.assertAvailable(params.providerId, surface, policy, surface === "cli");
-    const adapter = this.adapters.get(params.providerId);
+    settings.assertAvailable(providerId, surface, policy, surface === "cli" || !!bot);
+    const adapter = this.adapters.get(providerId);
     const sessionId = randomUUID();
     const initialProviderSessionId =
-      params.providerId === "mock" ? `mock-${randomUUID().slice(0, 12)}` : undefined;
+      providerId === "mock" ? `mock-${randomUUID().slice(0, 12)}` : undefined;
 
     const session: AgentSessionRecord = {
       id: sessionId,
       projectId: wt.projectId,
       worktreeId: wt.id,
-      title: params.title?.trim() || `${params.providerId} · ${wt.name}`,
-      providerId: params.providerId,
+      title: params.title?.trim() || `${providerId} · ${wt.name}`,
+      providerId,
       model,
       effort,
       ...(fast !== undefined ? { fast } : {}),
@@ -265,12 +267,12 @@ export class AgentSessionService {
 
     if (surface !== "cli") {
       this.store.insertAgentSession(session);
-      return { session };
+      return { session, warning: runtime?.warning };
     }
     const launch = adapter.buildInteractiveCliCommand({
       providerSessionId: initialProviderSessionId, model, effort, ...(fast !== undefined ? { fast } : {}), policy, cwd: wt.path,
     });
-    const launchWarning = await this.prepareTerminal(params.providerId, launch, wt.id);
+    const launchWarning = await this.prepareTerminal(providerId, launch, wt.id);
     if (params.initialPrompt) {
       // Keep the prompt out of the display command, event journal and shell history.
       const program = launch.executable;
@@ -278,7 +280,7 @@ export class AgentSessionService {
       const prompt = params.initialPrompt;
       if (process.platform === "win32" && /\.(cmd|bat)$/i.test(program.file) &&
         (/[\r\n]/.test(prompt) || prompt.length > 4000)) throw new Error("批处理启动器只支持单行短消息，请使用聊天模式。");
-      switch (params.providerId) {
+      switch (providerId) {
         case "codex": case "claude": program.args.push("--", prompt); break;
         case "antigravity": case "gemini": program.args.push("--prompt-interactive=" + prompt); break;
         default: throw new Error("该智能体不支持终端启动消息。");
@@ -288,22 +290,23 @@ export class AgentSessionService {
     // different runtime must not attribute that log without seeing this row.
     return this.writerTransaction(() => {
       if (this.stopping || !this.store.getWorktree(wt.id)) throw new Error("工作区已关闭");
+      if (bot) assertBotPolicy(requireProjectBot(this.store, bot.id, wt.projectId), policy);
       this.events.assertAgentStart?.(wt.id, policy);
       session.cliStartedAt = new Date().toISOString();
       const terminal = this.ptys.createSession({
         worktreeId: wt.id,
         cwd: wt.path,
-        title: `${params.providerId.toUpperCase()} CLI`,
+        title: `${providerId.toUpperCase()} CLI`,
         command: launch.command,
         executable: launch.executable,
         launchWarning,
         linkedAgentSessionId: sessionId,
-        agentProviderId: params.providerId,
+        agentProviderId: providerId,
       });
       session.activeTerminalId = terminal.id;
       this.store.insertAgentSession(session);
       this.ptys.registerCli(session);
-      return { session, terminal };
+      return { session, terminal, warning: runtime?.warning };
     });
   }
 
@@ -314,6 +317,11 @@ export class AgentSessionService {
     if (params.model !== undefined || params.policy !== undefined || params.effort !== undefined || params.fast !== undefined) {
       if (current.surface === "cli" || this.activeTurns.has(current.id)) {
         throw new Error("请先结束当前回合并切回聊天，再修改模型或权限");
+      }
+      if (current.botId) {
+        const wt = this.store.getWorktree(current.worktreeId);
+        if (!wt) throw new Error("找不到当前工作区");
+        assertBotPolicy(requireProjectBot(this.store, current.botId, wt.projectId), params.policy ?? current.policy);
       }
       if (params.model !== undefined) {
         patch.model = validModel(params.model);
@@ -648,13 +656,14 @@ export class AgentSessionService {
 
     const currentSession = this.store.getAgentSession(sessionId);
     if (!currentSession || currentSession.surface !== "chat" || this.stopping) throw new Error("请先切回聊天。");
-    const bot = currentSession.botId ? this.store.getRoleBot(currentSession.botId) : undefined;
-    if (currentSession.botId && !bot) throw new Error("这个 Bot 已被移除，请新建聊天");
     if (this.activeTurns.has(sessionId)) throw new Error("请等待本轮结束。");
     const wt = this.store.getWorktree(currentSession.worktreeId);
     if (!wt) {
       throw new Error(`Worktree not found: ${currentSession.worktreeId}`);
     }
+    if (wt.projectId !== currentSession.projectId) throw new Error("会话工作区与项目不匹配");
+    const bot = currentSession.botId ? requireProjectBot(this.store, currentSession.botId, wt.projectId) : undefined;
+    if (bot) assertBotPolicy(bot, currentSession.policy);
 
     const providerPrompt = this.needsHistory(currentSession) ? historyPrompt(this.store.listSessionMessages(sessionId), prompt) : prompt;
     const userMessage = userInput(sessionId, prompt, images);
@@ -1012,6 +1021,7 @@ export class AgentSessionService {
         options?.confirmTerminalClose !== undefined && (targetSurface !== "chat" || session.surface !== "cli")) {
       throw new Error("会话状态已变更，请重新打开会话。");
     }
+    if (session.botId) assertBotPolicy(requireProjectBot(this.store, session.botId, wt.projectId), session.policy);
     this.adapters.settings.assertAvailable(session.providerId, targetSurface, session.policy);
     if (targetSurface === "cli") {
       if (session.surface === "chat" && this.needsHistory(session) && this.store.listSessionMessages(session.id).length)
@@ -1044,6 +1054,7 @@ export class AgentSessionService {
       });
 
       const launchWarning = existingTerminal ? undefined : await this.prepareTerminal(session.providerId, launch, wt.id);
+      if (session.botId) assertBotPolicy(requireProjectBot(this.store, session.botId, wt.projectId), session.policy);
       const current = this.store.getAgentSession(sessionId);
       if (this.stopping || this.activeTurns.has(sessionId) || !current || current.updatedAt !== session.updatedAt ||
           current.providerSessionId !== session.providerSessionId || current.policy !== session.policy ||
@@ -1105,6 +1116,7 @@ export class AgentSessionService {
         current.providerSessionId !== syncRes.session.providerSessionId || current.policy !== session.policy) {
       throw new Error("会话状态已变更，请重新打开会话。");
     }
+    if (current.botId) assertBotPolicy(requireProjectBot(this.store, current.botId, wt.projectId), current.policy);
     this.adapters.settings.assertAvailable(current.providerId, "chat", current.policy);
 
     const updated = this.store.updateAgentSession(
@@ -1199,7 +1211,8 @@ export class AgentSessionService {
         const key = m.role + "::" + m.content.trim();
         local.set(key, (local.get(key) ?? 0) + 1);
       }
-      const bot = session.botId ? this.store.getRoleBot(session.botId) : undefined;
+      const wt = this.store.getWorktree(session.worktreeId);
+      const bot = session.botId ? this.store.getRoleBot(session.botId, wt?.projectId) : undefined;
       const context = bot && [bot.systemPrompt, ...bot.memoryRules].join("\n");
 
       for (const turn of resolved.turns) {

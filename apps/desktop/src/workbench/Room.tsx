@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { roomParticipants, type WorktreeRecord } from "@flow/shared";
+import { botsForProject, roomParticipants, type WorktreeRecord } from "@flow/shared";
 import { ArrowUp, AtSign, Ellipsis, LoaderCircle, Plus, Search, Square, Trash2, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { createRoom, deleteRoom, desk, flow, overlayOpen, report, show } from "./actions";
@@ -16,7 +16,8 @@ import { useDraftStatus } from "./promptDrafts";
 
 export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focused: boolean }) {
   const room = useFlowStore(s => s.snapshot.teamRooms.find(r => r.id === id));
-  const agents = useFlowStore(s => s.snapshot.roleBots);
+  const bots = useFlowStore(s => s.snapshot.roleBots);
+  const agents = useMemo(() => botsForProject(bots, wt.projectId), [bots, wt.projectId]);
   const messages = useFlowStore(s => s.roomMessagesByRoom[id]);
   const connected = useFlowStore(s => s.connected);
   const prompt = useBuffers(s => s.prompts[id] ?? blankPrompt);

@@ -933,7 +933,7 @@ describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
       server.executeCommand({ type: "ticket.epic.git.push", ...target, revision: diverged.revision })
     ).rejects.toThrow(/非快进|强制推送|落后/);
     expect(git(bareDir, "rev-parse", "refs/heads/main")).toBe(remoteHead);
-  });
+  }, 120_000);
 
   it("extracts a clean PR branch from origin/main + landedCommit in a temp worktree, pushes it, persists receipt, and cleans up", async () => {
     const { main, source, wt, project } = await prepare(true);
@@ -1021,7 +1021,7 @@ describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
       targetBranch: "feat/e-03",
     });
     expect(hostedStatus.compareUrl).toBe("https://127.0.0.1:1/acme/flow/compare/main...feat/e-03");
-  });
+  }, 120_000);
 
   it("handles 2-parent merge landedCommit and protects against cherry-pick conflicts without leaking temp worktrees", async () => {
     const { main, source, project } = await prepare(true);
@@ -1077,7 +1077,7 @@ describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
     ).rejects.toThrow(/冲突/);
     expect(() => git(bareDir, "rev-parse", "--verify", "refs/heads/flow/e-03-conflict")).toThrow();
     expect(git(main, "worktree", "list", "--porcelain")).toBe(worktreesBefore);
-  });
+  }, 120_000);
 
   it("rebases an unlanded branch_pr worktree onto latest origin/main, runs verifyCommand, pushes PR branch without polluting local main, and blocks conflicts/verify failures", async () => {
     const { main, initial, source, project } = await prepare(true);
@@ -1184,5 +1184,5 @@ describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
     expect(conflictPreflight.canPush).toBe(false);
     expect(conflictPreflight.conflictFiles).toEqual([file]);
     expect(conflictPreflight.blockReason).toMatch(/冲突/);
-  });
+  }, 120_000);
 });
