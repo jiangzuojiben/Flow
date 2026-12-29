@@ -7,6 +7,13 @@ import { useOverlay } from "./actions";
 import { useDesk } from "./desk";
 import { completionKinds } from "./notificationEvents";
 
+// Manual reminders belong to a worktree, never to the conversation read cursor.
+export function toggleFollowUp(worktreeId: string) {
+  const { prefs: { followUp }, configure } = useDesk.getState();
+  configure({ followUp: followUp.includes(worktreeId)
+    ? followUp.filter(id => id !== worktreeId) : [...followUp, worktreeId] });
+}
+
 type Activity = { lastSeq?: number; unread: string[] };
 
 export function collectActivity(previous: Activity, snapshot: AppStateSnapshot, visibleId?: string): Activity {

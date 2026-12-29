@@ -1,7 +1,8 @@
 import { providerNames, worktreeName } from "./tabs";
 import { defaultWorkspaceView, stageGroups, workspaceGroups } from "./workspaceList";
 
-export type BoardFilter = "all" | "running" | "pending" | "unread" | "pinned";
+import type { BoardFilter } from "./boardFilters";
+export type { BoardFilter } from "./boardFilters";
 export type BoardRow = ReturnType<typeof filterBoard>[number]["rows"][number];
 
 function normalize(text: string) {
@@ -10,9 +11,9 @@ function normalize(text: string) {
 
 // The board sees all projects, even while the sidebar is collapsed or filtered.
 // Index once per snapshot so typing doesn't repeat the activity joins or sorting.
-export function boardColumns(snap: Parameters<typeof workspaceGroups>[0], pinned: string[], unread: string[]) {
+export function boardColumns(snap: Parameters<typeof workspaceGroups>[0], pinned: string[], unread: string[], followUp: string[] = []) {
   const groups = workspaceGroups(snap, {
-    pinned, collapsed: [], workspaceView: { ...defaultWorkspaceView, sortBy: "recent", groupBy: "stage" },
+    pinned, followUp, collapsed: [], workspaceView: { ...defaultWorkspaceView, sortBy: "recent", groupBy: "stage" },
   }, unread);
   const messages = new Set(unread);
   return stageGroups.map(group => {

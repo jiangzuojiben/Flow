@@ -23,6 +23,25 @@ function snapshot() {
 }
 
 describe("desktop notifications", () => {
+  test("a worktree mute consumes ordinary alerts, including delayed events, without silencing input", () => {
+    const collect = noticeCollector();
+    const snap = snapshot();
+    snap.teamRooms[0].worktreeId = "other";
+    const muted = { ...all, mutedUntil: { original: 5000 } };
+    collect(snap, muted, 1000);
+    snap.dispatches = [{ ...source, id: "run", title: "", updatedAt: "", revision: 1, state: "failed", tasks: [] }];
+    snap.recentEvents.unshift({ ...event(4, "dispatch.settled", "run"), payload: { revision: 1 } },
+      event(3, "team.room.converged", "room"), event(2));
+    snap.agentApprovals = [approval, question];
+    snap.decisionGates = [gate("session", "chat")];
+    expect(collect(snap, muted, 2000).map(n => n.kind)).toEqual(["room", "approval", "question", "gate"]);
+    expect(collect(snap, muted, 5000)).toEqual([]);
+    snap.recentEvents.unshift({ ...event(6), createdAt: new Date(5000).toISOString() },
+      { ...event(5), createdAt: new Date(4999).toISOString() });
+    expect(collect(snap, muted, 6000)).toEqual([{ kind: "session", id: "chat", worktreeId: "original", failed: false }]);
+    expect(collect(snap, all, 7000)).toEqual([]);
+  });
+
   test("reports only the current batch result, without hiding questions or subsequent chat replies", () => {
     const collect = noticeCollector();
     const snap = snapshot();

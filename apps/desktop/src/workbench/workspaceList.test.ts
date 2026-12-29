@@ -54,6 +54,27 @@ const ids = (settings: ReturnType<typeof prefs>, unread: string[] = []) =>
   workspaceShortcuts(snapshot, settings, unread).map(w => w.id);
 
 describe("workspace list", () => {
+  test("manual follow-up survives reading, is filterable and doesn't increase unread counts", () => {
+    const settings = { ...prefs({ status: "followUp" }), followUp: ["main"] };
+    expect(readWorkspaceView(settings.workspaceView).status).toBe("followUp");
+    expect(workspaceShortcuts(snapshot, settings, ["current"]).map(w => w.id)).toEqual(["main"]);
+    expect(workspaceGroups(snapshot, settings)[0].rows[0]).toMatchObject({ followUp: true, unread: false });
+    expect(workspaceGroups(snapshot, { ...settings, followUp: [] }, ["current"])).toEqual([]);
+    const board = boardColumns(snapshot, [], [], settings.followUp);
+    expect(filterBoard(board, "", "", "followUp").flatMap(c => c.rows.map(r => r.wt.id))).toEqual(["main"]);
+  });
+
+  test.each(["project", "status", "stage", "none"] as const)("hidden projects are sidebar-only in %s grouping", groupBy => {
+    const initial = { ...snapshot, projects: snapshot.projects.slice(0, 2) };
+    const settings = { ...prefs({ groupBy }), hiddenProjectIds: ["a"] };
+    const visible = (snap: typeof initial) => new Set(workspaceShortcuts(snap, settings).map(w => w.projectId));
+    expect(visible(initial)).toEqual(new Set(["b"]));
+    expect(visible(snapshot)).toEqual(new Set(["b", "c"]));
+    expect(workspaceGroups(snapshot, { ...settings, hiddenProjectIds: [] }).flatMap(g => g.rows)
+      .find(r => r.wt.id === "alpha")?.pending).toBe(true);
+    expect(boardColumns(snapshot, [], []).flatMap(c => c.rows).find(r => r.wt.id === "alpha")?.decision?.id).toBe("request");
+  });
+
   test("progress grouping, collapsed rows and shortcuts stay independent from attention and running filters", () => {
     const snap = {
       ...snapshot,

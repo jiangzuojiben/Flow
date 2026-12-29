@@ -33,6 +33,16 @@
 .wb-filters button[aria-pressed=true] { color: var(--link); background: var(--diff-header-bg); font-weight: 540; }
 .wb-count, .wb-lane header span { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .wb-count { margin-left: auto; }
+.wb-selection, .wb-selection label {
+  display: flex; align-items: center; gap: 6px; color: var(--secondary); font-size: 12px;
+}
+.wb-selection { flex-wrap: wrap; padding: 0 18px 10px; }
+.wb-selection label { cursor: pointer; margin-right: 6px; }
+.wb-selection input { accent-color: var(--accent); }
+.wb-selection span {
+  max-width: 42%; padding: 3px 7px; border-radius: 5px; color: var(--link); background: var(--diff-header-bg);
+}
+.wb-filters { flex-wrap: wrap; }
 .wb-grid {
   min-height: 0;
   flex: 1;

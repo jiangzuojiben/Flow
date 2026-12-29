@@ -28,7 +28,7 @@
 .session-query:focus-within, .session-tools select:focus-visible { border-color: var(--focus); outline: none; }
 .session-query input { flex: 1; min-width: 0; outline: none; color: var(--text); }
 .session-query .icon-btn svg, .session-item .icon-btn svg { width: 14px; }
-.session-filters { padding: 2px 16px 10px; gap: 3px; border-bottom: 1px solid var(--line); }
+.session-filters { padding: 2px 16px 10px; gap: 3px; flex-wrap: wrap; border-bottom: 1px solid var(--line); }
 .session-filters button, .session-center footer button { padding: 5px 8px; border-radius: 6px; white-space: nowrap; }
 .session-filters span { font-variant-numeric: tabular-nums; opacity: .83; font-size: 11px; }
 .session-filters button:hover, .session-center footer button:hover { background: var(--hover); color: var(--text); }

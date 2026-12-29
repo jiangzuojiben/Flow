@@ -7,12 +7,17 @@ import { readShortcuts } from "./keybindings";
 import { loadDrafts, useDraftStatus } from "./promptDrafts";
 import { getChat, openTab, restoreLayout, type DraftTab, type Layout, type Tab } from "./tabs";
 import { readWorkspaceView, type WorkspaceView } from "./workspaceList";
+import { readBoardSelection } from "./boardFilters";
 
 export type Workbench = { prefs: Preferences; layouts: Record<string, Layout> };
 type Buffers = Record<string, PromptDraft>;
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function readIds(value: unknown): string[] {
+  return Array.isArray(value) ? [...new Set(value.filter(id => typeof id === "string" && id.length > 0))] : [];
 }
 
 function validPreferences(prefs: Preferences, defaults: Preferences) {
@@ -83,6 +88,12 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
       ...restoreAppearance(state.prefs as Partial<Appearance>),
       quotaDisplay: (state.prefs.quotaDisplay === "remaining" ? "remaining" : "used") as Preferences["quotaDisplay"],
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
+      followUp: readIds(state.prefs.followUp),
+      savedBoard: readBoardSelection(state.prefs.savedBoard),
+      hiddenProjectIds: readIds(state.prefs.hiddenProjectIds),
+      mutedUntil: Object.fromEntries(Object.entries(record(state.prefs.mutedUntil) ? state.prefs.mutedUntil : {})
+        .filter((entry): entry is [string, number] => Number.isSafeInteger(entry[1]) && Number(entry[1]) > 0 &&
+          Number(entry[1]) <= Date.now() + 86_400_000)),
       roomModes: (record(state.prefs.roomModes) ? Object.fromEntries(Object.entries(state.prefs.roomModes)
         .filter(([, mode]) => mode === "single" || mode === "message" || mode === "all")) : {}) as Preferences["roomModes"],
       shortcuts: readShortcuts(state.prefs.shortcuts),

@@ -101,6 +101,21 @@ test("an empty profile and legacy text in a closed tab can both start normally",
   expect(migrated?.prefs.shortcuts).toEqual({ search: "Ctrl+KeyP", openFile: "Ctrl+KeyK", wrap: null });
 });
 
+test("restores only well-formed reminder and board preferences without copying query text", () => {
+  data.clear();
+  const until = Date.now() + 3_600_000;
+  data.set(workbench, JSON.stringify({ state: { prefs: {
+    rememberDrafts: true, hiddenProjectIds: ["p", "p", 1], followUp: ["wa", null],
+    mutedUntil: { wa: until, wb: "never", wc: -1 },
+    savedBoard: { project: "p", filter: "running", query: "private" },
+  }, layouts: {} } }));
+  const saved = readWorkbench(defaults)!.prefs;
+  expect(saved.hiddenProjectIds).toEqual(["p"]);
+  expect(saved.followUp).toEqual(["wa"]);
+  expect(saved.mutedUntil).toEqual({ wa: until });
+  expect(saved.savedBoard).toEqual({ project: "p", filter: "running" });
+});
+
 test("a local tab requires independent ownership even when both copies of the layout have the same mapping", () => {
   const local = openTab(emptyLayout(), { id: "one", kind: "draft", providerId: "mock", policy: "plan_readonly" });
   const moved = JSON.stringify({ state: { prefs, layouts: { second: local } }, version: 0 });

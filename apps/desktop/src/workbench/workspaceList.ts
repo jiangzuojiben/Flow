@@ -13,7 +13,7 @@ export const stageGroups = workspaceStages.map(stage => ({ id: "stage:" + stage,
 export type WorkspaceView = {
   projectIds: string[];
   hideDefaultBranch: boolean;
-  status: "all" | "unread" | "pending" | "running";
+  status: "all" | "unread" | "pending" | "running" | "followUp";
   groupBy: "project" | "status" | "stage" | "none";
   sortBy: "default" | "recent";
 };
@@ -26,7 +26,8 @@ export function readWorkspaceView(saved?: Partial<WorkspaceView>): WorkspaceView
   return {
     projectIds: Array.isArray(saved?.projectIds) ? [...new Set(saved.projectIds.filter(id => typeof id === "string"))] : [],
     hideDefaultBranch: saved?.hideDefaultBranch === true,
-    status: saved?.status === "unread" || saved?.status === "pending" || saved?.status === "running" ? saved.status : "all",
+    status: saved?.status === "unread" || saved?.status === "pending" || saved?.status === "running" ||
+      saved?.status === "followUp" ? saved.status : "all",
     groupBy: saved?.groupBy === "status" || saved?.groupBy === "stage" || saved?.groupBy === "none" ? saved.groupBy : "project",
     sortBy: saved?.sortBy === "recent" ? "recent" : "default",
   };
@@ -59,6 +60,7 @@ export type WorkspaceItem = {
   unread: boolean;
   pending: boolean;
   pinned: boolean;
+  followUp: boolean;
   activity: number;
 };
 
@@ -82,7 +84,8 @@ export type WorkspaceGroup = {
 };
 
 type ListSnapshot = Pick<AppStateSnapshot, "projects" | "worktrees"> & Partial<AppStateSnapshot>;
-type ListPrefs = { pinned: string[]; collapsed: string[]; workspaceView?: WorkspaceView };
+type ListPrefs = { pinned: string[]; collapsed: string[]; workspaceView?: WorkspaceView;
+  hiddenProjectIds?: string[]; followUp?: string[] };
 
 function timestamp(value?: string) {
   const ms = value ? Date.parse(value) : NaN;
@@ -103,7 +106,7 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     if (!project) continue;
     items.set(wt.id, {
       wt, project, sessions: [], rooms: [], terminals: [], pinned: pins.has(wt.id), unread: false, pending: false,
-      runningCount: 0,
+      runningCount: 0, followUp: false,
       runningBreakdown: { sessions: 0, rooms: 0, pipelines: 0, epics: 0 },
       failed: false,
       get running() { return this.runningCount > 0; },
@@ -184,7 +187,9 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
 export function workspaceGroups(snap: ListSnapshot, prefs: ListPrefs, unread: string[] = []): WorkspaceGroup[] {
   const view = prefs.workspaceView ?? defaultWorkspaceView;
   const projectIds = new Set(view.projectIds);
-  const restrictProjects = snap.projects.some(p => projectIds.has(p.id));
+  const hidden = new Set(prefs.hiddenProjectIds);
+  const followUp = new Set(prefs.followUp);
+  const restrictProjects = snap.projects.some(p => !hidden.has(p.id) && projectIds.has(p.id));
   const collapsed = new Set(prefs.collapsed);
   const groups = new Map<string, WorkspaceGroup>();
   function group(id: string, label: string, project?: ProjectRecord) {
@@ -198,6 +203,8 @@ export function workspaceGroups(snap: ListSnapshot, prefs: ListPrefs, unread: st
 
   for (const row of workspaceItems(snap, prefs.pinned, unread).values()) {
     const { wt, project } = row;
+    if (hidden.has(project.id)) continue;
+    row.followUp = followUp.has(wt.id);
     if (restrictProjects && !projectIds.has(project.id)) continue;
     if (view.hideDefaultBranch && project.isGitRepo && project.defaultBranch && wt.branch === project.defaultBranch) continue;
     if (view.status !== "all" && !row[view.status]) continue;

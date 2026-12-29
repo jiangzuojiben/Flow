@@ -10,7 +10,8 @@ import { markRead, markSessionsRead, useActivity } from "./activity";
 import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { matchShortcut } from "./keybindings";
-import { openFromList } from "./notifications";
+import { isLiveDestination, openFromList, useNoticeTarget } from "./notifications";
+import { activityRows } from "./sessionActivity";
 import { searchRanges } from "./searchRanges";
 import { SessionHistory } from "./SessionHistory";
 import { filterSessions, sessionFilters, sessionRows, type SessionFilter, type SessionRow } from "./sessionRows";
@@ -25,14 +26,17 @@ type Detail = Extract<Overlay, { type: "rename" | "history" }>;
 
 function enter({ tab, wt, decision }: SessionRow, handle = false, beside?: string) {
   if (handle && decision) return openFromList(decision);
+  const target = tab.kind === "draft" ? { kind: "draft" as const, id: tab.id, worktreeId: wt.id }
+    : { kind: tab.kind, id: tab.id, worktreeId: wt.id, failed: false };
   if (beside) {
+    const snapshot = flow().socketSnapshot;
+    if (!snapshot || !isLiveDestination(snapshot, target)) return;
     if (selected().wt?.id !== wt.id || selected().tab?.id !== beside) return;
     close();
     desk().update(wt.id, l => openBeside(l, beside, tab));
     if (innerWidth < 980) desk().configure({ rightOpen: false });
   } else {
-    openFromList(tab.kind === "draft" ? { kind: "draft", id: tab.id, worktreeId: wt.id }
-      : { kind: tab.kind, id: tab.id, worktreeId: wt.id, failed: false });
+    openFromList(target);
   }
   requestAnimationFrame(() => {
     if (!useOverlay.getState().overlay && selected().tab?.id === tab.id && !document.querySelector("dialog[open], .popup")) {
@@ -181,7 +185,9 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
   if (agent) providers.add(agent as AgentProviderId);
   const buckets = useMemo(() => filterSessions(scoped, query, projectId, agent, surface, tree),
     [scoped, query, projectId, tree, agent, surface]);
-  const results = buckets[filter];
+  const activity = useNoticeTarget(s => s.activity);
+  const timeline = useMemo(() => activityRows(buckets.all, activity), [buckets.all, activity]);
+  const results = filter === "activity" ? timeline : buckets[filter];
   const visibleUnread = results.filter(r => r.unread);
   const reset = useCallback(() => {
     setQuery(""); setAgent(""); setSurface(""); setScope(""); setFilter("all");
@@ -256,7 +262,7 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
       <div className="session-filters" role="group" aria-label="按状态筛选会话">
         {(Object.keys(sessionFilters) as SessionFilter[]).map(key =>
           <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
-            {sessionFilters[key]} <span>{buckets[key].length}</span>
+            {sessionFilters[key]} <span>{key === "activity" ? timeline.length : buckets[key].length}</span>
           </button>)}
         <div className="spacer"/>
         {visibleUnread.length > 0 && <button type="button" onClick={() => markSessionsRead(visibleUnread.map(r => r.tab.id))}>
@@ -277,7 +283,7 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
         </div>}
       </div>
       <footer>
-        <span role="status">{copyStatus || (connected ? results.length + " 个会话" : "正在重连…")}</span>
+        <span role="status">{copyStatus || (connected ? results.length + (filter === "activity" ? " 项活动 · 最近优先" : " 个会话") : "正在重连…")}</span>
         <span>↑ ↓ 选择　Enter 打开{results.some(r => r.tab.kind !== "room") && "　F2 重命名"}{results.some(beside) && "　Alt Enter 并排"}</span>
         <div className="spacer"/>
         <button type="button" disabled={expired} title="按项目或工作区搜索" onClick={() => searchHistory(false)}>
