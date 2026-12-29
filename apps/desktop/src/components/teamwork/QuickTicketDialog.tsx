@@ -1,19 +1,29 @@
 import { useState } from "react";
-import type { TeamTicketRecord, TicketAgentSpec, TicketPriority, TicketUiVerifySlot, WorktreeRecord } from "@flow/shared";
+import { DEFAULT_FORMAL_TICKET_KIND } from "@flow/shared";
+import type {
+  TeamTicketRecord, TicketAgentSpec, TicketKind, TicketPriority, TicketUiVerifySlot, WorktreeRecord,
+} from "@flow/shared";
 import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
 import { flow, notice } from "../../workbench/actions";
 import { Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { useTicketFiles } from "./TicketAttachments";
 import { TicketCriteria } from "./TicketSplitDialog";
-import { PRIORITIES, TicketAgentField } from "./ticketShared";
+import {
+  parseTagsInput, PRIORITIES, TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
+  TicketPersonField,
+} from "./ticketShared";
 
 export interface QuickTicketSeed {
   projectId?: string;
   epicId?: string;
   title?: string;
+  kind?: TicketKind;
   priority?: TicketPriority;
   assignee?: string;
+  reporter?: string;
+  reviewer?: string;
+  tags?: string[];
   agentSpec?: TicketAgentSpec;
 }
 
@@ -32,7 +42,8 @@ export function QuickTicketDialog({
 }) {
   const snap = useFlowStore(s => s.snapshot);
   const paired = snap.teamHub.paired;
-  const defaultAssignee = seed?.assignee ?? snap.teamHub.self?.name ?? "";
+  const selfName = snap.teamHub.self?.name ?? "";
+  const defaultAssignee = seed?.assignee ?? selfName;
 
   const [projectId, setProjectId] = useState(seed?.projectId ?? wt.projectId);
   const projectEpics = snap.ticketEpics
@@ -45,8 +56,12 @@ export function QuickTicketDialog({
   const [epicTitle, setEpicTitle] = useState("");
   const [epicSummary, setEpicSummary] = useState("");
   const [title, setTitle] = useState(seed?.title ?? "");
+  const [kind, setKind] = useState<TicketKind>(seed?.kind ?? DEFAULT_FORMAL_TICKET_KIND);
   const [priority, setPriority] = useState<TicketPriority>(seed?.priority ?? "P1");
   const [assignee, setAssignee] = useState(defaultAssignee);
+  const [reporter, setReporter] = useState(seed?.reporter ?? selfName);
+  const [reviewer, setReviewer] = useState(seed?.reviewer ?? selfName);
+  const [tagsText, setTagsText] = useState(seed?.tags?.join(" ") ?? "");
   const [agentSpec, setAgentSpec] = useState<TicketAgentSpec | undefined>(seed?.agentSpec);
   const [useCase, setUseCase] = useState("");
   const [dependsOn, setDependsOn] = useState<string[]>([]);
@@ -93,6 +108,7 @@ export function QuickTicketDialog({
       if (paired && !(assignee.trim() || snap.teamHub.self?.name)) {
         throw new Error("请指定负责人");
       }
+      const tags = parseTagsInput(tagsText);
       const { ticket } = await flow().dispatchCommand({
         type: "ticket.create",
         projectId,
@@ -100,9 +116,13 @@ export function QuickTicketDialog({
         epicTitle: !epicId ? (epicTitle.trim() || undefined) : undefined,
         epicSummary: !epicId ? (epicSummary.trim() || undefined) : undefined,
         title: cleanTitle,
+        kind,
         priority,
         useCase: finalUseCase,
+        tags: tags.length ? tags : undefined,
         assignee: assignee.trim() || undefined,
+        reporter: reporter.trim() || selfName || undefined,
+        reviewer: reviewer.trim() || selfName || undefined,
         agentSpec,
         dependsOn: epicId ? dependsOn : [],
         acceptance: finalAcceptance,
@@ -145,6 +165,15 @@ export function QuickTicketDialog({
         </label>
       </div>
 
+      <div className="form-pair">
+        <label>提单人
+          <TicketPersonField label="提单人" value={reporter} onChange={setReporter} disabled={busy}/>
+        </label>
+        <label>验收人
+          <TicketPersonField label="验收人" value={reviewer} onChange={setReviewer} disabled={busy}/>
+        </label>
+      </div>
+
       {!epicId && (
         <div className="form-pair">
           <label>新母单标题（可选）
@@ -156,10 +185,17 @@ export function QuickTicketDialog({
         </div>
       )}
 
-      <div className="form-pair handoff-title">
+      <div className="form-triple handoff-title-triple">
         <label>单子标题
           <input required data-autofocus value={title} placeholder="简明描述要交付的功能或修复"
             onChange={e => setTitle(e.target.value)}/>
+        </label>
+        <label>
+          <span className="ticket-label-inline">类别 <TicketKindBadge kind={kind} compact/></span>
+          <select aria-label="类别" className="bitable-kind-select" data-kind={kind} value={kind}
+            onChange={e => setKind(e.target.value as TicketKind)}>
+            {TICKET_KIND_KEYS.map(k => <option key={k} value={k}>{TICKET_KIND_LABELS[k]}</option>)}
+          </select>
         </label>
         <label>优先级
           <select value={priority} onChange={e => setPriority(e.target.value as TicketPriority)}>
@@ -167,6 +203,10 @@ export function QuickTicketDialog({
           </select>
         </label>
       </div>
+
+      <label>标签（可选，空格或逗号分隔）
+        <input value={tagsText} placeholder="如 前端、看板、体验" onChange={e => setTagsText(e.target.value)}/>
+      </label>
 
       <label>执行智能体 / 模型（可选，认领开工时自动使用）
         <TicketAgentField value={agentSpec} onChange={setAgentSpec} disabled={busy}/>

@@ -1,7 +1,11 @@
 import { useState } from "react";
-import { ANTIGRAVITY_EFFORTS, canLaunch, supportsEffort } from "@flow/shared";
+import { Bug, ListTodo, Sparkles, Users, Wand2 } from "lucide-react";
+import {
+  ANTIGRAVITY_EFFORTS, canLaunch, DEFAULT_FORMAL_TICKET_KIND, isTicketKind, supportsEffort, TICKET_KINDS,
+} from "@flow/shared";
 import type {
-  AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketPriority, TicketStatus, WorktreeRecord,
+  AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketEpicRecord,
+  TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
@@ -9,7 +13,7 @@ import { preparePreview } from "../../workbench/BrowserTab";
 import { useBuffers } from "../../workbench/desk";
 import { projectTintColor } from "../../workbench/Features";
 import { effortNames, providerNames, splitTab } from "../../workbench/tabs";
-import { AgentIcon, Avatar } from "../../workbench/ui";
+import { AgentIcon, Avatar, IconButton } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import { textLogs } from "./TicketAttachments";
 import { useTicketReview } from "./TicketReview";
@@ -24,6 +28,96 @@ export const STATUS_LABELS: Record<TicketStatus, string> = {
 
 export const STATUS_KEYS: TicketStatus[] = ["open", "in_progress", "in_review", "done"];
 export const PRIORITIES: TicketPriority[] = ["P0", "P1", "P2", "P3"];
+export const TICKET_KIND_KEYS: readonly TicketKind[] = TICKET_KINDS;
+
+export const TICKET_KIND_LABELS: Record<TicketKind, string> = {
+  feature: "需求",
+  bug: "缺陷",
+  polish: "优化",
+  task: "任务",
+};
+
+export const TICKET_KIND_KEYWORDS: Record<TicketKind, readonly string[]> = {
+  feature: ["feature", "feat", "req", "requirement", "story", "需求", "新需求", "功能", "新功能"],
+  bug: ["bug", "defect", "fix", "bugfix", "issue", "error", "缺陷", "故障", "问题", "报错"],
+  polish: ["polish", "optimize", "optimization", "opt", "perf", "improve", "improvement", "refactor", "enhance", "enhancement", "ux", "优化", "改进", "体验", "体验优化", "性能", "重构"],
+  task: ["task", "chore", "ops", "doc", "docs", "test", "infra", "任务", "杂项", "事项", "工程", "工单"],
+};
+
+export function resolveTicketKind(kind?: TicketKind, fallback: TicketKind = DEFAULT_FORMAL_TICKET_KIND): TicketKind {
+  return isTicketKind(kind) ? kind : fallback;
+}
+
+export function normalizeTicketKindAlias(raw: unknown): TicketKind | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const key = raw.trim().toLowerCase();
+  if (isTicketKind(key)) return key;
+  for (const kind of TICKET_KIND_KEYS) {
+    if (TICKET_KIND_KEYWORDS[kind].includes(key)) return kind;
+  }
+  return undefined;
+}
+
+export function resolveTicketReporter(
+  ticket: Pick<TeamTicketRecord, "reporter" | "linkedTempRef">,
+  epic?: Pick<TicketEpicRecord, "createdBy">,
+): string {
+  return ticket.reporter?.trim()
+    || ticket.linkedTempRef?.reporter?.trim()
+    || epic?.createdBy?.trim()
+    || "";
+}
+
+export function resolveTicketReviewer(
+  ticket: Pick<TeamTicketRecord, "reviewer" | "reporter" | "linkedTempRef">,
+  epic?: Pick<TicketEpicRecord, "createdBy">,
+): string {
+  return ticket.reviewer?.trim()
+    || resolveTicketReporter(ticket, epic);
+}
+
+function TicketKindIcon({ kind, size = 11 }: { kind: TicketKind; size?: number }) {
+  switch (kind) {
+    case "bug": return <Bug size={size}/>;
+    case "polish": return <Wand2 size={size}/>;
+    case "task": return <ListTodo size={size}/>;
+    case "feature":
+    default: return <Sparkles size={size}/>;
+  }
+}
+
+export function TicketKindBadge({
+  kind,
+  fallback = DEFAULT_FORMAL_TICKET_KIND,
+  compact,
+}: {
+  kind?: TicketKind;
+  fallback?: TicketKind;
+  compact?: boolean;
+}) {
+  const resolved = resolveTicketKind(kind, fallback);
+  const label = TICKET_KIND_LABELS[resolved];
+  return <span
+    className={"ticket-kind-badge" + (compact ? " is-compact" : "")}
+    data-kind={resolved}
+    title={`单子类别：${label}`}
+  >
+    <TicketKindIcon kind={resolved} size={compact ? 10 : 11}/>
+    <span>{label}</span>
+  </span>;
+}
+
+export function parseTagsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[,，、\s]+/)) {
+    const tag = part.trim();
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    result.push(tag);
+  }
+  return result;
+}
 
 export function isMineTicket(assignee: string | undefined, self?: TeamMemberRecord): boolean {
   const trimmed = assignee?.trim();
@@ -44,8 +138,9 @@ export function worktreeForProject(projectId: string, preferred?: WorktreeRecord
 }
 
 export function ticketBrief(ticket: TeamTicketRecord) {
+  const kindLabel = TICKET_KIND_LABELS[resolveTicketKind(ticket.kind)];
   return [
-    `[${ticket.id} · ${ticket.priority}] ${ticket.title}`,
+    `[${ticket.id} · ${kindLabel} · ${ticket.priority}] ${ticket.title}`,
     ticket.useCase,
     ticket.targetPaths?.length && "涉及文件：" + ticket.targetPaths.join("、"),
     ...ticket.acceptance.map(i => `- [${i.checked ? "x" : " "}] ${i.text}`),
@@ -465,16 +560,94 @@ export function TicketAgentField({
   </div>;
 }
 
-export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRecord; disabled?: boolean }) {
+export function TicketPersonField({
+  label,
+  value = "",
+  onChange,
+  required = false,
+  disabled,
+  placeholder,
+}: {
+  label: string;
+  value?: string;
+  onChange: (value: string) => void;
+  required?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
+}) {
+  const members = useFlowStore(s => s.snapshot.teamHub.members);
+  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name);
+  const [manual, setManual] = useState(false);
+  const other = Boolean(value) && !members.some(m => isAssignedTo(value, m));
+  const effectivePlaceholder = placeholder ?? (selfName ? `默认 ${selfName}` : `填写${label}`);
+
+  if (!members.length || manual || other) {
+    return <div className="ticket-row ticket-assignee">
+      <input
+        aria-label={label}
+        required={required}
+        disabled={disabled}
+        placeholder={effectivePlaceholder}
+        value={value}
+        onChange={e => onChange(e.target.value)}
+      />
+      {!!members.length && (
+        <IconButton label={`选择团队成员作为${label}`} disabled={disabled} onClick={() => { setManual(false); onChange(""); }}>
+          <Users size={14}/>
+        </IconButton>
+      )}
+    </div>;
+  }
+
+  return <select
+    aria-label={label}
+    required={required}
+    disabled={disabled}
+    value={value}
+    onChange={e => {
+      if (e.target.value === "__manual__") { setManual(true); onChange(""); }
+      else onChange(e.target.value);
+    }}
+  >
+    <option value="">{placeholder ?? (selfName ? `默认 ${selfName}` : `选择${label}`)}</option>
+    {members.map(m => {
+      const duplicate = members.some(n => n.id !== m.id && n.name === m.name);
+      const optionLabel = duplicate ? `${m.name} · @${m.handle}` : m.name;
+      return <option key={m.id} value={duplicate ? "@" + m.handle : isAssignedTo(value, m) ? value : m.name}>
+        {m.online ? "● " : "○ "}{optionLabel}
+      </option>;
+    })}
+    <option value="__manual__">手动填写…</option>
+  </select>;
+}
+
+function InlinePersonCell({
+  ticket,
+  field,
+  label,
+  value,
+  emptyLabel,
+  titleHint,
+  disabled,
+}: {
+  ticket: TeamTicketRecord;
+  field: "assignee" | "reviewer";
+  label: string;
+  value: string;
+  emptyLabel: string;
+  titleHint?: string;
+  disabled?: boolean;
+}) {
   const hub = useFlowStore(s => s.snapshot.teamHub);
   const members = hub.members;
-  const mine = isAssignedTo(ticket.assignee, hub.self);
+  const mine = isAssignedTo(value, hub.self);
   const [editing, setEditing] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const commit = async (next: string) => {
     const trimmed = next.trim();
-    if (!trimmed || trimmed === (ticket.assignee ?? "")) {
+    const explicit = field === "assignee" ? (ticket.assignee ?? "") : (ticket.reviewer ?? "");
+    if (!trimmed || trimmed === explicit || (trimmed === value && explicit === value)) {
       setEditing(null);
       return;
     }
@@ -484,7 +657,7 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
         type: "ticket.update",
         projectId: ticket.projectId,
         ticketId: ticket.id,
-        assignee: trimmed,
+        ...(field === "assignee" ? { assignee: trimmed } : { reviewer: trimmed }),
       });
       setEditing(null);
     } finally {
@@ -496,10 +669,10 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
     return <div className="inline-assignee-edit" onClick={e => e.stopPropagation()}>
       <input
         autoFocus
-        aria-label={`${ticket.id} 负责人`}
+        aria-label={`${ticket.id} ${label}`}
         value={editing}
         disabled={saving}
-        placeholder="输入负责人"
+        placeholder={`输入${label}`}
         onChange={e => setEditing(e.target.value)}
         onBlur={() => report(commit(editing))}
         onKeyDown={e => {
@@ -510,40 +683,41 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
     </div>;
   }
 
-  const currentVal = ticket.assignee ?? "";
-  const inRoster = members.some(m => isAssignedTo(currentVal, m));
+  const inRoster = members.some(m => isAssignedTo(value, m));
 
   if (members.length > 0) {
     const selectVal = inRoster
       ? (() => {
-          const matched = members.find(m => isAssignedTo(currentVal, m))!;
+          const matched = members.find(m => isAssignedTo(value, m))!;
           const duplicate = members.some(n => n.id !== matched.id && n.name === matched.name);
           return duplicate ? "@" + matched.handle : matched.name;
         })()
-      : currentVal ? "__custom__" : "";
+      : value ? "__custom__" : "";
     return <div className="inline-assignee-wrap" onClick={e => e.stopPropagation()}>
       <select
-        aria-label={`${ticket.id} 负责人`}
+        aria-label={`${ticket.id} ${label}`}
         className="bitable-assignee-select"
         data-mine={mine}
+        data-role={field}
         disabled={disabled || saving}
+        title={titleHint}
         value={selectVal}
         onChange={e => {
           const val = e.target.value;
           if (val === "__manual__") {
-            setEditing(currentVal);
+            setEditing(value);
           } else if (val && val !== "__custom__") {
             report(commit(val));
           }
         }}
       >
-        {!currentVal && <option value="">未指派</option>}
-        {!inRoster && currentVal && <option value="__custom__">{currentVal}</option>}
+        {!value && <option value="">{emptyLabel}</option>}
+        {!inRoster && value && <option value="__custom__">{value}</option>}
         {members.map(m => {
           const duplicate = members.some(n => n.id !== m.id && n.name === m.name);
           const optionValue = duplicate ? "@" + m.handle : m.name;
-          const label = duplicate ? `${m.name} · @${m.handle}` : m.name;
-          return <option key={m.id} value={optionValue}>{m.online ? "● " : "○ "}{label}</option>;
+          const optionLabel = duplicate ? `${m.name} · @${m.handle}` : m.name;
+          return <option key={m.id} value={optionValue}>{m.online ? "● " : "○ "}{optionLabel}</option>;
         })}
         <option value="__manual__">手动改派…</option>
       </select>
@@ -554,14 +728,52 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
     type="button"
     className="bitable-person-btn"
     data-mine={mine}
+    data-role={field}
     disabled={disabled || saving}
-    title="点击修改负责人"
+    title={titleHint ?? `点击修改${label}`}
     onClick={e => {
       e.stopPropagation();
-      setEditing(currentVal);
+      setEditing(value);
     }}
   >
-    <span className="person-avatar">{(currentVal || "?").slice(0, 1).toUpperCase()}</span>
-    <span className="truncate">{currentVal || "未指派"}</span>
+    <span className="person-avatar">{(value || "?").slice(0, 1).toUpperCase()}</span>
+    <span className="truncate">{value || emptyLabel}</span>
   </button>;
+}
+
+export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRecord; disabled?: boolean }) {
+  return <InlinePersonCell
+    ticket={ticket}
+    field="assignee"
+    label="负责人"
+    value={ticket.assignee ?? ""}
+    emptyLabel="未指派"
+    titleHint={ticket.assignee ? `负责人：${ticket.assignee}（点击改派）` : "点击指派负责人"}
+    disabled={disabled}
+  />;
+}
+
+export function InlineReviewerCell({
+  ticket,
+  epic,
+  disabled,
+}: {
+  ticket: TeamTicketRecord;
+  epic?: Pick<TicketEpicRecord, "createdBy">;
+  disabled?: boolean;
+}) {
+  const resolved = resolveTicketReviewer(ticket, epic);
+  const isFallback = !ticket.reviewer?.trim() && Boolean(resolved);
+  const titleHint = resolved
+    ? (isFallback ? `验收人：${resolved}（默认回退，点击改派）` : `验收人：${resolved}（点击改派）`)
+    : "点击指派验收人";
+  return <InlinePersonCell
+    ticket={ticket}
+    field="reviewer"
+    label="验收人"
+    value={resolved}
+    emptyLabel="未指定"
+    titleHint={titleHint}
+    disabled={disabled}
+  />;
 }
