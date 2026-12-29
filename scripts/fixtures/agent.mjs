@@ -12,12 +12,17 @@ const log = (row) => {
 log({ args, cwd: process.cwd(), test: process.env.AGENT_TEST_COLOR });
 const write = frame => process.stdout.write(JSON.stringify(frame) + "\n");
 const sessionId = "offline-session";
+const samplePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const questions = [
   { id: "scope", header: "修改范围", question: "需要检查哪些部分？", multiSelect: true, options: [
     { label: "登录页面", description: "检查表单和错误提示" }, { label: "会话管理", description: "检查登录状态和过期处理" },
   ] },
   { id: "notes", header: "补充信息", question: "还有哪些验收要求？" },
 ];
+if (args.includes("--test-recommended")) {
+  questions[0].isOther = false;
+  questions[0].options[0].label += " (Recommended)";
+}
 const input = createInterface({ input: process.stdin });
 const chat = mode === "acp" || mode === "--acp" || args.includes("acp") || args.includes("stdio");
 if (args.includes("--test-credential-error")) {
@@ -86,8 +91,30 @@ if (args.includes("--test-credential-error")) {
           type: args.includes("--test-mismatch") ? "dangerFullAccess" : params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly",
         } } });
         break;
+      case "thread/sample":
+        if (!args.includes("--test-slow-sample")) write({ id, result: { responseId: "guess", text: "请补充图片预览测试" } });
+        break;
       case "turn/start":
         write({ id, result: { turn: { id: turnId, status: "inProgress" } } });
+        if (args.includes("--test-live-progress")) {
+          notify("turn/plan/updated", { plan: [
+            { step: "定位工作区", status: "completed" }, { step: "核对文件变更", status: "inProgress" },
+          ] });
+          notify("item/started", { item: { type: "reasoning", id: "summary" } });
+          notify("item/reasoning/summaryTextDelta", { itemId: "summary", delta: "检查当前分支" });
+          notify("item/completed", { item: { type: "reasoning", id: "summary", summary: ["检查当前分支和文件状态"] } });
+          notify("item/agentMessage/delta", { itemId: "first", delta: "我会先检查工作区" });
+          notify("item/completed", { item: { type: "agentMessage", id: "first", text: "我会先检查工作区的改动。" } });
+          notify("item/started", { item });
+          notify("item/commandExecution/outputDelta", { itemId: item.id, delta: " M src/" });
+          notify("item/commandExecution/outputDelta", { itemId: item.id, delta: "index.ts" });
+          if (args.includes("--test-hold-activity")) break;
+        }
+        if (args.includes("--test-chat-output")) {
+          notify("item/completed", { item: { id: "img", type: "imageGeneration", result: samplePng } });
+          notify("turn/completed", { turn: { id: turnId, status: "completed" } });
+          break;
+        }
         if (args.includes("--test-exit")) process.exit(3);
         if (args.includes("--test-questions")) {
           write({ id: 813, method: "item/tool/requestUserInput", params: { threadId, turnId, questions } });
@@ -138,6 +165,16 @@ if (args.includes("--test-credential-error")) {
       write({ type: "system", subtype: "init", session_id: sessionId, ...(args.includes("--test-catalog") ? {
         slash_commands: ["compact", "review", "write", process.env.AGENT_TEST_COLOR], skills: ["review", "hidden"],
       } : {}) });
+      if (args.includes("--test-chat-output")) {
+        write({ type: "assistant", session_id: sessionId, message: { content: [
+          { type: "image", source: { type: "base64", media_type: "image/png", data: samplePng } },
+          { type: "text", text: "图片已生成" },
+        ] } });
+        write({ type: "result", result: "图片已生成" });
+        write({ type: "prompt_suggestion", session_id: sessionId, suggestion: "请补充图片预览测试" });
+        write({ type: "prompt_suggestion", session_id: "wrong-chat", suggestion: "不应显示" });
+        continue;
+      }
       const question = args.includes("--test-questions");
       write({ type: "control_request", request_id, request: {
         subtype: "can_use_tool", tool_name: question ? "AskUserQuestion" : "Write", input: question ? { questions } : inputData,
@@ -145,6 +182,8 @@ if (args.includes("--test-credential-error")) {
     } else if (frame.type === "control_response" && frame.response.request_id === request_id) {
       const ok = frame.response.response.behavior === "allow";
       write({ type: "result", result: ok ? "已编辑" : "已拒绝" });
+      if (args.includes("--test-suggestion"))
+        write({ type: "prompt_suggestion", session_id: sessionId, suggestion: "请补充登录状态过期的测试" });
     }
   }
 } else if (chat) {
@@ -192,11 +231,35 @@ if (args.includes("--test-credential-error")) {
         break;
       case "session/prompt":
         promptId = id;
+        if (args.includes("--test-live-progress")) {
+          update({ sessionUpdate: "compaction_update", status: "in_progress" });
+          update({ sessionUpdate: "compaction_update", status: "completed" });
+          update({ sessionUpdate: "plan", entries: [
+            { content: "检查项目结构", status: "completed" }, { content: "读取入口文件", status: "in_progress" },
+          ] });
+          text("我会检查入口文件。");
+        }
+        if (args.includes("--test-chat-output")) {
+          update({ sessionUpdate: "agent_message_chunk", content: { type: "image", mimeType: "image/png", data: samplePng } });
+          reply(promptId, { stopReason: "end_turn" });
+          break;
+        }
+        if (args.includes("--test-questions")) {
+          write({ jsonrpc: "2.0", id: "acp-question", method: "session/request_permission", params: {
+            sessionId, toolCall: args.includes("--qwen") ? { toolCallId: "q", _meta: {
+              qwenInteractionKind: "user_question", qwenQuestions: questions,
+            } } : { toolCallId: "interaction_1", title: "选一个主题" },
+            options: [{ kind: "allow_once", name: "浅色", optionId: "light" }, { kind: "allow_once", name: "深色", optionId: "dark" }],
+          } });
+          break;
+        }
         if (args.includes("--test-catalog")) write({ method: "session/update", params: {
           sessionId: "other", update: { sessionUpdate: "available_commands_update", availableCommands: [{ name: "foreign" }] },
         } });
-        update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "正在检查…" } });
+        update({ sessionUpdate: "agent_thought_chunk", content: { type: "text",
+          text: args.includes("--test-live-progress") ? "正在检查入口文件的依赖关系" : "正在检查…" } });
         update({ ...read, sessionUpdate: "tool_call", status: "in_progress" });
+        if (args.includes("--test-hold-activity")) break;
         write({ jsonrpc: "2.0", id: "permission-1", method: "session/request_permission", params: {
           sessionId, toolCall: { ...read, rawInput: { path: "src/index.ts" } },
           options: [
@@ -206,6 +269,12 @@ if (args.includes("--test-credential-error")) {
         } });
         break;
       default: {
+        if (id === "acp-question") {
+          log({ result });
+          text("已收到回答");
+          reply(promptId, { stopReason: "end_turn" });
+          break;
+        }
         if (id !== "permission-1") break;
         const ok = result.outcome?.optionId === "yes";
         update({ sessionUpdate: "tool_call_update", toolCallId: read.toolCallId, status: ok ? "completed" : "failed" });

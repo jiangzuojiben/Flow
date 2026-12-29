@@ -1,49 +1,12 @@
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
-import type { AgentProviderId, ComposerCatalog, ComposerEntry } from "@flow/shared";
+import { globalSkillRoots, projectSkillSources, type AgentProviderId, type ComposerCatalog, type ComposerEntry } from "@flow/shared";
 import { readWorkspaceHeader } from "../git/workspaceFiles.js";
 import { nativePrompt } from "../sessions/nativePrompt.js";
 import { record } from "./agentRpc.js";
 import type { AgentTurnRequest } from "./types.js";
 
-// Project roots, invocation syntax and ACP markers follow Orca v1.4.322
-// (MIT, see apps/desktop/public/licenses/Orca.txt). Never follow home
-// overrides, plugin manifests or paths supplied by a client or a skill.
-type Sources = {
-  commands: string[];
-  skills: string[];
-  skillPrefix?: "$" | "/skill:";
-};
-const shared = ".agents/skills";
-const folders = (dir: string, includeShared = true): Sources => ({
-  commands: [dir + "/commands"], skills: [dir + "/skills", ...(includeShared ? [shared] : [])],
-});
-const openCode = folders(".opencode");
-const projectSources: Partial<Record<AgentProviderId, Sources>> = {
-  claude: folders(".claude", false),
-  codex: { ...folders(".codex"), commands: [".codex/commands", ".codex/prompts"], skillPrefix: "$" },
-  gemini: folders(".gemini"),
-  opencode: openCode, opencode2: openCode,
-  cursor: folders(".cursor"),
-  pi: { commands: [".pi/prompts", ".pi/commands"], skills: [".pi/skills", shared], skillPrefix: "/skill:" },
-  omp: { ...folders(".omp"), skillPrefix: "/skill:" },
-  aug: { ...folders(".augment"), skillPrefix: "/skill:" },
-  antigravity: {
-    commands: [".agents/workflows", ".agent/workflows", ".agents/commands", ".agent/commands", ".antigravity/commands"],
-    skills: [shared, ".agent/skills", ".antigravity/skills"],
-  },
-  grok: folders(".grok"), copilot: folders(".github"), dsh: folders(".dsh"),
-  droid: folders(".factory"), kiro: folders(".kiro", false), "qwen-code": folders(".qwen"),
-  codebuddy: folders(".codebuddy"), devin: folders(".devin"), kimi: folders(".kimi"),
-  goose: folders(".goose"), hermes: folders(".hermes"), cline: folders(".cline"),
-  kilo: folders(".kilocode"), "qoder-cn": folders(".qoder"), "mimo-code": folders(".mimo"), muse: folders(".muse"),
-};
-const globalDirs: Partial<Record<AgentProviderId, string[]>> = {
-  antigravity: [".gemini/antigravity", ".gemini/antigravity-cli"],
-  opencode: [".config/opencode"], opencode2: [".config/opencode"], copilot: [".copilot"],
-  pi: [".pi/agent"], omp: [".omp/agent"], goose: [".config/goose"], cline: [".cline/data"],
-};
 // The chat does not own account, permission or transcript changes made by
 // these provider commands. Don't offer them as shortcuts in the composer.
 const withheld: Partial<Record<AgentProviderId, string[]>> = {
@@ -157,7 +120,7 @@ export async function discoverComposerCatalog(root: string, provider: AgentProvi
     }
   };
   reported.forEach(add);
-  const sources = projectSources[provider];
+  const sources = projectSkillSources[provider];
   const deadline = Date.now() + 3000;
   let partial = false;
   const scan = async (root: string, source: string, skill: boolean, global: boolean) => {
@@ -197,7 +160,7 @@ export async function discoverComposerCatalog(root: string, provider: AgentProvi
     for (const dir of sources.commands) await scan(root, dir, false, false);
     for (const dir of sources.skills) await scan(root, dir, true, false);
     if (relative(root, home)) {
-      const extra = globalDirs[provider] ?? [];
+      const extra = globalSkillRoots[provider] ?? [];
       const commands = [...sources.commands, ...extra.map(dir => dir + "/commands")];
       if (provider === "pi") commands.push(".pi/agent/prompts");
       if (provider === "antigravity") commands.push(".gemini/antigravity/global_workflows", ".gemini/antigravity/workflows");

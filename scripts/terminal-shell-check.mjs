@@ -51,9 +51,18 @@ try {
       env: { ...process.env, FLOW_E2E: "1", FLOW_SERVER_URL: "http://127.0.0.1:" + port },
     });
     const window = await app.firstWindow();
+    // A minimized Windows desktop can stop producing compositor frames between
+    // restarts. Keep this hidden test window painting for Playwright's checks.
+    await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents;
+      contents.setBackgroundThrottling(false);
+      const paint = setInterval(() => contents.invalidate(), 50);
+      contents.once("destroyed", () => clearInterval(paint));
+    });
     window.setDefaultTimeout(12_000);
     window.on("pageerror", error => errors.push(error.message));
     await window.getByRole("textbox", { name: "聊天输入框" }).waitFor();
+    await window.evaluate(() => document.fonts.ready.then(() => new Promise(done => requestAnimationFrame(() => done()))));
     return window;
   };
   let page = await openApp();
@@ -157,7 +166,7 @@ try {
   });
   await page.waitForFunction(() => innerWidth < 540);
   const rows = page.locator(".terminal-shell-pref");
-  assert.equal(await rows.count(), 2);
+  assert.deepEqual(await rows.locator("h3").allTextContents(), ["默认 Shell", "程序路径", "Flow CLI"]);
   assert.ok(await rows.evaluateAll(items => items.every(row =>
     row.scrollWidth <= row.clientWidth + 1 && row.querySelector("p").clientWidth >= 160)));
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.setZoomFactor(1));

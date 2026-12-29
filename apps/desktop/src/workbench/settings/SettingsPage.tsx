@@ -35,7 +35,7 @@ const pages = [
   { id: "browser", title: "浏览器", icon: Globe, group: "智能体", keywords: "网页 预览" },
   { id: "runtime", title: "本机运行时", icon: Server, group: "连接", keywords: "主机 连接 本机 事件" },
   { id: "workspace", title: "工作区与输入", icon: PanelLeft, group: "工作区", keywords: "面板 布局 编辑器" },
-  { id: "terminal", title: "终端", icon: SquareTerminal, group: "工作区", keywords: "终端字号 命令行 CLI 默认 Shell PowerShell pwsh CMD Git Bash 程序路径" },
+  { id: "terminal", title: "终端", icon: SquareTerminal, group: "工作区", keywords: "终端字号 命令行 Flow CLI PATH 默认 Shell PowerShell pwsh CMD Git Bash 程序路径" },
   { id: "git", title: "Git 与代码审查", icon: GitBranch, group: "工作区", keywords: "源代码管理 变更" },
   { id: "shortcuts", title: "键盘快捷键", icon: Keyboard, group: "应用", keywords: "快捷键 快捷方式 按键" },
   { id: "notifications", title: "系统通知", icon: Bell, group: "应用", keywords: "后台 提醒 完成 需要输入 提问 审批 待决 静音 聚焦" },

@@ -45,6 +45,23 @@ function fixture(rows: unknown[], exit = 0, expected = request.prompt) {
 afterEach(() => { launch.mockReset(); events.length = 0; });
 
 describe("local CLI handoff", () => {
+  it("projects incremental Codex exec snapshots once, including the last suffix", async () => {
+    fixture([
+      { type: "turn.started" },
+      { type: "item.started", item: { type: "reasoning", id: "r" } },
+      { type: "item.updated", item: { type: "reasoning", id: "r", text: "读取" } },
+      { type: "item.completed", item: { type: "reasoning", id: "r", text: "读取入口" } },
+      { type: "item.updated", item: { type: "agent_message", id: "a", text: "找到" } },
+      { type: "item.completed", item: { type: "agent_message", id: "a", text: "找到了" } },
+      { type: "item.completed", item: { type: "agent_message", id: "b", text: "已核对" } },
+    ]);
+    const result = await new CodexCliAdapter().runTurn(request, emit, new AbortController().signal);
+    expect(result).toMatchObject({ outputText: "找到了\n已核对", thinkingText: "读取入口" });
+    expect(events.filter(e => e.type === "text_delta").map(e => e.text).join("")).toBe(result.outputText);
+    expect(events.filter(e => e.type === "thinking_delta").map(e => e.text).join("")).toBe(result.thinkingText);
+    expect(events).toContainEqual({ type: "turn_progress", progress: "thinking" });
+  });
+
   it("passes Codex sandbox, effort and attachments on resume and consumes a partial final line", async () => {
     fixture([
       { type: "thread.started", thread_id: "thread-1" },

@@ -15,6 +15,20 @@ npm run dev
 
 默认服务仅监听本机 `127.0.0.1:4317`，开发模式另用 `127.0.0.1:5173`。如需并行运行，可设置 `FLOW_SERVER_PORT`、`FLOW_RENDERER_PORT` 和独立的 `FLOW_DATA_DIR`。不要让两个后台服务同时操作同一个数据目录。
 
+## Flow CLI
+
+新版 Flow 内置终端可直接运行 `flow`。从 Windows 外部终端使用时，在「设置 → 终端 → Flow CLI」中选择「加入用户 PATH」，然后新开一个 PowerShell 窗口。CLI 需要 Node.js 24。使用源码时，在仓库根目录运行 `npm run build`，用 `node bin/flow.mjs` 或 `npm run flow --` 代替 `flow`。
+
+```powershell
+flow status
+flow repo list
+flow worktree ps
+flow agent launch --worktree active --agent mock --surface chat --prompt '检查入口文件' --stream
+flow agent-context --json
+```
+
+最后一条命令可以离线查询命令、选项和 RPC 参数。用 `flow skills get flow-cli` 阅读内置智能体指南，`flow skills install flow-cli --local --dry-run` 可预览项目内的安装位置。详见 [Flow CLI 使用指南](docs/flow-cli.md)，包括独立服务、工作树、聊天流、审批、终端、浏览器、文件评审和多智能体分派。
+
 ## 开始使用
 
 1. 用「添加项目」打开本地 Git 仓库或普通文件夹。已有项目可直接点击左栏的分支或工作区。Git 仓库的「＋」可从已有分支创建独立工作树。
@@ -103,6 +117,8 @@ Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持�
 勾选所需的项目并确认后，Flow 将打开原来的本地目录。两个应用会看到同一份文件的变化。此操作不会导入 Orca 的聊天、Bot、登录信息、独立工作树或启动脚本。若 Orca 安装在自定义位置，可改用「添加项目」直接选择文件夹。
 
 ### 聊天和待发消息
+
+**本轮进度**　发送后可看到智能体名称、已用时间和当前操作。Codex、Antigravity 等会话会随协议事件显示公开摘要、任务计划、工具名称和结果。点击工具行可看命令及输出。等待批准、需要回答和连接中断时，状态会说明原因。智能体没有报告具体操作时，Flow 只显示已知阶段。重新连接会恢复进行中的内容，结束后保留本轮用时。
 
 输入 `/` 或选择「＋ → 快捷命令」。选中「Flow 内置」会执行对应操作，选中智能体命令或技能只会在光标处填入文本，确认后再发送。同名项可按来源区分。比如，Claude 可从 `.claude/commands/*.md` 和 `.claude/skills/<名称>/SKILL.md` 发现工作区条目，Codex 技能从 `.agents/skills` 或 `.codex/skills` 发现，填入时使用 `$名称`。
 
@@ -256,6 +272,7 @@ Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持�
 npm run typecheck
 npm run typecheck -w @flow/desktop
 npm test
+npm run test:cli
 npm run test:startup
 node scripts/start-check.mjs --dev
 node scripts/services-check.mjs

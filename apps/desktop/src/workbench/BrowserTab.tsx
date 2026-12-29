@@ -10,7 +10,7 @@ import { useDesk } from "./desk";
 import { ElementPicker } from "./ElementPicker";
 import { localRuntime } from "../previewAddress";
 import { previewAddress } from "./browserPreview";
-import { usePreviews, verifiedAddress, type Preview } from "./previews";
+import { previewGuests, usePreviews, verifiedAddress, type Preview } from "./previews";
 import { LocalServices } from "./LocalServices";
 import { ScreenshotPicker } from "./ScreenshotPicker";
 import { useNoticeEditor } from "./notifications";
@@ -162,7 +162,8 @@ export function BrowserTab({ wtId, id, active, focused }: {
       element.current!.addEventListener(type, listener);
       cleanups.push(() => view.removeEventListener(type, listener));
     };
-    on("dom-ready", () => { ready.current = true; sync(); });
+    on("dom-ready", () => { ready.current = true; previewGuests.set(id, view); sync(); });
+    on("render-process-gone", () => previewGuests.delete(id));
     on("did-start-navigation", e => { if ((e as unknown as Electron.DidStartNavigationEvent).isMainFrame) setPicking(false); });
     on("render-process-gone", () => { setPicking(false); setBusy(false); setError("网页进程已退出，请重新加载网页。"); });
     on("did-start-loading", () => { setBusy(true); setError(""); setPicking(false); });
@@ -190,6 +191,7 @@ export function BrowserTab({ wtId, id, active, focused }: {
     });
     return () => {
       ready.current = false;
+      if (previewGuests.get(id) === view) previewGuests.delete(id);
       cleanups.forEach(dispose => dispose());
       unsubscribe();
     };

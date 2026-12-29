@@ -191,6 +191,7 @@ function mutate(settings: AgentSettings, env: PrivateEnvironment, change: AgentM
 }
 
 export class AgentSettingsService {
+  cliEnvironment?: (env: NodeJS.ProcessEnv, sessionId: string) => NodeJS.ProcessEnv;
   private current = DEFAULT_AGENTS;
   private environment: PrivateEnvironment = {};
   private inventory: AgentCliHealth[] = [];

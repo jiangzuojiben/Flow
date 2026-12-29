@@ -53,7 +53,8 @@ export interface AgentQuestion {
   header: string;
   question: string;
   multiple: boolean;
-  options: { label: string; description: string }[];
+  allowOther?: boolean;
+  options: { label: string; description: string; preview?: string }[];
 }
 
 export interface AgentApproval {

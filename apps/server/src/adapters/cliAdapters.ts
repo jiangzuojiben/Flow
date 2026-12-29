@@ -19,7 +19,7 @@ import { ClaudeContext } from "./contextUsage.js";
 import { withClaudePrompt } from "./claudePrompt.js";
 import { record, stringValue, type ObjectValue } from "./agentRpc.js";
 import { AGENT_IDS } from "@flow/shared";
-import { withImagePaths } from "../sessions/chatImages.js";
+import { CodexReplyImages, ReplyImages, withImagePaths } from "../sessions/chatImages.js";
 import { nativePrompt } from "../sessions/nativePrompt.js";
 import { createFile, readOrSaveFile } from "../git/workspaceFiles.js";
 import { exampleProposal } from "../tickets/ticketData.js";
@@ -201,7 +201,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
     // Claude's AskUserQuestion requires a bidirectional input stream even
     // when a read-only plan or a preset eliminates ordinary tool prompts.
     const interactive = this.approvals && (req.interactiveChat || req.images?.length || ["ask", "accept-edits", "auto"].includes(req.policy));
@@ -227,6 +227,8 @@ export class ClaudeCliAdapter implements AgentAdapter {
     let thinkingText = "";
     let sawPartialText = false;
     const context = new ClaudeContext();
+    const output = new ReplyImages();
+    let suggestion: string | undefined;
     let failure = "";
 
     const { exitCode, stderr } = await withClaudePrompt(req.systemPrompt, promptArgs => runJsonlProcess({
@@ -264,6 +266,11 @@ export class ClaudeCliAdapter implements AgentAdapter {
       signal, onInput: req.onInput,
       onJsonLine: (obj) => {
         const sid = typeof obj.session_id === "string" ? obj.session_id : undefined;
+        if (obj.type === "prompt_suggestion") {
+          if (sid && sid === capturedSessionId && obj.parent_tool_use_id == null && !obj.isSidechain && !obj.isReplay)
+            suggestion = stringValue(obj.suggestion);
+          return;
+        }
         if (sid && capturedSessionId && sid !== capturedSessionId) return;
         if (sid && !capturedSessionId && obj.parent_tool_use_id == null && !obj.isSidechain && !obj.isReplay) {
           capturedSessionId = sid;
@@ -275,6 +282,12 @@ export class ClaudeCliAdapter implements AgentAdapter {
         }
 
         const type = String(obj.type || "");
+        if (type === "system" && obj.subtype === "status" && obj.status === "compacting")
+          onEvent({ type: "turn_progress", progress: "compacting" });
+        if (type === "system" && (obj.subtype === "compact_boundary" || obj.subtype === "init" && req.providerSessionId))
+          onEvent({ type: "turn_progress", progress: "waiting" });
+        if (type === "system" && obj.subtype === "api_retry")
+          onEvent({ type: "turn_progress", progress: "retrying" });
         if (type === "system" && (obj.subtype === "init" || obj.subtype === "commands_changed") &&
             sid && (!req.providerSessionId || req.providerSessionId === sid) && Array.isArray(obj.slash_commands)) {
           req.onCatalog?.(sid, reportedCatalog(this.providerId, obj.slash_commands, obj.skills));
@@ -297,7 +310,10 @@ export class ClaudeCliAdapter implements AgentAdapter {
           const blocks = Array.isArray(msg.content) ? msg.content : [];
           for (const rawBlock of blocks) {
             const block = rawBlock as Record<string, unknown>;
-            if (block.type === "tool_use") {
+            if (block.type === "image" && obj.parent_tool_use_id == null && !obj.isReplay && !obj.isSidechain) {
+              const source = record(block.source);
+              if (source.type === "base64") output.add(source.data, source.media_type);
+            } else if (block.type === "tool_use") {
               const files = toolFiles(String(block.name), block.input);
               const tool: SessionToolEvent = {
                 id: String(block.id || randomUUID()),
@@ -347,6 +363,8 @@ export class ClaudeCliAdapter implements AgentAdapter {
     onEvent({ type: "turn_done", outputText, exitCode, durationMs });
     return {
       outputText,
+      outputImages: output.items,
+      suggestion,
       thinkingText: thinkingText || undefined,
       providerSessionId: capturedSessionId,
       exitCode,
@@ -378,10 +396,14 @@ export class CodexCliAdapter implements AgentAdapter {
     onEvent: (event: AgentStreamEvent) => void,
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
-    return withImagePaths(req.images, paths => {
+    return withImagePaths(req.images, async paths => {
       const plan = req.policy === "plan_readonly" && req.interactiveChat;
-      if (this.settings && this.approvals && (req.policy === "ask" || req.policy === "auto" || plan))
-        return runCodexChat(req, onEvent, signal, paths, this.settings, this.approvals);
+      const interactiveWrite = req.policy === "worktree_write" && req.interactiveChat && (req.nativeQuestions || req.sampleSuggestion);
+      if (this.settings && this.approvals && (req.policy === "ask" || req.policy === "auto" || plan || interactiveWrite)) {
+        const reply = await runCodexChat(req, onEvent, signal, paths, this.settings, this.approvals);
+        if (reply) return reply;
+        signal.throwIfAborted();
+      }
       return this.exec(req, onEvent, signal, paths);
     });
   }
@@ -393,7 +415,7 @@ export class CodexCliAdapter implements AgentAdapter {
     paths: string[]
   ): Promise<AgentTurnResult> {
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
     // Sandbox and approval flags belong to exec, before the optional resume subcommand.
     const args = [...program.base, "exec", ...program.custom, ...program.permissions];
     if (req.providerSessionId) args.push("resume");
@@ -423,6 +445,8 @@ export class CodexCliAdapter implements AgentAdapter {
     let thinkingText = "";
 
     let wrongThread = false;
+    const partialItems = new Map<string, string>();
+    const output = new CodexReplyImages();
     let failure = "";
     const runOnce = (currentArgs: string[]) => runJsonlProcess({
       command: program.file, env: program.env,
@@ -443,16 +467,28 @@ export class CodexCliAdapter implements AgentAdapter {
           if (capturedSessionId && obj.thread_id !== capturedSessionId) return;
           capturedSessionId = obj.thread_id;
           onEvent({ type: "session_init", providerSessionId: obj.thread_id });
+        } else if (type === "turn.started") {
+          onEvent({ type: "turn_progress", progress: "waiting" });
         } else if (type === "item.started" || type === "item.updated" || type === "item.completed") {
           const item = (obj.item ?? {}) as Record<string, unknown>;
           const itemType = String(item.type || "");
-          if (itemType === "agent_message" && typeof item.text === "string" && type === "item.completed") {
-            const delta = outputText ? `\n${item.text}` : item.text;
-            outputText += delta;
-            onEvent({ type: "text_delta", text: delta });
-          } else if (itemType === "reasoning" && typeof item.text === "string" && type === "item.completed") {
-            thinkingText += (thinkingText ? "\n" : "") + item.text;
-            onEvent({ type: "thinking_delta", text: item.text + "\n" });
+          if (itemType === "image_generation" && type === "item.completed") output.generated(item);
+          if (itemType === "image_generation" && type === "item.started")
+            onEvent({ type: "turn_progress", progress: "generating_image" });
+          if (itemType === "agent_message" || itemType === "reasoning") {
+            const thinking = itemType === "reasoning";
+            if (thinking && type === "item.started") onEvent({ type: "turn_progress", progress: "thinking" });
+            // exec sends whole item snapshots. Append only the newly observed suffix.
+            const key = itemType + ":" + stringValue(item.id);
+            const prior = partialItems.get(key) ?? "";
+            const text = stringValue(item.text);
+            if (type === "item.completed") partialItems.delete(key);
+            if (!text || !text.startsWith(prior) || text.length === prior.length) return;
+            if (type !== "item.completed") partialItems.set(key, text);
+            const delta = (!prior && (thinking ? thinkingText : outputText) ? "\n" : "") + text.slice(prior.length);
+            if (thinking) thinkingText += delta;
+            else outputText += delta;
+            onEvent({ type: thinking ? "thinking_delta" : "text_delta", text: delta });
           } else if (itemType === "command_execution" || itemType === "file_change") {
             const files = itemType === "file_change" ? fileChanges(item) : undefined;
             const tool: SessionToolEvent = {
@@ -482,6 +518,8 @@ export class CodexCliAdapter implements AgentAdapter {
         } else if (type === "turn.failed" || type === "error") {
           const error = obj.error as { message?: string } | undefined;
           failure = String(error?.message || obj.message || "Codex 执行失败");
+          if (type === "error" && /reconnecting|retrying/i.test(failure))
+            onEvent({ type: "turn_progress", progress: "retrying" });
           if (type === "turn.failed") onEvent({ type: "turn_error", message: failure });
         }
       },
@@ -510,12 +548,14 @@ export class CodexCliAdapter implements AgentAdapter {
 
     const durationMs = Date.now() - start;
     if (wrongThread) throw new Error("Codex 未返回对应的会话，请检查本地聊天记录。");
+    await output.collect(req.cwd, capturedSessionId, program.env.CODEX_HOME);
     if (exitCode !== 0 || (!outputText && failure)) {
       throw new Error(failure || stderr || `codex exited with code ${exitCode}`);
     }
     onEvent({ type: "turn_done", outputText, exitCode, durationMs });
     return {
       outputText,
+      outputImages: output.items,
       thinkingText: thinkingText || undefined,
       providerSessionId: capturedSessionId,
       exitCode,
@@ -544,7 +584,7 @@ export class GeminiCliAdapter implements AgentAdapter {
         req.policy === "plan_readonly" || req.images?.length || req.effort))
       return new CatalogAdapter("gemini", this.settings, this.approvals).runTurn(req, onEvent, signal);
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
     const args = [...program.base, ...program.custom, "-p", "", "-o", "stream-json", ...program.permissions];
     if (req.providerSessionId) {
       args.push("--resume", req.providerSessionId);

@@ -1,3 +1,14 @@
+// The runtime explicitly uses --no-renames and a/ and b/ prefixes. Avoid
+// matching a filename by suffix, which is ambiguous when paths contain spaces.
+export function sectionFor(diff: string, path: string) {
+  if (!path || /[\r\n]/.test(path)) return "";
+  const head = "diff --git a/" + path + " b/" + path;
+  const at = diff.startsWith(head + "\n") ? 0 : diff.indexOf("\n" + head + "\n") + 1;
+  if (!at && !diff.startsWith(head + "\n")) return "";
+  const end = diff.indexOf("\ndiff --git ", at + head.length);
+  return diff.slice(at, end < 0 ? undefined : end);
+}
+
 export type PatchLine = {
   before?: number;
   after?: number;

@@ -1,6 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { AgentSessionRecord, ChatImage, FlowCommand } from "@flow/shared";
+import type { AgentSessionRecord, ChatImage, FlowCommand, SessionReceipt } from "@flow/shared";
 import type { FlowSqliteStore } from "./sqliteStore.js";
 import { linkReviews, queuedReviews } from "./reviewNotes.js";
 
@@ -43,6 +43,42 @@ export function hasReceipt(db: DatabaseSync, sessionId: string, requestId: strin
 
 export type Selection = { id: string; revision: number };
 
+// Persist the original input's identity only, even if a queued item is later
+// edited, removed, steered into another turn or consumed after a restart.
+function inputHash(prompt: string, images: ChatImage[]) {
+  return createHash("sha256").update(JSON.stringify([prompt.trim() ? prompt : "", images.map(i => [i.name, i.mime, i.base64])])).digest("hex");
+}
+
+export function rememberSubmission(db: DatabaseSync, sessionId: string, token: string, prompt: string, images: ChatImage[],
+  ids: { queuedId?: string; userMessageId?: string; replyId?: string }) {
+  db.prepare(`INSERT INTO queue_receipts (session_id, request_id, queued_id, user_id, reply_id, input_hash)
+    VALUES (?, ?, ?, ?, ?, ?)`).run(sessionId, token, ids.queuedId ?? null, ids.userMessageId ?? null,
+      ids.replyId ?? null, inputHash(prompt, images));
+}
+
+export function findSubmission(db: DatabaseSync, query: { requestId: string; sessionId?: string; prompt?: string; images?: ChatImage[] }): SessionReceipt | undefined {
+  const { requestId: id, sessionId, prompt, images } = query;
+  const rows = db.prepare(`SELECT r.*, q.paused, q.unconfirmed, m.id AS present
+    FROM queue_receipts r
+    LEFT JOIN queued_prompts q ON q.session_id = r.session_id AND q.id = r.queued_id
+    LEFT JOIN session_messages m ON m.session_id = r.session_id AND m.id = r.reply_id
+    WHERE (r.request_id = ? OR r.queued_id = ? OR r.reply_id = ?) AND (? IS NULL OR r.session_id = ?)
+    ORDER BY r.request_id = ? DESC, r.queued_id IS NULL DESC`).all(id, id, id, sessionId ?? null, sessionId ?? null, id);
+  if (!rows.length) return;
+  if (rows.some(r => r.session_id !== rows[0].session_id)) throw new Error("回执标识不唯一，请指定会话。");
+  const hash = prompt === undefined ? undefined : inputHash(prompt, images ?? []);
+  const row = hash ? rows.find(r => r.input_hash === hash) : rows[0];
+  if (!row) throw new Error("请求标识与原消息内容不符，未重复发送。");
+  const queuedId = row.queued_id ? String(row.queued_id) : undefined;
+  const replyId = row.reply_id ? String(row.reply_id) : undefined;
+  return {
+    sessionId: String(row.session_id), token: String(row.request_id), requestId: queuedId ?? replyId ?? id,
+    queuedId, replyId, userMessageId: row.user_id ? String(row.user_id) : undefined,
+    delivery: replyId ? row.present ? "sent" : "replaced" :
+      row.paused === null ? "removed" : row.unconfirmed ? "unconfirmed" : row.paused ? "paused" : "queued",
+  };
+}
+
 // Persist the claim before writing to a live transport. On a crash the item is
 // still recoverable but even an explicit queue resume cannot send it twice.
 export function claimPrompt(store: FlowSqliteStore, sessionId: string, item: Selection, steer: boolean) {
@@ -78,7 +114,7 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
       if (rows.length >= 20) throw new Error("每个会话最多保留 20 条待发消息。");
       const images = op.images ?? [];
       queuedId = randomUUID();
-      if (op.requestId) db.prepare("INSERT INTO queue_receipts (session_id, request_id) VALUES (?, ?)").run(sessionId, op.requestId);
+      if (op.requestId) rememberSubmission(db, sessionId, op.requestId, op.prompt, images, { queuedId });
       db.prepare(`INSERT INTO queued_prompts (id, session_id, position, paused, image_count, content, images_json)
         VALUES (?, ?, ?, ?, ?, ?, ?)`).run(queuedId, sessionId, Number(rows.at(-1)?.position ?? 0) + 1,
           Number(rows.length ? rows[0].paused : !working), images.length, op.prompt, JSON.stringify(images));

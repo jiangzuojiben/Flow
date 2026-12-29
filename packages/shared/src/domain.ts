@@ -173,14 +173,26 @@ export interface SessionMessageRecord {
   source: "chat" | "cli_imported";
   externalId?: string;
   imageCount?: number;
+  /** Ephemeral hint bound to this reply, excluded from history and prompts. */
+  promptSuggestion?: string;
   /** Assistant message of the running turn that acknowledged this input. */
   steeredTo?: string;
   content: string;
   thinking?: string;
   toolEvents: SessionToolEvent[];
+  /** Only present on an active reply. Never inject transport status into a prompt. */
+  progress?: TurnProgress;
+  streamRevision?: number;
+  /** Wall time including workspace preparation and finalization. */
+  durationMs?: number;
   status: "streaming" | "completed" | "aborted" | "error";
   createdAt: string;
 }
+
+export type TurnProgress =
+  | "checkpoint" | "starting" | "resuming" | "waiting" | "thinking"
+  | "tool" | "responding" | "compacting" | "retrying" | "generating_image"
+  | "finishing" | "stopping";
 
 /** Latest context window for one chat. Never a cumulative billing total. */
 export interface AgentContextUsage {
@@ -190,7 +202,9 @@ export interface AgentContextUsage {
 }
 
 export type AgentStreamEvent =
+  | { type: "turn_progress"; progress: TurnProgress }
   | { type: "session_init"; providerSessionId: string; transcriptPath?: string }
+  | { type: "prompt_suggestion"; text: string }
   | { type: "context_usage"; providerSessionId: string; usage?: AgentContextUsage }
   | { type: "thinking_delta"; text: string }
   | { type: "text_delta"; text: string }

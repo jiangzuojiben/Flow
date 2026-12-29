@@ -384,6 +384,8 @@ async function approvals(window, composer) {
   const approval = page.locator(".agent-approval");
   await approval.waitFor();
   const session = snap().agentSessions.find(s => s.providerId === "antigravity");
+  await page.locator(".live-turn").filter({ hasText: "Antigravity" }).filter({ hasText: "等待你的审批" }).waitFor();
+  await page.locator(".thinking-detail summary").filter({ hasText: "正在检查" }).waitFor();
   assert.equal(session.model, "offline");
   assert.equal(session.policy, "ask");
   assert.equal(session.surface, "chat");

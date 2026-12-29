@@ -29,6 +29,9 @@ import { detectTerminalShells, resolveTerminalShell } from "./pty/terminalShells
 import { CliWriters } from "./pty/cliWriters.js";
 import { createServiceScanner } from "./services/localServices.js";
 import { runSystemPreflight } from "./system/preflight.js";
+import { CliRuntime, runtimeVersion } from "./system/cliRuntime.js";
+import { DesktopBridge } from "./system/desktopBridge.js";
+import { TurnFeed } from "./system/turnFeed.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { QuotaService } from "./adapters/quotaService.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
@@ -103,6 +106,17 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
 
 export async function createFlowServer(options: FlowServerOptions): Promise<FlowServerHandle> {
   const dataDir = resolve(options.dataDir);
+  const runtime = new CliRuntime(dataDir);
+  try {
+    return await startFlowServer(options, runtime);
+  } catch (error) {
+    runtime.close();
+    throw error;
+  }
+}
+
+async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime): Promise<FlowServerHandle> {
+  const { dataDir } = runtime;
   const dbPath = join(dataDir, "state.sqlite");
   const worktreesDir = join(dataDir, "worktrees");
 
@@ -114,6 +128,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   const worktrees = new GitWorktreeManager(worktreesDir);
 
   const clients = new Set<WebSocket>();
+  const eventWatchers = new Set<WebSocket>();
   const terminalSubscribers = new Map<string, Set<WebSocket>>();
 
   const sendWs = (ws: WebSocket, msg: WsServerMessage): void => {
@@ -130,6 +145,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
     }
   };
+  const desktop = new DesktopBridge(sendWs);
 
   // Serialize background refreshes per checkout. A late result from a
   // preceding save must not replace the latest diff, or hold the directory
@@ -172,7 +188,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     onLifecycleChange: () => {
       broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
     },
-  }, new CliWriters(store));
+  }, new CliWriters(store), runtime);
 
   store.setLiveTerminalsProvider(() => ptys.listSessions());
   const publishAgents = () => {
@@ -182,8 +198,16 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     quotas.sync();
     publishAgents();
   });
+  agents.cliEnvironment = (env, sessionId) => {
+    const session = store.getAgentSession(sessionId);
+    return runtime.environment(env, session?.id, session?.worktreeId);
+  };
   const quotas = new QuotaService(agents, publishAgents);
-  const approvals = new AgentApprovals(publishAgents);
+  const turnFeed: TurnFeed = new TurnFeed(id => sessions.readTurn(id));
+  const approvals = new AgentApprovals(() => {
+    publishAgents();
+    turnFeed.refresh();
+  });
   store.setAgentStateProvider(() => ({
     installedAgents: agents.agents, agentSettings: agents.settings, agentApprovals: approvals.list(), agentQuotas: quotas.list(),
   }));
@@ -203,11 +227,14 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       if (policy !== "plan_readonly") integrations.assertWritable(id);
     },
     onTurnChanged: publishAgents,
-    onStreamEvent: (sessionId, messageId, event) => {
-      broadcastWs({ kind: "session.stream", sessionId, messageId, event });
+    onStreamEvent: (sessionId, messageId, event, revision) => {
+      const frame = { kind: "session.stream", sessionId, messageId, event, revision } as const;
+      broadcastWs(frame);
+      turnFeed.publish(frame);
     },
     onMessagesUpdated: (sessionId, messages) => {
       broadcastWs({ kind: "session.messages", sessionId, messages });
+      turnFeed.refresh(sessionId);
     },
     onWorktreeMayHaveChanged: refreshWorktree,
   });
@@ -231,6 +258,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
   store.subscribe((event, snapshot) => {
     broadcastWs({ kind: "domain.event", event, snapshot });
+    if (event.seq > 0) for (const ws of eventWatchers) {
+      if (ws.bufferedAmount > 1_000_000) ws.terminate();
+      else sendWs(ws, { kind: "events.updated" });
+    }
   });
 
   const gitOperations = new Set<string>();
@@ -337,12 +368,35 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           ? store.listWorktreesForProject(cmd.projectId).find((w) => w.isMainCheckout)?.id :
         cmd.type === "workflow.run.resume" ? store.getWorkflowRun(cmd.runId)?.worktreeId :
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
-        "sessionId" in cmd ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
+        "sessionId" in cmd && cmd.sessionId ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
       ensureGitIdle(id);
       if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim") &&
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
+      case "desktop.request": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt) throw new Error("找不到这个工作区。");
+        const target = cmd.request;
+        if (target.action === "file") {
+          if ([target.line, target.column].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 1 || n > 10_000_000)) ||
+              (target.column !== undefined && target.line === undefined))
+            throw new Error("请指定有效的行号和列号。");
+          await readOrSaveFile(wt.path, target.path);
+        }
+        if (target.action === "files.changed") {
+          if (!store.getProject(wt.projectId)?.isGitRepo) throw new Error("请选择 Git 工作区。");
+          const limit = target.limit ?? 50;
+          if (!["edit", "diff", "both"].includes(target.mode) || !Number.isSafeInteger(limit) || limit < 1 || limit > 200)
+            throw new Error("请指定 edit、diff 或 both 模式，文件数量范围为 1 至 200。");
+          const index = await readIndex(wt, wt.isMainCheckout ? store.getMainPreview(wt.projectId) : undefined);
+          const changed = index.files.filter(f => target.path === undefined || f.path === target.path);
+          if (target.path !== undefined && !changed.length) throw new Error("此文件没有本地 Git 改动。");
+          const files = changed.slice(0, limit).map(f => ({ path: f.path, deleted: f.status === "D" }));
+          return await desktop.request(wt.id, { ...target, files, total: changed.length }) as FlowCommandResultMap[C["type"]];
+        }
+        return await desktop.request(wt.id, target) as FlowCommandResultMap[C["type"]];
+      }
       case "review.notes": {
         try {
           return reviewNotes(store, cmd.worktreeId, cmd.operation) as FlowCommandResultMap[C["type"]];
@@ -653,6 +707,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return cp as FlowCommandResultMap[C["type"]];
       }
 
+      case "system.events":
+        return store.listEvents(cmd.since, cmd.limit) as FlowCommandResultMap[C["type"]];
+      case "system.memory":
+        return {
+          server: { pid: process.pid, ...process.memoryUsage() },
+          terminals: ptys.listSessions().map(({ id, pid, status }) => ({
+            id, pid, status, scrollbackBytes: Buffer.byteLength(ptys.getScrollback(id), "utf8"),
+          })),
+        } as FlowCommandResultMap[C["type"]];
       case "system.preflight":
         return await runSystemPreflight({
           dataDir,
@@ -839,6 +902,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       }
 
       case "terminal.create": {
+        if (cmd.cols !== undefined && (!Number.isSafeInteger(cmd.cols) || cmd.cols < 20 || cmd.cols > 1000) ||
+            cmd.rows !== undefined && (!Number.isSafeInteger(cmd.rows) || cmd.rows < 8 || cmd.rows > 1000))
+          throw new Error("终端尺寸无效。");
         const shell = await resolveTerminalShell(cmd.shell, cmd.linkedAgentSessionId);
         // A checkout can close or start switching branches during discovery.
         if (closing) throw new Error("服务正在关闭，请稍后重试。");
@@ -865,6 +931,32 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         }
       }
 
+      case "terminal.read":
+        return ptys.read(cmd.terminalId, cmd.cursor, cmd.limit) as FlowCommandResultMap[C["type"]];
+      case "terminal.send": {
+        const { terminal, latestCursor } = ptys.read(cmd.terminalId, undefined, 2);
+        if (terminal.status !== "running") throw new Error("终端已结束。");
+        if (typeof cmd.text !== "string" || (!cmd.text && !cmd.enter) || cmd.text.length > 100_000 ||
+            (cmd.enter !== undefined && typeof cmd.enter !== "boolean"))
+          throw new Error("请输入终端内容，最多 100000 个字符。");
+        ptys.write(cmd.terminalId, cmd.text + (cmd.enter ? "\r" : ""));
+        return { accepted: true, terminalId: cmd.terminalId, cursor: latestCursor } as FlowCommandResultMap[C["type"]];
+      }
+      case "terminal.rename":
+        return { terminal: ptys.rename(cmd.terminalId, cmd.title) } as FlowCommandResultMap[C["type"]];
+      case "terminal.resize": {
+        if (cmd.cols < 20 || ![cmd.cols, cmd.rows].every(n => Number.isSafeInteger(n) && n >= 8 && n <= 1000))
+          throw new Error("终端尺寸无效。");
+        if (ptys.read(cmd.terminalId, undefined, 2).terminal.status !== "running") throw new Error("终端已结束。");
+        ptys.resize(cmd.terminalId, cmd.cols, cmd.rows);
+        return { terminal: ptys.read(cmd.terminalId, undefined, 2).terminal } as FlowCommandResultMap[C["type"]];
+      }
+      case "session.turn":
+        return sessions.readTurn(cmd.messageId) as FlowCommandResultMap[C["type"]];
+      case "session.receipt":
+        return sessions.receipt(cmd) as FlowCommandResultMap[C["type"]];
+      case "session.submit":
+        return await sessions.submit(cmd) as FlowCommandResultMap[C["type"]];
       case "terminal.close": {
         ptys.closeSession(cmd.terminalId);
         return { closedId: cmd.terminalId } as FlowCommandResultMap[C["type"]];
@@ -896,7 +988,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "session.promoteSideQuestion":
         return sessions.promoteSideQuestion(cmd) as FlowCommandResultMap[C["type"]];
       case "session.send": {
-        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images, undefined, cmd.reviewRefs)) as FlowCommandResultMap[C["type"]];
+        return (await sessions.sendMessage(cmd.sessionId, cmd.prompt, cmd.images, undefined, cmd.reviewRefs, undefined, {
+          nativeQuestions: cmd.nativeQuestions === true, sampleSuggestion: cmd.sampleSuggestion === true,
+        })) as FlowCommandResultMap[C["type"]];
       }
       case "session.queue": {
         return (await sessions.manageQueue(cmd.sessionId, cmd.operation)) as FlowCommandResultMap[C["type"]];
@@ -1122,8 +1216,12 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         sendJson(res, 403, { ok: false, error: "Flow 仅允许本地应用访问" });
         return;
       }
+      if (req.headers["x-flow-runtime"] !== undefined && req.headers["x-flow-runtime"] !== runtime.id) {
+        sendJson(res, 409, { ok: false, code: "runtime_mismatch", error: "Flow 服务实例已变化，未执行操作。请重新确认连接。" });
+        return;
+      }
       if (!ready) {
-        sendJson(res, 503, { ok: false, error: "Flow 正在启动" });
+        sendJson(res, 503, { ok: false, code: "runtime_starting", error: "Flow 正在启动" });
         return;
       }
       if (req.method === "OPTIONS") {
@@ -1139,7 +1237,11 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         sendJson(res, 200, {
           ok: true,
           service: "flow-server",
-          version: "0.1.0",
+          version: runtimeVersion,
+          runtimeId: runtime.id,
+          cliProtocol: 2,
+          desktop: desktop.connected,
+          activeWorktreeId: desktop.activeWorktreeId,
           pid: process.pid,
           node: process.version,
           dataDir,
@@ -1263,14 +1365,41 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     verifyClient: ({ origin }: { origin: string }) => localOrigin(origin),
   });
 
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws, req) => {
+    const query = new URLSearchParams(req.url?.split("?")[1]);
+    if (query.has("events")) {
+      if (query.get("runtime") !== runtime.id) return ws.close(1008, "invalid target");
+      eventWatchers.add(ws);
+      ws.on("error", () => ws.terminate());
+      ws.once("close", () => eventWatchers.delete(ws));
+      sendWs(ws, { kind: "events.updated" });
+      return;
+    }
+    const turn = query.get("turn");
+    if (turn !== null) {
+      if (query.get("runtime") !== runtime.id || turn.length > 200) return ws.close(1008, "invalid target");
+      return turnFeed.subscribe(ws, turn);
+    }
     clients.add(ws);
-    sendWs(ws, { kind: "state.snapshot", snapshot: store.getSnapshot() });
+    const snapshot = store.getSnapshot();
+    sendWs(ws, { kind: "state.snapshot", snapshot });
+    // Establish a baseline before the first delta, even if a tab is hidden
+    // or the socket was disconnected when the user sent the prompt.
+    for (const session of snapshot.agentSessions) {
+      if (session.turn) sendWs(ws, { kind: "session.messages", sessionId: session.id, messages: sessions.listMessages(session.id) });
+    }
 
     ws.on("message", (raw) => {
       try {
         const msg = JSON.parse(String(raw)) as WsClientMessage;
         switch (msg.kind) {
+          case "desktop.ready":
+            desktop.connect(ws, typeof msg.activeWorktreeId === "string" && store.getWorktree(msg.activeWorktreeId)
+              ? msg.activeWorktreeId : undefined);
+            break;
+          case "desktop.response":
+            desktop.respond(ws, msg);
+            break;
           case "ping":
             sendWs(ws, { kind: "pong" });
             break;
@@ -1310,6 +1439,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     });
 
     ws.on("close", () => {
+      desktop.disconnect(ws);
       clients.delete(ws);
       for (const subs of terminalSubscribers.values()) {
         subs.delete(ws);
@@ -1319,6 +1449,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
 
   const addr = httpServer.address();
   const actualPort = typeof addr === "object" && addr ? addr.port : requestedPort;
+  if (host === "127.0.0.1") runtime.publish(actualPort);
   const listServices = createServiceScanner(() => ptys.listSessions(), actualPort);
 
   return {
@@ -1344,12 +1475,15 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       await Promise.allSettled(preparingCheckouts.keys());
       await Promise.allSettled(pendingDiffs.values());
       await ptys.disposeAll();
+      turnFeed.close();
+      for (const ws of eventWatchers) ws.terminate();
       for (const ws of clients) {
         ws.close();
       }
       await new Promise<void>((res) => wss.close(() => res()));
       await new Promise<void>((res) => httpServer.close(() => res()));
       store.close();
+      runtime.close();
     },
   };
 }

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { ForkReviewRequired, HistoryForkRequired, TerminalShellError } from "@flow/shared";
+import { applyTurnDelta, ForkReviewRequired, HistoryForkRequired, TerminalShellError } from "@flow/shared";
 import { queueRequest, reconcileRemoved, useBuffers, useDesk } from "../workbench/desk";
 import type {
   AgentStreamEvent,
@@ -72,42 +72,18 @@ export function sendWsFrame(frame: WsClientMessage): boolean {
   return false;
 }
 
-function applyStreamEvent(
+export function applyStreamEvent(
   messages: SessionMessageRecord[],
   messageId: string,
-  event: AgentStreamEvent
+  event: AgentStreamEvent,
+  revision?: number,
 ): SessionMessageRecord[] {
-  return messages.map((msg) => {
-    if (msg.id !== messageId) return msg;
-    switch (event.type) {
-      case "text_delta":
-        return { ...msg, content: msg.content + event.text };
-      case "thinking_delta":
-        return { ...msg, thinking: (msg.thinking ?? "") + event.text };
-      case "tool_activity": {
-        const idx = msg.toolEvents.findIndex((t) => t.id === event.tool.id);
-        const nextTools =
-          idx === -1
-            ? [...msg.toolEvents, event.tool]
-            : msg.toolEvents.map((t, i) => (i === idx ? event.tool : t));
-        return { ...msg, toolEvents: nextTools };
-      }
-      case "turn_done":
-        return {
-          ...msg,
-          content: event.outputText || msg.content,
-          status: "completed",
-        };
-      case "turn_error":
-        return {
-          ...msg,
-          content: msg.content || `[Error] ${event.message}`,
-          status: "error",
-        };
-      default:
-        return msg;
-    }
-  });
+  if (event.type === "prompt_suggestion") {
+    const last = messages.at(-1);
+    if (last?.id !== messageId || last.role !== "assistant" || last.status !== "completed") return messages;
+    return [...messages.slice(0, -1), { ...last, promptSuggestion: event.text }];
+  }
+  return messages.map(previous => previous.id === messageId ? applyTurnDelta(previous, event, revision) : previous);
 }
 
 export interface FlowUiState {
@@ -217,6 +193,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       ws.onopen = () => {
         if (ws !== activeSocket) return;
         set({ connected: true });
+        if (window.flowDesktop) sendWsFrame({ kind: "desktop.ready", activeWorktreeId: get().selectedWorktreeId ?? undefined });
       };
 
       ws.onmessage = (ev) => {
@@ -265,6 +242,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
             if (nextWt && (nextWt !== prevWtId || msg.kind === "state.snapshot" && !get().activeDiff)) {
               void get().refreshDiff(nextWt);
             }
+          } else if (msg.kind === "desktop.request" && window.flowDesktop) {
+            const respond = (response: WsClientMessage) => {
+              if (ws === activeSocket) sendWsFrame(response);
+            };
+            void import("../workbench/cliNavigation").then(module => module.navigate(msg.worktreeId, msg.request))
+              .then(result => respond({ kind: "desktop.response", id: msg.id, result }))
+              .catch(error => respond({ kind: "desktop.response", id: msg.id, error: String(error.message ?? error) }));
           } else if (msg.kind === "pty.scrollback") {
             const subs = ptyListeners.get(msg.terminalId);
             subs?.forEach((fn) => fn({ type: "scrollback", data: msg.data }));
@@ -294,7 +278,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
               return {
                 messagesBySession: {
                   ...state.messagesBySession,
-                  [msg.sessionId]: applyStreamEvent(current, msg.messageId, msg.event),
+                  [msg.sessionId]: applyStreamEvent(current, msg.messageId, msg.event, msg.revision),
                 },
               };
             });
@@ -589,3 +573,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     }
   },
 }));
+
+useFlowStore.subscribe((state, previous) => {
+  if (state.connected && state.selectedWorktreeId !== previous.selectedWorktreeId &&
+      typeof window !== "undefined" && window.flowDesktop)
+    sendWsFrame({ kind: "desktop.ready", activeWorktreeId: state.selectedWorktreeId ?? undefined });
+});

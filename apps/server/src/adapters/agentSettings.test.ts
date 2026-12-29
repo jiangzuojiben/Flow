@@ -584,6 +584,132 @@ describe("launch settings and isolated CLI processes", () => {
     expect(await cmd({ type: "agents.answer", id: stopped.id, answers })).toEqual({ resolved: false });
   }, 18000);
 
+  it("lets an interactive Codex workspace chat ask questions without enabling permission escalation", async () => {
+    const { cmd, file, worktreeId, server, snap, log } = await prepare();
+    const profile = (args: string) => cmd({ type: "agents.update", change: { kind: "profile", id: "codex",
+      patch: { command: file, args, permission: "worktree_write" } } });
+    await profile("--test-questions");
+    const { session } = await cmd({ type: "session.create", providerId: "codex", worktreeId });
+    const send = () => cmd({ type: "session.send", sessionId: session.id, prompt: "选择一个方案", nativeQuestions: true });
+    const idle = () => vi.waitFor(() => expect(server.store.getAgentSession(session.id)?.status).toBe("idle"), { timeout: 5000 });
+    await send();
+    await vi.waitFor(() => expect(snap().agentApprovals?.[0].questions?.length).toBe(2), { timeout: 5000 });
+    const id = snap().agentApprovals![0].id;
+    await cmd({ type: "agents.answer", id, answers: [["登录页面"], ["测试回传"]] });
+    await idle();
+    expect(log().find(entry => entry.method === "thread/start").params).toMatchObject({
+      sandbox: "workspace-write", approvalPolicy: "never", approvalsReviewer: "user",
+      config: { "features.default_mode_request_user_input": true },
+    });
+    expect(log().at(-1)?.result.answers.notes).toEqual({ answers: ["测试回传"] });
+    await profile("--test-permissions");
+    await send();
+    await idle();
+    expect(snap().agentApprovals).toEqual([]);
+    expect(log().at(-1)?.result).toMatchObject({ permissions: {}, strictAutoReview: true });
+  }, 18000);
+
+  it.each(["codex", "antigravity"] as const)("restores live %s activity before the turn settles", async id => {
+    const { cmd, file, worktreeId, server, snap } = await prepare();
+    await cmd({ type: "agents.update", change: { kind: "profile", id, patch: {
+      command: file, args: "--test-live-progress", permission: "ask",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: id, worktreeId });
+    const sessionId = session.id;
+    const { assistantMessage } = await cmd({ type: "session.send", sessionId, prompt: "查看工作区" });
+    await vi.waitFor(() => expect(snap().agentApprovals?.[0]?.sessionId).toBe(sessionId), { timeout: 6000 });
+    const { message, approvals } = await cmd({ type: "session.turn", messageId: assistantMessage.id });
+    const reply = id === "codex" ? "我会先检查工作区的改动。" : "我会检查入口文件。";
+    expect(message).toMatchObject({
+      id: assistantMessage.id, status: "streaming", progress: "tool", content: reply,
+      thinking: id === "codex" ? "检查当前分支和文件状态" : "正在检查入口文件的依赖关系",
+    });
+    expect(message.streamRevision).toBeGreaterThan(1);
+    expect(message.toolEvents[0]).toMatchObject({
+      name: "todo_list", summary: id === "codex" ? "1 / 2 · 核对文件变更" : "1 / 2 · 读取入口文件",
+    });
+    expect(message.toolEvents[1]).toMatchObject(id === "codex" ?
+      { name: "shell", outputPreview: " M src/index.ts" } : { summary: "src/index.ts" });
+    const response = await fetch("http://127.0.0.1:" + server.port + "/api/sessions/" + sessionId + "/messages");
+    expect((await response.json() as { messages: unknown[] }).messages.at(-1)).toEqual(message);
+    expect(approvals).toHaveLength(1);
+    await cmd({ type: "agents.respond", id: approvals[0].id, optionId: id === "codex" ? "decline" : "no" });
+    await server.sessions.waitForTurnIdle(sessionId);
+    const done = (await cmd({ type: "session.turn", messageId: assistantMessage.id })).message;
+    expect(done.content.split(reply)).toHaveLength(2);
+    expect(done.status).toBe("completed");
+    expect(done.durationMs).toBeGreaterThan(0);
+    expect(done.progress).toBeUndefined();
+    expect(done.toolEvents.some(t => t.status === "running")).toBe(false);
+  }, 15000);
+
+  it.each(["claude", "codex", "antigravity"] as const)("stores %s image replies separately from text and predictions", async id => {
+    const { cmd, file, worktreeId, server, log } = await prepare();
+    await cmd({ type: "agents.update", change: { kind: "profile", id, patch: {
+      command: file, args: "--test-chat-output", permission: "ask",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: id, worktreeId });
+    const sessionId = session.id;
+    await cmd({ type: "session.send", sessionId, prompt: "生成一张图片", sampleSuggestion: id === "codex" });
+    const last = () => server.sessions.listMessages(sessionId).at(-1)!;
+    await vi.waitFor(() => expect(last().status).toBe("completed"), { timeout: 6000 });
+    expect(last().imageCount).toBe(1);
+    expect(last().content).toBe(id === "claude" ? "图片已生成" : "");
+    expect(JSON.stringify(last())).not.toContain("iVBOR");
+    const { images } = await cmd({ type: "session.images", messageId: last().id });
+    expect(images).toEqual([{ name: "图片 1.png", mime: "image/png", base64: expect.stringMatching(/^iVBOR/) }]);
+    if (id !== "antigravity") {
+      await vi.waitFor(() => expect(last().promptSuggestion).toBe("请补充图片预览测试"), { timeout: 5000 });
+      expect(JSON.stringify(server.store.listSessionMessages(sessionId))).not.toContain("请补充图片预览测试");
+    }
+    if (id === "codex") {
+      const requests = () => log().filter(l => l.method === "thread/sample");
+      expect(requests()).toHaveLength(1);
+      expect(requests()[0].params).toMatchObject({ threadId: "offline-session", expectedTurnId: last().externalId });
+      await cmd({ type: "session.send", sessionId, prompt: "再来一张" });
+      await vi.waitFor(() => expect(last().status).toBe("completed"), { timeout: 6000 });
+      expect(last().promptSuggestion).toBeUndefined();
+      expect(requests()).toHaveLength(1);
+    }
+  }, 18000);
+
+  it("does not block a new turn on an unanswered sample or attach predictions to a later reply", async () => {
+    const { cmd, file, worktreeId, server, log } = await prepare();
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {
+      command: file, args: "--test-chat-output --test-slow-sample", permission: "ask",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: "codex", worktreeId });
+    const sessionId = session.id;
+    await cmd({ type: "session.send", sessionId, prompt: "第一轮", sampleSuggestion: true });
+    await vi.waitFor(() => {
+      expect(log().some(l => l.method === "thread/sample")).toBe(true);
+      expect(server.store.getAgentSession(sessionId)?.status).toBe("idle");
+    }, { timeout: 5000 });
+    await cmd({ type: "session.send", sessionId, prompt: "第二轮" });
+    await vi.waitFor(() => expect(server.store.getAgentSession(sessionId)?.status).toBe("idle"), { timeout: 5000 });
+    expect(server.sessions.listMessages(sessionId).map(m => m.promptSuggestion).filter(Boolean)).toEqual([]);
+  }, 14000);
+
+  it.each(["qwen-code", "antigravity"] as const)("keeps %s questions distinct from permission decisions", async id => {
+    const { cmd, file, worktreeId, server, log, snap } = await prepare();
+    const qwen = id === "qwen-code";
+    await cmd({ type: "agents.update", change: { kind: "profile", id, patch: {
+      command: file, args: "--test-questions" + (qwen ? " --qwen" : ""), permission: "ask",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: id, worktreeId });
+    const sessionId = session.id;
+    await cmd({ type: "session.send", sessionId, prompt: "请提问" });
+    await vi.waitFor(() => expect(snap().agentApprovals).toHaveLength(1), { timeout: 5000 });
+    const question = snap().agentApprovals![0];
+    expect(question.questions?.[0].allowOther).toBe(qwen);
+    if (!qwen) await expect(cmd({ type: "agents.answer", id: question.id, answers: [["自定义"]] })).rejects.toThrow("列出的选项");
+    await cmd({ type: "agents.answer", id: question.id, answers: qwen ? [["登录页面", "会话管理"], ["边界测试"]] : [["深色"]] });
+    await vi.waitFor(() => expect(server.store.getAgentSession(sessionId)?.status).toBe("idle"), { timeout: 5000 });
+    expect(log().at(-1).result).toEqual(qwen ? {
+      outcome: { outcome: "selected", optionId: "proceed_once" }, answers: { 0: "登录页面, 会话管理", 1: "边界测试" },
+    } : { outcome: { outcome: "selected", optionId: "dark" } });
+  }, 13000);
+
   it("grants only the exact additional Codex permissions for this turn after explicit consent", async () => {
     const { cmd, file, worktreeId, snap, log, server } = await prepare();
     const id = "codex";

@@ -1,29 +1,58 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { ChatImage } from "@flow/shared";
+import { homedir, tmpdir } from "node:os";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { chatImageFormats as formats, validateImages, type ChatImage } from "@flow/shared";
+import { readGeneratedImage } from "../git/workspaceMedia.js";
 
-const formats = {
-  "image/png": { ext: "png", magic: "89504e470d0a1a0a" },
-  "image/jpeg": { ext: "jpg", magic: "ffd8ff" },
-  "image/webp": { ext: "webp", magic: "52494646" },
-};
+export { validateImages };
 
-export function validateImages(images: ChatImage[], retainedBytes = 0) {
-  if (!Array.isArray(images) || images.length > 4) throw new Error("每条消息最多添加 4 张图片。");
-  let remaining = 6 * 1024 * 1024 - retainedBytes;
-  for (const image of images) {
-    if (!image || !Object.hasOwn(formats, image.mime) || typeof image.name !== "string" ||
-        image.name.length > 255 || typeof image.base64 !== "string" || image.base64.length > 8 * 1024 * 1024) {
-      throw new Error("仅支持 PNG、JPEG、WebP 图片，合计最多 6 MB。");
+/** Malformed or oversized output must not fail a successful text turn. */
+export class ReplyImages {
+  readonly items: ChatImage[] = [];
+  private bytes = 0;
+  add(raw: unknown, mime?: unknown) {
+    if (typeof raw !== "string" || !raw || raw.length > 8 * 1024 * 1024 + 64 || this.items.length >= 4) return;
+    const prefix = /^data:(image\/(?:png|jpeg|webp));base64,/i.exec(raw);
+    const base64 = raw.slice(prefix?.[0].length ?? 0);
+    const type = mime ?? prefix?.[1] ?? (base64.startsWith("/9j/") ? "image/jpeg" :
+      base64.startsWith("UklGR") ? "image/webp" : "image/png");
+    if (typeof type !== "string" || !Object.hasOwn(formats, type) || base64.length > 8 * 1024 * 1024 ||
+        this.items.some(item => item.base64 === base64)) return;
+    const format = type as ChatImage["mime"];
+    const image = { name: "图片 " + (this.items.length + 1) + "." + formats[format].ext, mime: format, base64 };
+    try { validateImages([image], this.bytes); } catch { return; }
+    this.bytes += Buffer.byteLength(base64, "base64");
+    this.items.push(image);
+  }
+}
+
+// Some Codex versions omit the bytes and return only a generated file path.
+// A path from the provider must never become a general local file reader.
+export class CodexReplyImages extends ReplyImages {
+  private readonly files = new Set<string>();
+
+  generated(item: Record<string, unknown>) {
+    if (item.failure || item.status === "failed" || this.items.length >= 4) return;
+    const count = this.items.length;
+    this.add(item.result);
+    const path = item.savedPath ?? item.saved_path;
+    if (this.items.length === count && typeof path === "string" && path.length <= 4096 && this.files.size < 4) {
+      this.files.add(path);
     }
-    const data = Buffer.from(image.base64, "base64");
-    remaining -= data.length;
-    if (remaining < 0) throw new Error("图片合计不能超过 6 MB。");
-    if (data.length < 12 || data.toString("base64") !== image.base64 ||
-        !data.subarray(0, 8).toString("hex").startsWith(formats[image.mime].magic) ||
-        (image.mime === "image/webp" && data.toString("ascii", 8, 12) !== "WEBP")) {
-      throw new Error("图片格式与内容不匹配。");
+  }
+
+  async collect(cwd: string, threadId: string | undefined, codexHome?: string) {
+    const home = codexHome || join(homedir(), ".codex");
+    for (const path of this.files) {
+      if (this.items.length >= 4) break;
+      const full = resolve(cwd, path);
+      const generated = relative(home, full).split(sep);
+      // Only this native thread's direct image files may live outside the
+      // checkout. Check every folder below CODEX_HOME for symlinks as well.
+      const root = isAbsolute(home) && generated.length === 3 && generated[0] === "generated_images" &&
+        generated[1] === threadId ? home : cwd;
+      const image = await readGeneratedImage(root, relative(root, full)).catch(() => undefined);
+      if (image) this.add(image.base64, image.mime);
     }
   }
 }

@@ -7,6 +7,7 @@ import type { AgentProviderId, AgentSessionRecord, CliReturnWarning, TerminalSes
 import type { TerminalShellLaunch } from "./terminalShells.js";
 import { CliWorkTracker } from "./cliWork.js";
 import type { CliWriters } from "./cliWriters.js";
+import type { CliRuntime } from "../system/cliRuntime.js";
 import { createCmdJob } from "./cmdJob.js";
 import { pinTerminalProcesses, terminalStart, terminalTree, type TerminalProcess } from "./terminalProcesses.js";
 
@@ -22,6 +23,9 @@ interface CliJobObservation {
 interface ManagedPtyInstance extends CliJobObservation {
   ptyProcess: pty.IPty;
   scrollback: string;
+  cursor: number;
+  lastOutputAt: number;
+  lastInputAt?: number;
   inputRevision: number;
   onDisconnect?: () => void;
   cli?: CliWorkTracker;
@@ -75,7 +79,7 @@ export class PtySessionManager {
   private sessions = new Map<string, ManagedPtyInstance>();
   private detachedJobs = new Map<string, CliJobObservation>();
 
-  constructor(private readonly events: PtyEvents, private readonly writers: CliWriters) {}
+  constructor(private readonly events: PtyEvents, private readonly writers: CliWriters, private readonly runtime?: CliRuntime) {}
 
   createSession(params: {
     worktreeId: string;
@@ -112,13 +116,21 @@ export class PtySessionManager {
     const startMock = process.platform === "win32" && params.agentProviderId === "mock" && !native && params.command;
     if (startMock) shell.args.push("-NoProfile", "-NoExit", "-Command", startMock);
     const job = process.platform === "win32" && native ? createCmdJob(id) ?? null : undefined;
+    const baseEnv = { ...(native?.env ?? process.env) };
+    // A server started inside a Flow terminal must not leak that terminal's
+    // identity or job ownership into a new shell.
+    for (const key of Object.keys(baseEnv)) {
+      if (/^FLOW_(?:SESSION_ID|WORKTREE_ID|WORKTREE_PATH|TERMINAL_ID|CLI_JOB|SERVER_PORT|RUNTIME_ID|MANAGED_SERVER)$/i.test(key))
+        delete baseEnv[key];
+    }
     const options: pty.IBasePtyForkOptions = {
       name: "xterm-256color",
       cols,
       rows,
       cwd: params.cwd,
       env: {
-        ...((native?.env ?? process.env) as Record<string, string>),
+        ...baseEnv as Record<string, string>,
+        ...this.runtime?.environment(baseEnv, params.linkedAgentSessionId, params.worktreeId),
         // Git for Windows login shells otherwise change directories to HOME.
         ...(ordinary?.id === "git-bash" && { CHERE_INVOKING: "1" }),
         TERM: "xterm-256color",
@@ -152,6 +164,8 @@ export class PtySessionManager {
       record,
       ptyProcess,
       scrollback: "",
+      cursor: 0,
+      lastOutputAt: Date.now(),
       inputRevision: 0,
       job,
       cli: params.agentProviderId && new CliWorkTracker(ptyProcess.pid, params.agentProviderId, native?.file, id),
@@ -159,6 +173,8 @@ export class PtySessionManager {
     this.sessions.set(id, instance);
 
     ptyProcess.onData((data) => {
+      instance.cursor += data.length;
+      instance.lastOutputAt = Date.now();
       instance.scrollback += data;
       if (instance.scrollback.length > MAX_SCROLLBACK_CHARS) {
         instance.scrollback = instance.scrollback.slice(-MAX_SCROLLBACK_CHARS);
@@ -183,13 +199,42 @@ export class PtySessionManager {
       const lineBreak = process.platform === "win32" ? "\r" : "\n";
       setTimeout(() => {
         if (this.sessions.has(id) && instance.record.status === "running") {
-          ptyProcess.write(`${params.command!.trim()}${lineBreak}`);
+          this.write(id, `${params.command!.trim()}${lineBreak}`);
         }
       }, 150);
     }
 
     this.events.onLifecycleChange();
     return record;
+  }
+
+  /** Cursors are absolute UTF-16 offsets. A slow consumer can detect evicted output. */
+  read(terminalId: string, cursor?: number, limit = 16000) {
+    const session = this.sessions.get(terminalId);
+    if (!session) throw new Error("找不到该终端，请重新列出终端。");
+    const { scrollback, cursor: latestCursor, lastOutputAt } = session;
+    if (!Number.isSafeInteger(limit) || limit < 2 || limit > MAX_SCROLLBACK_CHARS ||
+        cursor !== undefined && (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > latestCursor))
+      throw new Error("无效的输出游标或长度。");
+    const oldestCursor = latestCursor - scrollback.length;
+    let start = Math.max(oldestCursor, cursor ?? latestCursor - limit);
+    if (/[\uDC00-\uDFFF]/.test(scrollback.charAt(start - oldestCursor))) start++;
+    let nextCursor = Math.min(start + limit, latestCursor);
+    if (nextCursor > start && /[\uD800-\uDBFF]/.test(scrollback.charAt(nextCursor - oldestCursor - 1))) nextCursor--;
+    return {
+      terminal: { ...session.record }, data: scrollback.slice(start - oldestCursor, nextCursor - oldestCursor),
+      oldestCursor, latestCursor, nextCursor, lastOutputAt, lastInputAt: session.lastInputAt,
+      limited: (cursor ?? 0) < start || nextCursor < latestCursor,
+    };
+  }
+
+  rename(terminalId: string, title: string) {
+    const session = this.sessions.get(terminalId);
+    if (!session || typeof title !== "string" || !title.trim() || title.length > 160 || /[\x00-\x1f]/.test(title))
+      throw new Error("找不到终端或标题无效。");
+    session.record.title = title.trim();
+    this.events.onLifecycleChange();
+    return { ...session.record };
   }
 
   getScrollback(terminalId: string): string {
@@ -300,6 +345,7 @@ export class PtySessionManager {
     const session = this.sessions.get(terminalId);
     if (session && session.record.status === "running") {
       session.inputRevision++;
+      session.lastInputAt = Date.now();
       session.confirmation = undefined;
       session.cli?.input(data);
       session.ptyProcess.write(data);

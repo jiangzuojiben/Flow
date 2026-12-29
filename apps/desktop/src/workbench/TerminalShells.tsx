@@ -88,5 +88,39 @@ export function TerminalShellSettings() {
         <RefreshCw size={13} className={busy ? "animate-spin" : ""}/>重新检测
       </button>
     </div>
+    {window.flowDesktop?.platform === "win32" && window.flowDesktop.cliPath &&
+      <FlowCliSetting manage={window.flowDesktop.cliPath}/>}
   </>;
+}
+
+type ManagePath = NonNullable<NonNullable<Window["flowDesktop"]>["cliPath"]>;
+
+function FlowCliSetting({ manage }: { manage: ManagePath }) {
+  const [info, setInfo] = useState<Awaited<ReturnType<ManagePath>>>();
+  const [busy, setBusy] = useState(true);
+  const [failed, setFailed] = useState(false);
+  async function run(action: Parameters<ManagePath>[0]) {
+    setBusy(true);
+    setFailed(false);
+    try { setInfo(await manage(action)); }
+    catch { setFailed(true); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { void run("status"); }, [manage]);
+  const update = failed || !info ? "status" : info.installed ? "uninstall" : "install";
+  return <div className="pref-row terminal-shell-pref flow-cli-pref">
+    <div aria-live="polite">
+      <h3>Flow CLI</h3>
+      <p>内置终端可直接运行 flow status。加入用户 PATH 后，也可以在外部终端使用 flow 命令。</p>
+      {info && <p className="shell-program">{info.directory}</p>}
+      {failed ? <p className="error-text">无法确认用户 PATH，请检查安装目录和访问权限。</p> :
+        busy ? <p>正在检查命令行设置…</p> :
+        info?.changed ? <p>{info.installed ? "已加入" : "已移出"}用户 PATH，请重新打开外部终端。</p> :
+        info?.installed && <p>已加入用户 PATH</p>}
+    </div>
+    <button className="secondary" disabled={busy || (update === "install" && !info?.available)}
+      onClick={() => void run(update)}>
+      {update === "status" ? (busy ? "检测中…" : "重新检测 CLI") : update === "install" ? "加入用户 PATH" : "从用户 PATH 移除"}
+    </button>
+  </div>;
 }

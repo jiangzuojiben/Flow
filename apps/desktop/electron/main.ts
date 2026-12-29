@@ -1,6 +1,7 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, powerSaveBlocker, shell } from "electron";
 import { hostname } from "node:os";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { configureBrowserTabs } from "./browser.js";
@@ -160,12 +161,14 @@ function resolveRuntimePaths() {
   if (app.isPackaged) {
     return {
       serverEntry: join(process.resourcesPath, "server", "dist", "index.js"),
+      flowCli: join(process.resourcesPath, "bin", "flow.exe"),
       icon: join(app.getAppPath(), "dist", "flow.png"),
       indexHtml: join(app.getAppPath(), "dist", "index.html"),
     };
   }
   return {
     serverEntry: resolve(__dirname, "../../server/dist/index.js"),
+    flowCli: resolve(__dirname, "../../cli/dist/flow.exe"),
     icon: join(__dirname, process.env.FLOW_RENDERER_URL ? "../public" : "../dist", "flow.png"),
     indexHtml: resolve(__dirname, "../dist/index.html"),
   };
@@ -335,6 +338,18 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("flow:get-server-url", () => serverUrl);
   ipcMain.handle("flow:hostname", () => hostname());
+  ipcMain.handle("flow:cli-path", async (event, action: unknown) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame ||
+        process.platform !== "win32" || !(action === "status" || action === "install" || action === "uninstall"))
+      throw new Error("请从 Flow 的终端设置管理命令行。");
+    const { flowCli } = resolveRuntimePaths();
+    const args = ["cli", action, "--json"];
+    if (action !== "status") args.push("--yes");
+    const { stdout } = await promisify(execFile)(flowCli, args, { windowsHide: true, timeout: 20000 });
+    const response = JSON.parse(stdout);
+    if (response.ok !== true || typeof response.result?.installed !== "boolean") throw new Error("命令行状态读取失败。");
+    return response.result;
+  });
   ipcMain.handle("flow:get-startup-context", (event) => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
       return { skipAutoOnboarding: true, forceOnboarding: false };

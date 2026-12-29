@@ -7,9 +7,12 @@ import type { AgentSettingsService } from "./agentSettings.js";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { record, records, startAgentRpc, stringValue, type AgentRpc, type ObjectValue } from "./agentRpc.js";
 import { geminiAcpFlag } from "./cliProbe.js";
+import { ReplyImages } from "../sessions/chatImages.js";
+import { askQuestions } from "./agentQuestions.js";
 import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
 import { acpInitialize, agyVariant, effortOption, readCatalog, valuesOf } from "./acpCatalog.js";
 import { setTimeout as pause } from "node:timers/promises";
+import { planActivity } from "./turnActivity.js";
 
 type ConfigValues = Partial<Record<AgentPermission, string>>;
 const permissionValues: Partial<Record<AgentProviderId, ConfigValues>> = {
@@ -133,13 +136,14 @@ function approvalDetail(tool: ObjectValue) {
 }
 
 function toolFromUpdate(update: ObjectValue, prior?: SessionToolEvent): SessionToolEvent {
-  const name = stringValue(update.title || update.kind) || prior?.name || "工具";
+  const name = stringValue(update.title).slice(0, 500) || prior?.name || stringValue(update.kind) || "工具";
   const output = records(update.content).map(c => stringValue(record(c.content).text)).filter(Boolean).join("\n");
   const files = records(update.locations).map(item => stringValue(item.path)).filter(Boolean).slice(0, 100);
   return {
     id: String(update.toolCallId), name,
-    summary: describeTool(update) || prior?.summary || name,
-    status: update.status === "completed" ? "done" : update.status === "failed" ? "error" : "running",
+    summary: describeTool(update) || (prior?.summary !== prior?.name ? prior?.summary : undefined) || files[0] || name,
+    status: update.status === "completed" ? "done" : update.status === "failed" || update.status === "cancelled" ? "error" :
+      update.status === undefined && prior ? prior.status : "running",
     outputPreview: output ? output.slice(0, 4000) : prior?.outputPreview,
     files: files.length ? files.map(path => ({ path, action: update.kind === "read" ? "read" : "update" })) : prior?.files,
   };
@@ -188,7 +192,7 @@ export class CatalogAdapter implements AgentAdapter {
     if (!AGENT_CATALOG[this.providerId].acp && this.providerId !== "gemini") throw new Error("此智能体只支持交互式终端");
     const started = Date.now();
     const revision = this.settings.settings.revision;
-    const { file, base, env, custom, permissions } = resolveProgram(this.providerId, req.policy, "chat", this.settings);
+    const { file, base, env, custom, permissions } = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
     let legacyGemini = false;
     if (this.providerId === "gemini") {
       env.NO_BROWSER = "true";
@@ -209,6 +213,7 @@ export class CatalogAdapter implements AgentAdapter {
       env.OPENCODE_ENABLE_QUESTION_TOOL = "false";
     }
     let outputText = "", thinkingText = "", sessionId = req.providerSessionId;
+    const output = new ReplyImages();
     let provisional: { id: string; entries: ReturnType<typeof reportedCatalog> } | undefined;
     let commands = req.cachedCommands;
     const configUpdates: ObjectValue[] = [];
@@ -247,6 +252,7 @@ export class CatalogAdapter implements AgentAdapter {
           case "compaction_update":
             // The summary request can report the pre-compaction window.
             compacting = update.status === "in_progress";
+            emit({ type: "turn_progress", progress: compacting ? "compacting" : "waiting" });
             if (sessionId) emit({ type: "context_usage", providerSessionId: sessionId });
             break;
           case "config_option_update": {
@@ -257,9 +263,20 @@ export class CatalogAdapter implements AgentAdapter {
             }
             break;
           }
-          case "agent_message_chunk":
-            if (text) { outputText += text; emit({ type: "text_delta", text }); }
+          case "plan": case "plan_update": {
+            const plan = planActivity(update.entries ?? record(update.plan).items);
+            if (plan) {
+              tools.set(plan.id, plan);
+              emit({ type: "tool_activity", tool: plan });
+            }
             break;
+          }
+          case "agent_message_chunk": {
+            const block = record(update.content);
+            if (block.type === "image") output.add(block.data, block.mimeType);
+            else if (text) { outputText += text; emit({ type: "text_delta", text }); }
+            break;
+          }
           case "agent_thought_chunk":
             if (text) { thinkingText += text; emit({ type: "thinking_delta", text }); }
             break;
@@ -275,12 +292,29 @@ export class CatalogAdapter implements AgentAdapter {
       request: async (method, params, lifetime) => {
         if (method !== "session/request_permission") throw new Error("Unsupported ACP method");
         const cancelled = { outcome: { outcome: "cancelled" } };
-        if (!accepting || params.sessionId !== sessionId || req.policy === "plan_readonly") return cancelled;
+        if (!accepting || params.sessionId !== sessionId) return cancelled;
         const tool = record(params.toolCall);
         const options = records(params.options).flatMap(o => {
           const optionId = stringValue(o.optionId);
           return optionId ? [{ optionId, kind: stringValue(o.kind), name: stringValue(o.name) || optionId }] : [];
         });
+        // These dialects send questions through the permission transport.
+        // A permission preset must never choose an answer for the user.
+        const metadata = record(tool._meta);
+        if (this.providerId === "qwen-code" && metadata.qwenInteractionKind === "user_question") {
+          if (!req.interactiveChat) return cancelled;
+          const answers = await askQuestions("qwen-code", req.sessionId, metadata.qwenQuestions, this.approvals, lifetime);
+          return answers ? { outcome: { outcome: "selected", optionId: "proceed_once" }, answers } : cancelled;
+        }
+        if (this.providerId === "antigravity" && stringValue(tool.toolCallId).startsWith("interaction_")) {
+          if (!req.interactiveChat || !options.length || new Set(options.map(o => o.optionId)).size !== options.length) return cancelled;
+          const answers = await askQuestions("antigravity", req.sessionId, [{
+            question: tool.title, options: options.map(o => ({ label: o.name })),
+          }], this.approvals, lifetime);
+          const choice = options.find(o => o.name === answers?.["0"]);
+          return choice ? { outcome: { outcome: "selected", optionId: choice.optionId } } : cancelled;
+        }
+        if (req.policy === "plan_readonly") return cancelled;
         // Never record a permanent grant on behalf of the user.
         const once = req.policy === "full-access" && options.find(o => o.kind === "allow_once");
         const detail = approvalDetail(tool);
@@ -355,16 +389,17 @@ export class CatalogAdapter implements AgentAdapter {
       // requested mode or model failed and the CLI wrote no transcript.
       if (sessionId !== req.providerSessionId) emit({ type: "session_init", providerSessionId: sessionId });
       const text = await cliPrompt(req, commands);
+      if (req.providerSessionId) emit({ type: "turn_progress", progress: "waiting" });
       accepting = true;
       const result = await rpc.call("session/prompt", { sessionId, prompt: [
         { type: "text", text }, ...(req.images ?? []).map(img => ({ type: "image", mimeType: img.mime, data: img.base64 })),
       ] }, 0);
       if (result.stopReason === "cancelled") throw new Error("智能体取消了请求");
       if (result.stopReason === "refusal" && !outputText) throw new Error("智能体拒绝了请求");
-      if (!outputText && !tools.size && !thinkingText) throw new Error("智能体没有返回内容，请检查模型和登录状态");
+      if (!outputText && !tools.size && !thinkingText && !output.items.length) throw new Error("智能体没有返回内容，请检查模型和登录状态");
       const durationMs = Date.now() - started;
       emit({ type: "turn_done", outputText, exitCode: 0, durationMs });
-      return { outputText, thinkingText, providerSessionId: sessionId, durationMs, exitCode: 0 };
+      return { outputText, outputImages: output.items, thinkingText, providerSessionId: sessionId, durationMs, exitCode: 0 };
     } finally {
       accepting = false;
       await rpc.close();

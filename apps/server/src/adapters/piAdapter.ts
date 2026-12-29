@@ -42,7 +42,7 @@ export class PiAdapter implements AgentAdapter {
   async runTurn(req: AgentTurnRequest, emit: (event: AgentStreamEvent) => void, signal: AbortSignal) {
     const started = Date.now();
     const revision = this.settings.settings.revision;
-    const { file, base, env, custom, permissions } = resolveProgram("pi", req.policy, "chat", this.settings);
+    const { file, base, env, custom, permissions } = resolveProgram("pi", req.policy, "chat", this.settings, req.sessionId);
     if (req.policy === "plan_readonly") await requirePiLimitedTools({ file, env, cwd: req.cwd }, signal);
     const args = [...base, "--mode", "rpc", ...custom, ...permissions];
     if (req.providerSessionId) {

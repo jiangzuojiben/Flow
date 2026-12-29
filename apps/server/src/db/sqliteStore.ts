@@ -560,8 +560,20 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'unconfirmed'").get()) {
       this.db.exec("ALTER TABLE queued_prompts ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0");
     }
+    for (const name of ["queued_id", "reply_id", "user_id", "input_hash"]) {
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queue_receipts') WHERE name = ?").get(name))
+        this.db.exec("ALTER TABLE queue_receipts ADD COLUMN " + name + " TEXT");
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_queue_receipt_prompt ON queue_receipts(queued_id);
+      CREATE INDEX IF NOT EXISTS idx_queue_receipt_reply ON queue_receipts(reply_id);
+      CREATE INDEX IF NOT EXISTS idx_queue_receipt_token ON queue_receipts(request_id);
+    `);
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'steered_to'").get()) {
       this.db.exec("ALTER TABLE session_messages ADD COLUMN steered_to TEXT");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'duration_ms'").get()) {
+      this.db.exec("ALTER TABLE session_messages ADD COLUMN duration_ms INTEGER");
     }
 
     // Safe additive migrations for existing Step 1/2 SQLite databases
@@ -1130,19 +1142,21 @@ export class FlowSqliteStore {
     });
   }
 
-  insertSessionMessage(message: import("@flow/shared").SessionMessageRecord, images?: ChatImage[], queuedId?: string): void {
+  insertSessionMessage(message: import("@flow/shared").SessionMessageRecord, images?: ChatImage[], queuedId?: string, replyId?: string): void {
     this.runInTx(() => {
       if (queuedId) {
         const removed = this.db.prepare("DELETE FROM queued_prompts WHERE session_id = ? AND id = ? AND paused = 0 AND unconfirmed = 0")
           .run(message.sessionId, queuedId);
         if (removed.changes !== 1) throw new Error("待发消息已变更，请重新确认。");
+        this.db.prepare("UPDATE queue_receipts SET user_id = ?, reply_id = ? WHERE session_id = ? AND queued_id = ?")
+          .run(message.id, replyId ?? message.steeredTo ?? null, message.sessionId, queuedId);
       }
       this.db
         .prepare(
           `INSERT INTO session_messages (
              id, session_id, role, source, external_id, content, thinking,
-             tool_events_json, status, created_at, steered_to
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             tool_events_json, status, created_at, steered_to, duration_ms
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           message.id,
@@ -1155,13 +1169,16 @@ export class FlowSqliteStore {
           JSON.stringify(message.toolEvents),
           message.status,
           message.createdAt,
-          message.steeredTo ?? null
+          message.steeredTo ?? null,
+          message.durationMs ?? null
         );
-      if (images?.length) {
-        const insert = this.db.prepare("INSERT INTO session_images (message_id, position, name, mime, data) VALUES (?, ?, ?, ?, ?)");
-        images.forEach((image, position) => insert.run(message.id, position, image.name, image.mime, Buffer.from(image.base64, "base64")));
-      }
+      if (images?.length) this.insertMessageImages(message.id, images);
     });
+  }
+
+  insertMessageImages(messageId: string, images: ChatImage[]) {
+    const insert = this.db.prepare("INSERT INTO session_images (message_id, position, name, mime, data) VALUES (?, ?, ?, ?, ?)");
+    images.forEach((image, position) => insert.run(messageId, position, image.name, image.mime, Buffer.from(image.base64, "base64")));
   }
 
   getMessageImages(messageId: string): ChatImage[] {
@@ -1177,7 +1194,7 @@ export class FlowSqliteStore {
     patch: Partial<
       Pick<
         import("@flow/shared").SessionMessageRecord,
-        "content" | "thinking" | "toolEvents" | "status" | "externalId"
+        "content" | "thinking" | "toolEvents" | "status" | "externalId" | "durationMs"
       >
     >
   ): void {
@@ -1191,7 +1208,7 @@ export class FlowSqliteStore {
       this.db
         .prepare(
           `UPDATE session_messages
-           SET content = ?, thinking = ?, tool_events_json = ?, status = ?, external_id = ?
+           SET content = ?, thinking = ?, tool_events_json = ?, status = ?, external_id = ?, duration_ms = ?
            WHERE id = ?`
         )
         .run(
@@ -1200,6 +1217,7 @@ export class FlowSqliteStore {
           JSON.stringify(next.toolEvents),
           next.status,
           next.externalId ?? null,
+          next.durationMs ?? null,
           messageId
         );
     });
@@ -1236,6 +1254,20 @@ export class FlowSqliteStore {
           m.steered_to IS NULL, m.rowid`)
       .all(sessionId) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSessionMessage(r));
+  }
+
+  getReply(messageId: string) {
+    const row = this.db.prepare(`SELECT m.*, (SELECT count(*) FROM session_images i WHERE i.message_id = m.id) AS image_count
+      FROM session_messages m WHERE id = ? AND role = 'assistant'`).get(messageId);
+    if (!row) throw new Error("找不到对应的回复，请核对请求 ID。");
+    return this.mapSessionMessage(row);
+  }
+
+  isLatestReply(sessionId: string, messageId: string): boolean {
+    // Steered inputs are displayed before their reply, even if inserted later.
+    const row = this.db.prepare(`SELECT id, role, status FROM session_messages
+      WHERE session_id = ? AND steered_to IS NULL ORDER BY created_at DESC, rowid DESC LIMIT 1`).get(sessionId);
+    return row?.id === messageId && row.role === "assistant" && row.status === "completed";
   }
 
   hasMessageExternalId(sessionId: string, externalId: string): boolean {
@@ -2487,6 +2519,21 @@ export class FlowSqliteStore {
       )
       .run(record.projectId, record.epicId, JSON.stringify(record), record.status, record.updatedAt);
   }
+  /** The desktop shows a short newest-first tail. CLI cursors page forward
+   * across the journal, including after a long disconnect. */
+  listEvents(since?: number, limit = 50) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 10000 ||
+        since !== undefined && (!Number.isSafeInteger(since) || since < 0)) throw new Error("无效的事件游标或数量。");
+    const rows = since === undefined ?
+      this.db.prepare("SELECT * FROM domain_events ORDER BY seq DESC LIMIT ?").all(limit).reverse() :
+      this.db.prepare("SELECT * FROM domain_events WHERE seq > ? ORDER BY seq LIMIT ?").all(since, limit + 1);
+    const events = rows.slice(0, limit).map((r): DomainEventRecord => ({
+      seq: Number(r.seq), id: String(r.id), type: String(r.type), entityId: String(r.entity_id),
+      payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>, createdAt: String(r.created_at),
+    }));
+    return { events, more: rows.length > limit, nextSince: events.at(-1)?.seq ?? since ?? 0 };
+  }
+
   getSnapshot(): AppStateSnapshot {
     const projectRows = this.db
       .prepare("SELECT * FROM projects ORDER BY created_at ASC")
@@ -2533,9 +2580,6 @@ export class FlowSqliteStore {
     const gateRows = this.db
       .prepare("SELECT * FROM decision_gates ORDER BY created_at DESC")
       .all() as Array<Record<string, unknown>>;
-    const eventRows = this.db
-      .prepare("SELECT * FROM domain_events ORDER BY seq DESC LIMIT 40")
-      .all() as Array<Record<string, unknown>>;
 
     const queues = queuePreviews(this.db);
     const epicAutoRuns = this.epicAutoRunsProvider();
@@ -2567,14 +2611,7 @@ export class FlowSqliteStore {
         .map(r => JSON.parse(String(r.record_json)) as LocalTempTicketRecord),
       decisionGates: gateRows.map((r) => this.mapGate(r)),
       ...this.agentState(),
-      recentEvents: eventRows.map((r) => ({
-        seq: Number(r.seq),
-        id: String(r.id),
-        type: String(r.type),
-        entityId: String(r.entity_id),
-        payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>,
-        createdAt: String(r.created_at),
-      })),
+      recentEvents: this.listEvents(undefined, 40).events.reverse(),
     };
   }
 
@@ -2691,6 +2728,7 @@ export class FlowSqliteStore {
       content: String(r.content),
       thinking: r.thinking ? String(r.thinking) : undefined,
       toolEvents: JSON.parse(String(r.tool_events_json || "[]")),
+      durationMs: r.duration_ms == null ? undefined : Number(r.duration_ms),
       status: String(r.status) as import("@flow/shared").SessionMessageRecord["status"],
       createdAt: String(r.created_at),
     };

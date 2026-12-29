@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -11,8 +11,9 @@ import { pathToFileURL } from "node:url";
 import { _electron as electron } from "playwright-core";
 import { bindTestPort } from "./test-port.mjs";
 
-const unpackedDir = resolve("release/win-unpacked");
+const unpackedDir = resolve(process.env.FLOW_PACKAGE_DIR || "release/win-unpacked");
 const flowExe = join(unpackedDir, "Flow.exe");
+const bin = join(unpackedDir, "resources/bin");
 
 async function freePort(except) {
   const srv = createServer();
@@ -33,6 +34,9 @@ async function cleanupTempDir(dir) {
 function assertPackagedLayout() {
   const required = [
     flowExe,
+    join(bin, "flow.exe"),
+    join(bin, "flow.mjs"),
+    join(bin, "flow.cmd"),
     join(unpackedDir, "resources/app.asar"),
     join(unpackedDir, "resources/app-update.yml"),
     join(unpackedDir, "resources/server/dist/index.js"),
@@ -44,6 +48,106 @@ function assertPackagedLayout() {
   ];
   for (const file of required) {
     assert.ok(existsSync(file), `Missing packaged file: ${file}`);
+  }
+}
+
+async function verifyPackagedCli() {
+  const version = JSON.parse(readFileSync(join(unpackedDir, "resources/server/package.json"), "utf8")).version;
+  const options = { windowsHide: true, encoding: "utf8", cwd: tmpdir(), timeout: 15000 };
+  const cli = join(bin, "flow.exe");
+  assert.equal(execFileSync(cli, ["--version"], options).trim(), version);
+  const spec = JSON.parse(execFileSync(cli, ["schema", "session.send", "--json"], options));
+  assert.ok(spec.ok && spec.result.required.includes("prompt"));
+  const child = spawn(process.execPath, [resolve(import.meta.dirname, "flow-cli-runtime-check.mjs"), bin], {
+    windowsHide: true, stdio: "inherit", cwd: tmpdir(),
+  });
+  const [code] = await once(child, "exit");
+  assert.equal(code, 0, "Packaged CLI was unable to serve a private workspace");
+  console.log("[package-check] Standalone flow.exe, CLI schema and server lifecycle verified.");
+}
+
+async function verifyPackagedColdOpen() {
+  const dir = mkdtempSync(join(tmpdir(), "flow-pkg-open-"));
+  const data = join(dir, "新工作台");
+  const hint = join(data, "cli-runtime.json");
+  const port = await freePort();
+  const env = {
+    ...process.env, FLOW_SMOKE_TEST: "1", FLOW_ALLOW_MULTI_INSTANCE: "1", CODEX_HOME: join(dir, "codex"),
+  };
+  for (const key of ["ELECTRON_RUN_AS_NODE", "FLOW_SERVER_URL", "FLOW_RUNTIME_ID", "FLOW_RENDERER_URL",
+    "FLOW_E2E", "FLOW_TEST_SPLASH", "FLOW_NODE_BINARY"]) delete env[key];
+  try {
+    // Synchronous readers must receive EOF while the detached app is still
+    // running. Inheriting an extra stdout handle hangs them until app exit.
+    const request = JSON.parse(execFileSync(join(bin, "flow.exe"),
+      ["open", "--port", port, "--data-dir", data, "--no-wait", "--json"],
+      { env, cwd: dir, windowsHide: true, encoding: "utf8", timeout: 15000 }));
+    assert.ok(request.ok && request.result.requested);
+    const until = Date.now() + 30000;
+    while (!existsSync(hint) && Date.now() < until) await pause(20);
+    assert.ok(existsSync(hint), "Cold open did not release the output pipe before desktop shutdown");
+    assert.equal(JSON.parse(readFileSync(hint, "utf8")).port, Number(port));
+    while (existsSync(hint) && Date.now() < until) await pause(100);
+    assert.ok(!existsSync(hint), "Cold open did not shut down");
+    assert.ok(existsSync(join(data, "desktop-profile")) && existsSync(join(data, "state.sqlite")));
+    console.log("[package-check] Cold CLI open released stdout, started the isolated desktop and exited cleanly.");
+  } finally {
+    if (!existsSync(hint)) await cleanupTempDir(dir);
+  }
+}
+
+async function verifyPackagedDesktopCli() {
+  const dir = mkdtempSync(join(tmpdir(), "flow-pkg-cli-"));
+  const project = join(dir, "离线工作区");
+  mkdirSync(project);
+  const port = await freePort();
+  const env = {
+    ...process.env, FLOW_SERVER_PORT: port, FLOW_DATA_DIR: join(dir, "data"),
+    FLOW_ALLOW_MULTI_INSTANCE: "0", FLOW_E2E: "1", CODEX_HOME: join(dir, "codex"),
+  };
+  for (const key of ["ELECTRON_RUN_AS_NODE", "FLOW_SERVER_URL", "FLOW_RUNTIME_ID", "FLOW_RENDERER_URL",
+    "FLOW_SMOKE_TEST", "FLOW_TEST_SPLASH", "FLOW_NODE_BINARY", "FLOW_WORKTREE_ID", "FLOW_SESSION_ID", "FLOW_TERMINAL_ID"])
+    delete env[key];
+  const cli = (...args) => {
+    const data = execFileSync(join(bin, "flow.exe"), [...args, "--json"], {
+      env, cwd: project, windowsHide: true, encoding: "utf8", timeout: 20000, maxBuffer: 4 * 1024 * 1024,
+    });
+    const response = JSON.parse(data);
+    assert.ok(response.ok, data);
+    return response.result;
+  };
+  let app;
+  try {
+    app = await electron.launch({
+      executablePath: flowExe, args: ["--user-data-dir=" + join(env.FLOW_DATA_DIR, "desktop-profile")], env, timeout: 30000,
+    });
+    const page = await app.firstWindow();
+    page.setDefaultTimeout(15000);
+    const until = Date.now() + 15000;
+    while (!cli("status").app.running) {
+      assert.ok(Date.now() < until, "Packaged desktop did not register with the CLI");
+      await pause(250);
+    }
+    const opened = cli("open", ".", "--timeout", "15");
+    const { worktree: mainWorktree } = cli("worktree", "current");
+    assert.ok(opened.ready && opened.worktreeId === mainWorktree.id);
+    assert.equal(opened.runtimeId, cli("status").runtime.runtimeId);
+    const chat = cli("agent", "launch", "--agent", "mock", "--surface", "chat", "--focus", "--prompt", "离线验收", "--wait");
+    assert.equal(chat.worktreeId, mainWorktree.id);
+    assert.equal(chat.navigated, true);
+    assert.equal(chat.outcome, "success");
+    await page.locator(".from-agent .message-actions").filter({ hasText: "用时" }).waitFor();
+    assert.equal(cli("agent", "read", chat.sessionId).messages.at(-1).content, chat.message.content);
+    const { handle } = cli("terminal", "create", "--shell", "cmd");
+    const input = cli("terminal", "send", handle, "--text", "flow --version", "--enter");
+    const output = cli("terminal", "wait", handle, "--cursor", String(input.cursor), "--for", "output",
+      "--text", cli("version"), "--timeout", "10");
+    assert.ok(output.met, "A terminal in packaged Flow could not find its own Flow CLI");
+    cli("terminal", "close", handle, "--yes");
+    console.log("[package-check] Desktop, packaged CLI, offline reply and nested terminal invocation passed.");
+  } finally {
+    await app?.close().catch(() => {});
+    await cleanupTempDir(dir);
   }
 }
 
@@ -146,7 +250,10 @@ async function verifyMissingNodeSplashInPackage() {
 }
 
 assertPackagedLayout();
+await verifyPackagedCli();
 await verifyPackagedWindowsShell();
 await verifyPackagedSmokeTest();
+await verifyPackagedColdOpen();
+await verifyPackagedDesktopCli();
 await verifyMissingNodeSplashInPackage();
 console.log("All packaged Flow.exe verification checks passed!");

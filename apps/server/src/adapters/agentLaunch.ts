@@ -7,7 +7,7 @@ import type { InteractiveCliLaunchSpec, InteractiveParams } from "./types.js";
 import type { AgentSettingsService } from "./agentSettings.js";
 
 export function resolveProgram(
-  id: AgentProviderId, policy: AgentPermission, surface: SessionSurfaceMode, settings?: AgentSettingsService
+  id: AgentProviderId, policy: AgentPermission, surface: SessionSurfaceMode, settings?: AgentSettingsService, sessionId?: string
 ) {
   const agent = settings?.assertAvailable(id, surface, policy);
   const profile = settings?.settings.profiles[id];
@@ -25,6 +25,7 @@ export function resolveProgram(
         process.platform === "win32" && Object.hasOwn(overrides, name)) delete env[key];
   }
   Object.assign(env, overrides);
+  if (sessionId) Object.assign(env, settings?.cliEnvironment?.(env, sessionId));
   // An ACP program has its own subcommand. Never forward terminal-only
   // positional arguments such as "chat --tui" to the stdio transport.
   const acp = surface === "chat" && AGENT_CATALOG[id].acp;

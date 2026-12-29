@@ -67,6 +67,9 @@ export interface FlowDesktopBridge {
   getWindowZoom: () => number;
   getServerUrl: () => Promise<string>;
   getStartupContext: () => Promise<StartupContext>;
+  cliPath?: (action: "status" | "install" | "uninstall") => Promise<{
+    installed: boolean; available: boolean; directory: string; changed: boolean;
+  }>;
   onOpenProjectPath: (callback: (dirPath: string) => void) => () => void;
   getAppVersion: () => Promise<string>;
   getUpdateState: () => Promise<AppUpdateState>;

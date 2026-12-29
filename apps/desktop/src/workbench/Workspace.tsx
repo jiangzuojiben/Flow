@@ -87,6 +87,11 @@ function normalizePathKey(path: string) {
 function openOrImportProjectPath(dirPath: string) {
   const key = normalizePathKey(dirPath);
   const snap = flow().snapshot;
+  const checkout = snap.worktrees.find(w => normalizePathKey(w.path) === key);
+  if (checkout) {
+    flow().selectWorktree(checkout.id);
+    return;
+  }
   const existing = snap.projects.find(p => normalizePathKey(p.repoPath) === key);
   if (existing) {
     const wt = snap.worktrees.find(w => w.projectId === existing.id && w.isMainCheckout)
