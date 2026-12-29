@@ -69,10 +69,11 @@ function getStrictBumpParentSha(headSha) {
 function listRegressionRuns(repo, sha) {
   const raw = gh([
     "api",
-    `repos/${repo}/actions/workflows/regression.yml/runs?head_sha=${sha}&event=push&per_page=10`,
+    `repos/${repo}/actions/workflows/regression.yml/runs?branch=main&head_sha=${sha}&per_page=20`,
   ]);
   const data = JSON.parse(raw);
-  return Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  return runs.filter((r) => ["push", "workflow_dispatch"].includes(r.event) && r.head_branch === "main");
 }
 
 async function ensureRegressionPassed(repo, headSha, parentSha, wait) {

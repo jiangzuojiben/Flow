@@ -3,7 +3,7 @@ name: PR auto-merge
 on:
   pull_request:
     branches: [main]
-    types: [opened, reopened, ready_for_review, unlabeled]
+    types: [opened, reopened, ready_for_review, labeled, unlabeled]
 
 permissions:
   contents: write
@@ -39,7 +39,23 @@ jobs:
 
             const labels = (pr.labels || []).map(l => l.name);
             if (labels.includes('no-auto-merge')) {
-              core.info(`PR #${pr.number} has label "no-auto-merge"; skipping auto-merge.`);
+              const checkState = await github.graphql(
+                `query($id: ID!) { node(id: $id) { ... on PullRequest { autoMergeRequest { enabledAt } } } }`,
+                { id: pr.node_id }
+              );
+              if (checkState?.node?.autoMergeRequest) {
+                await github.graphql(
+                  `mutation($id: ID!) { disablePullRequestAutoMerge(input: { pullRequestId: $id }) { pullRequest { number } } }`,
+                  { id: pr.node_id }
+                );
+                core.info(`Disabled auto-merge on PR #${pr.number} because label "no-auto-merge" is present.`);
+              } else {
+                core.info(`PR #${pr.number} has label "no-auto-merge"; skipping auto-merge.`);
+              }
+              return;
+            }
+            if (context.payload.action === 'labeled') {
+              core.info('Ignoring unrelated label event.');
               return;
             }
 

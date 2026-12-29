@@ -77,9 +77,11 @@ function getOriginMainInfo(repo) {
 function checkMainRegressionPreflight(repo, mainSha) {
   const data = ghJson([
     "api",
-    `repos/${repo}/actions/workflows/regression.yml/runs?head_sha=${mainSha}&event=push&per_page=10`,
+    `repos/${repo}/actions/workflows/regression.yml/runs?branch=main&head_sha=${mainSha}&per_page=20`,
   ]);
-  const runs = Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  const runs = (Array.isArray(data.workflow_runs) ? data.workflow_runs : []).filter(
+    (r) => ["push", "workflow_dispatch"].includes(r.event) && r.head_branch === "main"
+  );
   const passed = runs.find((r) => r.status === "completed" && r.conclusion === "success");
   if (passed) {
     console.log(`[release-ship] origin/main (${mainSha.slice(0, 12)}) Windows regression PASSED: ${passed.html_url}`);
