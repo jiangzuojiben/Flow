@@ -365,6 +365,19 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     adapters,
   });
   store.setMergeTrainsProvider(() => delivery.listMergeTrain());
+  tickets.setEpicHooks({
+    isEpicAutoRunning: (projectId, epicId) => {
+      const rec = epicRunner.list().find(r => r.projectId === projectId && r.epicId === epicId);
+      if (!rec) return false;
+      return rec.status === "running" || Boolean(rec.worktreeId && epicRunner.isWorktreeBusy(rec.worktreeId));
+    },
+    isEpicLanding: (projectId, epicId) => Boolean(delivery.getTrainEntry({ projectId, epicId })),
+    isTicketVerifyRunning: (projectId, ticketId) => ticketVerify.isTicketBusy(projectId, ticketId),
+    inspectEpicDelivery: target => delivery.inspect(target),
+    onEpicDeleted: () => {
+      epicRunner.reloadFromStore();
+    },
+  });
 
   function assertMainNotInPreview(wt: WorktreeRecord, actionLabel: string) {
     if (!wt.isMainCheckout) return;
@@ -1209,6 +1222,14 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.claimTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.claim.batch":
         return await tickets.claimTicketsBatch(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.update":
+        return await tickets.updateEpic(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.delete":
+        return await tickets.deleteEpic(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.batch.update":
+        return await tickets.batchUpdateTickets(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.batch.delete":
+        return await tickets.batchDeleteTickets(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.update":
         return await tickets.updateTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.delete":
