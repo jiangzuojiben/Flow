@@ -58,6 +58,7 @@ import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
 import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
 import type { IntegrationCommand, IntegrationResults } from "./integration.js";
+import type { DeliveryCommand, DeliveryResults } from "./delivery.js";
 
 export interface WorkspaceSearchOptions {
   caseSensitive?: boolean;
@@ -98,6 +99,7 @@ export type SideQuestionFrame = { delta: string } | { result: { answer: string }
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
   | IntegrationCommand
+  | DeliveryCommand
   | { type: "team.tasks.start"; plan: DispatchPlan }
   | { type: "team.tasks.control"; command: DispatchControl }
   | { type: "team.tasks.get"; runId: string }
@@ -734,7 +736,7 @@ export type MainPreviewStopResult =
   | { status: "stopped"; projectId: string; restoredBranch?: string; restoredHead: string }
   | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
 
-export type FlowCommandResultMap = IntegrationResults & {
+export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
   "team.tasks.get": { run: TaskDispatch };

@@ -17,6 +17,8 @@ import { FlowSqliteStore } from "./db/sqliteStore.js";
 import { renameReviewNotes, reviewNotes } from "./db/reviewNotes.js";
 import { formatMainPreviewGuardMessage, GitWorktreeManager } from "./git/worktreeManager.js";
 import { WorktreeIntegration } from "./git/integration.js";
+import { DeliveryService } from "./delivery/delivery.js";
+import type { GithubApi } from "./delivery/githubApi.js";
 import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
@@ -46,6 +48,8 @@ import { HubClient } from "./hub/hubClient.js";
 
 export interface FlowServerOptions {
   dataDir: string;
+  /** Only supplied in-process by the offline integration fixtures. */
+  githubApi?: GithubApi;
   port?: number;
   host?: string;
 }
@@ -242,6 +246,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   // Child worktrees and pipelines don't have rows while Git prepares them.
   const preparingCheckouts = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string, owner?: EpicAutoRunRecord) {
+    if (deliveryDesk.busy(id)) throw new Error("工作树正在测试或提交 GitHub 操作，请稍后再试。");
     if (
       gitOperations.has(id) ||
       rewinds.inProgress(id) ||
@@ -256,16 +261,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   }
 
   function ensureGitIdle(id?: string) {
+    if (id && deliveryDesk.busy(id)) throw new Error("工作树正在测试或提交 GitHub 操作，请稍后再试。");
     if (id && rewinds.inProgress(id)) throw new Error("正在回退聊天，请稍后再试。");
     if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
   }
 
   function integrationBusy(id: string) {
+    if (deliveryDesk.busy(id)) return "正在测试或提交 GitHub 操作";
     try { ensureIdle(id); } catch { return "有任务正在运行"; }
     if (ptys.listSessions().some(t => t.worktreeId === id && t.status === "running" && t.linkedAgentSessionId))
       return "有智能体正在使用 CLI，请先切回聊天";
   }
   const integrationJobs = new Set<Promise<unknown>>();
+  const deliveryDesk = new DeliveryService(store, { busy: integrationBusy, refresh: refreshWorktree }, options.githubApi);
   const integrations = new WorktreeIntegration(store, worktrees, {
     busy: integrationBusy,
     terminalOpen: id => ptys.listSessions().some(t => t.worktreeId === id && t.status === "running"),
@@ -315,7 +323,14 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     cmd: C, signal?: AbortSignal, onSideText?: (delta: string) => void
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
-    if ((gitOperations.size || rewinds.busy) && cmd.type !== "session.rewind") {
+    if (cmd.type === "workflow.save" || cmd.type === "workflow.seedTemplates" || cmd.type === "workflow.fromPlan") {
+      // These commands mirror files in the project root, even when their UI
+      // was opened in another checkout.
+      const projectId = cmd.type === "workflow.fromPlan" ? store.getPlan(cmd.planId)?.projectId : cmd.projectId;
+      if (projectId) ensureGitIdle(store.listWorktreesForProject(projectId).find(w => w.isMainCheckout)?.id);
+    }
+    if ((gitOperations.size || rewinds.busy || /^(files\.(save|create|mkdir|rename)|worktree\.checkpoint|workflow\.run\.(start|resume)|team\.pipeline\.start)$/.test(cmd.type))
+      && cmd.type !== "session.rewind" && !cmd.type.startsWith("delivery.")) {
       const id = cmd.type === "session.fork" || cmd.type === "session.rewind.preview" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
         "worktreeId" in cmd ? cmd.worktreeId :
         cmd.type === "worktree.preview.refresh" || cmd.type === "worktree.preview.stop"
@@ -563,6 +578,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { file } as FlowCommandResultMap[C["type"]];
       }
 
+      case "delivery.activity":
+      case "delivery.context":
+      case "delivery.tests":
+      case "delivery.start":
+      case "delivery.stop":
+      case "delivery.github":
+      case "delivery.check":
+      case "delivery.publish": {
+        const job = deliveryDesk.execute(cmd);
+        integrationJobs.add(job);
+        try { return await job as FlowCommandResultMap[C["type"]]; }
+        finally { integrationJobs.delete(job); }
+      }
       case "worktree.catalog":
       case "worktree.compare":
       case "worktree.mergePatch":
@@ -1071,7 +1099,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "gate.resolve": {
         const gate = store.runInTx(() => {
           const decision = store.resolveDecisionGate(cmd.gateId, cmd.optionId, cmd.note);
-          if (decision.sourceType === "workflow" && gitOperations.size) {
+          if (decision.sourceType === "workflow") {
+            // A workflow awaiting approval isn't running. An independent
+            // verification may have leased its checkout while it waited.
             ensureGitIdle(store.getWorkflowRun(decision.sourceId)?.worktreeId);
           }
           workflows.onGateResolved(decision);
@@ -1305,6 +1335,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     executeCommand,
     close: async () => {
       closing = true;
+      await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);
       await Promise.all([epicRunner.close(), dispatcher.close()]);
       await Promise.allSettled(landings.keys());

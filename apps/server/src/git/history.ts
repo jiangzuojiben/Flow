@@ -75,6 +75,21 @@ export async function readHistory(wt: WorktreeRecord, cmd: HistoryRequest): Prom
 async function resolveRange(wt: WorktreeRecord, scope: GitComparison): Promise<Omit<GitHistoryDiff, "changedFiles">> {
   await checkRoot(wt);
   if (scope?.kind === "branch") {
+    if (scope.expected) {
+      // PR review is bound to the displayed pair. A local tracking ref is
+      // sufficient, but a stale local branch must never silently substitute.
+      const { head, target } = scope.expected;
+      if (!scope.baseRef?.startsWith("refs/heads/") || !objectId.test(target) || !objectId.test(head))
+        throw new Error(stale);
+      const refs = [scope.baseRef, "refs/remotes/origin/" + scope.baseRef.slice(11)];
+      if (!(await branches(wt)).some(b => refs.includes(b.ref) && b.sha === target))
+        throw new Error("本地还没有匹配 PR 的目标分支版本。请同步 origin 或在 GitHub 核对。");
+      if ((await git(wt, ["rev-parse", "--verify", "HEAD"])).trim() !== head)
+        throw new Error("本地提交与 PR 不一致。请同步来源分支并刷新。");
+      const baseCommit = (await git(wt, ["merge-base", "--all", target, head]).catch(() => "")).trim();
+      if (!objectId.test(baseCommit)) throw new Error("无法确定唯一的共同祖先，请在 GitHub 核对。");
+      return { baseCommit, headCommit: head };
+    }
     const base = scope.baseRef === null && !wt.isMainCheckout ? wt.baseCommit :
       (await branches(wt)).find(b => b.ref === scope.baseRef)?.sha;
     if (!base || !objectId.test(base)) throw new Error("请选择有效的对比分支。");

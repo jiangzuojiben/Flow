@@ -3,7 +3,7 @@ import {
   ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
   CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, GitMerge, House, Layers,
   Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Play, Plus, RefreshCw, RotateCcw,
-  Search, Settings, Sparkles, SquareTerminal, Trash2, Users, X,
+  Search, Settings, Sparkles, SquareTerminal, TestTubeDiagonal, Trash2, Users, X,
 } from "lucide-react";
 import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
@@ -306,6 +306,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <Action icon={<SquareTerminal/>} onClick={() => { flow().selectWorktree(wt.id); report(newTerminal()); }}>新建终端</Action>
         <Action icon={<MessagesSquare/>} onClick={browse}>查看工作区会话</Action>
         {row.project.isGitRepo && <Action icon={<GitMerge/>} onClick={() => openIntegration(wt)}>工作树与合并</Action>}
+        {row.project.isGitRepo && <Action icon={<TestTubeDiagonal/>} onClick={() => show({ type: "delivery", worktreeId: wt.id })}>测试与 PR</Action>}
         {!wt.isMainCheckout && project?.isGitRepo && <>
           <hr/>
           {isPreviewSource ? <>

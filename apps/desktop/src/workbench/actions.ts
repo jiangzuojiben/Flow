@@ -27,6 +27,9 @@ export type Overlay =
   | { type: "renameEntry"; wt: WorktreeRecord; path: string; directory: boolean }
   | { type: "commit"; wt: WorktreeRecord }
   | { type: "integration"; worktreeId: string; source?: string; batch?: { title: string; branches: Record<string, string> } }
+  | { type: "delivery"; worktreeId: string; targetId?: string; base?: string; tab?: "tests" | "pr" | "ci" | "accept";
+      afterMerge?: { source: string; head: string };
+      batch?: { title: string; branches: Record<string, string> } }
   | { type: "review"; scope: CodeContext; edit?: ReviewNote }
   | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
   | { type: "editWorktree"; wt: WorktreeRecord }

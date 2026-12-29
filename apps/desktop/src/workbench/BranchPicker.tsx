@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ArrowRight, GitBranch, GitMerge, Plus, Search } from "lucide-react";
+import { ArrowRight, GitBranch, GitMerge, Plus, Search, TestTubeDiagonal } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { assertSaved, createWorktree, flow, notice, openIntegration, show } from "./actions";
@@ -64,6 +64,7 @@ function BranchList({ wt }: { wt: WorktreeRecord }) {
     </div>
     <hr/>
     <Action icon={<GitMerge/>} onClick={() => openIntegration(wt)}>工作树与合并</Action>
+    <Action icon={<TestTubeDiagonal/>} onClick={() => show({ type: "delivery", worktreeId: wt.id })}>测试与 PR</Action>
     <Action icon={<Plus/>} shortcut="newWorkspace" onClick={() => createWorktree(project)}>新建工作区</Action>
   </>;
 }
