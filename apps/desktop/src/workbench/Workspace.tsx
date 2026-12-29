@@ -311,8 +311,10 @@ export function Workspace() {
       </div>}
       {active !== "workspace" ? <Features wt={wt}/> : wt ? <div className="ticket-workspace">
         <MainPreviewBanner wt={wt}/>
-        <TicketReview wt={wt}/>
-        <Panes wt={wt} key={wt.id + wt.branch}/>
+        <div className="ticket-workspace-body">
+          <Panes wt={wt} key={wt.id + wt.branch}/>
+          <TicketReview wt={wt}/>
+        </div>
       </div> : <Welcome/>}
       {right && <div className={"inspector-host" + (compact ? " floating" : "")} style={{ width: rightWidth }}>
         <Inspector wt={wt} key={wt.id + wt.branch}/>

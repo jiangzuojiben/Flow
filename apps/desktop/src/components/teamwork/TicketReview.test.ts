@@ -1,0 +1,430 @@
+/// <reference lib="dom.asynciterable" />
+// @vitest-environment happy-dom
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createElement } from "react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { WorktreeDiffSnapshot } from "@flow/shared";
+import { createFlowServer, type FlowServerHandle } from "../../../../server/src/server";
+import { useFlowStore } from "../../store/useFlowStore";
+import { useBuffers, useDesk } from "../../workbench/desk";
+import { usePreviews } from "../../workbench/previews";
+import { emptyLayout } from "../../workbench/tabs";
+import { TicketReview, useTicketReview } from "./TicketReview";
+import { enterTicket } from "./ticketShared";
+
+const pngBase64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a+QAAAAASUVORK5CYII=";
+const pngBytes = Uint8Array.from(Buffer.from(pngBase64, "base64"));
+
+let root: string;
+let server: FlowServerHandle;
+
+beforeEach(async () => {
+  localStorage.clear();
+  root = mkdtempSync(join(tmpdir(), "flow-ticket-review-"));
+  server = await createFlowServer({ dataDir: join(root, "data"), port: 0 });
+  useDesk.setState(useDesk.getInitialState(), true);
+  useBuffers.setState(useBuffers.getInitialState(), true);
+  usePreviews.setState({}, true);
+  useTicketReview.setState({}, true);
+});
+
+afterEach(async () => {
+  cleanup();
+  useFlowStore.setState(useFlowStore.getInitialState(), true);
+  useDesk.setState(useDesk.getInitialState(), true);
+  useBuffers.setState(useBuffers.getInitialState(), true);
+  usePreviews.setState({}, true);
+  useTicketReview.setState({}, true);
+  await server?.close();
+  rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+});
+
+async function seedProjectTicket(options?: {
+  title?: string;
+  verifyCommand?: string;
+  uiVerify?: { mode: "none" | "split_preview" | "diff_panel"; targetUrl?: string; baselineNote?: string };
+  withSession?: boolean;
+}) {
+  const repoPath = mkdtempSync(join(root, "project-"));
+  const { mainWorktree: wt } = await server.executeCommand({
+    type: "project.import",
+    repoPath,
+  });
+  const projectId = wt.projectId;
+  const { ticket } = await server.executeCommand({
+    type: "ticket.create",
+    projectId,
+    title: options?.title ?? "三段式验收功能",
+    priority: "P0",
+    useCase: "默认视觉优先，按需查看测试与代码 Diff",
+    acceptance: ["视觉渲染达标", "单元用例通过"],
+    verifyCommand: options?.verifyCommand,
+    uiVerify: options?.uiVerify,
+  });
+  await server.executeCommand({
+    type: "ticket.update",
+    projectId,
+    ticketId: ticket.id,
+    status: "in_review",
+  });
+
+  let sessionId: string | undefined;
+  if (options?.withSession) {
+    const { session } = await server.executeCommand({
+      type: "session.create",
+      worktreeId: wt.id,
+      providerId: "mock",
+      title: "单子执行会话",
+    });
+    sessionId = session.id;
+    // Link sessionId & worktreeId onto the ticket record via sqlite store snapshot update
+    const updated = server.store.getSnapshot().teamTickets.find(t => t.id === ticket.id)!;
+    updated.sessionId = session.id;
+    updated.worktreeId = wt.id;
+  }
+
+  return {
+    wt,
+    projectId,
+    ticketId: ticket.id,
+    sessionId,
+    getTicket: () =>
+      useFlowStore.getState().snapshot.teamTickets.find(
+        t => t.projectId === projectId && t.id === ticket.id
+      )!,
+  };
+}
+
+function connectStore(wtId: string, refreshDiff = vi.fn(async () => {})) {
+  const dispatchCommand = vi.fn(server.executeCommand);
+  useFlowStore.setState({
+    ...useFlowStore.getInitialState(),
+    ready: true,
+    connected: true,
+    serverUrl: "http://127.0.0.1:4173",
+    activeNav: "workspace",
+    selectedWorktreeId: wtId,
+    snapshot: server.store.getSnapshot(),
+    dispatchCommand,
+    refreshDiff,
+  });
+  server.store.subscribe((_, snapshot) => {
+    useFlowStore.setState({ snapshot });
+  });
+  return { dispatchCommand, refreshDiff };
+}
+
+describe("TicketReview three-stage effect-first workbench", () => {
+  it("defaults to Visual Acceptance tab first and never force-opens code Diff inspector or tab", () => {
+    return (async () => {
+      const { wt, ticketId } = await seedProjectTicket({
+        uiVerify: { mode: "diff_panel", baselineNote: "先看视觉效果再看代码" },
+      });
+      const { refreshDiff } = connectStore(wt.id);
+      // Pre-open right diff inspector to verify enterTicket closes it rather than forcing diff
+      useDesk.getState().configure({ rightOpen: true, panel: "diff" });
+
+      const ticket = useFlowStore.getState().snapshot.teamTickets.find(t => t.id === ticketId)!;
+      enterTicket(ticket, wt, true);
+
+      // Right inspector must be closed; no diff tab or browser tab auto-opened
+      expect(useDesk.getState().prefs.rightOpen).toBe(false);
+      const layoutTabs = (useDesk.getState().layouts[wt.id]?.groups ?? []).flatMap(g => g.tabs);
+      expect(layoutTabs.some(t => t.kind === "diff")).toBe(false);
+      expect(layoutTabs.some(t => t.kind === "browser")).toBe(false);
+      expect(useTicketReview.getState().target).toEqual({
+        wtId: wt.id,
+        ticketId,
+        stage: "visual",
+      });
+
+      render(createElement(TicketReview, { wt }));
+
+      const tablist = screen.getByRole("tablist", { name: "对比验收阶段" });
+      const tabs = within(tablist).getAllByRole("tab");
+      expect(tabs.map(t => t.textContent)).toEqual([
+        expect.stringContaining("① 视觉验收"),
+        expect.stringContaining("② 单元用例验收"),
+        expect.stringContaining("③ 代码验收"),
+      ]);
+      expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+      expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+      expect(tabs[2].getAttribute("aria-selected")).toBe("false");
+
+      // Staying on Visual stage does not trigger refreshDiff eagerly
+      expect(refreshDiff).not.toHaveBeenCalled();
+    })();
+  });
+
+  it("does not pop open a blank browser when targetUrl is missing, and integrates split preview when targetUrl exists", async () => {
+    const noUrl = await seedProjectTicket({
+      title: "无 URL 视觉单",
+      uiVerify: { mode: "split_preview", targetUrl: "   ", baselineNote: "仅使用静态画廊截图" },
+    });
+    connectStore(noUrl.wt.id);
+    const ticketNoUrl = noUrl.getTicket();
+
+    enterTicket(ticketNoUrl, noUrl.wt, true);
+    const tabsNoUrl = (useDesk.getState().layouts[noUrl.wt.id]?.groups ?? []).flatMap(g => g.tabs);
+    expect(tabsNoUrl.some(t => t.kind === "browser")).toBe(false);
+
+    const { unmount } = render(createElement(TicketReview, { wt: noUrl.wt }));
+    expect(screen.queryByRole("button", { name: /分屏预览/ })).toBeNull();
+    expect(screen.getByText("仅使用静态画廊截图")).toBeTruthy();
+    unmount();
+
+    const withUrl = await seedProjectTicket({
+      title: "带 URL 预览单",
+      uiVerify: { mode: "split_preview", targetUrl: "http://127.0.0.1:5174/preview" },
+    });
+    connectStore(withUrl.wt.id);
+    const ticketWithUrl = withUrl.getTicket();
+
+    enterTicket(ticketWithUrl, withUrl.wt, true);
+    const browserId = `browser:ticket:${withUrl.wt.id}:${withUrl.ticketId}`;
+    const tabsWithUrl = (useDesk.getState().layouts[withUrl.wt.id]?.groups ?? []).flatMap(g => g.tabs);
+    expect(tabsWithUrl.some(t => t.kind === "browser" && t.id === browserId)).toBe(true);
+    expect(usePreviews.getState()[browserId]?.url).toBe("http://127.0.0.1:5174/preview");
+
+    render(createElement(TicketReview, { wt: withUrl.wt }));
+    const splitBtn = screen.getByRole("button", { name: "分屏预览" });
+    expect(splitBtn).toBeTruthy();
+
+    // Closing the browser tab and clicking "分屏预览" in Visual stage reopens it cleanly
+    useDesk.setState(state => ({
+      ...state,
+      layouts: { ...state.layouts, [withUrl.wt.id]: emptyLayout() },
+    }));
+    fireEvent.click(splitBtn);
+    const reopenedTabs = (useDesk.getState().layouts[withUrl.wt.id]?.groups ?? []).flatMap(g => g.tabs);
+    expect(reopenedTabs.some(t => t.kind === "browser" && t.id === browserId)).toBe(true);
+  });
+
+  it("embeds multi-image gallery directly inside Visual stage and imports workspace screenshot candidates in one click without leaving workspace", async () => {
+    const { wt, ticketId } = await seedProjectTicket({ title: "工作区多图内嵌验收" });
+    mkdirSync(join(wt.path, "shots"), { recursive: true });
+    writeFileSync(join(wt.path, "shots", "01-hero.png"), pngBytes);
+    writeFileSync(join(wt.path, "shots", "02-modal.png"), pngBytes);
+
+    connectStore(wt.id);
+    useTicketReview.setState({ target: { wtId: wt.id, ticketId, stage: "visual" } });
+    render(createElement(TicketReview, { wt }));
+
+    // Empty state -> click workspace candidate import
+    fireEvent.click(screen.getByRole("button", { name: "导入工作区截图" }));
+    const tray = await screen.findByLabelText("工作区截图候选导入");
+    await waitFor(() => {
+      expect(within(tray).getByLabelText("选择工作区截图 shots/01-hero.png")).toBeTruthy();
+      expect(within(tray).getByLabelText("选择工作区截图 shots/02-modal.png")).toBeTruthy();
+    });
+
+    // All valid candidates are pre-selected for one-click import
+    fireEvent.click(within(tray).getByRole("button", { name: "一键导入 (2)" }));
+
+    // Embedded multi-image gallery mounts directly inside workspace (no jump to teamwork)
+    await waitFor(() => {
+      expect(screen.getByText("1 / 2")).toBeTruthy();
+    });
+    expect(useFlowStore.getState().activeNav).toBe("workspace");
+    const filmstrip = within(screen.getByRole("list", { name: "横向缩略图胶片条" }));
+    const thumbs = filmstrip.getAllByRole("listitem");
+    expect(thumbs).toHaveLength(2);
+    const secondThumbLabel = thumbs[1].querySelector(".ui-filmstrip-label")?.textContent?.trim() ?? "";
+    expect(["01-hero", "02-modal"]).toContain(secondThumbLabel);
+
+    // Filmstrip switches frames inline
+    fireEvent.click(thumbs[1]);
+    expect(screen.getByRole("region", { name: `当前帧 ${secondThumbLabel}` })).toBeTruthy();
+
+    // Inline visual review decision works directly inside TicketReview
+    const decisionGroup = within(screen.getByRole("group", { name: "当前视觉项评审结论" }));
+    await waitFor(() => {
+      expect(decisionGroup.getByRole("button", { name: "通过" }).hasAttribute("disabled")).toBe(false);
+    });
+    fireEvent.click(decisionGroup.getByRole("button", { name: "通过" }));
+    await waitFor(() => {
+      expect(useFlowStore.getState().snapshot.uiReviewItems[0]?.decision).toBe("approved");
+    });
+  });
+
+  it("integrates checklist toggling and T3 verification runner with pass status and collapsible output log in Unit Acceptance stage", async () => {
+    const verifyCmd = `node -e "console.log('Tests 3 passed (3)')"`;
+    const { wt, projectId, ticketId } = await seedProjectTicket({
+      title: "单元用例验证集成",
+      verifyCommand: verifyCmd,
+    });
+    const { dispatchCommand } = connectStore(wt.id);
+    useTicketReview.setState({ target: { wtId: wt.id, ticketId, stage: "visual" } });
+    render(createElement(TicketReview, { wt }));
+
+    // Switch to stage 2: Unit Acceptance
+    fireEvent.click(screen.getByRole("tab", { name: /② 单元用例验收/ }));
+    expect(screen.getByRole("tab", { name: /② 单元用例验收/ }).getAttribute("aria-selected")).toBe("true");
+
+    // Toggle acceptance checklist item
+    const firstCheck = screen.getByLabelText("视觉渲染达标") as HTMLInputElement;
+    expect(firstCheck.checked).toBe(false);
+    fireEvent.click(firstCheck);
+    await waitFor(() => {
+      expect(screen.getByText("1 / 2 已勾选")).toBeTruthy();
+    });
+    expect((screen.getByLabelText("视觉渲染达标") as HTMLInputElement).checked).toBe(true);
+
+    // Trigger T3 verification runner
+    fireEvent.click(screen.getByRole("button", { name: "一键运行" }));
+    expect(dispatchCommand).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: "ticket.verify.run",
+        projectId,
+        ticketId,
+        worktreeId: wt.id,
+        action: "run",
+      }),
+      undefined
+    );
+
+    // Wait for passed status, exit code, summary, and collapsible log
+    const runner = screen.getByLabelText("单子验证运行器");
+    await waitFor(() => {
+      expect(within(runner).getByText("已通过")).toBeTruthy();
+    });
+    expect(within(runner).getByText("退出码 0")).toBeTruthy();
+    expect(within(runner).getByRole("button", { name: "重新运行" })).toBeTruthy();
+
+    const details = runner.querySelector("details") as HTMLDetailsElement;
+    expect(details).toBeTruthy();
+    expect(details.open).toBe(false);
+    fireEvent.click(details.querySelector("summary")!);
+    expect(details.open).toBe(true);
+    expect(within(details).getByText(/Tests 3 passed \(3\)/)).toBeTruthy();
+  });
+
+  it("loads changed files and real Git Diff on demand when switching to Code Acceptance stage", async () => {
+    const { wt, ticketId } = await seedProjectTicket({ title: "代码按需验收" });
+    const gitWt = { ...wt, baseCommit: "1234567890abcdef", branch: "flow/epic-e-15" };
+    const sampleDiff: WorktreeDiffSnapshot = {
+      worktreeId: gitWt.id,
+      branch: gitWt.branch,
+      baseCommit: gitWt.baseCommit,
+      headCommit: "1234567890abcdef",
+      capturedAt: new Date().toISOString(),
+      isClean: false,
+      changedFiles: [
+        { path: "src/App.tsx", status: "M", additions: 2, deletions: 1 },
+        { path: "src/theme.css", status: "M", additions: 1, deletions: 0 },
+      ],
+      unifiedDiff: [
+        "diff --git a/src/App.tsx b/src/App.tsx",
+        "--- a/src/App.tsx",
+        "+++ b/src/App.tsx",
+        "@@ -1,2 +1,3 @@",
+        "-const title = 'Old';",
+        "+const title = 'New Workbench';",
+        "+const stage = 'visual';",
+        "diff --git a/src/theme.css b/src/theme.css",
+        "--- a/src/theme.css",
+        "+++ b/src/theme.css",
+        "@@ -1,1 +1,2 @@",
+        "+.ticket-review { background: #181a1d; }",
+      ].join("\n"),
+    };
+    const refreshDiff = vi.fn(async () => {
+      useFlowStore.setState({ activeDiff: sampleDiff });
+    });
+    connectStore(gitWt.id, refreshDiff);
+    useTicketReview.setState({ target: { wtId: gitWt.id, ticketId, stage: "visual" } });
+    render(createElement(TicketReview, { wt: gitWt }));
+
+    // Before visiting Code stage, refreshDiff is not called
+    expect(refreshDiff).not.toHaveBeenCalled();
+
+    // Switch to stage 3: Code Acceptance -> loads diff on demand
+    fireEvent.click(screen.getByRole("tab", { name: /③ 代码验收/ }));
+    await waitFor(() => {
+      expect(refreshDiff).toHaveBeenCalledWith(gitWt.id);
+    });
+
+    const fileList = within(screen.getByRole("group", { name: "变更文件列表" }));
+    expect(fileList.getByRole("button", { name: /src\/App\.tsx/ })).toBeTruthy();
+    expect(fileList.getByRole("button", { name: /src\/theme\.css/ })).toBeTruthy();
+
+    const diffView = screen.getByRole("region", { name: "真实 Git Diff" });
+    expect(diffView.textContent).toContain("+const title = 'New Workbench';");
+
+    // Clicking a specific file isolates its diff section
+    fireEvent.click(fileList.getByRole("button", { name: /src\/theme\.css/ }));
+    expect(diffView.textContent).toContain("+.ticket-review { background: #181a1d; }");
+    expect(diffView.textContent).not.toContain("+const title = 'New Workbench';");
+  });
+
+  it("injects review feedback into the left chat composer and transitions ticket back to in_progress on reject", async () => {
+    const { wt, projectId, ticketId } = await seedProjectTicket({
+      title: "视觉打回闭环",
+    });
+    // Create a linked session & linked UI review item
+    const { session } = await server.executeCommand({
+      type: "session.create",
+      worktreeId: wt.id,
+      providerId: "mock",
+      title: "修复会话",
+    });
+    const { item: reviewItem } = await server.executeCommand({
+      type: "uiReview.create",
+      projectId,
+      ticketId,
+      kind: "gallery",
+      title: "按钮对比画廊",
+      frames: [{ image: { mime: "image/png", name: "btn.png", base64: pngBase64 }, label: "主按钮" }],
+    });
+
+    connectStore(wt.id);
+    // Attach sessionId to the ticket in snapshot so left-chat routing targets it directly
+    useFlowStore.setState(state => ({
+      snapshot: {
+        ...state.snapshot,
+        teamTickets: state.snapshot.teamTickets.map(t =>
+          t.id === ticketId ? { ...t, sessionId: session.id, worktreeId: wt.id } : t
+        ),
+      },
+    }));
+    useTicketReview.setState({ target: { wtId: wt.id, ticketId, stage: "visual" } });
+    render(createElement(TicketReview, { wt }));
+
+    const input = screen.getByLabelText("验收评审意见") as HTMLInputElement;
+    const rejectBtn = screen.getByRole("button", { name: "带意见打回迭代" });
+    const sendOnlyBtn = screen.getByRole("button", { name: "带入左侧对话" });
+    expect(rejectBtn.hasAttribute("disabled")).toBe(true);
+    expect(sendOnlyBtn.hasAttribute("disabled")).toBe(true);
+
+    // 1. Send feedback only -> injects into left chat without changing status
+    fireEvent.change(input, { target: { value: "先确认一下按钮圆角规格" } });
+    fireEvent.click(sendOnlyBtn);
+    expect(useBuffers.getState().prompts[session.id]?.text).toContain("先确认一下按钮圆角规格");
+    expect(useFlowStore.getState().snapshot.teamTickets.find(t => t.id === ticketId)?.status).toBe("in_review");
+
+    // 2. Reject with feedback -> injects into left chat, marks visual item changes_requested, and moves ticket to in_progress
+    fireEvent.change(input, { target: { value: "主按钮对比度不足，请提亮背景并补充 hover 态" } });
+    fireEvent.click(rejectBtn);
+
+    await waitFor(() => {
+      expect(useFlowStore.getState().snapshot.teamTickets.find(t => t.id === ticketId)?.status).toBe("in_progress");
+    });
+
+    const updatedReview = useFlowStore.getState().snapshot.uiReviewItems.find(i => i.id === reviewItem.id);
+    expect(updatedReview?.decision).toBe("changes_requested");
+    expect(updatedReview?.decisionNote).toBe("主按钮对比度不足，请提亮背景并补充 hover 态");
+
+    const promptText = useBuffers.getState().prompts[session.id]?.text ?? "";
+    expect(promptText).toContain(`[${ticketId}] 视觉打回闭环`);
+    expect(promptText).toContain("按钮对比画廊");
+    expect(promptText).toContain("主按钮对比度不足，请提亮背景并补充 hover 态");
+
+    // Left chat session tab is opened/active in desk layout
+    const activeTabs = (useDesk.getState().layouts[wt.id]?.groups ?? []).flatMap(g => g.tabs);
+    expect(activeTabs.some(t => t.kind === "session" && t.id === session.id)).toBe(true);
+  });
+});

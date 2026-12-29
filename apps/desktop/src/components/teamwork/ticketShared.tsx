@@ -9,14 +9,14 @@ import type {
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
-import { preparePreview } from "../../workbench/BrowserTab";
 import { useBuffers } from "../../workbench/desk";
 import { projectTintColor } from "../../workbench/Features";
-import { effortNames, providerNames, splitTab } from "../../workbench/tabs";
+import { effortNames, providerNames } from "../../workbench/tabs";
 import { AgentIcon, Avatar, IconButton } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import { textLogs } from "./TicketAttachments";
 import { useTicketReview } from "./TicketReview";
+import { openTicketSplitPreview } from "./TicketReviewStages";
 import { useAgentModels } from "../../workbench/useAgentModels";
 
 export const STATUS_LABELS: Record<TicketStatus, string> = {
@@ -278,6 +278,8 @@ export async function batchClaimTickets(
   return { claimed, failed };
 }
 
+export { openTicketSplitPreview };
+
 export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecord, review = false) {
   const { snapshot } = flow();
   const worktrees = snapshot.worktrees.filter(w => w.projectId === ticket.projectId && w.status !== "archived");
@@ -285,16 +287,19 @@ export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecor
     ?? worktrees.find(w => Boolean(ticket.branch) && w.branch === ticket.branch);
   const project = snapshot.projects.find(p => p.id === ticket.projectId);
   const folderFallback = project?.isGitRepo === false && !ticket.branch;
+  const hasVisualReviews = Boolean(
+    snapshot.uiReviewItems?.some(item => item.projectId === ticket.projectId && item.ticketId === ticket.id)
+  );
   if (!matched && !folderFallback) {
     if (!review) {
       return notice(ticket.branch
         ? `本机未检出分支 ${ticket.branch}，请先基于该分支新建工作区`
         : "本机没有此单的关联工作区");
     }
-    if (ticket.uiVerify?.mode !== "split_preview") {
+    if (ticket.uiVerify?.mode !== "split_preview" && !hasVisualReviews) {
       if (!ticket.branch) return notice("本机没有此单的关联工作区");
       if (project?.isGitRepo) show({ type: "newWorktree", project, baseRef: ticket.branch });
-      return notice(`请先检出单子分支 ${ticket.branch} 后再对比代码差异`);
+      return notice(`请先检出单子分支 ${ticket.branch} 后再验收该单子`);
     }
   }
   const wt = matched ?? worktreeForProject(ticket.projectId, fallbackWt);
@@ -304,18 +309,12 @@ export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecor
   else flow().selectWorktree(wt.id);
   if (!review) return;
 
-  useTicketReview.setState({ target: { wtId: wt.id, ticketId: ticket.id } });
-  if (ticket.uiVerify?.mode === "split_preview") {
-    const id = `browser:ticket:${wt.id}:${ticket.id}`;
-    if (ticket.uiVerify.targetUrl) {
-      try { preparePreview(id, ticket.uiVerify.targetUrl); }
-      catch (err) { notice((err as Error).message); }
-    }
-    desk().configure({ rightOpen: false });
-    desk().update(wt.id, layout => splitTab(layout, { kind: "browser", id }, "right"));
-  } else {
-    desk().showPanel("diff", false);
-    void flow().refreshDiff(wt.id);
+  // Effect-first three-stage acceptance workbench: default to Visual Acceptance.
+  // Never force-open code diff inspector/tab, and never open a blank browser when targetUrl is missing.
+  desk().configure({ rightOpen: false });
+  useTicketReview.setState({ target: { wtId: wt.id, ticketId: ticket.id, stage: "visual" } });
+  if (ticket.uiVerify?.mode === "split_preview" && ticket.uiVerify.targetUrl?.trim()) {
+    openTicketSplitPreview(wt.id, ticket);
   }
 }
 
