@@ -280,19 +280,25 @@ describe("TicketBoard, TicketDrawer & TicketReview E-14 regression suite", () =>
       expect(screen.getByText(/有 1 张单子待你验收/)).toBeTruthy();
       expect(screen.getByText("我提的待验收需求")).toBeTruthy();
 
-      // Back to "全部单子" and verify multi-dim filters (kind + tag + reviewer + reporter)
+      // Back to "全部单子" and verify multi-dim MultiSelectFilter popovers (kind + tag + reporter)
       fireEvent.click(screen.getByRole("tab", { name: /全部单子/ }));
-      fireEvent.change(screen.getByLabelText("类别筛选"), { target: { value: "bug" } });
+      fireEvent.click(screen.getByRole("button", { name: "类别筛选" }));
+      const kindDialog = within(screen.getByRole("dialog", { name: "类别筛选面板" }));
+      fireEvent.click(kindDialog.getByRole("checkbox", { name: "缺陷" }));
       expect(screen.getByText("崩溃修复缺陷")).toBeTruthy();
       expect(screen.queryByText("我提的待验收需求")).toBeNull();
 
-      fireEvent.change(screen.getByLabelText("类别筛选"), { target: { value: "" } });
-      fireEvent.change(screen.getByLabelText("标签筛选"), { target: { value: "regression" } });
+      fireEvent.click(screen.getByRole("button", { name: "清除类别筛选" }));
+      fireEvent.click(screen.getByRole("button", { name: "标签筛选" }));
+      const tagDialog = within(screen.getByRole("dialog", { name: "标签筛选面板" }));
+      fireEvent.click(tagDialog.getByRole("checkbox", { name: "#regression" }));
       expect(screen.getByText("崩溃修复缺陷")).toBeTruthy();
       expect(screen.queryByText("我提的待验收需求")).toBeNull();
 
       fireEvent.click(screen.getByRole("button", { name: "重置筛选" }));
-      fireEvent.change(screen.getByLabelText("提单人筛选"), { target: { value: "LegacyLead" } });
+      fireEvent.click(screen.getByRole("button", { name: "提单人筛选" }));
+      const reporterDialog = within(screen.getByRole("dialog", { name: "提单人筛选面板" }));
+      fireEvent.click(reporterDialog.getByRole("checkbox", { name: "LegacyLead" }));
       expect(screen.getByText("旧单无提单人和验收人")).toBeTruthy();
       expect(screen.queryByText("崩溃修复缺陷")).toBeNull();
 
@@ -529,6 +535,398 @@ describe("TicketBoard, TicketDrawer & TicketReview E-14 regression suite", () =>
       expect(afterCustom.comments?.[1]).toMatchObject({ kind: "reject", body: "浅色主题下对比度不足" });
     } finally {
       second.unsub();
+    }
+  });
+});
+
+describe("TicketBoard E-21-T2 multi-select filters, default hide-done, epic guardrails & kanban collapse", () => {
+  it("supports MultiSelectFilter popover search, multi-select, select-all/clear, one-click clear and localStorage persistence", async () => {
+    const { wt, projectId } = await createProject();
+    await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      title: "P0 缺陷单",
+      kind: "bug",
+      priority: "P0",
+      useCase: "修复关键缺陷",
+      assignee: "Alice",
+      tags: ["urgent", "frontend"],
+      acceptance: ["通过"],
+    });
+    const t2 = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      title: "P1 优化单",
+      kind: "polish",
+      priority: "P1",
+      useCase: "体验打磨",
+      assignee: "Bob",
+      tags: ["ux", "frontend"],
+      acceptance: ["通过"],
+    })).ticket;
+    await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicId: t2.epicId,
+      title: "P3 任务单",
+      kind: "task",
+      priority: "P3",
+      useCase: "工程杂项",
+      assignee: "Carol",
+      tags: ["infra"],
+      acceptance: ["通过"],
+    });
+
+    const firstMount = mountBoard(wt.id);
+    try {
+      // All 7 filters are popover trigger buttons (not native selects)
+      for (const name of ["类别筛选", "优先级筛选", "状态筛选", "负责人筛选", "验收人筛选", "提单人筛选", "标签筛选"]) {
+        const el = screen.getByRole("button", { name });
+        expect(el.tagName).toBe("BUTTON");
+      }
+
+      // Multi-select priorities P0 + P1 -> compact echo shows +1 and hides P3
+      fireEvent.click(screen.getByRole("button", { name: "优先级筛选" }));
+      const prioDialog = within(screen.getByRole("dialog", { name: "优先级筛选面板" }));
+      fireEvent.click(prioDialog.getByRole("checkbox", { name: "P0" }));
+      fireEvent.click(prioDialog.getByRole("checkbox", { name: "P1" }));
+      expect(screen.getByRole("button", { name: "优先级筛选" }).textContent).toContain("+1");
+      expect(screen.getByText("P0 缺陷单")).toBeTruthy();
+      expect(screen.getByText("P1 优化单")).toBeTruthy();
+      expect(screen.queryByText("P3 任务单")).toBeNull();
+
+      // In-popover search + select-all on Tags
+      fireEvent.click(screen.getByRole("button", { name: "标签筛选" }));
+      const tagDialog = within(screen.getByRole("dialog", { name: "标签筛选面板" }));
+      fireEvent.change(tagDialog.getByLabelText("搜索标签选项"), { target: { value: "ux" } });
+      expect(tagDialog.getByRole("checkbox", { name: "#ux" })).toBeTruthy();
+      expect(tagDialog.queryByRole("checkbox", { name: "#infra" })).toBeNull();
+      fireEvent.click(tagDialog.getByRole("button", { name: "全选" }));
+      expect(screen.getByText("P1 优化单")).toBeTruthy();
+      expect(screen.queryByText("P0 缺陷单")).toBeNull();
+
+      // One-click clear removes tag filter while keeping priority filter persisted
+      fireEvent.click(screen.getByRole("button", { name: "清除标签筛选" }));
+      expect(screen.getByText("P0 缺陷单")).toBeTruthy();
+      expect(screen.getByText("P1 优化单")).toBeTruthy();
+      expect(screen.queryByText("P3 任务单")).toBeNull();
+
+      // Verify localStorage saved the priority filter
+      const persisted = JSON.parse(localStorage.getItem("flow.ticketFilters.v1") ?? "{}");
+      expect(persisted.priority).toEqual(["P0", "P1"]);
+    } finally {
+      firstMount.unsub();
+      cleanup();
+    }
+
+    // Remounting TicketBoard restores persisted filters from localStorage
+    const secondMount = mountBoard(wt.id);
+    try {
+      expect(screen.getByText("P0 缺陷单")).toBeTruthy();
+      expect(screen.getByText("P1 优化单")).toBeTruthy();
+      expect(screen.queryByText("P3 任务单")).toBeNull();
+    } finally {
+      secondMount.unsub();
+    }
+  });
+
+  it("hides done tickets by default, reflects active scope in preset counts, auto-penetrates done tickets on search, and enforces epic guardrails", async () => {
+    const { wt, projectId } = await createProject();
+    const selfName = server.tickets.currentMemberName;
+    const now = "2026-02-01T00:00:00.000Z";
+
+    // Epic 1 (E-01): Half-done (1 open + 1 done)
+    const epicHalf = {
+      id: "E-01",
+      projectId,
+      title: "半完成母单",
+      summary: "仍在进行中",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    // Epic 2 (E-02): All done & landed (no pending delivery) -> should collapse to bottom 「已完成母单」
+    const epicLanded = {
+      id: "E-02",
+      projectId,
+      title: "已合入完成母单",
+      summary: "全部完成并已合入主干",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    // Epic 3 (E-03): All done BUT NOT landed yet -> MUST remain force-visible!
+    const epicUnlanded = {
+      id: "E-03",
+      projectId,
+      title: "未合入完成母单",
+      summary: "代码待合入主分支",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const tickets = [
+      {
+        id: "E-01-T1",
+        epicId: "E-01",
+        projectId,
+        title: "活跃未完成子单",
+        priority: "P1" as const,
+        status: "open" as const,
+        assignee: selfName,
+        reporter: selfName,
+        useCase: "进行中的开发项",
+        dependsOn: [],
+        acceptance: [{ id: "a1", text: "完成", checked: false }],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "E-01-T2",
+        epicId: "E-01",
+        projectId,
+        title: "半完成母单里的已完成子单",
+        priority: "P2" as const,
+        status: "done" as const,
+        assignee: selfName,
+        reporter: selfName,
+        useCase: "已完结子单",
+        dependsOn: [],
+        acceptance: [{ id: "a2", text: "完成", checked: true }],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "E-02-T1",
+        epicId: "E-02",
+        projectId,
+        title: "已合入归档子单",
+        priority: "P1" as const,
+        status: "done" as const,
+        assignee: selfName,
+        reporter: selfName,
+        useCase: "合入主分支后自动收起",
+        dependsOn: [],
+        acceptance: [{ id: "a3", text: "完成", checked: true }],
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "E-03-T1",
+        epicId: "E-03",
+        projectId,
+        title: "待合入主分支子单",
+        priority: "P0" as const,
+        status: "done" as const,
+        assignee: "DevBob",
+        reporter: selfName,
+        useCase: "子单已验收但母单尚未合入",
+        dependsOn: [],
+        acceptance: [{ id: "a4", text: "完成", checked: true }],
+        createdAt: now,
+        updatedAt: now,
+      },
+    ];
+
+    server.store.replaceTickets(projectId, [epicHalf, epicLanded, epicUnlanded], tickets, "ticket.loaded");
+
+    const baseSnap = server.store.getSnapshot();
+    const epicAutoRuns = [
+      {
+        epicId: "E-02",
+        projectId,
+        status: "completed" as const,
+        completedTicketIds: ["E-02-T1"],
+        delivery: {
+          projectId,
+          epicId: "E-02",
+          status: "landed" as const,
+          landedCommit: "abc12345",
+          cleanedUp: true,
+          policy: { autoLand: false, mode: "squash" as const, cleanupWorktree: true },
+          conflictFiles: [],
+        },
+        updatedAt: now,
+      },
+      {
+        epicId: "E-03",
+        projectId,
+        status: "completed" as const,
+        completedTicketIds: ["E-03-T1"],
+        delivery: {
+          projectId,
+          epicId: "E-03",
+          status: "ready" as const,
+          branch: "flow/epic-e-03",
+          policy: { autoLand: false, mode: "squash" as const, cleanupWorktree: true },
+          conflictFiles: [],
+        },
+        updatedAt: now,
+      },
+    ];
+
+    const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string; epicId?: string }) => {
+      if (cmd.type === "ticket.epic.delivery.inspect") {
+        const found = epicAutoRuns.find(r => r.epicId === cmd.epicId);
+        return {
+          delivery: found?.delivery ?? {
+            projectId,
+            epicId: cmd.epicId ?? "E-01",
+            status: "unavailable",
+            policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+            conflictFiles: [],
+          },
+        };
+      }
+      return server.executeCommand(cmd as Parameters<typeof server.executeCommand>[0]);
+    });
+
+    function BoardWithAutoRuns() {
+      const snap = useFlowStore(s => s.snapshot);
+      const curWt = snap.worktrees.find(w => w.id === wt.id)!;
+      return createElement(TicketBoard, {
+        wt: curWt,
+        scope: "project",
+        epics: snap.ticketEpics.filter(e => e.projectId === projectId),
+        tickets: snap.teamTickets.filter(t => t.projectId === projectId),
+        temps: [],
+      });
+    }
+
+    useFlowStore.setState({
+      snapshot: { ...baseSnap, epicAutoRuns },
+      connected: true,
+      selectedWorktreeId: wt.id,
+      activeNav: "teamwork",
+      refreshDiff: vi.fn(),
+      dispatchCommand,
+    });
+
+    render(createElement(BoardWithAutoRuns));
+
+    // 1. Status filter defaults to 「仅未完成」 and hides done tickets
+    expect(screen.getByRole("button", { name: "状态筛选" }).textContent).toContain("仅未完成");
+    expect(screen.getByText("活跃未完成子单")).toBeTruthy();
+    expect(screen.queryByText("半完成母单里的已完成子单")).toBeNull();
+    expect(screen.queryByText("已合入归档子单")).toBeNull();
+
+    // 2. Top preset counts reflect active unfinished scope (1 active, not 4 total)
+    expect(within(screen.getByRole("tab", { name: /全部单子/ })).getByText("1")).toBeTruthy();
+    expect(within(screen.getByRole("tab", { name: /指派给我/ })).getByText("1")).toBeTruthy();
+
+    // 3. Half-done epic E-01 keeps real progress (1/2) and shows inline 「已隐藏 1 张已完成子单 · 展开」
+    const epicHalfGroup = screen.getByText(/E-01 · 半完成母单/).closest("tbody")!;
+    expect(within(epicHalfGroup).getByText("子单 1/2")).toBeTruthy();
+    const expandHalfBtn = within(epicHalfGroup).getByRole("button", { name: /已隐藏 1 张已完成子单 · 展开/ });
+    fireEvent.click(expandHalfBtn);
+    expect(within(epicHalfGroup).getByText("半完成母单里的已完成子单")).toBeTruthy();
+    fireEvent.click(within(epicHalfGroup).getByRole("button", { name: /收起 1 张已完成子单/ }));
+    expect(screen.queryByText("半完成母单里的已完成子单")).toBeNull();
+
+    // 4. Unlanded completed epic E-03 is force-retained visible in main list with 「未合入主分支」 badge
+    expect(screen.getByText(/E-03 · 未合入完成母单/)).toBeTruthy();
+    expect(screen.getByText("未合入主分支")).toBeTruthy();
+
+    // 5. Fully completed & landed epic E-02 is collapsed into bottom 「已完成母单 (1)」 section
+    expect(screen.queryByText(/E-02 · 已合入完成母单/)).toBeNull();
+    const completedEpicsToggle = screen.getByRole("button", { name: /已完成母单 \(1\)/ });
+    expect(completedEpicsToggle.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(completedEpicsToggle);
+    expect(screen.getByText(/E-02 · 已合入完成母单/)).toBeTruthy();
+    expect(screen.getByText("已合入归档子单")).toBeTruthy();
+    // Collapse back
+    fireEvent.click(completedEpicsToggle);
+    expect(screen.queryByText("已合入归档子单")).toBeNull();
+
+    // 6. Searching a keyword/ticket ID auto-penetrates hidden done tickets with light hint
+    const searchInput = screen.getByLabelText("搜索单子");
+    fireEvent.change(searchInput, { target: { value: "E-02-T1" } });
+    expect(screen.getByText("已合入归档子单")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain("搜索已自动穿透隐藏范围");
+    expect(screen.getByRole("status").textContent).toContain("1");
+
+    // Clearing search returns to default hidden state; clearing status filter shows all 4 in preset count
+    fireEvent.change(searchInput, { target: { value: "" } });
+    expect(screen.queryByText("已合入归档子单")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "清除状态筛选" }));
+    expect(within(screen.getByRole("tab", { name: /全部单子/ })).getByText("4")).toBeTruthy();
+    expect(screen.getByText("已合入归档子单")).toBeTruthy();
+
+    // Re-applying 「仅未完成」 preset inside status popover hides done again
+    fireEvent.click(screen.getByRole("button", { name: "状态筛选" }));
+    const statusDialog = within(screen.getByRole("dialog", { name: "状态筛选面板" }));
+    fireEvent.click(statusDialog.getByRole("button", { name: "仅未完成" }));
+    expect(within(screen.getByRole("tab", { name: /全部单子/ })).getByText("1")).toBeTruthy();
+  });
+
+  it("collapses Kanban '已完成' column into a narrow vertical strip by default, supports click expand and drag-drop completion", async () => {
+    const { wt, projectId } = await createProject();
+    const openTicket = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      title: "看板待拖拽结单任务",
+      kind: "task",
+      priority: "P1",
+      useCase: "拖到折叠已完成列直接结单",
+      acceptance: ["状态变为已完成"],
+    })).ticket;
+    const doneTicket = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicId: openTicket.epicId,
+      title: "看板历史已完成单",
+      kind: "feature",
+      priority: "P2",
+      useCase: "默认折叠在竖条里",
+      acceptance: ["已完成"],
+    })).ticket;
+    await server.executeCommand({ type: "ticket.update", projectId, ticketId: doneTicket.id, status: "done" });
+
+    const { unsub } = mountBoard(wt.id);
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "看板" }));
+
+      // '已完成' column is collapsed by default as a narrow strip showing count (1)
+      const doneCol = screen.getByLabelText("已完成");
+      expect(doneCol.classList.contains("is-collapsed")).toBe(true);
+      expect(within(doneCol).getByRole("button", { name: "展开已完成列（1 张）" })).toBeTruthy();
+      expect(screen.queryByText("看板历史已完成单")).toBeNull();
+
+      // Drag openTicket card directly onto the collapsed '已完成' strip to complete it
+      const card = document.getElementById(`formal-${projectId}-${openTicket.id}`)!;
+      const dataTransfer = {
+        types: ["application/x-flow-ticket"],
+        data: {} as Record<string, string>,
+        effectAllowed: "move",
+        dropEffect: "move",
+        setData(type: string, val: string) { this.data[type] = val; },
+        getData(type: string) { return this.data[type] ?? ""; },
+      };
+      fireEvent.dragStart(card, { dataTransfer });
+      fireEvent.dragOver(doneCol, { dataTransfer });
+      expect(doneCol.classList.contains("is-drop-target")).toBe(true);
+      expect(within(doneCol).getByText("松手结单")).toBeTruthy();
+      fireEvent.drop(doneCol, { dataTransfer });
+
+      await waitFor(() => {
+        expect(server.store.getSnapshot().teamTickets.find(t => t.id === openTicket.id)?.status).toBe("done");
+      });
+      await waitFor(() => {
+        expect(within(doneCol).getByRole("button", { name: "展开已完成列（2 张）" })).toBeTruthy();
+      });
+
+      // Clicking collapsed strip expands '已完成' column to show both completed cards
+      fireEvent.click(within(doneCol).getByRole("button", { name: "展开已完成列（2 张）" }));
+      expect(doneCol.classList.contains("is-collapsed")).toBe(false);
+      expect(screen.getByText("看板历史已完成单")).toBeTruthy();
+      expect(screen.getByText("看板待拖拽结单任务")).toBeTruthy();
+
+      // Collapse button folds it back into the narrow vertical strip
+      fireEvent.click(within(doneCol).getByRole("button", { name: "折叠已完成列" }));
+      expect(doneCol.classList.contains("is-collapsed")).toBe(true);
+    } finally {
+      unsub();
     }
   });
 });

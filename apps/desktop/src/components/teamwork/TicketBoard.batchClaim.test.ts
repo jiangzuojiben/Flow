@@ -98,6 +98,7 @@ describe("TicketBoard batch claim", () => {
     }));
 
     expect((screen.getByLabelText("选择认领 E-05-T3") as HTMLInputElement).disabled).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: /已隐藏 1 张已完成子单 · 展开/ }));
     expect((screen.getByLabelText("选择认领 E-05-T4") as HTMLInputElement).disabled).toBe(true);
 
     fireEvent.click(screen.getByLabelText("选择认领 E-05-T1"));
