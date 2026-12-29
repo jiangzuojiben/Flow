@@ -1,10 +1,66 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { chatImageFormats as formats, validateImages, type ChatImage } from "@flow/shared";
+import { chatImageFormats as formats, type ChatImage } from "@flow/shared";
 import { readGeneratedImage } from "../git/workspaceMedia.js";
 
-export { validateImages };
+const extToMime: Record<string, ChatImage["mime"]> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+};
+
+export interface ImageValidationOptions {
+  maxCount?: number;
+  maxSingleBytes?: number;
+  maxTotalBytes?: number;
+}
+
+export function mimeFromImageExtension(filePath: string): ChatImage["mime"] | undefined {
+  const match = /\.[a-z0-9]+$/i.exec(filePath);
+  return match ? extToMime[match[0].toLowerCase()] : undefined;
+}
+
+export function validateImageMagic(data: Buffer, mime: ChatImage["mime"]): void {
+  if (!Object.hasOwn(formats, mime)) {
+    throw new Error("仅支持 PNG、JPEG、WebP 图片。");
+  }
+  if (data.length < 12 ||
+      !data.subarray(0, 8).toString("hex").startsWith(formats[mime].magic) ||
+      (mime === "image/webp" && data.toString("ascii", 8, 12) !== "WEBP")) {
+    throw new Error("图片格式与内容不匹配。");
+  }
+}
+
+export function validateImages(images: ChatImage[], retainedBytes = 0, options: ImageValidationOptions = {}) {
+  const maxCount = options.maxCount ?? 4;
+  const maxTotalBytes = options.maxTotalBytes ?? 6 * 1024 * 1024;
+  const maxSingleBytes = options.maxSingleBytes ?? maxTotalBytes;
+  const limitMb = Math.round(maxTotalBytes / (1024 * 1024));
+  const singleMb = Math.round(maxSingleBytes / (1024 * 1024));
+  if (!Array.isArray(images) || images.length > maxCount) {
+    throw new Error(maxCount === 4 ? "每条消息最多添加 4 张图片。" : `最多支持 ${maxCount} 张图片。`);
+  }
+  let remaining = maxTotalBytes - retainedBytes;
+  const maxBase64Len = Math.ceil(maxSingleBytes * 4 / 3) + 16;
+  for (const image of images) {
+    if (!image || !Object.hasOwn(formats, image.mime) || typeof image.name !== "string" ||
+        image.name.length > 255 || typeof image.base64 !== "string" || image.base64.length > maxBase64Len) {
+      throw new Error(`仅支持 PNG、JPEG、WebP 图片，单张最多 ${singleMb} MB，合计最多 ${limitMb} MB。`);
+    }
+    const data = Buffer.from(image.base64, "base64");
+    if (data.length > maxSingleBytes) {
+      throw new Error(`单张图片不能超过 ${singleMb} MB。`);
+    }
+    remaining -= data.length;
+    if (remaining < 0) throw new Error(`图片合计不能超过 ${limitMb} MB。`);
+    if (data.toString("base64") !== image.base64) {
+      throw new Error("图片格式与内容不匹配。");
+    }
+    validateImageMagic(data, image.mime);
+  }
+}
 
 /** Malformed or oversized output must not fail a successful text turn. */
 export class ReplyImages {

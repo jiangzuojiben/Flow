@@ -42,8 +42,8 @@ function useReviewImages(item?: Review) {
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const { id: itemId, ticketId, projectId } = item ?? {};
-  const beforeId = item?.before.id;
-  const afterId = item?.after.id;
+  const beforeId = item?.before?.id;
+  const afterId = item?.after?.id;
   useLayoutEffect(() => {
     setImages(undefined);
     setFailed(false);
@@ -221,8 +221,9 @@ export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
   const current = visible[index];
   const currentTicket = byTicket.get(current?.ticketId ?? "");
   const { images, failed, retry } = useReviewImages(current);
-  const undoTarget = last && items.find(i => i.id === last.saved.id && i.before.id === last.saved.before.id &&
-    i.after.id === last.saved.after.id && i.decision === last.saved.decision && i.decidedAt === last.saved.decidedAt);
+  const undoTarget = last && items.find(i => i.id === last.saved.id && i.before?.id === last.saved.before?.id &&
+    i.after?.id === last.saved.after?.id && i.frames.map(f => f.id).join(",") === last.saved.frames.map(f => f.id).join(",") &&
+    i.decision === last.saved.decision && i.decidedAt === last.saved.decidedAt);
 
   function clearFilters() {
     setTicketFilter(undefined);

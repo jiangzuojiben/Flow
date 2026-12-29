@@ -658,19 +658,80 @@ export interface TicketUiVerifySlot {
 export const UI_REVIEW_DECISIONS = ["pending", "approved", "changes_requested", "rejected"] as const;
 export type UiReviewDecision = (typeof UI_REVIEW_DECISIONS)[number];
 
+export const UI_REVIEW_KINDS = ["compare", "gallery"] as const;
+export type UiReviewKind = (typeof UI_REVIEW_KINDS)[number];
+
 export interface UiReviewImageMeta extends Pick<ChatImage, "name" | "mime"> {
   id: string;
   sizeBytes: number;
+}
+
+export interface UiReviewFrameMeta extends UiReviewImageMeta {
+  label: string;
+  sourcePath?: string;
+}
+
+export interface UiReviewFrameInput {
+  image: ChatImage;
+  label?: string;
+  sourcePath?: string;
+}
+
+export interface UiReviewFramePatch {
+  frameId: string;
+  label?: string;
+  /** Pass null to clear sourcePath. */
+  sourcePath?: string | null;
+  image?: ChatImage;
+}
+
+export interface UiReviewFrameImage {
+  id: string;
+  label: string;
+  sourcePath?: string;
+  image: ChatImage;
+}
+
+export type UiReviewArtifactSource = "workspace" | "session_file" | "session_image";
+
+export interface UiReviewArtifactCandidate {
+  id: string;
+  source: UiReviewArtifactSource;
+  relativePath?: string;
+  sessionId?: string;
+  messageId?: string;
+  imageIndex?: number;
+  name: string;
+  mime: ChatImage["mime"];
+  sizeBytes: number;
+  modifiedAt: string;
+  changedInWorktree?: boolean;
+  tooLarge?: boolean;
+}
+
+export interface UiReviewCaptureSource {
+  relativePath?: string;
+  sessionImage?: {
+    sessionId: string;
+    messageId: string;
+    imageIndex: number;
+  };
+  label?: string;
 }
 
 export interface UiReviewItemRecord {
   id: string;
   projectId: string;
   ticketId?: string;
+  kind: UiReviewKind;
   title: string;
   description: string;
-  before: UiReviewImageMeta;
-  after: UiReviewImageMeta;
+  /** Present for "compare" items; undefined for "gallery" items. */
+  before?: UiReviewImageMeta;
+  /** Present for "compare" items; undefined for "gallery" items. */
+  after?: UiReviewImageMeta;
+  /** Ordered frames list: [before, after] for "compare", 1..N frames for "gallery". */
+  frames: UiReviewFrameMeta[];
   decision: UiReviewDecision;
   decisionNote?: string;
   decidedAt?: string;

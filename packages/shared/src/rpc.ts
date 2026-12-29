@@ -43,8 +43,14 @@ import type {
   TicketStatus,
   TicketUiVerifySlot,
   TerminalSessionRecord,
+  UiReviewArtifactCandidate,
+  UiReviewCaptureSource,
   UiReviewDecision,
+  UiReviewFrameImage,
+  UiReviewFrameInput,
+  UiReviewFramePatch,
   UiReviewItemRecord,
+  UiReviewKind,
   WorkflowDefinitionRecord,
   WorkflowKind,
   WorkflowNodeDef,
@@ -575,10 +581,16 @@ export type FlowCommand =
       type: "uiReview.create";
       projectId: string;
       ticketId?: string;
+      kind?: UiReviewKind;
       title: string;
       description?: string;
-      before: ChatImage;
-      after: ChatImage;
+      before?: ChatImage;
+      after?: ChatImage;
+      beforeLabel?: string;
+      afterLabel?: string;
+      beforeSourcePath?: string;
+      afterSourcePath?: string;
+      frames?: UiReviewFrameInput[];
     }
   | {
       type: "uiReview.update";
@@ -590,6 +602,16 @@ export type FlowCommand =
       description?: string;
       before?: ChatImage;
       after?: ChatImage;
+      /** Replace all frames in a gallery item. */
+      frames?: UiReviewFrameInput[];
+      /** Append frames to a gallery item. */
+      addFrames?: UiReviewFrameInput[];
+      /** Update individual frame metadata or replace its image. */
+      updateFrames?: UiReviewFramePatch[];
+      /** Remove specific frames from a gallery item by frameId. */
+      removeFrameIds?: string[];
+      /** Reorder remaining gallery frames by exact permutation of frame IDs. */
+      frameOrder?: string[];
     }
   | { type: "uiReview.delete"; projectId: string; itemId: string }
   | { type: "uiReview.decide"; projectId: string; itemId: string; decision: UiReviewDecision; note?: string }
@@ -599,7 +621,30 @@ export type FlowCommand =
       itemId: string;
       /** Must match the item's current ticket when linked. */
       ticketId?: string;
-      imageId: string;
+      /** Single image/frame ID (returns `{ image }`). */
+      imageId?: string;
+      /** Multiple frame IDs, or omit both imageId and imageIds to read all frames (returns `{ image, images }`). */
+      imageIds?: string[];
+    }
+  | {
+      type: "uiReview.artifacts.scan";
+      projectId: string;
+      worktreeId?: string;
+      ticketId?: string;
+      sessionId?: string;
+      limit?: number;
+    }
+  | {
+      type: "uiReview.capture";
+      projectId: string;
+      worktreeId?: string;
+      ticketId?: string;
+      /** When set, append captured frames to this existing gallery item; otherwise create a new item. */
+      itemId?: string;
+      kind?: UiReviewKind;
+      title?: string;
+      description?: string;
+      sources: UiReviewCaptureSource[];
     }
   /** Replace only the built-in examples in this project. */
   | { type: "uiReview.seedDemo"; projectId: string }
@@ -1015,7 +1060,9 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "uiReview.update": { item: UiReviewItemRecord };
   "uiReview.delete": { deletedId: string };
   "uiReview.decide": { item: UiReviewItemRecord };
-  "uiReview.image.read": { image: ChatImage };
+  "uiReview.image.read": { image: ChatImage; images?: UiReviewFrameImage[] };
+  "uiReview.artifacts.scan": { worktreeId: string; artifacts: UiReviewArtifactCandidate[]; truncated: boolean };
+  "uiReview.capture": { item: UiReviewItemRecord; capturedCount: number };
   "uiReview.seedDemo": { items: UiReviewItemRecord[] };
   "ticket.temp.create": { tempTicket: LocalTempTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.temp.update": { tempTicket: LocalTempTicketRecord };

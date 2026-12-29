@@ -53,6 +53,7 @@ import { TicketService } from "./tickets/ticketService.js";
 import { EpicAutoRunner } from "./tickets/epicAutoRunner.js";
 import { EpicDeliveryService } from "./tickets/epicDeliveryService.js";
 import { HubClient } from "./hub/hubClient.js";
+import { captureUiReviewArtifacts, scanUiReviewArtifacts } from "./uiReview/artifacts.js";
 
 export interface FlowServerOptions {
   dataDir: string;
@@ -102,7 +103,7 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 12 * 1024 * 1024) throw new Error("请求内容超过 12 MB");
+    if (size > 36 * 1024 * 1024) throw new Error("请求内容超过 36 MB");
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   const raw = Buffer.concat(chunks).toString("utf8");
@@ -1154,7 +1155,11 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "uiReview.decide":
         return { item: store.decideUiReview(cmd) } as FlowCommandResultMap[C["type"]];
       case "uiReview.image.read":
-        return { image: store.readUiReviewImage(cmd) } as FlowCommandResultMap[C["type"]];
+        return store.readUiReviewImage(cmd) as FlowCommandResultMap[C["type"]];
+      case "uiReview.artifacts.scan":
+        return await scanUiReviewArtifacts(store, cmd) as FlowCommandResultMap[C["type"]];
+      case "uiReview.capture":
+        return await captureUiReviewArtifacts(store, cmd) as FlowCommandResultMap[C["type"]];
       case "uiReview.seedDemo":
         return { items: store.seedUiReviewDemo(cmd.projectId) } as FlowCommandResultMap[C["type"]];
       case "ticket.temp.create":

@@ -10,6 +10,7 @@ export {
   TICKET_COMMENT_KINDS,
   TICKET_KINDS,
   UI_REVIEW_DECISIONS,
+  UI_REVIEW_KINDS,
   workspaceStages,
 } from "./domain.ts";
 export type * from "./rpc.js";

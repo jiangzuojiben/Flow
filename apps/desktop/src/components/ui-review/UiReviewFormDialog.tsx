@@ -32,8 +32,8 @@ export function UiReviewFormDialog({ projectId, tickets, initialTicket, item, im
   const latestFile = useRef<Partial<Record<Side, File>>>({});
   const before = uploads.before?.image;
   const after = uploads.after?.image;
-  const bytes = (uploads.before?.size ?? item?.before.sizeBytes ?? 0) +
-    (uploads.after?.size ?? item?.after.sizeBytes ?? 0);
+  const bytes = (uploads.before?.size ?? item?.before?.sizeBytes ?? 0) +
+    (uploads.after?.size ?? item?.after?.sizeBytes ?? 0);
   const tooLarge = bytes > 6 * 1024 * 1024;
   const canSubmit = !saving && !reading && !!title.trim() && !tooLarge && !!(item || (before && after));
 
@@ -118,7 +118,7 @@ export function UiReviewFormDialog({ projectId, tickets, initialTicket, item, im
             onDrop={e => { e.preventDefault(); setDrag(undefined); void load(side, e.dataTransfer.files); }}>
             <div className="mb-1.5 flex h-6 items-center gap-2">
               <strong>{label}</strong>
-              <span className="truncate text-xs text-neutral-400">{image?.name ?? item?.[side].name}</span>
+              <span className="truncate text-xs text-neutral-400">{image?.name ?? item?.[side]?.name}</span>
               {uploads[side] && <IconButton label={"还原 " + label} className="ml-auto" disabled={saving || !!reading}
                 onClick={() => {
                   delete latestFile.current[side];

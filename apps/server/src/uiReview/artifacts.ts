@@ -1,0 +1,462 @@
+import { execFile } from "node:child_process";
+import { lstat, open, readdir } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { promisify } from "node:util";
+import type {
+  ChatImage,
+  FlowCommand,
+  FlowCommandResultMap,
+  UiReviewArtifactCandidate,
+  UiReviewFrameInput,
+  UiReviewKind,
+  WorktreeRecord,
+} from "@flow/shared";
+import {
+  FlowSqliteStore,
+  UI_REVIEW_MAX_GALLERY_FRAMES,
+  UI_REVIEW_MAX_IMAGE_BYTES,
+} from "../db/sqliteStore.js";
+import { workspacePath } from "../git/workspacePath.js";
+import { mimeFromImageExtension, validateImageMagic } from "../sessions/chatImages.js";
+
+const exec = promisify(execFile);
+
+const SKIPPED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  ".next",
+  ".turbo",
+  "dist",
+  "target",
+  "__pycache__",
+  ".cache",
+  "coverage",
+  ".pnpm-store",
+]);
+
+const MAX_WALK_DEPTH = 8;
+const MAX_WALK_ENTRIES = 8_000;
+const DEFAULT_SCAN_LIMIT = 60;
+const MAX_SCAN_LIMIT = 200;
+
+// Match plausible relative image paths in session text or tool output previews.
+const IMAGE_PATH_PATTERN = /(?:^|[\s"'`(,=:[{])((?:\.[\\/])?[A-Za-z0-9_.\u4e00-\u9fff-]+(?:[\\/][A-Za-z0-9_.\u4e00-\u9fff-]+)*\.(?:png|jpe?g|webp))(?=$|[\s"'`),:;\]}!?])/gi;
+
+type ScanCommand = Extract<FlowCommand, { type: "uiReview.artifacts.scan" }>;
+type CaptureCommand = Extract<FlowCommand, { type: "uiReview.capture" }>;
+
+function normalizeRelativePath(raw: string): string {
+  return raw.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
+function defaultLabelFromPath(relativePath: string): string {
+  const name = basename(relativePath);
+  return name.replace(/\.(?:png|jpe?g|webp)$/i, "").trim() || name;
+}
+
+function resolveWorktree(
+  store: FlowSqliteStore,
+  projectId: string,
+  worktreeId?: string,
+  ticketWorktreeId?: string,
+  sessionWorktreeId?: string
+): WorktreeRecord {
+  if (worktreeId) {
+    const wt = store.getWorktree(worktreeId);
+    if (!wt || wt.projectId !== projectId) throw new Error("当前项目中找不到该工作区");
+    return wt;
+  }
+  const preferredId = ticketWorktreeId ?? sessionWorktreeId;
+  if (preferredId) {
+    const wt = store.getWorktree(preferredId);
+    if (wt && wt.projectId === projectId) return wt;
+  }
+  const worktrees = store.listWorktreesForProject(projectId);
+  const main = worktrees.find(w => w.isMainCheckout) ?? worktrees[0];
+  if (!main) throw new Error("当前项目没有可用的工作区");
+  return main;
+}
+
+async function listChangedPaths(wt: WorktreeRecord): Promise<Set<string>> {
+  const changed = new Set<string>();
+  if (wt.baseCommit === "NONE") return changed;
+  try {
+    const { stdout } = await exec("git", ["status", "--porcelain", "-z", "-uall"], {
+      cwd: wt.path,
+      windowsHide: true,
+      timeout: 4000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const tokens = stdout.split("\0");
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const status = entry.slice(0, 2);
+      const path = entry.slice(3).replaceAll("\\", "/");
+      if (path) changed.add(path);
+      // Renames/copies emit an extra original path token in -z mode.
+      if (status[0] === "R" || status[0] === "C") i++;
+    }
+  } catch {
+    // Non-git or unavailable git status: treat as no git status metadata.
+  }
+  return changed;
+}
+
+function extractImagePathsFromText(text: string | undefined, out: Set<string>): void {
+  if (!text) return;
+  IMAGE_PATH_PATTERN.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = IMAGE_PATH_PATTERN.exec(text)) !== null) {
+    const candidate = normalizeRelativePath(match[1]);
+    if (candidate && !candidate.startsWith("/") && !candidate.includes("..")) {
+      out.add(candidate);
+    }
+  }
+}
+
+async function readSafeWorkspaceImage(root: string, rawPath: string): Promise<{
+  image: ChatImage;
+  normalizedPath: string;
+}> {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    throw new Error("文件路径必须在当前工作区内，且不能包含保留名称。");
+  }
+  const trimmed = rawPath.trim();
+  const mime = mimeFromImageExtension(trimmed);
+  if (!mime) {
+    throw new Error("仅支持导入 PNG、JPEG、WebP 图片文件");
+  }
+  const full = await workspacePath(root, trimmed).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") throw new Error(`工作区中找不到图片文件：${trimmed}`);
+    throw err;
+  });
+  const initialStat = await lstat(full).catch((err: NodeJS.ErrnoException) => {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") throw new Error(`工作区中找不到图片文件：${trimmed}`);
+    throw err;
+  });
+  if (!initialStat.isFile() || initialStat.nlink > 1) {
+    throw new Error("只能导入工作区内的常规图片文件");
+  }
+  if (initialStat.size === 0) {
+    throw new Error(`图片文件为空：${trimmed}`);
+  }
+  if (initialStat.size > UI_REVIEW_MAX_IMAGE_BYTES) {
+    throw new Error("单张图片不能超过 6 MB。");
+  }
+
+  const handle = await open(full, "r");
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink > 1) {
+      throw new Error("只能导入工作区内的常规图片文件");
+    }
+    if (stat.size === 0) {
+      throw new Error(`图片文件为空：${trimmed}`);
+    }
+    if (stat.size > UI_REVIEW_MAX_IMAGE_BYTES) {
+      throw new Error("单张图片不能超过 6 MB。");
+    }
+    const data = await handle.readFile();
+    if (data.length === 0) {
+      throw new Error(`图片文件为空：${trimmed}`);
+    }
+    if (data.length > UI_REVIEW_MAX_IMAGE_BYTES) {
+      throw new Error("单张图片不能超过 6 MB。");
+    }
+    validateImageMagic(data, mime);
+    const normalizedPath = trimmed.replaceAll("\\", "/");
+    return {
+      normalizedPath,
+      image: {
+        name: basename(normalizedPath),
+        mime,
+        base64: data.toString("base64"),
+      },
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function scanUiReviewArtifacts(
+  store: FlowSqliteStore,
+  cmd: ScanCommand
+): Promise<FlowCommandResultMap["uiReview.artifacts.scan"]> {
+  const { projectId } = cmd;
+  if (!store.getProject(projectId)) throw new Error("找不到该项目");
+  const ticket = cmd.ticketId ? store.getTicketSummary(projectId, cmd.ticketId) : undefined;
+  if (cmd.ticketId && !ticket) throw new Error("当前项目中找不到该单子");
+
+  const resolvedSessionId = cmd.sessionId ?? ticket?.sessionId;
+  const session = resolvedSessionId ? store.getAgentSession(resolvedSessionId) : undefined;
+  if (cmd.sessionId && (!session || session.projectId !== projectId)) {
+    throw new Error("当前项目中找不到该会话");
+  }
+  const activeSession = session && session.projectId === projectId ? session : undefined;
+
+  const wt = resolveWorktree(store, projectId, cmd.worktreeId, ticket?.worktreeId, activeSession?.worktreeId);
+  const limit = Math.max(1, Math.min(MAX_SCAN_LIMIT, Math.floor(cmd.limit ?? DEFAULT_SCAN_LIMIT)));
+
+  const changedPaths = await listChangedPaths(wt);
+  const byRelPath = new Map<string, UiReviewArtifactCandidate>();
+  const sessionImages: UiReviewArtifactCandidate[] = [];
+  let visited = 0;
+  let walkTruncated = false;
+
+  async function walk(relDir: string, depth: number): Promise<void> {
+    if (depth > MAX_WALK_DEPTH || visited >= MAX_WALK_ENTRIES) {
+      walkTruncated = true;
+      return;
+    }
+    const fullDir = relDir ? join(wt.path, relDir) : wt.path;
+    let entries;
+    try {
+      entries = await readdir(fullDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      visited++;
+      if (visited > MAX_WALK_ENTRIES) {
+        walkTruncated = true;
+        return;
+      }
+      if (entry.isSymbolicLink() || /^\.git$/i.test(entry.name)) continue;
+      if (entry.isDirectory()) {
+        if (SKIPPED_DIRS.has(entry.name)) continue;
+        const nextRel = relDir ? `${relDir}/${entry.name}` : entry.name;
+        await walk(nextRel, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      const mime = mimeFromImageExtension(entry.name);
+      if (!mime) continue;
+      const relPath = relDir ? `${relDir}/${entry.name}` : entry.name;
+      try {
+        const stat = await lstat(join(wt.path, relPath));
+        if (!stat.isFile() || stat.nlink > 1 || stat.size <= 0) continue;
+        byRelPath.set(relPath, {
+          id: `file:${relPath}`,
+          source: "workspace",
+          relativePath: relPath,
+          name: entry.name,
+          mime,
+          sizeBytes: stat.size,
+          modifiedAt: stat.mtime.toISOString(),
+          changedInWorktree: changedPaths.has(relPath),
+          tooLarge: stat.size > UI_REVIEW_MAX_IMAGE_BYTES,
+        });
+      } catch {
+        // Ignore transient/unreadable files during scan
+      }
+    }
+  }
+
+  await walk("", 0);
+
+  if (activeSession) {
+    const messages = store.listSessionMessages(activeSession.id);
+    const mentioned = new Map<string, string>();
+    for (const msg of messages) {
+      const refs = new Set<string>();
+      for (const tool of msg.toolEvents ?? []) {
+        for (const file of tool.files ?? []) {
+          if (mimeFromImageExtension(file.path)) {
+            const norm = normalizeRelativePath(file.path);
+            if (norm) refs.add(norm);
+          }
+        }
+        extractImagePathsFromText(tool.outputPreview, refs);
+      }
+      extractImagePathsFromText(msg.content, refs);
+      for (const rel of refs) {
+        mentioned.set(rel, msg.id);
+      }
+    }
+
+    for (const [relPath, messageId] of mentioned) {
+      const existing = byRelPath.get(relPath);
+      if (existing) {
+        byRelPath.set(relPath, {
+          ...existing,
+          source: "session_file",
+          sessionId: activeSession.id,
+          messageId,
+        });
+        continue;
+      }
+      // File may reside in a deeper or skipped folder, or still be a valid workspace path.
+      const mime = mimeFromImageExtension(relPath);
+      if (!mime) continue;
+      try {
+        const full = await workspacePath(wt.path, relPath);
+        const stat = await lstat(full);
+        if (!stat.isFile() || stat.nlink > 1 || stat.size <= 0) continue;
+        byRelPath.set(relPath, {
+          id: `file:${relPath}`,
+          source: "session_file",
+          relativePath: relPath,
+          sessionId: activeSession.id,
+          messageId,
+          name: basename(relPath),
+          mime,
+          sizeBytes: stat.size,
+          modifiedAt: stat.mtime.toISOString(),
+          changedInWorktree: changedPaths.has(relPath),
+          tooLarge: stat.size > UI_REVIEW_MAX_IMAGE_BYTES,
+        });
+      } catch {
+        // Ignore out-of-workspace, symlink, or nonexistent paths mentioned in session text.
+      }
+    }
+
+    for (const img of store.listSessionImageMeta(activeSession.id)) {
+      sessionImages.push({
+        id: `session:${img.sessionId}:${img.messageId}:${img.imageIndex}`,
+        source: "session_image",
+        sessionId: img.sessionId,
+        messageId: img.messageId,
+        imageIndex: img.imageIndex,
+        name: img.name,
+        mime: img.mime,
+        sizeBytes: img.sizeBytes,
+        modifiedAt: img.createdAt,
+        tooLarge: img.sizeBytes > UI_REVIEW_MAX_IMAGE_BYTES,
+      });
+    }
+  }
+
+  const all: UiReviewArtifactCandidate[] = [...byRelPath.values(), ...sessionImages];
+  const tier = (item: UiReviewArtifactCandidate): number => {
+    if (item.source === "session_file" || item.source === "session_image") return 0;
+    if (item.changedInWorktree) return 1;
+    return 2;
+  };
+  all.sort((a, b) => {
+    const td = tier(a) - tier(b);
+    if (td !== 0) return td;
+    const md = b.modifiedAt.localeCompare(a.modifiedAt);
+    if (md !== 0) return md;
+    return a.id.localeCompare(b.id);
+  });
+
+  const truncated = walkTruncated || all.length > limit;
+  return {
+    worktreeId: wt.id,
+    artifacts: all.slice(0, limit),
+    truncated,
+  };
+}
+
+export async function captureUiReviewArtifacts(
+  store: FlowSqliteStore,
+  cmd: CaptureCommand
+): Promise<FlowCommandResultMap["uiReview.capture"]> {
+  const { projectId, sources } = cmd;
+  if (!store.getProject(projectId)) throw new Error("找不到该项目");
+  if (!Array.isArray(sources) || sources.length === 0) {
+    throw new Error("请至少选择 1 张工作区或会话截图");
+  }
+  if (sources.length > UI_REVIEW_MAX_GALLERY_FRAMES) {
+    throw new Error(`单次最多采集 ${UI_REVIEW_MAX_GALLERY_FRAMES} 张图片`);
+  }
+
+  const ticket = cmd.ticketId ? store.getTicketSummary(projectId, cmd.ticketId) : undefined;
+  if (cmd.ticketId && !ticket) throw new Error("当前项目中找不到该单子");
+
+  const existingItem = cmd.itemId ? store.getUiReview(projectId, cmd.itemId) : undefined;
+  if (existingItem) {
+    if (existingItem.kind !== "gallery") {
+      throw new Error("只能向画廊类型评审项追加截图");
+    }
+    if (cmd.ticketId !== undefined && existingItem.ticketId !== cmd.ticketId) {
+      throw new Error("评审项与目标单子不匹配");
+    }
+  }
+
+  const needsWorkspace = sources.some(s => s?.relativePath !== undefined);
+  const wt = needsWorkspace
+    ? resolveWorktree(store, projectId, cmd.worktreeId, ticket?.worktreeId)
+    : undefined;
+
+  const capturedFrames: UiReviewFrameInput[] = [];
+  for (const source of sources) {
+    const hasPath = source?.relativePath !== undefined;
+    const hasSessionImage = source?.sessionImage !== undefined;
+    if (!source || hasPath === hasSessionImage) {
+      throw new Error("每个采集来源必须且只能指定工作区相对路径或会话图片");
+    }
+    if (hasPath) {
+      const { image, normalizedPath } = await readSafeWorkspaceImage(wt!.path, source.relativePath!);
+      capturedFrames.push({
+        image,
+        label: source.label?.trim() || defaultLabelFromPath(normalizedPath),
+        sourcePath: normalizedPath,
+      });
+    } else {
+      const ref = source.sessionImage!;
+      if (typeof ref.sessionId !== "string" || typeof ref.messageId !== "string" ||
+          !Number.isInteger(ref.imageIndex) || ref.imageIndex < 0) {
+        throw new Error("会话图片引用无效");
+      }
+      const image = store.readSessionImage(projectId, ref.sessionId, ref.messageId, ref.imageIndex);
+      capturedFrames.push({
+        image,
+        label: source.label?.trim() || defaultLabelFromPath(image.name),
+        sourcePath: `session://${ref.sessionId}/${ref.messageId}#${ref.imageIndex}`,
+      });
+    }
+  }
+
+  if (existingItem) {
+    const item = store.updateUiReview({
+      type: "uiReview.update",
+      projectId,
+      itemId: existingItem.id,
+      addFrames: capturedFrames,
+    });
+    return { item, capturedCount: capturedFrames.length };
+  }
+
+  const kind: UiReviewKind = cmd.kind ?? "gallery";
+  const fallbackTitle = ticket?.title
+    ? `${ticket.title} · 视觉证据`.slice(0, 200)
+    : `视觉采集 · ${capturedFrames[0].label ?? capturedFrames[0].image.name}`.slice(0, 200);
+  const title = cmd.title !== undefined ? cmd.title : fallbackTitle;
+  const description = cmd.description ?? "";
+
+  if (kind === "compare") {
+    if (capturedFrames.length !== 2) {
+      throw new Error("对比模式需要恰好 2 张图片（Before 与 After）");
+    }
+    const [first, second] = capturedFrames;
+    const item = store.createUiReview({
+      type: "uiReview.create",
+      projectId,
+      ticketId: cmd.ticketId,
+      kind: "compare",
+      title,
+      description,
+      before: first.image,
+      after: second.image,
+      beforeLabel: first.label,
+      afterLabel: second.label,
+      beforeSourcePath: first.sourcePath,
+      afterSourcePath: second.sourcePath,
+    });
+    return { item, capturedCount: capturedFrames.length };
+  }
+
+  const item = store.createUiReview({
+    type: "uiReview.create",
+    projectId,
+    ticketId: cmd.ticketId,
+    kind: "gallery",
+    title,
+    description,
+    frames: capturedFrames,
+  });
+  return { item, capturedCount: capturedFrames.length };
+}
