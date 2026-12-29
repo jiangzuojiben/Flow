@@ -1,9 +1,14 @@
 import { useEffect, useRef, useState } from "react";
-import { GalleryHorizontal, GitMerge, Plus } from "lucide-react";
+import { GalleryHorizontal, GitMerge, Play, Plus, RefreshCw, RotateCcw } from "lucide-react";
 import { create } from "zustand";
 import type { TeamTicketRecord, TicketStatus, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { flow, notice, openDiff, openIntegration, report } from "../../workbench/actions";
+import {
+  findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview,
+  resolveTicketPreviewWorktree, startMainPreview, stopMainPreview,
+} from "../../workbench/mainPreview";
+import { worktreeName } from "../../workbench/tabs";
 
 export const useTicketReview = create<{
   target?: { wtId: string; ticketId: string };
@@ -64,20 +69,27 @@ export function TicketChecks({ ticket, onRemove }: { ticket: TeamTicketRecord; o
 
 export function TicketReview({ wt }: { wt: WorktreeRecord }) {
   const target = useTicketReview(s => s.target);
-  const ticket = useFlowStore(s => target?.wtId === wt.id ? s.snapshot.teamTickets.find(t =>
-    t.projectId === wt.projectId && t.id === target.ticketId) : undefined);
+  const snap = useFlowStore(s => s.snapshot);
+  const ticket = target?.wtId === wt.id ? snap.teamTickets.find(t =>
+    t.projectId === wt.projectId && t.id === target.ticketId) : undefined;
   const missingWt = useFlowStore(s => s.activeDiff?.worktreeId === wt.id && s.activeDiff.headCommit === "MISSING");
   const wrongBranch = Boolean(ticket?.branch && ticket.branch !== wt.branch && ticket.uiVerify?.mode !== "split_preview");
   const firstChange = useFlowStore(s => ticket && !missingWt && !wrongBranch && !s.diffLoading && s.activeDiff?.worktreeId === wt.id
     ? s.activeDiff.changedFiles[0]?.path : undefined);
   const opened = useRef<typeof target>(undefined);
   const [busy, setBusy] = useState(false);
+  const [previewBusy, setPreviewBusy] = useState(false);
   useEffect(() => {
     if (!ticket || ticket.uiVerify?.mode === "split_preview" || !firstChange || opened.current === target) return;
     opened.current = target;
     openDiff(wt.id, firstChange);
   }, [ticket, target, firstChange, wt.id]);
   if (!ticket) return null;
+  const previewWt = resolveTicketPreviewWorktree(ticket, snap, wt);
+  const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
+  const isPreviewingThis = Boolean(previewWt && activePreview?.sourceWorktreeId === previewWt.id);
+  const isPreviewingOther = Boolean(previewWt && activePreview && activePreview.sourceWorktreeId !== previewWt.id);
+  const otherSource = isPreviewingOther && activePreview ? previewSourceInfo(snap, activePreview) : undefined;
   const close = () => useTicketReview.setState({ target: undefined });
   const finish = async (status: "done" | "in_progress") => {
     setBusy(true);
@@ -87,12 +99,55 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
       notice(ticket.id + (status === "done" ? " 已结单" : " 已打回修改"));
     } finally { setBusy(false); }
   };
+  const runPreview = async (fn: () => Promise<unknown>) => {
+    if (previewBusy) return;
+    setPreviewBusy(true);
+    try { await fn(); }
+    finally { setPreviewBusy(false); }
+  };
   return <section aria-label="单子对比验收栏" className="ticket-review native-inset">
     <div className="ticket-row">
       <span className="ticket-priority" data-priority={ticket.priority}>{ticket.priority}</span>
       <code>{ticket.id}</code>
       <strong>{ticket.title}</strong>
       <span className="spacer"/>
+      {previewWt && (
+        isPreviewingThis && activePreview ? <>
+          <span className="main-preview-inline-pill" title={`快照：${activePreview.snapshotCommit}`}>
+            主工程试玩中 · {activePreview.snapshotCommit.slice(0, 7)}
+          </span>
+          <button
+            type="button"
+            disabled={busy || previewBusy || missingWt}
+            className="secondary main-preview-action-btn"
+            onClick={() => report(runPreview(() => refreshMainPreview(previewWt.projectId)))}
+          >
+            <RefreshCw size={13} className={previewBusy ? "animate-spin" : ""}/>刷新试玩
+          </button>
+          <button
+            type="button"
+            disabled={busy || previewBusy}
+            className="secondary main-preview-stop-btn"
+            onClick={() => report(runPreview(() => stopMainPreview(previewWt.projectId)))}
+          >
+            <RotateCcw size={13}/>结束试玩 · 还原 {previewRestoreTargetLabel(activePreview)}
+          </button>
+        </> : (
+          <button
+            type="button"
+            disabled={busy || previewBusy || missingWt}
+            className="secondary main-preview-action-btn"
+            title={
+              isPreviewingOther && otherSource
+                ? `当前主工程正在试玩「${otherSource.label}」，点击直接切换试玩本单工作树`
+                : `将隔离工作树「${worktreeName(previewWt)}」快照检出到主工程试玩`
+            }
+            onClick={() => report(runPreview(() => startMainPreview(previewWt)))}
+          >
+            <Play size={13}/>{isPreviewingOther ? "在主工程试玩（切换）" : "在主工程试玩"}
+          </button>
+        )
+      )}
       {ticket.status !== "done" && <>
         <button disabled={busy || missingWt || wrongBranch} className="primary" onClick={() => report(finish("done"))}>对比通过 · 结单</button>
         <button disabled={busy} className="secondary" onClick={() => report(finish("in_progress"))}>打回修改</button>

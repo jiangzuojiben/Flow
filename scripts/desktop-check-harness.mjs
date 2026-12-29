@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
@@ -13,7 +14,7 @@ import { bindTestPort } from "./test-port.mjs";
 // Shared isolated harness for desktop E2E suites: real Electron renderer,
 // private user profile, temporary Git repository, mock-only provider guard,
 // and isolated local preview HTTP server.
-export async function withDesktopHarness({ failureName = "failure" } = {}, run) {
+export async function withDesktopHarness({ failureName = "failure", githubApi } = {}, run) {
   const output = resolve("output/playwright");
   mkdirSync(output, { recursive: true });
   const dir = mkdtempSync(join(tmpdir(), "flow-window-check-"));
@@ -42,7 +43,7 @@ export async function withDesktopHarness({ failureName = "failure" } = {}, run) 
   const reservation = createServer();
   const port = await bindTestPort(reservation);
   await new Promise(resolve => reservation.close(resolve));
-  const server = await createFlowServer({ port, dataDir: join(dir, "runtime") });
+  const server = await createFlowServer({ port, dataDir: join(dir, "runtime"), githubApi });
   // The isolated Mock profile must not start quota polling for installed
   // providers on the host. Keep the live approval stream and agent picker.
   const { settings, approvals } = server.sessions.adapters;
@@ -181,6 +182,8 @@ export async function withDesktopHarness({ failureName = "failure" } = {}, run) 
     fixture.closeAllConnections();
     await new Promise(resolve => fixture.close(resolve));
     await server.close();
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+    // Yield to the PTY and Electron shutdown callbacks between retries.
+    // On Windows the last terminal can briefly retain its working directory.
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
   }
 }

@@ -25,24 +25,6 @@ export const STATUS_LABELS: Record<TicketStatus, string> = {
 export const STATUS_KEYS: TicketStatus[] = ["open", "in_progress", "in_review", "done"];
 export const PRIORITIES: TicketPriority[] = ["P0", "P1", "P2", "P3"];
 
-const AUTO_START_MINE_KEY = "flow.autoStartMine";
-
-export function loadAutoStartMinePref(): boolean {
-  try {
-    return localStorage.getItem(AUTO_START_MINE_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
-
-export function saveAutoStartMinePref(enabled: boolean): void {
-  try {
-    localStorage.setItem(AUTO_START_MINE_KEY, enabled ? "1" : "0");
-  } catch {
-    /* ignore */
-  }
-}
-
 export function isMineTicket(assignee: string | undefined, self?: TeamMemberRecord): boolean {
   const trimmed = assignee?.trim();
   if (!trimmed) return true;

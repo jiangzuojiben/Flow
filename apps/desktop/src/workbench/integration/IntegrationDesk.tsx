@@ -143,7 +143,7 @@ export default function IntegrationDesk({ entry, Editor }: Props) {
                 batch={entry.batch?.title} scoped={scoped} scope={v => { scope(v); reset(); }}/>
               {current ? <ReviewBranch target={target} source={current.branch} origin={current.wt} status={current.status}
                 key={current.branch + ":" + generation} chooseTarget={chooseTarget} request={request} commit={committing}
-                next={next ? () => choose(next.branch) : undefined} refresh={refresh}/> :
+                batch={entry.batch} next={next ? () => choose(next.branch) : undefined} refresh={refresh}/> :
                 <div className="mi-empty"><GitMerge size={25}/>
                   {scoped ? "本批分派没有可比较的本地分支。" : "从目标分支新建独立工作树，让不同智能体并行开发。"}
                   {scoped ? <button className="mi-link" onClick={() => scope(false)}>查看全部分支</button> :

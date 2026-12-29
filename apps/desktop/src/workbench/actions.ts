@@ -27,6 +27,9 @@ export type Overlay =
   | { type: "renameEntry"; wt: WorktreeRecord; path: string; directory: boolean }
   | { type: "commit"; wt: WorktreeRecord }
   | { type: "integration"; worktreeId: string; source?: string; batch?: { title: string; branches: Record<string, string> } }
+  | { type: "delivery"; worktreeId: string; targetId?: string; base?: string; tab?: "tests" | "pr" | "ci" | "accept";
+      afterMerge?: { source: string; head: string };
+      batch?: { title: string; branches: Record<string, string> } }
   | { type: "review"; scope: CodeContext; edit?: ReviewNote }
   | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
   | { type: "editWorktree"; wt: WorktreeRecord }
@@ -41,10 +44,20 @@ export type Overlay =
       providerId?: AgentProviderId;
       model?: string;
       initialDraft?: TicketSplitProposal;
-      initialAutoStartMine?: boolean;
     }
   | { type: "history"; id: string; title: string }
   | { type: "rename"; wtId: string; tab: Tab }
+  | {
+      type: "mainPreviewDirty";
+      projectId: string;
+      action: "start" | "refresh" | "stop";
+      title: string;
+      message: string;
+      dirtyFiles: string[];
+      canForce: boolean;
+      acceptLabel: string;
+      runForce?: () => Promise<void>;
+    }
   | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean;
       alternate?: { label: string; run: () => void } };
 export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));

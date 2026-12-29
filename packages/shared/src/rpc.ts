@@ -11,6 +11,7 @@ import type {
   EpicAutoRunRecord,
   EpicDeliveryState,
   EpicLandPolicy,
+  MainPreviewRecord,
   PermissionPolicy,
   PlanDecisionAction,
   PlanDecisionsExport,
@@ -57,6 +58,7 @@ import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
 import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
 import type { IntegrationCommand, IntegrationResults } from "./integration.js";
+import type { DeliveryCommand, DeliveryResults } from "./delivery.js";
 
 export interface WorkspaceSearchOptions {
   caseSensitive?: boolean;
@@ -97,6 +99,7 @@ export type SideQuestionFrame = { delta: string } | { result: { answer: string }
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
   | IntegrationCommand
+  | DeliveryCommand
   | { type: "team.tasks.start"; plan: DispatchPlan }
   | { type: "team.tasks.control"; command: DispatchControl }
   | { type: "team.tasks.get"; runId: string }
@@ -247,6 +250,21 @@ export type FlowCommand =
       label?: string;
     }
   | { type: "terminal.shells" }
+  | {
+      type: "worktree.preview.start";
+      worktreeId: string;
+      force?: boolean;
+    }
+  | {
+      type: "worktree.preview.refresh";
+      projectId: string;
+      force?: boolean;
+    }
+  | {
+      type: "worktree.preview.stop";
+      projectId: string;
+      force?: boolean;
+    }
   | {
       type: "terminal.create";
       worktreeId: string;
@@ -548,8 +566,6 @@ export type FlowCommand =
       epicTitle: string;
       epicSummary: string;
       tickets: TicketSplitDraftItem[];
-      autoStartMine?: boolean;
-      baseWorktreeId?: string;
     }
   | {
       type: "ticket.create";
@@ -568,8 +584,6 @@ export type FlowCommand =
       uiVerify?: TicketUiVerifySlot;
       targetPaths?: string[];
       attachments?: TicketAttachmentInput[];
-      autoStartMine?: boolean;
-      baseWorktreeId?: string;
     }
   | {
       type: "ticket.epic.delivery.inspect";
@@ -710,7 +724,19 @@ export interface LocalServiceScan {
   unassignedPorts: number;
 }
 
-export type FlowCommandResultMap = IntegrationResults & {
+export type MainPreviewStartResult =
+  | { status: "started"; preview: MainPreviewRecord }
+  | { status: "dirty"; dirtyFiles: string[]; message: string; preview?: MainPreviewRecord };
+
+export type MainPreviewRefreshResult =
+  | { status: "refreshed"; preview: MainPreviewRecord }
+  | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
+
+export type MainPreviewStopResult =
+  | { status: "stopped"; projectId: string; restoredBranch?: string; restoredHead: string }
+  | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
+
+export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
   "team.tasks.get": { run: TaskDispatch };
@@ -748,6 +774,9 @@ export type FlowCommandResultMap = IntegrationResults & {
   "worktree.stage": { path: string; staged: boolean };
   "worktree.commit": { commitSha: string; branch: string };
   "worktree.checkpoint": { checkpointRef: string; commitSha: string };
+  "worktree.preview.start": MainPreviewStartResult;
+  "worktree.preview.refresh": MainPreviewRefreshResult;
+  "worktree.preview.stop": MainPreviewStopResult;
   "terminal.shells": { shells: TerminalShellOption[] };
   "system.preflight": SystemPreflightResult;
   "terminal.create": { terminal: TerminalSessionRecord };
@@ -816,8 +845,8 @@ export type FlowCommandResultMap = IntegrationResults & {
   "ticket.temp.spawnFormal": { tempTicket: LocalTempTicketRecord; epic: TicketEpicRecord; formalTicket: TeamTicketRecord };
   "ticket.attachment.read": { attachment: TicketAttachmentPayload };
   "ticket.split.propose": { proposal: TicketSplitProposal };
-  "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[]; autoRun?: EpicAutoRunRecord };
-  "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord; autoRun?: EpicAutoRunRecord };
+  "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
+  "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
   "ticket.epic.land": { delivery: EpicDeliveryState };

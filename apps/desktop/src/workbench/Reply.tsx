@@ -2,13 +2,13 @@ import { isValidElement, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform } from "react-markdown";
 import { isAgentId } from "@flow/shared";
 import type {
-  AgentProviderId, EpicAutoRunRecord, TicketAgentSpec, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
+  AgentProviderId, TicketAgentSpec, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
   TicketUiVerifySlot, WorktreeRecord,
 } from "@flow/shared";
 import remarkGfm from "remark-gfm";
 import { ArrowRight, Check, Copy, LoaderCircle, MessageSquareCode, SlidersHorizontal, Tickets, Zap } from "lucide-react";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
-import { loadAutoStartMinePref, saveAutoStartMinePref, TicketAgentBadge } from "../components/teamwork/ticketShared";
+import { TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { IconButton } from "./ui";
 import { copyText, flow, notice, openChat, openFile, show } from "./actions";
 import { fileLink } from "./fileLink";
@@ -300,17 +300,14 @@ function FlowTicketProposalCard({
 
   const [publishing, setPublishing] = useState(false);
   const [publishedId, setPublishedId] = useState<string>();
-  const [startedAutoRun, setStartedAutoRun] = useState<EpicAutoRunRecord>();
-  const [autoStartMine, setAutoStartMine] = useState(loadAutoStartMinePref);
   const [error, setError] = useState("");
 
   const activeEpicId = publishedId ?? existingEpic?.id;
-  const liveAutoRun = useFlowStore(s =>
+  const effectiveAutoRun = useFlowStore(s =>
     fullWt && activeEpicId
       ? s.snapshot.epicAutoRuns?.find(r => r.projectId === fullWt.projectId && r.epicId === activeEpicId)
       : undefined
   );
-  const effectiveAutoRun = liveAutoRun ?? startedAutoRun;
 
   const openBoard = () => {
     if (!fullWt) return;
@@ -337,16 +334,9 @@ function FlowTicketProposalCard({
         epicTitle: proposal.epicTitle,
         epicSummary: proposal.epicSummary,
         tickets,
-        autoStartMine,
-        baseWorktreeId: fullWt.id,
       });
       setPublishedId(result.epic.id);
-      if (result.autoRun) setStartedAutoRun(result.autoRun);
-      notice(
-        result.autoRun
-          ? `${result.epic.id} 已入池（${result.tickets.length} 张子单）· 正在后台自动连跑`
-          : `${result.epic.id} 已入池 · ${result.tickets.length} 张子单`
-      );
+      notice(`${result.epic.id} 已入池 · ${result.tickets.length} 张子单`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       flow().clearError();
@@ -430,7 +420,6 @@ function FlowTicketProposalCard({
                 wt: fullWt,
                 sessionId,
                 initialDraft: proposal,
-                initialAutoStartMine: autoStartMine,
               })}
             >
               <SlidersHorizontal size={13}/>调整并另存
@@ -441,22 +430,6 @@ function FlowTicketProposalCard({
           </>
         ) : (
           <>
-            <label
-              className="flow-proposal-autostart"
-              title="入池后在共享隔离分支按依赖顺序自动接力执行指派给我的子单"
-            >
-              <input
-                type="checkbox"
-                checked={autoStartMine}
-                disabled={publishing}
-                onChange={e => {
-                  const next = e.target.checked;
-                  setAutoStartMine(next);
-                  saveAutoStartMinePref(next);
-                }}
-              />
-              <span>自动开工我的单子</span>
-            </label>
             <span className="spacer"/>
             <button type="button" className="secondary" disabled={publishing}
               title="复制提案和依赖到分派草稿，不入池、不自动开工" onClick={() => {
@@ -473,7 +446,6 @@ function FlowTicketProposalCard({
                 wt: fullWt,
                 sessionId,
                 initialDraft: proposal,
-                initialAutoStartMine: autoStartMine,
               })}
             >
               <SlidersHorizontal size={13}/>审阅并调整入池

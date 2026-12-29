@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { ArrowRight, CheckCircle2, FastForward, FolderOpen, GitCommitHorizontal, GitMerge, MessagesSquare,
-  SquareTerminal, TriangleAlert, UsersRound } from "lucide-react";
-import type { MergePreview, ReviewNote, TreeStatus, WorktreeRecord } from "@flow/shared";
+  SquareTerminal, TestTubeDiagonal, TriangleAlert, UsersRound } from "lucide-react";
+import { currentTest, testActive, testPhaseNames, type MergePreview, type ReviewNote, type TreeStatus, type WorktreeRecord } from "@flow/shared";
+import { useTestFeed } from "../delivery/testFeed";
 import { flow, show } from "../actions";
 import { useFlowStore } from "../../store/useFlowStore";
 import { IconButton } from "../ui";
@@ -21,6 +22,7 @@ interface Props {
   chooseTarget: (wt: WorktreeRecord) => void;
   refresh: () => void;
   next?: () => void;
+  batch?: { title: string; branches: Record<string, string> };
 }
 
 type Tab = "incoming" | "result" | "local" | "commits" | "notes";
@@ -28,6 +30,7 @@ type Tab = "incoming" | "result" | "local" | "commits" | "notes";
 export function ReviewBranch(props: Props) {
   const { target, origin, source, status, chooseTarget, commit, refresh } = props;
   const sessions = useFlowStore(s => s.snapshot.agentSessions.filter(a => a.worktreeId === origin?.id).length);
+  const test = useTestFeed(s => s.items.find(t => t.worktreeId === origin?.id));
   const info = useRead(source, () => flow().dispatchCommand({ type: "worktree.compare", worktreeId: target.id, source }));
   const dirty = !!status?.dirty;
   const local = useRead(dirty && origin ? origin.id : undefined,
@@ -40,6 +43,8 @@ export function ReviewBranch(props: Props) {
   const owner = origin && notes.data ? { id: origin.id, notes: currentNotes, update } : undefined;
   const p = info.data;
   const session = origin && <div className="mi-row mi-open">
+    <button className="secondary" onClick={() => show({ type: "delivery", worktreeId: origin.id, targetId: target.id,
+      base: target.branch, batch: props.batch })}><TestTubeDiagonal size={14}/>测试与 PR</button>
     {p && !status?.operation && (p.ahead > 0 || dirty) && <button className="secondary"
       onClick={() => openDispatchDraft(origin, branchDraft(origin, target, p, dirty, flow().snapshot))}
       title="拟定两项只读评审和一项汇总，确认分派后才会运行"><UsersRound size={14}/>智能体评审</button>}
@@ -82,6 +87,8 @@ export function ReviewBranch(props: Props) {
           <TriangleAlert size={13}/> : <CheckCircle2 size={13}/>}{title}</span>
         <span title={p.sourceHead}>来源 {short(p.sourceHead)}</span><span title={p.targetHead}>目标 {short(p.targetHead)}</span>
         <span>领先 {p.ahead} · 落后 {p.behind}</span>
+        {!!test && status && <span className={test.phase === "passed" && currentTest(status, test) ? "mi-good" : "mi-warn"}>
+          {test.whitespaceOnly ? "空白检查" : "测试"}{testActive(test.phase) || currentTest(status, test) ? testPhaseNames[test.phase] : "需重跑"}</span>}
         {!!p.overlaps.length && <span>{p.overlaps.length} 个共同修改</span>}
         {!!conflicts && <b className="mi-warn">{conflicts} 个冲突</b>}
       </div>
@@ -119,12 +126,15 @@ export function ReviewBranch(props: Props) {
   </div>;
 }
 
-function MergeControls({ preview: p, origin, status, noteCount, request, next, sessions }:
+function MergeControls({ preview: p, origin, status, noteCount, request, next, sessions, target, batch }:
   Props & { preview: MergePreview; noteCount: number; sessions: number }) {
   const [forceCommit, set] = useState(false);
   const fast = p.relation === "fast-forward" && !forceCommit;
   const { source, revision } = p;
   const canRetire = origin && !origin.isMainCheckout && !p.blockers.length && !p.retirementBlocker && !noteCount;
+  const lastTest = useTestFeed(s => s.items.find(t => t.worktreeId === origin?.id));
+  const verified = useTestFeed(s => s.items.find(t => t.worktreeId === target.id &&
+    t.head === p.targetHead && t.branch === p.target && !t.dirty));
   const route = source + " (" + short(p.sourceHead) + ") → " + p.target + " (" + short(p.targetHead) + ")";
   const confirm = () => {
     const lines = [
@@ -134,6 +144,9 @@ function MergeControls({ preview: p, origin, status, noteCount, request, next, s
       p.conflicts.length && "预计发生 " + p.conflicts.length + " 个冲突。",
       !p.conflicts.length && !p.result.length && "预检显示此次操作只更新历史，目标文件内容不变。",
       noteCount && "来源工作树还有 " + noteCount + " 条评审批注，请确认已核对。",
+      origin && (lastTest && status && currentTest(status, lastTest) && lastTest.head === p.sourceHead ?
+        "来源测试" + testPhaseNames[lastTest.phase] + " · " + lastTest.passed + " / " + lastTest.total + " 步。" :
+        "没有与本次来源提交一致的测试记录，可先打开「测试与 PR」。"),
       (origin ? "保留来源工作树与分支。" : "保留来源分支。") + "仅修改本地仓库，不推送。",
     ];
     request({ title: fast ? "确认快进目标分支" : "确认开始合并", change: { action: fast ? "advance" : "prepare", source, revision },
@@ -143,6 +156,10 @@ function MergeControls({ preview: p, origin, status, noteCount, request, next, s
     <span className="mi-muted truncate" title={p.retirementBlocker}>{p.retirementBlocker ||
       (status?.dirty ? "来源仍有未提交文件" : origin ? "已保留来源工作树和分支" : "本地分支已保留")}</span>
     <div className="spacer"/>
+    <button className="secondary" aria-label="验证合并结果" onClick={() => show({ type: "delivery",
+      worktreeId: target.id, targetId: target.id, afterMerge: { source: p.source, head: p.targetHead }, batch })}>
+      <TestTubeDiagonal size={14}/>{verified ? (verified.whitespaceOnly ? "目标空白检查" : "目标测试") + testPhaseNames[verified.phase] : "验证合并结果"}
+    </button>
     {canRetire && <button className="secondary" onClick={() => request({
       title: "移除已合入的工作树", accept: "移除工作树", danger: true, change: { action: "retire", source, revision },
       message: route + "\n将删除本地工作目录及关联的 " + sessions + " 个会话、历史和工作区数据，无法撤销。保留本地分支 " +

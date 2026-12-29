@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import { defaultWorkspaceStage, workspaceStages, type ProjectRecord, type WorkspaceStage, type WorktreeRecord } from "@flow/shared";
 import {
-  Bell, Ellipsis, Folder, FolderOpen, GitBranch, GitMerge, House, MessageSquarePlus, Pencil, Pin, Plus, Search, Undo2, Users, X,
+  Bell, Ellipsis, Folder, FolderOpen, GitBranch, GitMerge, House, MessageSquarePlus, Pencil, Pin, Plus, Search, TestTubeDiagonal, Undo2, Users, X,
 } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { addProject, flow, focusActiveSurface, newChat, openIntegration, report, show, toggleWorkspacePin } from "./actions";
@@ -75,6 +75,7 @@ function BoardCard({ row, current, busy, move, drag, navigate, edit }: {
         {() => <>
           <Action icon={<Pencil/>} hint="F2" onClick={() => edit(row)}>编辑工作区</Action>
           {project.isGitRepo && <Action icon={<GitMerge/>} onClick={() => openIntegration(wt)}>工作树与合并</Action>}
+          {project.isGitRepo && <Action icon={<TestTubeDiagonal/>} onClick={() => show({ type: "delivery", worktreeId: wt.id })}>测试与 PR</Action>}
           <Action icon={<MessageSquarePlus/>} onClick={() => { close(); flow().selectWorktree(wt.id); newChat(); }}>新建聊天</Action>
           {conversations.length > 0 && <>
             <hr/><div className="menu-title">会话 · {conversations.length}</div>

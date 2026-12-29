@@ -1,10 +1,11 @@
 import { lazy, Suspense } from "react";
-import { ClipboardCopy, GitBranch, GitMerge, Layers, ListChecks, MessageSquareText, TriangleAlert } from "lucide-react";
+import { ClipboardCopy, GitBranch, GitMerge, Layers, ListChecks, MessageSquareText, TestTubeDiagonal, TriangleAlert } from "lucide-react";
 import {
   dispatchActive, dispatchAttempt, dispatchChanges, dispatchModel, dispatchOwner, dispatchResults, dispatchStopNote, dispatchTaskLabels, unfinishedParents,
-  type DispatchAttempt, type TaskDispatch,
+  testPhaseNames, type DispatchAttempt, type TaskDispatch,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
+import { useTestFeed } from "../../workbench/delivery/testFeed";
 import { copyText, openIntegration, show, showChange } from "../../workbench/actions";
 import { openFromList } from "../../workbench/notifications";
 import { IconButton } from "../../workbench/ui";
@@ -16,6 +17,7 @@ export function Evidence({ attempt, current = false }: { attempt: DispatchAttemp
   const { diff, branch, sessionId, worktreeId } = attempt;
   const session = snap.agentSessions.find(a => a.id === sessionId && a.worktreeId === worktreeId);
   const wt = snap.worktrees.find(w => w.id === worktreeId);
+  const lastTest = useTestFeed(s => s.items.find(t => t.worktreeId === worktreeId && t.branch === branch));
   return <div className="dispatch-evidence">
     {attempt.error && <p className="dispatch-failure">{attempt.error}</p>}
     {attempt.output && <div className="dispatch-markdown">
@@ -36,6 +38,9 @@ export function Evidence({ attempt, current = false }: { attempt: DispatchAttemp
       {branch && <button disabled={!wt} onClick={() => wt && showChange(wt.id, "")}>
         <GitBranch size={13}/>独立分支 {branch}{!wt && "（工作树已移除）"}</button>}
       {branch && wt && <button onClick={() => openIntegration(wt)}><GitMerge size={13}/>评审与合并</button>}
+      {branch && wt && <button aria-label="测试与 PR" onClick={() => show({ type: "delivery", worktreeId: wt.id })}>
+        <TestTubeDiagonal size={13}/>测试与 PR{lastTest && " · 最近" + testPhaseNames[lastTest.phase] + " " + lastTest.head.slice(0, 8)}
+      </button>}
       {sessionId && (!current || !session) && <button disabled={!session} onClick={() => session &&
         openFromList({ kind: "session", id: session.id, worktreeId: session.worktreeId, failed: attempt.state === "failed" })}>
         <MessageSquareText size={13}/>{session ? "查看会话" : "会话已移除"}</button>}
@@ -57,6 +62,8 @@ export function DispatchResults({ run }: { run: TaskDispatch }) {
       <p>写入基准 {run.baseCommit?.slice(0, 12)} · 分支未自动合并。{partial && "改动清单不完整，请在工作树中核对。"}</p>
       {target && <button className="secondary" onClick={() => show({ type: "integration", worktreeId: target.id, batch })}>
         <GitMerge size={14}/>评审本批分支</button>}
+      {target && <button className="secondary" onClick={() => show({ type: "delivery", worktreeId: target.id, targetId: target.id, batch })}>
+        <TestTubeDiagonal size={14}/>测试本批分支</button>}
       {overlaps.length > 0 && <div className="dispatch-overlap">
         <strong><TriangleAlert size={14}/>多个分支改动了同一路径，合并前请核对</strong>
         {overlaps.map(([path, ids]) => <p key={path}><code>{path}</code> · 任务 {ids.join("、")}</p>)}

@@ -9,6 +9,7 @@ import { verifyCheckoutPaths } from "./mergePreview.js";
 import type {
   ChangedFileEntry,
   EpicLandPolicy,
+  MainPreviewRecord,
   ProjectRecord,
   WorktreeDiffSnapshot,
   WorktreeRecord,
@@ -54,6 +55,55 @@ function slugify(input: string): string {
       .replace(/[^a-z0-9._-]+/g, "-")
       .replace(/^-+|-+$/g, "").replace(/^\.+$/, "") || "task"
   );
+}
+
+export function previewRefForProject(projectId: string): string {
+  if (!projectId || !/^[A-Za-z0-9._-]+$/.test(projectId) || projectId.includes("..")) {
+    throw new Error(`Invalid project ID for preview ref: ${projectId}`);
+  }
+  return `refs/flow/preview/${projectId}`;
+}
+
+export function formatMainPreviewGuardMessage(
+  actionLabel: string,
+  preview?: Pick<MainPreviewRecord, "sourceBranch" | "originalBranch" | "originalHead">
+): string {
+  const source = preview?.sourceBranch ? `（正在试玩 ${preview.sourceBranch}）` : "";
+  const restoreTarget = preview?.originalBranch
+    ? `原分支 ${preview.originalBranch}`
+    : preview?.originalHead
+      ? `原提交 ${preview.originalHead.slice(0, 7)}`
+      : "原主分支";
+  return `主工程正处于临时试玩模式${source}，已拦截「${actionLabel}」。请先结束试玩并还原${restoreTarget}后再继续操作。`;
+}
+
+export async function hasActiveMainPreviewRef(repoPath: string, projectId: string): Promise<boolean> {
+  let previewRef: string;
+  try {
+    previewRef = previewRefForProject(projectId);
+  } catch {
+    return false;
+  }
+  try {
+    await runGit(repoPath, ["show-ref", "--verify", "--quiet", previewRef]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function assertMainCheckoutNotInPreview(
+  wt: WorktreeRecord,
+  actionLabel: string,
+  activePreview?: MainPreviewRecord
+): Promise<void> {
+  if (!wt.isMainCheckout) return;
+  if (activePreview) {
+    throw new Error(formatMainPreviewGuardMessage(actionLabel, activePreview));
+  }
+  if (await hasActiveMainPreviewRef(wt.path, wt.projectId)) {
+    throw new Error(formatMainPreviewGuardMessage(actionLabel));
+  }
 }
 
 export class GitWorktreeManager {
@@ -122,8 +172,17 @@ export class GitWorktreeManager {
     }
   }
 
-  async switchBranch(wt: WorktreeRecord, branch: string) {
+  async assertMainCheckoutNotInPreview(
+    wt: WorktreeRecord,
+    actionLabel: string,
+    activePreview?: MainPreviewRecord
+  ): Promise<void> {
+    await assertMainCheckoutNotInPreview(wt, actionLabel, activePreview);
+  }
+
+  async switchBranch(wt: WorktreeRecord, branch: string, activePreview?: MainPreviewRecord) {
     if (!wt.isMainCheckout) throw new Error("独立工作树使用各自的分支。请从项目主目录切换分支。");
+    await this.assertMainCheckoutNotInPreview(wt, "切换分支", activePreview);
     if (!branch || branch.startsWith("-") || !(await this.listBranches(wt.path, true)).includes(branch)) {
       throw new Error("找不到这个本地 Git 分支。");
     }
@@ -131,6 +190,39 @@ export class GitWorktreeManager {
     if (stdout.trim()) throw new Error("当前工作区还有未提交的更改。请先处理这些更改，或新建工作区。");
     await runGit(wt.path, ["switch", "--no-guess", "--no-overwrite-ignore", "--", branch]);
     return (await runGit(wt.path, ["rev-parse", "HEAD"])).stdout.trim();
+  }
+
+  async mergeIntoMain(params: {
+    mainWorktree: WorktreeRecord;
+    sourceBranch: string;
+    activePreview?: MainPreviewRecord;
+    noFf?: boolean;
+    message?: string;
+  }): Promise<{ mergedCommit: string; targetBranch: string }> {
+    const { mainWorktree, sourceBranch, activePreview, noFf, message } = params;
+    if (!mainWorktree.isMainCheckout) {
+      throw new Error("目标工作区不是主工程目录。");
+    }
+    await this.assertMainCheckoutNotInPreview(mainWorktree, "合入分支到主工程", activePreview);
+    if (!sourceBranch || sourceBranch.startsWith("-")) {
+      throw new Error("无效的待合入分支名称。");
+    }
+    await this.assertNoInProgressGitOp(mainWorktree.path);
+    const dirtyFiles = await this.listDirtyFiles(mainWorktree.path);
+    if (dirtyFiles.length > 0) {
+      throw new Error("主工程存在未提交改动，请先处理后再合入其他分支。");
+    }
+    const headState = await this.inspectHeadState(mainWorktree.path);
+    if (!headState.branch) {
+      throw new Error("主工程当前处于游离 HEAD 状态，请先切换到目标分支后再合入。");
+    }
+    const args = ["merge"];
+    if (noFf) args.push("--no-ff");
+    if (message?.trim()) args.push("-m", message.trim());
+    args.push("--", sourceBranch);
+    await runGit(mainWorktree.path, args);
+    const mergedCommit = (await runGit(mainWorktree.path, ["rev-parse", "HEAD"])).stdout.trim();
+    return { mergedCommit, targetBranch: headState.branch };
   }
 
   async createIsolatedWorktree(params: {
@@ -232,6 +324,304 @@ export class GitWorktreeManager {
         rmSync(tempIndex, { force: true });
       }
     }
+  }
+
+  previewRefForProject(projectId: string): string {
+    return previewRefForProject(projectId);
+  }
+
+  async listDirtyFiles(repoPath: string): Promise<string[]> {
+    const { stdout } = await runGit(repoPath, [
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v1",
+      "-z",
+      "--untracked-files=all",
+    ]);
+    const parts = stdout.split("\0");
+    const dirtyFiles: string[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const entry = parts[i];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const filePath = entry.slice(3);
+      if (filePath) dirtyFiles.push(filePath);
+      if (xy[0] === "R" || xy[0] === "C") {
+        i++;
+      }
+    }
+    return dirtyFiles;
+  }
+
+  private async assertNoInProgressGitOp(repoPath: string): Promise<void> {
+    const { stdout } = await runGit(repoPath, ["rev-parse", "--absolute-git-dir"]);
+    const gitDir = stdout.trim();
+    if (
+      [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "REBASE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "sequencer",
+      ].some((marker) => existsSync(join(gitDir, marker)))
+    ) {
+      throw new Error("主工程当前存在未完成的合并、变基或冲突操作，请先在终端处理。");
+    }
+  }
+
+  private async inspectHeadState(repoPath: string): Promise<{ branch?: string; headCommit: string }> {
+    let headCommit: string;
+    try {
+      const headOut = await runGit(repoPath, ["rev-parse", "--verify", "HEAD"]);
+      headCommit = headOut.stdout.trim();
+    } catch {
+      throw new Error("主工程尚未有提交记录，无法启用临时试玩。");
+    }
+    let branch: string | undefined;
+    try {
+      const symOut = await runGit(repoPath, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+      if (symOut.stdout.trim()) branch = symOut.stdout.trim();
+    } catch {
+      // Detached HEAD
+    }
+    return { branch, headCommit };
+  }
+
+  private async discardWorkingTreeChanges(repoPath: string): Promise<void> {
+    // Strictly avoid `-x` so gitignored cache directories (e.g. .godot/, node_modules/) remain intact.
+    await runGit(repoPath, ["reset", "--hard", "HEAD"]);
+    await runGit(repoPath, ["clean", "-fd"]);
+  }
+
+  /**
+   * Packs the full working tree of an isolated worktree (tracked, staged, unstaged, and
+   * untracked non-ignored files) into a commit object using a temporary index file.
+   * Never mutates the source worktree's real index, working tree, HEAD, or branch history.
+   */
+  async createPreviewSnapshot(sourceWorktree: WorktreeRecord): Promise<{ snapshotCommit: string }> {
+    if (!existsSync(sourceWorktree.path)) {
+      throw new Error("源工作树目录不存在，无法打包试玩快照。");
+    }
+    const tempIndex = join(tmpdir(), `flow-preview-idx-${randomUUID()}`);
+    try {
+      const gitDirOut = await runGit(sourceWorktree.path, ["rev-parse", "--git-dir"]);
+      const realIndex = resolve(sourceWorktree.path, gitDirOut.stdout.trim(), "index");
+      if (existsSync(realIndex)) {
+        copyFileSync(realIndex, tempIndex);
+      }
+      const env: NodeJS.ProcessEnv = {
+        GIT_INDEX_FILE: tempIndex,
+        GIT_AUTHOR_NAME: "Flow Preview",
+        GIT_AUTHOR_EMAIL: "preview@flow.local",
+        GIT_COMMITTER_NAME: "Flow Preview",
+        GIT_COMMITTER_EMAIL: "preview@flow.local",
+      };
+      await runGit(sourceWorktree.path, ["add", "-A"], env);
+      const treeOut = await runGit(sourceWorktree.path, ["write-tree"], env);
+      const treeSha = treeOut.stdout.trim();
+
+      let parentArgs: string[] = [];
+      try {
+        const headOut = await runGit(sourceWorktree.path, ["rev-parse", "--verify", "HEAD"]);
+        parentArgs = ["-p", headOut.stdout.trim()];
+      } catch {
+        // Unborn HEAD fallback
+      }
+
+      const commitOut = await runGit(
+        sourceWorktree.path,
+        [
+          "-c",
+          "commit.gpgSign=false",
+          "commit-tree",
+          treeSha,
+          ...parentArgs,
+          "-m",
+          `Flow main preview snapshot: ${sourceWorktree.branch}`,
+        ],
+        env
+      );
+      return { snapshotCommit: commitOut.stdout.trim() };
+    } finally {
+      if (existsSync(tempIndex)) {
+        rmSync(tempIndex, { force: true });
+      }
+    }
+  }
+
+  async startMainPreview(params: {
+    projectId: string;
+    mainWorktree: WorktreeRecord;
+    sourceWorktree: WorktreeRecord;
+    existingPreview?: MainPreviewRecord;
+    force?: boolean;
+  }): Promise<
+    | {
+        status: "started";
+        originalBranch?: string;
+        originalHead: string;
+        snapshotCommit: string;
+        previewRef: string;
+      }
+    | { status: "dirty"; dirtyFiles: string[]; message: string }
+  > {
+    const { projectId, mainWorktree, sourceWorktree, existingPreview, force } = params;
+    if (!mainWorktree.isMainCheckout) {
+      throw new Error("目标工作区不是主工程目录。");
+    }
+    if (sourceWorktree.isMainCheckout) {
+      throw new Error("不能将主工程自身作为试玩源工作树，请选择一个隔离工作树。");
+    }
+    if (!existsSync(mainWorktree.path)) {
+      throw new Error("主工程目录不存在。");
+    }
+    if (!existsSync(sourceWorktree.path)) {
+      throw new Error("源工作树目录不存在。");
+    }
+
+    await this.assertNoInProgressGitOp(mainWorktree.path);
+
+    const dirtyFiles = await this.listDirtyFiles(mainWorktree.path);
+    if (dirtyFiles.length > 0) {
+      if (!existingPreview) {
+        return {
+          status: "dirty",
+          dirtyFiles,
+          message: `主工程存在 ${dirtyFiles.length} 个未提交改动，请先提交、暂存或清理后再开始临时试玩。`,
+        };
+      }
+      if (!force) {
+        return {
+          status: "dirty",
+          dirtyFiles,
+          message: `试玩期间主工程产生了 ${dirtyFiles.length} 个未提交改动，默认拒绝覆盖；确认丢弃请使用 force=true。`,
+        };
+      }
+    }
+
+    const headState = existingPreview
+      ? { branch: existingPreview.originalBranch, headCommit: existingPreview.originalHead }
+      : await this.inspectHeadState(mainWorktree.path);
+
+    const { snapshotCommit } = await this.createPreviewSnapshot(sourceWorktree);
+
+    if (dirtyFiles.length > 0 && existingPreview && force) {
+      await this.discardWorkingTreeChanges(mainWorktree.path);
+    }
+
+    await runGit(mainWorktree.path, ["checkout", "--detach", snapshotCommit]);
+    const previewRef = this.previewRefForProject(projectId);
+    await runGit(mainWorktree.path, ["update-ref", previewRef, snapshotCommit]);
+
+    return {
+      status: "started",
+      originalBranch: headState.branch,
+      originalHead: headState.headCommit,
+      snapshotCommit,
+      previewRef,
+    };
+  }
+
+  async refreshMainPreview(params: {
+    preview: MainPreviewRecord;
+    mainWorktree: WorktreeRecord;
+    sourceWorktree: WorktreeRecord;
+    force?: boolean;
+  }): Promise<
+    | { status: "refreshed"; snapshotCommit: string; previewRef: string }
+    | { status: "dirty"; dirtyFiles: string[]; message: string }
+  > {
+    const { preview, mainWorktree, sourceWorktree, force } = params;
+    if (!existsSync(mainWorktree.path)) {
+      throw new Error("主工程目录不存在。");
+    }
+    if (!existsSync(sourceWorktree.path)) {
+      throw new Error("源工作树目录不存在，无法刷新快照；请停止试玩以还原主工程。");
+    }
+
+    await this.assertNoInProgressGitOp(mainWorktree.path);
+
+    const dirtyFiles = await this.listDirtyFiles(mainWorktree.path);
+    if (dirtyFiles.length > 0 && !force) {
+      return {
+        status: "dirty",
+        dirtyFiles,
+        message: `试玩期间主工程产生了 ${dirtyFiles.length} 个未提交改动，默认拒绝覆盖；确认丢弃请使用 force=true。`,
+      };
+    }
+
+    const { snapshotCommit } = await this.createPreviewSnapshot(sourceWorktree);
+
+    if (dirtyFiles.length > 0 && force) {
+      await this.discardWorkingTreeChanges(mainWorktree.path);
+    }
+
+    await runGit(mainWorktree.path, ["checkout", "--detach", snapshotCommit]);
+    const previewRef = this.previewRefForProject(preview.projectId);
+    await runGit(mainWorktree.path, ["update-ref", previewRef, snapshotCommit]);
+
+    return { status: "refreshed", snapshotCommit, previewRef };
+  }
+
+  async stopMainPreview(params: {
+    preview: MainPreviewRecord;
+    mainWorktree: WorktreeRecord;
+    force?: boolean;
+  }): Promise<
+    | { status: "stopped"; restoredBranch?: string; restoredHead: string }
+    | { status: "dirty"; dirtyFiles: string[]; message: string }
+  > {
+    const { preview, mainWorktree, force } = params;
+    if (!existsSync(mainWorktree.path)) {
+      throw new Error("主工程目录不存在。");
+    }
+
+    await this.assertNoInProgressGitOp(mainWorktree.path);
+
+    const dirtyFiles = await this.listDirtyFiles(mainWorktree.path);
+    if (dirtyFiles.length > 0 && !force) {
+      return {
+        status: "dirty",
+        dirtyFiles,
+        message: `试玩期间主工程产生了 ${dirtyFiles.length} 个未提交改动，默认拒绝覆盖；确认丢弃并还原请使用 force=true。`,
+      };
+    }
+
+    if (dirtyFiles.length > 0 && force) {
+      await this.discardWorkingTreeChanges(mainWorktree.path);
+    }
+
+    let restoredBranch: string | undefined;
+    if (preview.originalBranch) {
+      let branchExists = false;
+      try {
+        await runGit(mainWorktree.path, [
+          "show-ref",
+          "--verify",
+          "--quiet",
+          `refs/heads/${preview.originalBranch}`,
+        ]);
+        branchExists = true;
+      } catch {
+        branchExists = false;
+      }
+      if (branchExists) {
+        await runGit(mainWorktree.path, ["switch", "--no-guess", "--", preview.originalBranch]);
+        restoredBranch = preview.originalBranch;
+      } else {
+        await runGit(mainWorktree.path, ["checkout", "--detach", preview.originalHead]);
+      }
+    } else {
+      await runGit(mainWorktree.path, ["checkout", "--detach", preview.originalHead]);
+    }
+
+    const restoredHead = (await runGit(mainWorktree.path, ["rev-parse", "HEAD"])).stdout.trim();
+    const previewRef = this.previewRefForProject(preview.projectId);
+    await runGit(mainWorktree.path, ["update-ref", "-d", previewRef]);
+
+    return { status: "stopped", restoredBranch, restoredHead };
   }
 
   async getDiffSnapshot(worktree: WorktreeRecord, scope: "workspace" | "uncommitted" = "workspace"): Promise<WorktreeDiffSnapshot> {

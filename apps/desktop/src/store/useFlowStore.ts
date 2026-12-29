@@ -368,7 +368,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   ): Promise<FlowCommandResultMap[C["type"]]> => {
     const { serverUrl } = get();
     const timeout = cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined;
-    const localGitError = cmd.type.startsWith("worktree.history") ||
+    const localGitError = cmd.type.startsWith("worktree.history") || cmd.type.startsWith("delivery.") ||
       /^worktree\.(catalog|compare|mergePatch|localChanges|mergeState|stagedPatch|conflictFile|integrate)$/.test(cmd.type);
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
     const res = await fetch(`${serverUrl}/api/command`, {

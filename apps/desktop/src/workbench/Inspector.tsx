@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   Activity, Camera, Check, File, FilePlus, Files, FolderPlus, GitBranch,
-  FileDiff, GitCommitHorizontal, GitMerge, RefreshCw, Search, Server, X,
+  FileDiff, GitCommitHorizontal, GitMerge, RefreshCw, Search, Server, TestTubeDiagonal, X,
 } from "lucide-react";
 import { operationNames, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
@@ -46,6 +46,9 @@ function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: ()
     <button className="merge-trigger" onClick={() => openIntegration(wt, !!diff?.gitOperation)}>
       <GitMerge size={14}/>工作树与合并
       <span>{diff?.gitOperation ? operationNames[diff.gitOperation] + "待处理" : "比较分支"}</span>
+    </button>
+    <button className="merge-trigger" onClick={() => show({ type: "delivery", worktreeId: wt.id })}>
+      <TestTubeDiagonal size={14}/>测试与 PR<span>CI 与验收</span>
     </button>
     {diff?.changedFiles.length ? <>
       <div className="change-list">

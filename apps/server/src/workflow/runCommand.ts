@@ -12,13 +12,15 @@ export interface CommandResult {
 // A shell normally owns a second process (e.g. cmd.exe -> node). Killing only
 // the shell lets the command keep writing after Flow reports cancellation.
 export function runCommand(
-  cwd: string, command: string, signal: AbortSignal, timeoutMs = 60_000
+  cwd: string, command: string, signal: AbortSignal, timeoutMs = 60_000,
+  options?: { env?: NodeJS.ProcessEnv; output?: (stream: "stdout" | "stderr", part: string) => void }
 ): Promise<CommandResult> {
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
-    const windows = process.platform === "win32" ? startWindowsShell(cwd, command) : undefined;
+    const windows = process.platform === "win32" ? startWindowsShell(cwd, command, undefined, options?.env) : undefined;
     const child = windows?.child ?? spawn(command, {
       cwd,
+      env: options?.env,
       shell: true,
       windowsHide: true,
       detached: process.platform !== "win32",
@@ -36,8 +38,14 @@ export function runCommand(
       stop();
     }, timeoutMs);
     signal.addEventListener("abort", stop, { once: true });
-    child.stdout.setEncoding("utf8").on("data", (part: string) => { stdout = (stdout + part).slice(-2501); });
-    child.stderr.setEncoding("utf8").on("data", (part: string) => { stderr = (stderr + part).slice(-2501); });
+    child.stdout.setEncoding("utf8").on("data", (part: string) => {
+      stdout = (stdout + part).slice(-2501);
+      options?.output?.("stdout", part);
+    });
+    child.stderr.setEncoding("utf8").on("data", (part: string) => {
+      stderr = (stderr + part).slice(-2501);
+      options?.output?.("stderr", part);
+    });
     child.once("error", err => { failure = err.message; });
     child.once("close", code => {
       clearTimeout(timer);

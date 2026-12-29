@@ -11,6 +11,7 @@ import type {
   DomainEventRecord,
   EpicAutoRunRecord,
   FlowCommand,
+  MainPreviewRecord,
   PlanRecord,
   ProjectRecord,
   RoleBotRecord,
@@ -167,6 +168,18 @@ export class FlowSqliteStore {
         status TEXT NOT NULL DEFAULT 'ready',
         comment TEXT,
         created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS main_previews (
+        project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        main_worktree_id TEXT NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+        source_worktree_id TEXT NOT NULL,
+        source_branch TEXT NOT NULL,
+        original_branch TEXT,
+        original_head TEXT NOT NULL,
+        snapshot_commit TEXT NOT NULL,
+        started_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
 
@@ -883,6 +896,75 @@ export class FlowSqliteStore {
     this.appendEvent("worktree.removed", worktreeId, { worktreeId }, () => {
       this.db.prepare("DELETE FROM worktrees WHERE id = ?").run(worktreeId);
       this.cancelOrphanedGates();
+    });
+  }
+
+  getMainPreview(projectId: string): MainPreviewRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM main_previews WHERE project_id = ?")
+      .get(projectId) as Record<string, unknown> | undefined;
+    return row ? this.mapMainPreview(row) : undefined;
+  }
+
+  listMainPreviews(): MainPreviewRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM main_previews ORDER BY started_at DESC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMainPreview(r));
+  }
+
+  upsertMainPreview(
+    record: MainPreviewRecord,
+    eventType: "worktree.preview.started" | "worktree.preview.refreshed"
+  ): MainPreviewRecord {
+    this.appendEvent(
+      eventType,
+      record.projectId,
+      {
+        projectId: record.projectId,
+        mainWorktreeId: record.mainWorktreeId,
+        sourceWorktreeId: record.sourceWorktreeId,
+        sourceBranch: record.sourceBranch,
+        originalBranch: record.originalBranch ?? null,
+        originalHead: record.originalHead,
+        snapshotCommit: record.snapshotCommit,
+      },
+      () => {
+        this.db
+          .prepare(
+            `INSERT INTO main_previews (
+               project_id, main_worktree_id, source_worktree_id, source_branch,
+               original_branch, original_head, snapshot_commit, started_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(project_id) DO UPDATE SET
+               main_worktree_id = excluded.main_worktree_id,
+               source_worktree_id = excluded.source_worktree_id,
+               source_branch = excluded.source_branch,
+               original_branch = excluded.original_branch,
+               original_head = excluded.original_head,
+               snapshot_commit = excluded.snapshot_commit,
+               started_at = excluded.started_at,
+               updated_at = excluded.updated_at`
+          )
+          .run(
+            record.projectId,
+            record.mainWorktreeId,
+            record.sourceWorktreeId,
+            record.sourceBranch,
+            record.originalBranch ?? null,
+            record.originalHead,
+            record.snapshotCommit,
+            record.startedAt,
+            record.updatedAt
+          );
+      }
+    );
+    return this.getMainPreview(record.projectId)!;
+  }
+
+  deleteMainPreview(projectId: string, payload: Record<string, unknown> = {}): void {
+    this.appendEvent("worktree.preview.stopped", projectId, { projectId, ...payload }, () => {
+      this.db.prepare("DELETE FROM main_previews WHERE project_id = ?").run(projectId);
     });
   }
 
@@ -2461,6 +2543,7 @@ export class FlowSqliteStore {
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
+      mainPreviews: this.listMainPreviews(),
       terminals: this.liveTerminalsProvider(),
       agentSessions: sessionRows.map((r) => ({
         ...this.mapSession(r), queue: queues.get(String(r.id)), turn: r.status === "running" ? this.liveTurn(String(r.id)) : undefined,
@@ -2541,6 +2624,20 @@ export class FlowSqliteStore {
       stage: isWorkspaceStage(r.stage) ? r.stage : defaultWorkspaceStage,
       comment: r.comment ? String(r.comment) : undefined,
       createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  private mapMainPreview(r: Record<string, unknown>): MainPreviewRecord {
+    return {
+      projectId: String(r.project_id),
+      mainWorktreeId: String(r.main_worktree_id),
+      sourceWorktreeId: String(r.source_worktree_id),
+      sourceBranch: String(r.source_branch),
+      originalBranch: r.original_branch ? String(r.original_branch) : undefined,
+      originalHead: String(r.original_head),
+      snapshotCommit: String(r.snapshot_commit),
+      startedAt: String(r.started_at),
       updatedAt: String(r.updated_at),
     };
   }

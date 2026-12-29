@@ -1,6 +1,6 @@
 import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, BookOpen, Columns2, Copy, Forward, GitFork, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
+  ArrowDown, ArrowUp, Columns2, Copy, Forward, GitFork, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import { isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
@@ -311,7 +311,6 @@ function PromptCacheTimer({ completed }: { completed: string }) {
 
 function ChatTicketBar({ wt, chat }: { wt: WorktreeRecord; chat: DraftTab | AgentSessionRecord }) {
   const draft = "kind" in chat;
-  const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === wt.projectId));
   const linkedTicket = useFlowStore(s => {
     const projectTickets = s.snapshot.teamTickets.filter(t => t.projectId === wt.projectId);
     if (!draft) {
@@ -376,28 +375,6 @@ function ChatTicketBar({ wt, chat }: { wt: WorktreeRecord; chat: DraftTab | Agen
       <span className="chat-ticket-title truncate" title={linkedTemp.title}>{linkedTemp.title}</span>
       <span className="spacer"/>
       <button type="button" className="chat-ticket-btn" onClick={goBoard}>打开单子看板</button>
-    </div>;
-  }
-
-  if (project?.isGitRepo && wt.isMainCheckout) {
-    const memCount = project.memoryRules?.length ?? 0;
-    return <div className="chat-ticket-bar is-planning" role="status">
-      <Tickets size={12}/>
-      <span className="chat-ticket-hint truncate">
-        主分支规划对话（软约束） · 对齐方案后 AI 可直接生成拆单卡片入池
-      </span>
-      <span className="spacer"/>
-      <button
-        type="button"
-        className="chat-ticket-btn"
-        onClick={() => show({ type: "projectMemory", projectId: project.id })}
-      >
-        <BookOpen size={11}/>
-        {memCount > 0 ? `项目记忆 · ${memCount}` : "项目记忆"}
-      </button>
-      <button type="button" className="chat-ticket-btn" onClick={() => splitFromChat(wt, chat)}>
-        <Tickets size={11}/>拆单
-      </button>
     </div>;
   }
 

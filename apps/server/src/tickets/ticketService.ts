@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { canLaunch } from "@flow/shared";
 import type {
-  AgentProviderId, AgentSessionRecord, EpicAutoRunRecord, FlowCommand, ProjectRecord, TeamTicketRecord, TicketEpicRecord, WorktreeRecord,
+  AgentProviderId, AgentSessionRecord, FlowCommand, ProjectRecord, TeamTicketRecord, TicketEpicRecord, WorktreeRecord,
   LocalTempTicketRecord,
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
@@ -34,21 +34,11 @@ function assertDependenciesDone(data: TicketData, dependsOn: string[]) {
   if (waiting.length) throw new Error(`请先完成前置单 ${waiting.join("、")}`);
 }
 
-export interface EpicAutoRunTrigger {
-  start: (params: {
-    projectId: string;
-    epicId: string;
-    baseWorktreeId?: string;
-    ifHasMineOnly?: boolean;
-  }) => EpicAutoRunRecord | undefined;
-}
-
 export class TicketService {
   private pending = new Map<string, Promise<unknown>>();
   private dirtyRemoteProjects = new Set<string>();
   private switching = false;
   private remote?: TicketRepository;
-  private autoRunner?: EpicAutoRunTrigger;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -57,10 +47,6 @@ export class TicketService {
     private readonly sessions: AgentSessionService,
     private readonly adapters: AgentAdapterRegistry,
   ) {}
-
-  setAutoRunner(runner: EpicAutoRunTrigger) {
-    this.autoRunner = runner;
-  }
 
   get currentMemberName(): string {
     return this.store.teamHub.self?.name?.trim() || "local";
@@ -491,8 +477,8 @@ export class TicketService {
     this.store.replaceTickets(project.id, data.epics, data.tickets, event, id);
   }
 
-  async publishSplit(cmd: Command<"ticket.split.publish">) {
-    const res = await this.serial(cmd.projectId, async project => {
+  publishSplit(cmd: Command<"ticket.split.publish">) {
+    return this.serial(cmd.projectId, async project => {
       const draft = normalizeProposal(cmd);
       if (this.remote) for (const item of draft.tickets) required(item.assignee, item.tempKey + " 的负责人");
       const data = await this.loadWithLocalAgents(project);
@@ -516,19 +502,10 @@ export class TicketService {
       }, "ticket.published", id);
       return { epic, tickets };
     });
-    const autoRun = cmd.autoStartMine
-      ? this.autoRunner?.start({
-          projectId: cmd.projectId,
-          epicId: res.epic.id,
-          baseWorktreeId: cmd.baseWorktreeId,
-          ifHasMineOnly: true,
-        })
-      : undefined;
-    return autoRun ? { ...res, autoRun } : res;
   }
 
-  async createTicket(cmd: Command<"ticket.create">) {
-    const res = await this.serial(cmd.projectId, async project => {
+  createTicket(cmd: Command<"ticket.create">) {
+    return this.serial(cmd.projectId, async project => {
       const { projectId } = cmd;
       const creator = this.name;
       const assignee = cmd.assignee?.trim() || creator;
@@ -595,15 +572,6 @@ export class TicketService {
       this.store.replaceTickets(projectId, epics, tickets, "ticket.created", id, undefined, files);
       return { epic, ticket };
     });
-    const autoRun = cmd.autoStartMine
-      ? this.autoRunner?.start({
-          projectId: cmd.projectId,
-          epicId: res.epic.id,
-          baseWorktreeId: cmd.baseWorktreeId,
-          ifHasMineOnly: true,
-        })
-      : undefined;
-    return autoRun ? { ...res, autoRun } : res;
   }
 
   loadEpicContext(projectId: string, epicId: string) {

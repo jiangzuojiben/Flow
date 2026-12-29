@@ -15,8 +15,10 @@ import type {
 } from "@flow/shared";
 import { FlowSqliteStore } from "./db/sqliteStore.js";
 import { renameReviewNotes, reviewNotes } from "./db/reviewNotes.js";
-import { GitWorktreeManager } from "./git/worktreeManager.js";
+import { formatMainPreviewGuardMessage, GitWorktreeManager } from "./git/worktreeManager.js";
 import { WorktreeIntegration } from "./git/integration.js";
+import { DeliveryService } from "./delivery/delivery.js";
+import type { GithubApi } from "./delivery/githubApi.js";
 import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
@@ -46,6 +48,8 @@ import { HubClient } from "./hub/hubClient.js";
 
 export interface FlowServerOptions {
   dataDir: string;
+  /** Only supplied in-process by the offline integration fixtures. */
+  githubApi?: GithubApi;
   port?: number;
   host?: string;
 }
@@ -223,7 +227,6 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     },
   });
   store.setEpicAutoRunsProvider(() => epicRunner.list());
-  tickets.setAutoRunner(epicRunner);
   const hub = new HubClient(store, tickets, () => broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() }));
 
   store.subscribe((event, snapshot) => {
@@ -243,6 +246,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   // Child worktrees and pipelines don't have rows while Git prepares them.
   const preparingCheckouts = new Map<Promise<unknown>, string>();
   function ensureIdle(id: string, owner?: EpicAutoRunRecord) {
+    if (deliveryDesk.busy(id)) throw new Error("工作树正在测试或提交 GitHub 操作，请稍后再试。");
     if (
       gitOperations.has(id) ||
       rewinds.inProgress(id) ||
@@ -257,16 +261,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
   }
 
   function ensureGitIdle(id?: string) {
+    if (id && deliveryDesk.busy(id)) throw new Error("工作树正在测试或提交 GitHub 操作，请稍后再试。");
     if (id && rewinds.inProgress(id)) throw new Error("正在回退聊天，请稍后再试。");
     if (id && gitOperations.has(id)) throw new Error("正在更新 Git 状态，请稍后再试。");
   }
 
   function integrationBusy(id: string) {
+    if (deliveryDesk.busy(id)) return "正在测试或提交 GitHub 操作";
     try { ensureIdle(id); } catch { return "有任务正在运行"; }
     if (ptys.listSessions().some(t => t.worktreeId === id && t.status === "running" && t.linkedAgentSessionId))
       return "有智能体正在使用 CLI，请先切回聊天";
   }
   const integrationJobs = new Set<Promise<unknown>>();
+  const deliveryDesk = new DeliveryService(store, { busy: integrationBusy, refresh: refreshWorktree }, options.githubApi);
   const integrations = new WorktreeIntegration(store, worktrees, {
     busy: integrationBusy,
     terminalOpen: id => ptys.listSessions().some(t => t.worktreeId === id && t.status === "running"),
@@ -304,19 +311,35 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     refresh: refreshWorktree,
   });
 
+  function assertMainNotInPreview(wt: WorktreeRecord, actionLabel: string) {
+    if (!wt.isMainCheckout) return;
+    const activePreview = store.getMainPreview(wt.projectId);
+    if (activePreview) {
+      throw new Error(formatMainPreviewGuardMessage(actionLabel, activePreview));
+    }
+  }
+
   async function executeCommand<C extends FlowCommand>(
     cmd: C, signal?: AbortSignal, onSideText?: (delta: string) => void
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
-    if ((gitOperations.size || rewinds.busy) && cmd.type !== "session.rewind") {
+    if (cmd.type === "workflow.save" || cmd.type === "workflow.seedTemplates" || cmd.type === "workflow.fromPlan") {
+      // These commands mirror files in the project root, even when their UI
+      // was opened in another checkout.
+      const projectId = cmd.type === "workflow.fromPlan" ? store.getPlan(cmd.planId)?.projectId : cmd.projectId;
+      if (projectId) ensureGitIdle(store.listWorktreesForProject(projectId).find(w => w.isMainCheckout)?.id);
+    }
+    if ((gitOperations.size || rewinds.busy || /^(files\.(save|create|mkdir|rename)|worktree\.checkpoint|workflow\.run\.(start|resume)|team\.pipeline\.start)$/.test(cmd.type))
+      && cmd.type !== "session.rewind" && !cmd.type.startsWith("delivery.")) {
       const id = cmd.type === "session.fork" || cmd.type === "session.rewind.preview" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
         "worktreeId" in cmd ? cmd.worktreeId :
+        cmd.type === "worktree.preview.refresh" || cmd.type === "worktree.preview.stop"
+          ? store.listWorktreesForProject(cmd.projectId).find((w) => w.isMainCheckout)?.id :
         cmd.type === "workflow.run.resume" ? store.getWorkflowRun(cmd.runId)?.worktreeId :
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
         "sessionId" in cmd ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
       ensureGitIdle(id);
-      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim" ||
-           ((cmd.type === "ticket.create" || cmd.type === "ticket.split.publish") && cmd.autoStartMine)) &&
+      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim") &&
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
@@ -352,20 +375,27 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         const existing = store.getProjectByPath(info.normalizedPath);
         const now = new Date().toISOString();
         const projectId = existing?.id ?? randomUUID();
+        const activePreview = existing ? store.getMainPreview(existing.id) : undefined;
+        const existingWts = store.listWorktreesForProject(projectId);
+        const existingMain = existingWts.find((w) => w.isMainCheckout);
+
+        const preservedBranch = activePreview
+          ? (existingMain?.branch ?? activePreview.originalBranch ?? existing?.defaultBranch ?? info.defaultBranch)
+          : info.defaultBranch;
+        const preservedCommit = activePreview
+          ? (existingMain?.baseCommit ?? activePreview.originalHead)
+          : info.headCommit;
 
         const project: ProjectRecord = {
           id: projectId,
           name: cmd.name?.trim() || existing?.name || worktrees.defaultProjectName(info.normalizedPath),
           repoPath: info.normalizedPath,
-          defaultBranch: info.defaultBranch,
+          defaultBranch: activePreview ? (existing?.defaultBranch ?? preservedBranch) : info.defaultBranch,
           isGitRepo: info.isGitRepo,
           ...(existing?.memoryRules?.length ? { memoryRules: existing.memoryRules } : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         };
-
-        const existingWts = store.listWorktreesForProject(projectId);
-        const existingMain = existingWts.find((w) => w.isMainCheckout);
 
         const mainWorktree: WorktreeRecord = {
           id: existingMain?.id ?? randomUUID(),
@@ -373,10 +403,10 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
           name: existingMain?.name ?? `${project.name} (main)`,
           comment: existingMain?.comment,
           stage: existingMain?.stage ?? defaultWorkspaceStage,
-          branch: info.defaultBranch,
+          branch: preservedBranch,
           path: info.normalizedPath,
-          baseRef: info.defaultBranch,
-          baseCommit: info.headCommit,
+          baseRef: activePreview ? (existingMain?.baseRef ?? preservedBranch) : info.defaultBranch,
+          baseCommit: preservedCommit,
           isMainCheckout: true,
           status: "ready",
           createdAt: existingMain?.createdAt ?? now,
@@ -479,19 +509,23 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         ]);
         if (!info.isGitRepo) throw new Error("此文件夹没有可切换的 Git 分支");
         const current = info.defaultBranch;
-        if (wt.isMainCheckout && current !== wt.branch) store.setCheckoutBranch(wt.id, current, info.headCommit);
+        if (wt.isMainCheckout && !store.getMainPreview(wt.projectId) && current !== wt.branch) {
+          store.setCheckoutBranch(wt.id, current, info.headCommit);
+        }
         return { branches, current } as FlowCommandResultMap[C["type"]];
       }
       case "worktree.switchBranch": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
+        const activePreview = wt.isMainCheckout ? store.getMainPreview(wt.projectId) : undefined;
+        assertMainNotInPreview(wt, "切换分支");
         ensureIdle(wt.id);
         if (ptys.listSessions().some(t => t.worktreeId === wt.id && t.status === "running" && t.linkedAgentSessionId)) {
           throw new Error("请先将此工作区的智能体从 CLI 切回聊天。");
         }
         gitOperations.add(wt.id);
         try {
-          const commit = await worktrees.switchBranch(wt, cmd.branch);
+          const commit = await worktrees.switchBranch(wt, cmd.branch, activePreview);
           const worktree = store.setCheckoutBranch(wt.id, cmd.branch, commit);
           return { worktree } as FlowCommandResultMap[C["type"]];
         } finally {
@@ -544,6 +578,19 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         return { file } as FlowCommandResultMap[C["type"]];
       }
 
+      case "delivery.activity":
+      case "delivery.context":
+      case "delivery.tests":
+      case "delivery.start":
+      case "delivery.stop":
+      case "delivery.github":
+      case "delivery.check":
+      case "delivery.publish": {
+        const job = deliveryDesk.execute(cmd);
+        integrationJobs.add(job);
+        try { return await job as FlowCommandResultMap[C["type"]]; }
+        finally { integrationJobs.delete(job); }
+      }
       case "worktree.catalog":
       case "worktree.compare":
       case "worktree.mergePatch":
@@ -571,15 +618,24 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "worktree.commit": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt || !store.getProject(wt.projectId)?.isGitRepo) throw new Error("请选择 Git 工作区。");
-        if (cmd.type === "worktree.index") return await readIndex(wt) as FlowCommandResultMap[C["type"]];
+        const activePreview = wt.isMainCheckout ? store.getMainPreview(wt.projectId) : undefined;
+        assertMainNotInPreview(
+          wt,
+          cmd.type === "worktree.stage"
+            ? (cmd.staged ? "暂存文件" : "取消暂存文件")
+            : cmd.type === "worktree.commit"
+              ? "提交改动"
+              : "查看暂存区与提交"
+        );
+        if (cmd.type === "worktree.index") return await readIndex(wt, activePreview) as FlowCommandResultMap[C["type"]];
         ensureIdle(wt.id);
         gitOperations.add(wt.id);
         try {
           if (cmd.type === "worktree.stage") {
-            const result = await changeStage(wt, cmd);
+            const result = await changeStage(wt, cmd, activePreview);
             return result as FlowCommandResultMap[C["type"]];
           }
-          const result = await commitIndex(wt, cmd);
+          const result = await commitIndex(wt, cmd, activePreview);
           store.appendEvent("worktree.committed", wt.id, result);
           return result as FlowCommandResultMap[C["type"]];
         } finally {
@@ -605,6 +661,183 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
         }) as FlowCommandResultMap[C["type"]];
       case "terminal.shells":
         return { shells: await detectTerminalShells() } as FlowCommandResultMap[C["type"]];
+
+      case "worktree.preview.start": {
+        const sourceWorktree = store.getWorktree(cmd.worktreeId);
+        if (!sourceWorktree) {
+          throw new Error(`Worktree not found: ${cmd.worktreeId}`);
+        }
+        const project = store.getProject(sourceWorktree.projectId);
+        if (!project) {
+          throw new Error(`Project not found: ${sourceWorktree.projectId}`);
+        }
+        if (!project.isGitRepo) {
+          throw new Error("当前项目不是 Git 仓库，无法使用主工程临时试玩。");
+        }
+        if (sourceWorktree.isMainCheckout) {
+          throw new Error("不能将主工程自身作为试玩源工作树，请选择一个隔离工作树。");
+        }
+        const mainWorktree = store.listWorktreesForProject(project.id).find((w) => w.isMainCheckout);
+        if (!mainWorktree) {
+          throw new Error("找不到该项目的主工程工作区。");
+        }
+        ensureIdle(mainWorktree.id);
+        ensureGitIdle(sourceWorktree.id);
+        if (
+          ptys
+            .listSessions()
+            .some((t) => t.worktreeId === mainWorktree.id && t.status === "running" && t.linkedAgentSessionId)
+        ) {
+          throw new Error("请先将主工程的智能体从 CLI 切回聊天。");
+        }
+        const existingPreview = store.getMainPreview(project.id);
+        gitOperations.add(mainWorktree.id);
+        try {
+          const outcome = await worktrees.startMainPreview({
+            projectId: project.id,
+            mainWorktree,
+            sourceWorktree,
+            existingPreview,
+            force: cmd.force,
+          });
+          if (outcome.status === "dirty") {
+            return {
+              status: "dirty",
+              dirtyFiles: outcome.dirtyFiles,
+              message: outcome.message,
+              ...(existingPreview ? { preview: existingPreview } : {}),
+            } as FlowCommandResultMap[C["type"]];
+          }
+          const now = new Date().toISOString();
+          const preview = store.upsertMainPreview(
+            {
+              projectId: project.id,
+              mainWorktreeId: mainWorktree.id,
+              sourceWorktreeId: sourceWorktree.id,
+              sourceBranch: sourceWorktree.branch,
+              originalBranch: outcome.originalBranch,
+              originalHead: outcome.originalHead,
+              snapshotCommit: outcome.snapshotCommit,
+              startedAt: existingPreview?.startedAt ?? now,
+              updatedAt: now,
+            },
+            "worktree.preview.started"
+          );
+          return { status: "started", preview } as FlowCommandResultMap[C["type"]];
+        } finally {
+          gitOperations.delete(mainWorktree.id);
+          refreshWorktree(mainWorktree.id);
+        }
+      }
+
+      case "worktree.preview.refresh": {
+        const preview = store.getMainPreview(cmd.projectId);
+        if (!preview) {
+          throw new Error("当前项目未处于主工程临时试玩状态。");
+        }
+        const mainWorktree = store.getWorktree(preview.mainWorktreeId);
+        if (!mainWorktree) {
+          throw new Error("找不到该项目的主工程工作区。");
+        }
+        const sourceWorktree = store.getWorktree(preview.sourceWorktreeId);
+        if (!sourceWorktree) {
+          throw new Error("源工作树已不存在，无法刷新快照；请停止试玩以还原主工程。");
+        }
+        ensureIdle(mainWorktree.id);
+        ensureGitIdle(sourceWorktree.id);
+        if (
+          ptys
+            .listSessions()
+            .some((t) => t.worktreeId === mainWorktree.id && t.status === "running" && t.linkedAgentSessionId)
+        ) {
+          throw new Error("请先将主工程的智能体从 CLI 切回聊天。");
+        }
+        gitOperations.add(mainWorktree.id);
+        try {
+          const outcome = await worktrees.refreshMainPreview({
+            preview,
+            mainWorktree,
+            sourceWorktree,
+            force: cmd.force,
+          });
+          if (outcome.status === "dirty") {
+            return {
+              status: "dirty",
+              dirtyFiles: outcome.dirtyFiles,
+              message: outcome.message,
+              preview,
+            } as FlowCommandResultMap[C["type"]];
+          }
+          const updated = store.upsertMainPreview(
+            {
+              ...preview,
+              sourceBranch: sourceWorktree.branch,
+              snapshotCommit: outcome.snapshotCommit,
+              updatedAt: new Date().toISOString(),
+            },
+            "worktree.preview.refreshed"
+          );
+          return { status: "refreshed", preview: updated } as FlowCommandResultMap[C["type"]];
+        } finally {
+          gitOperations.delete(mainWorktree.id);
+          refreshWorktree(mainWorktree.id);
+        }
+      }
+
+      case "worktree.preview.stop": {
+        const preview = store.getMainPreview(cmd.projectId);
+        if (!preview) {
+          throw new Error("当前项目未处于主工程临时试玩状态。");
+        }
+        const mainWorktree = store.getWorktree(preview.mainWorktreeId);
+        if (!mainWorktree) {
+          throw new Error("找不到该项目的主工程工作区。");
+        }
+        ensureIdle(mainWorktree.id);
+        if (
+          ptys
+            .listSessions()
+            .some((t) => t.worktreeId === mainWorktree.id && t.status === "running" && t.linkedAgentSessionId)
+        ) {
+          throw new Error("请先将主工程的智能体从 CLI 切回聊天。");
+        }
+        gitOperations.add(mainWorktree.id);
+        try {
+          const outcome = await worktrees.stopMainPreview({
+            preview,
+            mainWorktree,
+            force: cmd.force,
+          });
+          if (outcome.status === "dirty") {
+            return {
+              status: "dirty",
+              dirtyFiles: outcome.dirtyFiles,
+              message: outcome.message,
+              preview,
+            } as FlowCommandResultMap[C["type"]];
+          }
+          store.deleteMainPreview(cmd.projectId, {
+            restoredBranch: outcome.restoredBranch ?? null,
+            restoredHead: outcome.restoredHead,
+          });
+          if (
+            outcome.restoredBranch &&
+            (mainWorktree.branch !== outcome.restoredBranch || mainWorktree.baseCommit !== outcome.restoredHead)
+          ) {
+            store.setCheckoutBranch(mainWorktree.id, outcome.restoredBranch, outcome.restoredHead);
+          }
+          return {
+            status: "stopped",
+            projectId: cmd.projectId,
+            restoredBranch: outcome.restoredBranch,
+            restoredHead: outcome.restoredHead,
+          } as FlowCommandResultMap[C["type"]];
+        } finally {
+          gitOperations.delete(mainWorktree.id);
+          refreshWorktree(mainWorktree.id);
+        }
+      }
+
       case "terminal.create": {
         const shell = await resolveTerminalShell(cmd.shell, cmd.linkedAgentSessionId);
         // A checkout can close or start switching branches during discovery.
@@ -866,7 +1099,9 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
       case "gate.resolve": {
         const gate = store.runInTx(() => {
           const decision = store.resolveDecisionGate(cmd.gateId, cmd.optionId, cmd.note);
-          if (decision.sourceType === "workflow" && gitOperations.size) {
+          if (decision.sourceType === "workflow") {
+            // A workflow awaiting approval isn't running. An independent
+            // verification may have leased its checkout while it waited.
             ensureGitIdle(store.getWorkflowRun(decision.sourceId)?.worktreeId);
           }
           workflows.onGateResolved(decision);
@@ -1100,6 +1335,7 @@ export async function createFlowServer(options: FlowServerOptions): Promise<Flow
     executeCommand,
     close: async () => {
       closing = true;
+      await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);
       await Promise.all([epicRunner.close(), dispatcher.close()]);
       await Promise.allSettled(landings.keys());

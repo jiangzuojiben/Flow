@@ -10,7 +10,7 @@ import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { openDispatchDraft } from "./dispatchDesk";
 import { splitDispatch } from "./dispatchPlan";
-import { loadAutoStartMinePref, saveAutoStartMinePref, TicketAgentField, worktreeForProject } from "./ticketShared";
+import { TicketAgentField, worktreeForProject } from "./ticketShared";
 
 const modes = {
   none: "无需面板对比", split_preview: "分屏页面预览对比", diff_panel: "代码差异面板对比",
@@ -84,7 +84,7 @@ export function TicketCriteria({ item, update }: { item: Criteria; update: (patc
 }
 
 export function TicketSplitDialog({
-  wt, sessionId, initialPrompt, providerId, model, initialDraft, initialAutoStartMine,
+  wt, sessionId, initialPrompt, providerId, model, initialDraft,
 }: Extract<Overlay, { type: "ticketSplit" }>) {
   const projects = useFlowStore(s => s.snapshot.projects);
   const scope = useTicketScope(s => s.scope);
@@ -92,7 +92,6 @@ export function TicketSplitDialog({
   const targetWt = worktreeForProject(projectId, wt) ?? wt;
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const [draft, setDraft] = useState<TicketSplitProposal>(() => initialDraft ?? { epicTitle: "", epicSummary: "", tickets: [] });
-  const [autoStartMine, setAutoStartMine] = useState(() => initialAutoStartMine ?? loadAutoStartMinePref());
   const [busy, setBusy] = useState<"propose" | "publish">();
   const [error, setError] = useState("");
   const agents = useFlowStore(s => s.snapshot.installedAgents);
@@ -124,16 +123,10 @@ export function TicketSplitDialog({
           sourceSessionId: sessionId,
           ...draft,
           tickets: tickets.map(t => ({ ...t, acceptance: t.acceptance.map(line => line.trim()).filter(Boolean) })),
-          autoStartMine,
-          baseWorktreeId: targetWt.id,
         });
         show(null);
         flow().setActiveNav("teamwork");
-        notice(
-          result.autoRun
-            ? `${result.epic.id} 已入池（${result.tickets.length} 张子单）· 正在后台自动连跑`
-            : `${result.epic.id} 已入池 · ${result.tickets.length} 张子单`
-        );
+        notice(`${result.epic.id} 已入池 · ${result.tickets.length} 张子单`);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -191,26 +184,10 @@ export function TicketSplitDialog({
             try {
               const next = splitDispatch(targetWt, draft, flow().snapshot);
               next.splitSource = { type: "ticketSplit", wt: targetWt, sessionId, initialPrompt: prompt, initialDraft: draft,
-                providerId: provider, model: provider === providerId ? model : undefined, initialAutoStartMine: autoStartMine };
+                providerId: provider, model: provider === providerId ? model : undefined };
               openDispatchDraft(targetWt, next);
             } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
           }}>转为分派草稿</button>}
-        <label
-          className="ticket-autostart-check"
-          title="入池后在共享隔离分支按依赖顺序自动接力执行指派给我的子单"
-        >
-          <input
-            type="checkbox"
-            checked={autoStartMine}
-            disabled={!!busy}
-            onChange={e => {
-              const next = e.target.checked;
-              setAutoStartMine(next);
-              saveAutoStartMinePref(next);
-            }}
-          />
-          <span>自动开工我的单子</span>
-        </label>
         <span className="spacer"/>
         {error && <span className="error-text" role="alert">{error}</span>}
         <button className="primary" type="submit" disabled={!!busy || !tickets.length}>

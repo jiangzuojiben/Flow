@@ -8,6 +8,10 @@ import type {
 } from "@flow/shared";
 import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
 import { flow, notice, openChat, report, show } from "../../workbench/actions";
+import {
+  findProjectPreview, previewSourceInfo, refreshMainPreview, resolveTicketPreviewWorktree, startMainPreview,
+} from "../../workbench/mainPreview";
+import { worktreeName } from "../../workbench/tabs";
 import { AssigneeField, HubBadge, isAssignedTo } from "./TeamHubDialog";
 import { TempCard, TempTicketDialog } from "./TempTickets";
 import { QuickTicketDialog, type QuickTicketSeed } from "./QuickTicketDialog";
@@ -563,12 +567,45 @@ export function TicketBoard({
     const busy = busyTicketKey === key;
     const mine = isAssignedTo(ticket.assignee, hub.self);
     const localCheckout = snap.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
+    const previewWt = resolveTicketPreviewWorktree(ticket, snap);
+    const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
+    const isPreviewingThis = Boolean(previewWt && activePreview?.sourceWorktreeId === previewWt.id);
+    const isPreviewingOther = Boolean(previewWt && activePreview && activePreview.sourceWorktreeId !== previewWt.id);
+    const otherSource = isPreviewingOther && activePreview ? previewSourceInfo(snap, activePreview) : undefined;
     const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
     const canStart = ticket.status === "open" || (ticket.status === "in_progress" && mine && !localCheckout);
     const otherOwner = hub.paired && !mine && !!ticket.assignee;
     const canReview = ticket.status === "in_review" || (ticket.uiVerify && ticket.uiVerify.mode !== "none");
 
     return <div className="bitable-actions-cell" onClick={e => e.stopPropagation()}>
+      {previewWt && (
+        isPreviewingThis ? (
+          <button
+            type="button"
+            className="bitable-action-btn is-preview-active"
+            disabled={busy}
+            title={`当前主工程正在试玩「${worktreeName(previewWt)}」，点击刷新试玩快照`}
+            onClick={() => report(runTicketAction(ticket, () => refreshMainPreview(previewWt.projectId)))}
+          >
+            <RefreshCw size={11}/>试玩中 · 刷新
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="bitable-action-btn is-preview"
+            disabled={busy}
+            aria-label={isPreviewingOther ? "在主工程试玩（切换）" : "在主工程试玩"}
+            title={
+              isPreviewingOther && otherSource
+                ? `当前主工程正在试玩「${otherSource.label}」，点击直接切换试玩本单工作树`
+                : `将隔离工作树「${worktreeName(previewWt)}」检出到主工程试玩`
+            }
+            onClick={() => report(runTicketAction(ticket, () => startMainPreview(previewWt)))}
+          >
+            <Play size={11}/>在主工程试玩
+          </button>
+        )
+      )}
       {canStart && (
         <button
           type="button"
