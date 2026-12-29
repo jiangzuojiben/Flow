@@ -52,9 +52,16 @@ try {
   delete env.FLOW_SMOKE_TEST;
   app = await electron.launch({
     executablePath: electronPath, env, timeout: 20000,
-    args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(root, "profile")],
+    args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(root, "profile"),
+      "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"],
   });
   const page = await app.firstWindow();
+  const wakeWindow = () => app.evaluate(async ({ BrowserWindow }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    win.webContents.setBackgroundThrottling(false);
+    await win.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true });
+  });
+  await wakeWindow();
   page.setDefaultTimeout(10000);
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
@@ -152,11 +159,72 @@ try {
   await press("Control+1");
   await selected(second.id);
   await page.reload();
+  await wakeWindow();
   await order(second, first);
   await selected(second.id);
   assert.equal(await page.locator(".project-title").count(), 0);
+
+  // Clicking comment, name or non-action branch text selects the workspace; double-clicking name/comment edits it.
+  const firstCard = page.locator("#wt-" + first.id);
+  const secondCard = page.locator("#wt-" + second.id);
+  const editDialog = page.locator('dialog[open][aria-label="编辑工作区"]');
+
+  await firstCard.locator(".wt-comment").click();
+  await selected(first.id);
+  assert.equal(await editDialog.count(), 0, "Single-clicking .wt-comment must not open editWorktree dialog");
+
+  await secondCard.locator(".wt-branch").click();
+  await selected(second.id);
+  assert.equal(await editDialog.count(), 0, "Single-clicking branch text must not open editWorktree dialog");
+
+  await firstCard.locator(".wt-top").click();
+  await selected(first.id);
+  assert.equal(await editDialog.count(), 0, "Single-clicking .wt-top must not open editWorktree dialog");
+
+  await secondCard.locator(".wt-comment").dblclick();
+  await editDialog.waitFor();
+  await selected(second.id);
+  await button("取消").click();
+  await editDialog.waitFor({ state: "hidden" });
+
+  await firstCard.locator(".wt-top").dblclick();
+  await editDialog.waitFor();
+  await selected(first.id);
+  await button("取消").click();
+  await editDialog.waitFor({ state: "hidden" });
+
+  await firstCard.locator(".wt-top").focus();
+  await press("F2");
+  await editDialog.waitFor();
+  await button("取消").click();
+  await editDialog.waitFor({ state: "hidden" });
+
+  await secondCard.hover();
+  await secondCard.locator(".row-menu").click();
+  await page.getByRole("menuitem", { name: "编辑名称和备注" }).waitFor();
+  await selected(first.id);
+  assert.equal(await editDialog.count(), 0, "Opening row menu must not open editWorktree dialog");
+  await page.getByRole("menuitem", { name: "编辑名称和备注" }).click();
+  await editDialog.waitFor();
+  await button("取消").click();
+  await editDialog.waitFor({ state: "hidden" });
+
+  await secondCard.click({ button: "right" });
+  await page.getByRole("menuitem", { name: "编辑名称和备注" }).click();
+  await editDialog.waitFor();
+  await button("取消").click();
+  await editDialog.waitFor({ state: "hidden" });
+
+  await firstCard.locator(".tiny-agent").first().dblclick();
+  assert.equal(await editDialog.count(), 0, "Double-clicking .tiny-agent must not open editWorktree dialog");
+
+  await secondCard.hover();
+  await secondCard.locator(".quick-chat").click();
+  await selected(second.id);
+  assert.equal(await editDialog.count(), 0, "Clicking .quick-chat must not open editWorktree dialog");
+
   assert.deepEqual(errors, []);
-  console.log("Workspace filters, grouping, activity order, reveal and number keys passed");
+  console.log("Workspace filters, grouping, activity order, reveal, card interactions and number keys passed");
 } finally {
   await app?.close().catch(() => {});
   await server?.close();

@@ -242,15 +242,21 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     flow().selectWorktree(wt.id, false, keep);
     return keep;
   };
+  const editRow = () => show({ type: "editWorktree", wt });
   return <div id={"wt-" + wt.id} ref={ref} className={"wt-card hover-row" + (selected ? " selected" : "") + (isMainPreviewing ? " is-previewing" : "")}
+    onClick={e => {
+      if (!(e.target instanceof Element) || !e.currentTarget.contains(e.target)) return;
+      if (e.target.closest("button, a, input, select, textarea, .row-tools, .stage-menu")) return;
+      selectRow();
+    }}
     onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
-    <button className="wt-top" title={isMainPreviewing && previewSource
+    <button type="button" className="wt-top" title={isMainPreviewing && previewSource
       ? `${wt.path}\n主工程试玩中：${previewSource.label} (${previewSource.branch} @ ${previewSource.shortSha})`
       : wt.path + "\n" + wt.branch} aria-current={selected ? "page" : undefined}
       data-worktree={wt.id} onKeyDown={event => {
         if (event.ctrlKey || event.metaKey || event.altKey || inputMethodActive(event.nativeEvent)) return;
         if (event.key === "Escape") { event.preventDefault(); focusActiveSurface(); return; }
-        if (event.key === "F2") { event.preventDefault(); show({ type: "editWorktree", wt }); return; }
+        if (event.key === "F2") { event.preventDefault(); editRow(); return; }
         if (event.key === "Enter") {
           event.preventDefault();
           if (!selectRow()) requestAnimationFrame(focusActiveSurface);
@@ -263,7 +269,8 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
           rows.indexOf(event.currentTarget) + (event.key === "ArrowDown" ? 1 : -1);
         rows[(next + rows.length) % rows.length]?.focus();
       }}
-      onClick={() => { selectRow(); }}>
+      onClick={e => { e.stopPropagation(); selectRow(); }}
+      onDoubleClick={e => { e.stopPropagation(); editRow(); }}>
       <span className="truncate">{name}</span>
       {row.running && <span className="workspace-running" role="img" title={runningLabel} aria-label={runningLabel}
         data-count={row.runningCount}>
@@ -291,34 +298,49 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
       {row.unread && <span className="message-dot" title="有未读消息"/>}
       <time>{relativeTime(row.activity ? new Date(row.activity).toISOString() : undefined)}</time>
     </button>
-    {wt.comment && <button className="wt-comment truncate" onClick={() => show({ type: "editWorktree", wt })}>{wt.comment}</button>}
+    {wt.comment && <button type="button" className="wt-comment truncate" title={wt.comment}
+      onKeyDown={event => {
+        if (event.ctrlKey || event.metaKey || event.altKey || inputMethodActive(event.nativeEvent)) return;
+        if (event.key === "F2") { event.preventDefault(); editRow(); }
+      }}
+      onClick={e => { e.stopPropagation(); selectRow(); }}
+      onDoubleClick={e => { e.stopPropagation(); editRow(); }}>{wt.comment}</button>}
     <div className="wt-meta">
       <StageMenu wt={wt} onChange={stage => report(flow().dispatchCommand({
         type: "worktree.update", worktreeId: wt.id, stage, expectedStage: wt.stage,
       }))}/>
       {showProject && <span className="workspace-project truncate" title={row.project.repoPath}>{row.project.name}</span>}
-      {sessions.slice(0, 7).map(s => <button key={s.id} className={"tiny-agent " + s.status}
-        title={s.title + " · " + (s.surface === "cli" ? "CLI" : "聊天")} onClick={() => openChat(wt.id, s.id)}>
+      {sessions.slice(0, 7).map(s => <button type="button" key={s.id} className={"tiny-agent " + s.status}
+        title={s.title + " · " + (s.surface === "cli" ? "CLI" : "聊天")}
+        onClick={e => { e.stopPropagation(); openChat(wt.id, s.id); }}
+        onDoubleClick={e => e.stopPropagation()}>
         <AgentIcon id={s.providerId} size={12}/>
       </button>)}
       {sessions.length > 7 && <button type="button" className="tiny-agent" title="查看此工作区的全部会话"
-        aria-label={"查看 " + name + " 的全部会话"} onClick={browse}>+{sessions.length - 7}</button>}
-      {terminals.length > 0 && <button className="tiny-agent" title="显示终端" onClick={() => {
-        flow().selectWorktree(wt.id);
-        desk().open(wt.id, { kind: "terminal", id: terminals[0].id });
-      }}><SquareTerminal size={13}/>{terminals.length}</button>}
-      {drafts.slice(0, Math.max(0, 7 - sessions.length)).map(d => <button key={d.id} className="tiny-agent"
-        title={d.title || "未发送的聊天"} onClick={() => { flow().selectWorktree(wt.id); desk().open(wt.id, d); }}>
+        aria-label={"查看 " + name + " 的全部会话"}
+        onClick={e => { e.stopPropagation(); browse(); }}
+        onDoubleClick={e => e.stopPropagation()}>+{sessions.length - 7}</button>}
+      {terminals.length > 0 && <button type="button" className="tiny-agent" title="显示终端"
+        onClick={e => {
+          e.stopPropagation();
+          flow().selectWorktree(wt.id);
+          desk().open(wt.id, { kind: "terminal", id: terminals[0].id });
+        }}
+        onDoubleClick={e => e.stopPropagation()}><SquareTerminal size={13}/>{terminals.length}</button>}
+      {drafts.slice(0, Math.max(0, 7 - sessions.length)).map(d => <button type="button" key={d.id} className="tiny-agent"
+        title={d.title || "未发送的聊天"}
+        onClick={e => { e.stopPropagation(); flow().selectWorktree(wt.id); desk().open(wt.id, d); }}
+        onDoubleClick={e => e.stopPropagation()}>
         <AgentIcon id={d.providerId} size={12}/>
       </button>)}
       {!sessions.length && !terminals.length && !drafts.length && <GitBranch size={12}/>}
-      {!wt.isMainCheckout && name !== wt.branch && <span className="truncate">{wt.branch}</span>}
-      <button className="spacer" aria-label={"选择 " + name} onClick={() => { selectRow(); }}/>
-      <IconButton label="在此工作区新建聊天" className="quick-chat" onClick={() => {
-        flow().selectWorktree(wt.id); newChat();
-      }}><Plus/></IconButton>
+      {!wt.isMainCheckout && name !== wt.branch && <span className="wt-branch truncate">{wt.branch}</span>}
+      <button type="button" className="spacer" aria-label={"选择 " + name} onClick={e => { e.stopPropagation(); selectRow(); }}/>
+      <IconButton label="在此工作区新建聊天" className="quick-chat"
+        onClick={e => { e.stopPropagation(); flow().selectWorktree(wt.id); newChat(); }}
+        onDoubleClick={e => e.stopPropagation()}><Plus/></IconButton>
     </div>
-    <div className="row-tools">
+    <div className="row-tools" onClick={e => e.stopPropagation()} onDoubleClick={e => e.stopPropagation()}>
       <Popup label={name + " 的工作区操作"} align="end" className="icon-btn row-menu" trigger={<Ellipsis/>}>
         <Action icon={<CircleDot/>} onClick={() => { flow().selectWorktree(wt.id); newAgent(); }}>新建智能体</Action>
         <Action icon={<MessageSquarePlus/>} onClick={() => { flow().selectWorktree(wt.id); newChat(); }}>新建聊天</Action>
@@ -341,7 +363,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
           <Action icon={<RotateCcw/>} onClick={() => report(stopMainPreview(wt.projectId))}>结束试玩 · 还原 {restoreTarget}</Action>
         </>}
         <hr/>
-        <Action icon={<Pencil/>} onClick={() => show({ type: "editWorktree", wt })}>编辑名称和备注</Action>
+        <Action icon={<Pencil/>} onClick={editRow}>编辑名称和备注</Action>
         <Action icon={<Pin/>} onClick={() => toggleWorkspacePin(wt.id)}>{pinned ? "取消置顶" : "置顶工作区"}</Action>
         <WorkspaceReminders id={wt.id} followUp={row.followUp} mute={mute}/>
         {showProject && <Action icon={<EyeOff/>} onClick={() => setProjectHidden(project.id, true)}>
