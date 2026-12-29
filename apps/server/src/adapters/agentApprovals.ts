@@ -60,7 +60,9 @@ export class AgentApprovals {
       if (!Array.isArray(values) || !values.length || values.length > (question.multiple ? question.options.length + 1 : 1) ||
           values.some(v => typeof v !== "string" || v.length > 4096 || !v.trim())) throw new Error("请检查每个问题的回答");
       const choices = new Set(question.options.map(o => o.label));
-      if (new Set(values).size !== values.length || values.filter(v => !choices.has(v)).length > 1)
+      const custom = values.filter(v => !choices.has(v));
+      if (custom.length && question.allowOther === false) throw new Error("请选择列出的选项");
+      if (new Set(values).size !== values.length || custom.length > 1)
         throw new Error("每个问题只能填写一条自定义回答");
       return values;
     });

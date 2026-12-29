@@ -6,6 +6,8 @@ import type { AgentTurnRequest, AgentTurnResult, Steer } from "./types.js";
 import { resolveProgram } from "./agentLaunch.js";
 import { AgentRpcRejection, record, records, startAgentRpc, stringValue, type ObjectValue } from "./agentRpc.js";
 import { CodexContext } from "./contextUsage.js";
+import { CodexReplyImages } from "../sessions/chatImages.js";
+import { appendToolOutput, planActivity } from "./turnActivity.js";
 
 const decisions = [
   { optionId: "decline", kind: "reject_once", name: "拒绝" },
@@ -17,13 +19,13 @@ const decisions = [
 function toolEvent(item: ObjectValue, completed: boolean): SessionToolEvent | undefined {
   const id = stringValue(item.id);
   const type = stringValue(item.type);
-  if (!id || !["commandExecution", "fileChange", "mcpToolCall", "webSearch"].includes(type)) return;
+  if (!id || !["commandExecution", "fileChange", "mcpToolCall", "webSearch", "dynamicToolCall", "collabAgentToolCall", "imageView"].includes(type)) return;
   const files = records(item.changes).flatMap(change => {
     const path = stringValue(change.path);
     const action = record(change.kind).type ?? change.kind;
     return path ? [{ path, action: action === "add" ? "add" as const : action === "delete" ? "delete" as const : "update" as const }] : [];
   });
-  const command = stringValue(item.command ?? item.query);
+  const command = stringValue(item.command ?? item.query ?? item.path);
   return {
     id, name: type === "commandExecution" ? "shell" : type === "fileChange" ? "file_change" : type,
     summary: (command || files.map(f => f.path).join("、") ||
@@ -40,38 +42,55 @@ function toolEvent(item: ObjectValue, completed: boolean): SessionToolEvent | un
 export async function runCodexChat(
   req: AgentTurnRequest, emit: (event: AgentStreamEvent) => void, signal: AbortSignal, images: string[],
   settings: AgentSettingsService, approvals: AgentApprovals,
-): Promise<AgentTurnResult> {
+): Promise<AgentTurnResult | undefined> {
   const started = Date.now();
-  const { file, base, env, custom } = resolveProgram("codex", req.policy, "chat", settings);
+  const { file, base, env, custom } = resolveProgram("codex", req.policy, "chat", settings, req.sessionId);
   const auto = req.policy === "auto";
   const plan = req.policy === "plan_readonly";
+  const writable = req.policy === "worktree_write";
+  // Match exec's workspace sandbox and no escalation. A question is not
+  // authorization to grant the model additional tools or file access.
+  const noGrants = plan || writable;
   const permission = {
-    approvalPolicy: plan ? "never" : "on-request", sandbox: auto ? "workspace-write" : "read-only",
+    approvalPolicy: noGrants ? "never" : "on-request", sandbox: auto || writable ? "workspace-write" : "read-only",
     approvalsReviewer: auto ? "auto_review" : "user",
   };
   let finishTurn!: (turn: ObjectValue) => void;
   const completion = new Promise<ObjectValue>(resolve => { finishTurn = resolve; });
   let threadId = "", turnId = "", outputText = "", thinkingText = "", failure = "";
-  let finished = false;
+  let finished = false, sampling = false;
   let steering: ReturnType<Steer> | undefined;
   const context = new CodexContext(usage => emit({ type: "context_usage", providerSessionId: threadId, usage }));
   const tools = new Map<string, SessionToolEvent>();
   const pendingInputs = new Map<string, string>();
-  const messages = new Set<string>();
-  const thoughts = new Set<string>();
-  function append(text: string, thinking: boolean, itemId: string) {
+  const messages = new Map<string, string>();
+  const output = new CodexReplyImages();
+  const thoughts = new Map<string, string>();
+  function append(text: string, thinking: boolean, itemId: string, snapshot = false) {
     if (!text) return;
     const seen = thinking ? thoughts : messages;
+    const prior = seen.get(itemId) ?? "";
+    if (snapshot && prior) {
+      if (!text.startsWith(prior)) return;
+      text = text.slice(prior.length);
+      if (!text) return;
+    }
+    const next = prior + text;
     if (seen.size && !seen.has(itemId)) text = "\n" + text;
-    seen.add(itemId);
+    seen.set(itemId, next);
     if (thinking) thinkingText += text;
     else outputText += text;
     emit({ type: thinking ? "thinking_delta" : "text_delta", text });
+  }
+  function activity(tool: SessionToolEvent) {
+    tools.set(tool.id, tool);
+    emit({ type: "tool_activity", tool });
   }
   const rpc = startAgentRpc({
     file, cwd: req.cwd, env, args: [...base, ...custom, "app-server", "--listen", "stdio://"],
   }, {
     notify(method, params) {
+      if (finished) return;
       if (!threadId || params.threadId !== threadId || (turnId && params.turnId && params.turnId !== turnId)) return;
       context.observe(method, params);
       const itemId = stringValue(params.itemId);
@@ -82,36 +101,54 @@ export async function runCodexChat(
           req.onInput?.();
           finishTurn(turn);
         }
-      } else if (method === "error" && !params.willRetry) {
-        failure = stringValue(record(params.error).message);
+      } else if (method === "error") {
+        if (params.willRetry) emit({ type: "turn_progress", progress: "retrying" });
+        else failure = stringValue(record(params.error).message);
+      } else if (method === "turn/plan/updated") {
+        const plan = planActivity(params.plan);
+        if (plan) activity(plan);
+      } else if (method === "item/commandExecution/outputDelta" || method === "item/mcpToolCall/progress") {
+        const prior = tools.get(itemId);
+        const delta = stringValue(params.delta ?? params.message);
+        if (prior?.status === "running" && delta) activity(appendToolOutput(prior, delta));
+      } else if (method === "thread/compacted") {
+        emit({ type: "turn_progress", progress: "waiting" });
       } else if (method === "item/agentMessage/delta" || method === "item/plan/delta") {
         append(stringValue(params.delta), false, itemId);
       } else if (method === "item/reasoning/summaryTextDelta") {
         append(stringValue(params.delta), true, itemId);
+      } else if (method === "item/reasoning/summaryPartAdded" && thoughts.has(itemId)) {
+        append("\n", true, itemId);
       } else if (method === "item/started" || method === "item/completed") {
         const item = record(params.item);
         const id = stringValue(item.id);
         const done = method === "item/completed";
-        if (done && (item.type === "agentMessage" || item.type === "plan") && !messages.has(id))
-          append(stringValue(item.text), false, id);
-        if (done && item.type === "reasoning" && !thoughts.has(id) && Array.isArray(item.summary))
-          append(item.summary.map(stringValue).join("\n"), true, id);
+        if (item.type === "contextCompaction" || item.type === "imageGeneration") {
+          emit({ type: "turn_progress", progress: done ? "waiting" :
+            item.type === "contextCompaction" ? "compacting" : "generating_image" });
+          if (done && item.type === "imageGeneration") output.generated(item);
+        }
+        if (!done && item.type === "reasoning") emit({ type: "turn_progress", progress: "thinking" });
+        if (done && (item.type === "agentMessage" || item.type === "plan"))
+          append(stringValue(item.text), false, id, true);
+        if (done && item.type === "reasoning" && Array.isArray(item.summary))
+          append(item.summary.map(stringValue).join("\n"), true, id, true);
         const tool = toolEvent(item, done);
         if (tool) {
-          tools.set(id, tool);
           if (done) pendingInputs.delete(id);
           else if (item.type === "commandExecution") pendingInputs.set(id, stringValue(item.command));
           else if (item.type === "fileChange" && Array.isArray(item.changes)) pendingInputs.set(id, JSON.stringify(item.changes, null, 2));
-          emit({ type: "tool_activity", tool });
+          activity(tool);
         }
       }
     },
     async request(method, params, lifetime) {
+      if (finished) throw new Error("Codex 回合已结束");
       const matches = threadId && params.threadId === threadId && (!turnId || !params.turnId || params.turnId === turnId);
       if (method === "item/permissions/requestApproval") {
         const denied = { permissions: {}, scope: "turn", strictAutoReview: true };
         const requested = record(params.permissions);
-        if (plan || !matches || !Object.keys(requested).length) return denied;
+        if (noGrants || !matches || !Object.keys(requested).length) return denied;
         const detail = JSON.stringify({
           permissions: requested, cwd: params.cwd, reason: params.reason, environmentId: params.environmentId,
         }, null, 2);
@@ -133,7 +170,7 @@ export async function runCodexChat(
       if (method === "execCommandApproval" || method === "applyPatchApproval") return { decision: "abort" };
       const command = method === "item/commandExecution/requestApproval";
       if (!command && method !== "item/fileChange/requestApproval") throw new Error("Unsupported Codex method");
-      if (plan || !matches) return { decision: "cancel" };
+      if (noGrants || !matches) return { decision: "cancel" };
       const offered = Array.isArray(params.availableDecisions) ? params.availableDecisions : ["decline", "accept"];
       const options = decisions.filter(o => offered.includes(o.optionId));
       const action = stringValue(params.command) || pendingInputs.get(stringValue(params.itemId));
@@ -161,23 +198,32 @@ export async function runCodexChat(
         : undefined;
     const thread = await rpc.call(req.providerSessionId ? "thread/resume" : "thread/start", {
       ...permission, cwd: req.cwd, model: req.model, threadId: req.providerSessionId,
+      ...(req.nativeQuestions && !plan && { config: { "features.default_mode_request_user_input": true } }),
       ...(serviceTier ? { serviceTier } : {}),
       developerInstructions: req.systemPrompt,
     });
-    const sandbox = record(thread.sandbox).type ?? thread.sandbox;
-    if ((plan && (!sandbox || !thread.approvalPolicy)) ||
-        (sandbox && sandbox !== permission.sandbox && sandbox !== (auto ? "workspaceWrite" : "readOnly")) ||
-        (thread.approvalPolicy && thread.approvalPolicy !== permission.approvalPolicy) ||
-        (thread.approvalsReviewer && thread.approvalsReviewer !== permission.approvalsReviewer)) {
-      throw new Error("Codex 未应用所选权限，请检查本机设置和 CLI 版本");
-    }
     threadId = stringValue(record(thread.thread).id);
     if (!threadId || (req.providerSessionId && threadId !== req.providerSessionId)) throw new Error("Codex 未返回对应的会话");
+    const sandbox = record(thread.sandbox).type ?? thread.sandbox;
+    // An unconfigured Windows sandbox can only offer a read-only app-server
+    // thread. No turn has been sent. Keep the original workspace-write exec
+    // transport for that case and let the CLI enforce its local policy.
+    if (process.platform === "win32" && writable && (sandbox === "readOnly" || sandbox === "read-only") &&
+        thread.approvalPolicy === "never" && thread.approvalsReviewer === "user") return;
+    if ((noGrants && (!sandbox || !thread.approvalPolicy)) ||
+        (sandbox && sandbox !== permission.sandbox && sandbox !== (auto || writable ? "workspaceWrite" : "readOnly")) ||
+        (thread.approvalPolicy && thread.approvalPolicy !== permission.approvalPolicy) ||
+        (thread.approvalsReviewer && thread.approvalsReviewer !== permission.approvalsReviewer)) {
+      const observed = [sandbox, thread.approvalPolicy, thread.approvalsReviewer].map(value =>
+        typeof value === "string" && /^[a-z_-]{1,48}$/i.test(value) ? value : "未知");
+      throw new Error("Codex 未应用所选权限，请检查本机设置和 CLI 版本。返回值为 " + observed.join(" / "));
+    }
     // A read-only sandbox alone does not activate Codex's plan tools. Set the
     // mode on every interactive turn so a resumed plan can return to default.
     const model = req.model || stringValue(thread.model);
     if (plan && !model) throw new Error("Codex 未返回规划模型，请先选择模型");
     if (!req.providerSessionId) emit({ type: "session_init", providerSessionId: threadId });
+    else emit({ type: "turn_progress", progress: "waiting" });
     const result = await rpc.call("turn/start", {
       threadId, cwd: req.cwd, model: req.model, effort: req.effort,
       ...(serviceTier ? { serviceTier } : {}),
@@ -192,7 +238,10 @@ export async function runCodexChat(
     if (!turnId) throw new Error("Codex 未启动本轮对话");
     context.start(turnId);
     if (req.interactiveChat && record(result.turn).status === "inProgress" && !finished && !signal.aborted) {
-      req.onInput?.(({ id, prompt, images }) => {
+      // Workspace-write has always asked before interrupting the existing
+      // turn. Enabling questions must not reinterpret a follow-up as steer.
+      if (writable) req.onInput?.("interrupt");
+      else req.onInput?.(({ id, prompt, images }) => {
         if (finished || signal.aborted) return Promise.resolve("rejected");
         // Keep sandbox, reviewer and approvals on the original thread. Unlike
         // turn/start, steer fails closed if the expected turn is no longer live.
@@ -218,12 +267,23 @@ export async function runCodexChat(
     if (turn instanceof Error) throw turn;
     if (turn.id !== turnId || turn.status !== "completed")
       throw new Error(stringValue(record(turn.error).message) || failure || "Codex 未完成本轮请求");
-    if (!outputText && !thinkingText && !tools.size) throw new Error(failure || "Codex 没有返回内容");
+    await output.collect(req.cwd, threadId, env.CODEX_HOME);
+    if (!outputText && !thinkingText && !tools.size && !output.items.length) throw new Error(failure || "Codex 没有返回内容");
     const durationMs = Date.now() - started;
     emit({ type: "turn_done", outputText, exitCode: 0, durationMs });
-    return { outputText, thinkingText, providerSessionId: threadId, providerTurnId: turnId, durationMs, exitCode: 0 };
+    // Sampling is read-only, bound to the exact completed turn and never
+    // appended to its history. Older CLIs may reject it. Don't hold up the UI.
+    sampling = req.sampleSuggestion === true && req.interactiveChat === true && !signal.aborted;
+    const suggestion = sampling ? rpc.call("thread/sample", {
+      threadId, expectedTurnId: turnId, effort: "low",
+      threadSource: "composer_predictions", turnTrigger: "composer_predictions",
+      responsesapiClientMetadata: { generation_trigger: "composer_prediction" },
+      prompt: "Predict the user's next message in their language and style. Give only one short, specific follow-up (under 20 words). Do not use tools or perform any work. Return NO_PREDICTION if finished.",
+    }, 15_000).then(res => stringValue(res.text)).finally(() => rpc.close()).catch(() => undefined) : undefined;
+    return { outputText, outputImages: output.items, suggestion, thinkingText, providerSessionId: threadId,
+      providerTurnId: turnId, durationMs, exitCode: 0 };
   } finally {
     req.onInput?.();
-    await rpc.close();
+    if (!sampling) await rpc.close();
   }
 }

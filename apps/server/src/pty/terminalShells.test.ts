@@ -125,6 +125,9 @@ describe("ordinary terminal boundaries", () => {
         method: "POST", headers: { "Content-Type": "application/json", Origin: origin }, body: JSON.stringify(body),
       });
       expect((await post({ type: "terminal.shells" }, "https://example.invalid")).status).toBe(403);
+      for (const dims of [{ cols: 1001 }, { cols: 0 }, { rows: -1 }, { rows: "30" }, { cols: 23.5 }]) {
+        expect((await post({ type: "terminal.create", worktreeId: mainWorktree.id, ...dims })).status).toBe(400);
+      }
       const response = await post({ type: "terminal.create", worktreeId: mainWorktree.id, shell: { file: "other.exe" } });
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ ok: false, code: "terminal.shell" });

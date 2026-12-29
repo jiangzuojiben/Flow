@@ -8,7 +8,7 @@ import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { createFlowServer } from "../apps/server/dist/server.js";
-import { checkCliHistory, checkNativeTerminal, importFixture, isolateCli } from "./fixtures/isolatedCli.mjs";
+import { checkCliHistory, checkNativeTerminal, fixtureRule, importFixture, isolateCli } from "./fixtures/isolatedCli.mjs";
 
 const parent = resolve("output");
 mkdirSync(parent, { recursive: true });
@@ -19,7 +19,7 @@ mkdirSync(home);
 mkdirSync(cwd);
 const calls = [];
 let receivedExecInstructions = false;
-let planProbe = false, questionSent = false, answerSeen = false;
+let planProbe = false, defaultProbe = false, questionSent = false, answerSeen = false, offeredQuestion = false;
 const endpoint = createServer(async (req, res) => {
   if (req.method !== "POST" || !req.url?.endsWith("/responses")) {
     res.writeHead(404).end();
@@ -29,16 +29,17 @@ const endpoint = createServer(async (req, res) => {
   for await (const chunk of req) chunks.push(chunk);
   const request = JSON.parse(Buffer.concat(chunks));
   if (request.input.some(item => item.role === "user" && JSON.stringify(item.content).includes("Local exec check") &&
-    JSON.stringify(item.content).includes("[Flow 单子驱动工作流（软约束）]"))) receivedExecInstructions = true;
+    JSON.stringify(item.content).includes(fixtureRule))) receivedExecInstructions = true;
   const id = "resp_local_" + (calls.length + 1);
   calls.push(id);
   const probe = calls.length === 3;
-  const ask = planProbe && !questionSent;
-  if (planProbe && !ask) {
+  const ask = (planProbe || defaultProbe) && !questionSent;
+  if (defaultProbe && ask) offeredQuestion = JSON.stringify(request.tools ?? []).includes("request_user_input");
+  if ((planProbe || defaultProbe) && !ask) {
     answerSeen = request.input.some(entry => entry.type === "function_call_output" && entry.call_id === "ask_fixture" &&
       JSON.stringify(entry.output).includes("Pear"));
   }
-  const shell = request.tools.find(t => t.name === "exec_command" || t.name === "shell_command");
+  const shell = request.tools?.find(t => t.name === "exec_command" || t.name === "shell_command");
   const cmd = "echo Flow-Approval-Test > denied.txt";
   const item = ask ? {
     type: "function_call", id: "fc_" + id, namespace: "message_user", name: "request_user_input", call_id: "ask_fixture",
@@ -52,7 +53,9 @@ const endpoint = createServer(async (req, res) => {
     }),
   } : { type: "message", id: "msg_" + id, role: "assistant", content: [] };
   if (ask) questionSent = true;
-  const text = planProbe ? "<proposed_plan>\n# Flow local plan\n</proposed_plan>" : "Flow local reply " + calls.length;
+  const sample = JSON.stringify(request.input).includes("Predict the user's next message");
+  const text = sample ? "请检查窄窗口中标签的位置" :
+    planProbe ? "<proposed_plan>\n# Flow local plan\n</proposed_plan>" : "Flow local reply " + calls.length;
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   const event = (type, data) => res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n");
   event("response.created", { response: { id, status: "in_progress" } });
@@ -84,13 +87,16 @@ request_max_retries = 0
 stream_max_retries = 0
 [analytics]
 enabled = false
+${process.platform === "win32" && process.argv.includes("--predictions") ? '[windows]\nsandbox = "unelevated"' : ""}
 [projects.${JSON.stringify(cwd)}]
 trust_level = "trusted"
 `);
-  isolateCli(home, { CODEX_HOME: codexHome });
+  // An empty Codex home can trigger Git HTTPS helpers during first-run
+  // discovery. Keep the offline checkout local even while its TUI starts.
+  isolateCli(home, { CODEX_HOME: codexHome, GIT_ALLOW_PROTOCOL: "file", GIT_TERMINAL_PROMPT: "0" });
   runtime = await createFlowServer({ dataDir: join(root, "flow"), port: 0 });
   const cmd = runtime.executeCommand;
-  const mainWorktree = await importFixture(cmd, cwd);
+  const mainWorktree = await importFixture(cmd, cwd, [fixtureRule]);
   const { session } = await cmd({ type: "session.create", worktreeId: mainWorktree.id,
     providerId: "codex", surface: "chat", policy: "ask", model: "gpt-5.3-codex", effort: "medium" });
   let thread;
@@ -186,6 +192,51 @@ trust_level = "trusted"
   }
   assert.ok(receivedExecInstructions, "Codex exec must receive the project instructions");
   console.log("Installed Codex CLI · exec and resume with explicit model and effort passed");
+  if (process.platform === "win32" && !process.argv.includes("--predictions")) {
+    const expected = calls.length + 1;
+    await cmd({ type: "session.send", sessionId: direct.id, prompt: "Unconfigured Windows workspace", nativeQuestions: true });
+    const timeout = Date.now() + 20_000;
+    while (runtime.store.getAgentSession(direct.id).status === "running" && Date.now() < timeout) await pause(50);
+    const current = runtime.store.getAgentSession(direct.id);
+    assert.equal(current.status, "idle", current.lastError || "Unconfigured workspace turn did not finish");
+    assert.equal(current.providerSessionId, directId);
+    assert.equal(current.policy, "worktree_write");
+    assert.equal(calls.length, expected);
+    assert.equal(runtime.sessions.listMessages(direct.id).at(-1).content.trim(), "Flow local reply " + expected);
+    console.log("Installed Codex CLI · unconfigured Windows workspace sent exactly once");
+  }
+  if (process.argv.includes("--predictions")) {
+    defaultProbe = true;
+    questionSent = answerSeen = false;
+    await cmd({ type: "session.send", sessionId: direct.id, prompt: "Ask before choosing a fixture", nativeQuestions: true });
+    const limit = Date.now() + 20_000;
+    while (runtime.store.getAgentSession(direct.id).status === "running" && Date.now() < limit) {
+      const question = runtime.store.getSnapshot().agentApprovals?.find(item => item.sessionId === direct.id);
+      if (question) {
+        assert.equal(question.questions?.[0]?.question, "Which fixture?");
+        await cmd({ type: "agents.answer", id: question.id, answers: [["Pear"]] });
+      }
+      await pause(50);
+    }
+    const current = runtime.store.getAgentSession(direct.id);
+    assert.equal(current.status, "idle", current.lastError || "Interactive workspace turn did not finish");
+    assert.equal(current.providerSessionId, directId);
+    assert.equal(current.policy, "worktree_write");
+    assert.ok(offeredQuestion, "Default mode did not advertise request_user_input");
+    assert.ok(answerSeen, "Default mode did not return the selected answer");
+    defaultProbe = false;
+    console.log("Installed Codex CLI · exec history resumed with interactive workspace questions");
+    const expected = calls.length + 1;
+    await cmd({ type: "session.send", sessionId: plan.id, prompt: "Show a small test preview", sampleSuggestion: true });
+    const latest = () => runtime.sessions.listMessages(plan.id).at(-1);
+    const deadline = Date.now() + 25_000;
+    while (!latest().promptSuggestion && Date.now() < deadline) await pause(50);
+    assert.equal(latest().content, "Flow local reply " + expected);
+    assert.equal(calls.length, expected + 1, "Expected one additional local sample");
+    assert.equal(latest().promptSuggestion, "请检查窄窗口中标签的位置");
+    assert.equal(runtime.store.listSessionMessages(plan.id).at(-1).promptSuggestion, undefined);
+    console.log("Installed Codex CLI · thread/sample returned an ephemeral suggestion");
+  }
   checkCliHistory(runtime, home, cwd);
   await checkNativeTerminal(runtime, session.id, /Flow-Approval-Test|Flowlocalreply|Localprotocolcheck/);
   assert.equal(existsSync(join(cwd, "denied.txt")), false);

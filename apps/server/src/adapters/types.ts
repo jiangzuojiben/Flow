@@ -29,6 +29,10 @@ export interface AgentTurnRequest {
   systemPrompt?: string;
   /** A user can respond to interactive questions in this turn. */
   interactiveChat?: boolean;
+  /** This direct chat explicitly opts in to a two-way question transport. */
+  nativeQuestions?: boolean;
+  /** Only set by an explicit opt-in on a direct user send. */
+  sampleSuggestion?: boolean;
   /** A draft may have seen ACP commands before the new session reports them. */
   cachedCommands?: ComposerEntry[];
   /** Offered by a live transport only after it can accept a follow-up. */
@@ -43,6 +47,9 @@ export interface AgentTurnRequest {
 
 export interface AgentTurnResult {
   outputText: string;
+  /** Outbound images are stored separately from transcript text and stream deltas. */
+  outputImages?: ChatImage[];
+  suggestion?: string | Promise<string | undefined>;
   thinkingText?: string;
   /** Native checkpoint of this reply, when reported by the provider. */
   providerTurnId?: string;

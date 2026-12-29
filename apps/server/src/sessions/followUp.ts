@@ -15,7 +15,7 @@ export interface RunningTurn {
   sendingId?: string;
   steering?: Promise<{ deliveryError?: string }>;
   done?: Promise<void>;
-  partial: () => Pick<SessionMessageRecord, "content" | "thinking" | "toolEvents">;
+  partial: () => Pick<SessionMessageRecord, "content" | "thinking" | "toolEvents" | "progress" | "streamRevision">;
 }
 
 export function liveTurn(adapters: AgentAdapterRegistry, sessionId: string, turn?: RunningTurn): AgentSessionRecord["turn"] {

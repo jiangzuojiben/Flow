@@ -95,6 +95,37 @@ function holdWriter() {
 }
 
 describe("immediate queued messages", () => {
+  it("keeps one submission per token across concurrent sends, a paused queue and a restart", async () => {
+    const { state, queue, restart, messages, wait } = await setup();
+    const sessionId = state().id;
+    const runs = control();
+    const submit = (token: string, prompt: string) =>
+      server!.executeCommand({ type: "session.submit", sessionId, token, prompt });
+    const first = randomUUID(), later = randomUUID();
+    const [direct, retry] = await Promise.all([submit(first, "第一条"), submit(first, "第一条")]);
+    expect(retry.replyId).toBe(direct.replyId);
+    expect(direct.delivery).toBe("sent");
+    const queued = await submit(later, "第二条");
+    expect(queued.delivery).toBe("queued");
+    expect((await submit(later, "第二条")).queuedId).toBe(queued.queuedId);
+    await expect(submit(later, "其他内容")).rejects.toThrow(/不符/);
+    await queue({ action: "pause" });
+    runs[0].finish();
+    await wait("idle");
+    await restart();
+    expect((await submit(first, "第一条")).requestId).toBe(direct.requestId);
+    expect((await submit(later, "第二条")).delivery).toBe("paused");
+    expect(runs).toHaveLength(1);
+    await queue({ action: "resume" });
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    runs[1].finish();
+    await wait("idle");
+    const receipt = (await server!.executeCommand({ type: "session.receipt", requestId: queued.requestId })).receipt;
+    expect(receipt).toMatchObject({ sessionId, token: later, delivery: "sent", replyId: messages().at(-1)!.id });
+    expect((await submit(later, "第二条")).replyId).toBe(receipt?.replyId);
+    expect(messages().filter(m => m.role === "user").map(m => m.content)).toEqual(["第一条", "第二条"]);
+  });
+
   it("upgrades old messages and paused attachments without replay or overwriting unrelated fields", async () => {
     const { queue, state, messages, send, restart, wait } = await setup();
     const runs = control();

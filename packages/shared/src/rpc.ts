@@ -52,7 +52,7 @@ import type {
   WorktreeDiffSnapshot,
   WorktreeRecord,
 } from "./domain.js";
-import type { AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
+import type { AgentApproval, AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
 import type { TerminalShellId, TerminalShellOption } from "./terminalShells.js";
 import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
@@ -96,8 +96,47 @@ export type SideQuestionContext = {
 };
 export type SideQuestionFrame = { delta: string } | { result: { answer: string } } | { error: string };
 
+/** Fixed desktop actions only. Never forward arbitrary JavaScript to a renderer or guest. */
+export type DesktopRequest =
+  | { action: "activate" }
+  | { action: "session"; sessionId: string }
+  | { action: "terminal"; terminalId: string; beside?: string; direction?: "vertical" | "horizontal" }
+  | { action: "file"; path: string; line?: number; column?: number; focus?: boolean }
+  | { action: "files.changed"; mode: "edit" | "diff" | "both"; path?: string; focus?: boolean; limit?: number }
+  | { action: "browser.open"; url: string }
+  | { action: "browser.list" }
+  | { action: "browser.back" | "browser.forward" | "browser.reload" | "browser.close" | "browser.screenshot" | "browser.switch"; tabId: string };
+
+/** The server, not the caller, supplies paths from this checkout's Git index. */
+export type DesktopNavigation = Exclude<DesktopRequest, { action: "files.changed" }> |
+  (Extract<DesktopRequest, { action: "files.changed" }> & {
+    files: { path: string; deleted: boolean }[]; total: number;
+  });
+
+export interface DesktopResult {
+  worktreeId: string;
+  tabId?: string;
+  navigated?: boolean;
+  tabs?: Array<{ id: string; title?: string; url?: string; active: boolean; ready: boolean }>;
+  opened?: string[];
+  total?: number;
+  png?: string;
+}
+
+export interface SessionReceipt {
+  sessionId: string;
+  /** Client nonce for recovering a lost response without sending again. */
+  token: string;
+  requestId: string;
+  queuedId?: string;
+  userMessageId?: string;
+  replyId?: string;
+  delivery: "queued" | "paused" | "sent" | "removed" | "unconfirmed" | "replaced";
+}
+
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | { type: "desktop.request"; worktreeId: string; request: DesktopRequest }
   | IntegrationCommand
   | DeliveryCommand
   | { type: "team.tasks.start"; plan: DispatchPlan }
@@ -107,6 +146,8 @@ export type FlowCommand =
   | ({ type: "session.sideQuestion"; question: string } & SideQuestionContext)
   | ({ type: "session.promoteSideQuestion" } & SideQuestionContext)
   | { type: "system.preflight" }
+  | { type: "system.events"; since?: number; limit?: number }
+  | { type: "system.memory" }
   | { type: "review.notes"; worktreeId: string; operation: ReviewOperation }
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
   | { type: "agents.refresh" }
@@ -250,6 +291,14 @@ export type FlowCommand =
       label?: string;
     }
   | { type: "terminal.shells" }
+  | { type: "terminal.read"; terminalId: string; cursor?: number; limit?: number }
+  | { type: "terminal.send"; terminalId: string; text: string; enter?: boolean }
+  | { type: "terminal.rename"; terminalId: string; title: string }
+  | { type: "terminal.resize"; terminalId: string; cols: number; rows: number }
+  | { type: "session.turn"; messageId: string }
+  | { type: "session.submit"; sessionId: string; token: string; prompt: string; images?: ChatImage[];
+      nativeQuestions?: boolean; sampleSuggestion?: boolean }
+  | { type: "session.receipt"; requestId: string; sessionId?: string; prompt?: string; images?: ChatImage[] }
   | {
       type: "worktree.preview.start";
       worktreeId: string;
@@ -284,6 +333,8 @@ export type FlowCommand =
       type: "session.create";
       worktreeId: string;
       providerId: AgentProviderId;
+      /** Optional first prompt for an interactive CLI. Never a shell command. */
+      initialPrompt?: string;
       title?: string;
       model?: string;
       effort?: string;
@@ -326,6 +377,9 @@ export type FlowCommand =
       type: "session.send";
       sessionId: string;
       prompt: string;
+      /** The sender can handle a native question while the turn is running. */
+      nativeQuestions?: boolean;
+      sampleSuggestion?: boolean;
       images?: ChatImage[];
       reviewRefs?: ReviewRef[];
     }
@@ -737,6 +791,7 @@ export type MainPreviewStopResult =
   | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
 
 export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
+  "desktop.request": DesktopResult;
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
   "team.tasks.get": { run: TaskDispatch };
@@ -778,7 +833,22 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "worktree.preview.refresh": MainPreviewRefreshResult;
   "worktree.preview.stop": MainPreviewStopResult;
   "terminal.shells": { shells: TerminalShellOption[] };
+  "terminal.read": {
+    terminal: TerminalSessionRecord; data: string; oldestCursor: number; nextCursor: number;
+    latestCursor: number; limited: boolean; lastOutputAt: number; lastInputAt?: number;
+  };
+  "terminal.send": { accepted: boolean; terminalId: string; cursor: number };
+  "terminal.rename": { terminal: TerminalSessionRecord };
+  "terminal.resize": { terminal: TerminalSessionRecord };
+  "session.turn": { message: SessionMessageRecord; approvals: AgentApproval[] };
+  "session.submit": SessionReceipt;
+  "session.receipt": { receipt?: SessionReceipt; approvals: AgentApproval[] };
   "system.preflight": SystemPreflightResult;
+  "system.events": { events: DomainEventRecord[]; more: boolean; nextSince: number };
+  "system.memory": {
+    server: { pid: number; rss: number; heapTotal: number; heapUsed: number; external: number; arrayBuffers: number };
+    terminals: { id: string; pid?: number; status: string; scrollbackBytes: number }[];
+  };
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
   "services.list": LocalServiceScan;
@@ -795,7 +865,10 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "session.rewind": { session: AgentSessionRecord; restoredFiles: number };
   "session.update": { session: AgentSessionRecord };
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
-  "session.queue": { prompt?: string; deliveryError?: string; duplicate?: boolean };
+  "session.queue": {
+    prompt?: string; queuedId?: string; requestId?: string; userMessageId?: string;
+    deliveryError?: string; duplicate?: boolean;
+  };
   "session.images": { images: ChatImage[] };
   "messages.search": { matches: MessageMatch[] };
   "session.abort": { aborted: boolean };
@@ -870,6 +943,8 @@ export type PlanExportResponse = {
 
 // WebSocket Client -> Server Messages
 export type WsClientMessage =
+  | { kind: "desktop.ready"; activeWorktreeId?: string }
+  | { kind: "desktop.response"; id: string; result?: DesktopResult; error?: string }
   | { kind: "ping" }
   | { kind: "pty.attach"; terminalId: string; cols?: number; rows?: number }
   | { kind: "pty.detach"; terminalId: string }
@@ -879,6 +954,9 @@ export type WsClientMessage =
 
 // WebSocket Server -> Client Messages
 export type WsServerMessage =
+  | { kind: "events.updated" }
+  | ({ kind: "turn.snapshot" } & FlowCommandResultMap["session.turn"])
+  | { kind: "desktop.request"; id: string; worktreeId: string; request: DesktopNavigation }
   | { kind: "pong" }
   | { kind: "state.snapshot"; snapshot: AppStateSnapshot }
   | { kind: "domain.event"; event: DomainEventRecord; snapshot: AppStateSnapshot }
@@ -889,6 +967,7 @@ export type WsServerMessage =
       kind: "session.stream";
       sessionId: string;
       messageId: string;
+      revision?: number;
       event: AgentStreamEvent;
     }
   | {

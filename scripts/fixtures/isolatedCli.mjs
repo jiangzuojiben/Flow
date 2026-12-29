@@ -20,13 +20,16 @@ export function isolateCli(home, overrides) {
   });
 }
 
-export async function importFixture(cmd, cwd) {
+export const fixtureRule = "仅使用本地模拟服务验证会话。";
+
+export async function importFixture(cmd, cwd, memoryRules) {
   // Fixture roots can live inside a development checkout. Never let a repo
   // search walk up to the developer's actual repository.
   process.env.GIT_CEILING_DIRECTORIES = dirname(cwd);
   execFileSync("git", ["init", "--quiet", "--template=", "--initial-branch=main"], { cwd, windowsHide: true });
   const { mainWorktree } = await cmd({ type: "project.import", repoPath: cwd });
   assert.equal(realpathSync(mainWorktree.path), realpathSync(cwd));
+  if (memoryRules) await cmd({ type: "project.update", projectId: mainWorktree.projectId, memoryRules });
   return mainWorktree;
 }
 
