@@ -304,7 +304,7 @@ export function Composer({ wt, chat, focused }: Props) {
         </Popup>
         <PermissionPicker config={chat} change={change} busy={running || sending}/>
         <div className="spacer"/>
-        <ModelPicker config={chat} change={change} busy={running || sending} draft={draft}/>
+        <ModelPicker key={chat.id} config={chat} change={change} busy={running || sending} draft={draft}/>
         <IconButton className="dictate" label="系统听写" onClick={() => {
           input.current?.focus();
           notice(window.flowDesktop?.platform === "win32" ? "按 Win + H 开始系统听写" : "使用系统听写快捷键开始语音输入");

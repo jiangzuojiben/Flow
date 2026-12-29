@@ -1,24 +1,36 @@
-import { useEffect, useState } from "react";
-import { canLaunch, type AgentCliHealth } from "@flow/shared";
+import { useEffect, useMemo, useState } from "react";
+import { AGENT_CATALOG, canLaunch, type AgentCliHealth } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
+
+export function useAgentModels(agent?: AgentCliHealth) {
+  return useAgentModelProbe(agent).loading;
+}
 
 // The server coalesces simultaneous requests and publishes the result in
 // installedAgents. Keep the current catalog visible while refreshing.
-export function useAgentModels(agent?: AgentCliHealth) {
+export function useAgentModelProbe(agent?: AgentCliHealth) {
   const connected = useFlowStore(s => s.connected);
   const revision = useFlowStore(s => s.snapshot.agentSettings?.revision);
-  const file = connected && agent?.providerId === "antigravity" && canLaunch(agent, "chat") && agent.binaryPath;
-  const [loading, setLoading] = useState(false);
+  const id = agent?.providerId;
+  const file = connected && agent && canLaunch(agent, "chat") && (agent.chatBinaryPath ?? agent.binaryPath);
+  const [attempt, setAttempt] = useState(0);
+  const request = useMemo(() => id && file && (AGENT_CATALOG[id].acp || id === "gemini")
+    ? { type: "agents.probeModels" as const, id, binaryPath: file } : undefined, [id, file, revision, attempt]);
+  const [result, setResult] = useState<{ request: NonNullable<typeof request>; found: boolean }>();
   useEffect(() => {
-    if (!file) return;
+    if (!request) return;
     const controller = new AbortController();
-    setLoading(true);
-    void useFlowStore.getState().dispatchCommand({
-      type: "agents.probeModels", id: "antigravity", binaryPath: file,
-    }, controller.signal).catch(() => {}).finally(() => {
-      if (!controller.signal.aborted) setLoading(false);
+    void useFlowStore.getState().dispatchCommand(request, controller.signal).then(({ found }) => {
+      if (!controller.signal.aborted) setResult({ request, found });
+    }).catch(() => {
+      if (!controller.signal.aborted) setResult({ request, found: false });
     });
     return () => controller.abort();
-  }, [file, revision]);
-  return !!file && loading && !agent?.models?.length;
+  }, [request]);
+  return {
+    connected,
+    loading: !!request && result?.request !== request && !agent?.models?.length,
+    failed: !!request && result?.request === request && !result.found,
+    retry: () => setAttempt(n => n + 1),
+  };
 }
