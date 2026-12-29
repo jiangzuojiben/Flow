@@ -560,6 +560,26 @@ export interface DomainEventRecord {
 }
 
 export type TicketPriority = "P0" | "P1" | "P2" | "P3";
+export const TICKET_KINDS = ["feature", "bug", "polish", "task"] as const;
+export type TicketKind = (typeof TICKET_KINDS)[number];
+export const DEFAULT_FORMAL_TICKET_KIND: TicketKind = "feature";
+export const DEFAULT_TEMP_TICKET_KIND: TicketKind = "bug";
+
+export function isTicketKind(value: unknown): value is TicketKind {
+  return typeof value === "string" && (TICKET_KINDS as readonly string[]).includes(value);
+}
+
+export const TICKET_COMMENT_KINDS = ["comment", "reject", "status_change"] as const;
+export type TicketCommentKind = (typeof TICKET_COMMENT_KINDS)[number];
+
+export interface TicketCommentRecord {
+  id: string;
+  author: string;
+  body: string;
+  kind?: TicketCommentKind;
+  createdAt: string;
+}
+
 export interface TeamMemberRecord {
   id: string;
   name: string;
@@ -595,6 +615,7 @@ export interface LocalTempTicketRecord {
   projectId: string;
   title: string;
   summary: string;
+  kind?: TicketKind;
   status: "local_fixing" | "pending_handoff" | "done";
   priority: TicketPriority;
   worktreeId?: string;
@@ -637,19 +658,80 @@ export interface TicketUiVerifySlot {
 export const UI_REVIEW_DECISIONS = ["pending", "approved", "changes_requested", "rejected"] as const;
 export type UiReviewDecision = (typeof UI_REVIEW_DECISIONS)[number];
 
+export const UI_REVIEW_KINDS = ["compare", "gallery"] as const;
+export type UiReviewKind = (typeof UI_REVIEW_KINDS)[number];
+
 export interface UiReviewImageMeta extends Pick<ChatImage, "name" | "mime"> {
   id: string;
   sizeBytes: number;
+}
+
+export interface UiReviewFrameMeta extends UiReviewImageMeta {
+  label: string;
+  sourcePath?: string;
+}
+
+export interface UiReviewFrameInput {
+  image: ChatImage;
+  label?: string;
+  sourcePath?: string;
+}
+
+export interface UiReviewFramePatch {
+  frameId: string;
+  label?: string;
+  /** Pass null to clear sourcePath. */
+  sourcePath?: string | null;
+  image?: ChatImage;
+}
+
+export interface UiReviewFrameImage {
+  id: string;
+  label: string;
+  sourcePath?: string;
+  image: ChatImage;
+}
+
+export type UiReviewArtifactSource = "workspace" | "session_file" | "session_image";
+
+export interface UiReviewArtifactCandidate {
+  id: string;
+  source: UiReviewArtifactSource;
+  relativePath?: string;
+  sessionId?: string;
+  messageId?: string;
+  imageIndex?: number;
+  name: string;
+  mime: ChatImage["mime"];
+  sizeBytes: number;
+  modifiedAt: string;
+  changedInWorktree?: boolean;
+  tooLarge?: boolean;
+}
+
+export interface UiReviewCaptureSource {
+  relativePath?: string;
+  sessionImage?: {
+    sessionId: string;
+    messageId: string;
+    imageIndex: number;
+  };
+  label?: string;
 }
 
 export interface UiReviewItemRecord {
   id: string;
   projectId: string;
   ticketId?: string;
+  kind: UiReviewKind;
   title: string;
   description: string;
-  before: UiReviewImageMeta;
-  after: UiReviewImageMeta;
+  /** Present for "compare" items; undefined for "gallery" items. */
+  before?: UiReviewImageMeta;
+  /** Present for "compare" items; undefined for "gallery" items. */
+  after?: UiReviewImageMeta;
+  /** Ordered frames list: [before, after] for "compare", 1..N frames for "gallery". */
+  frames: UiReviewFrameMeta[];
   decision: UiReviewDecision;
   decisionNote?: string;
   decidedAt?: string;
@@ -668,11 +750,16 @@ export interface TicketAgentSpec {
 
 export interface TicketSplitDraftItem {
   tempKey: string;
+  kind?: TicketKind;
   assignee?: string;
+  reporter?: string;
+  reviewer?: string;
   agentSpec?: TicketAgentSpec;
   title: string;
   priority: TicketPriority;
   useCase: string;
+  description?: string;
+  tags?: string[];
   dependsOn: string[];
   acceptance: string[];
   verifyCommand?: string;
@@ -692,6 +779,7 @@ export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" |
   projectId: string;
   status: TicketStatus;
   acceptance: TicketChecklistItem[];
+  comments?: TicketCommentRecord[];
   attachments?: TicketAttachmentMeta[];
   linkedTempRef?: { tempId: string; reporter: string; originKey?: string };
   worktreeId?: string;
@@ -707,10 +795,39 @@ export interface EpicLandPolicy {
   mode: "squash" | "merge";
   cleanupWorktree: boolean;
   verifyCommand?: string;
+  autoResolveConflicts?: boolean;
 }
 
 export type EpicDeliveryStatus =
   | "unavailable" | "no_changes" | "ready" | "base_dirty" | "conflict" | "blocked" | "landed";
+
+export type EpicLandedSource = "local" | "squash_equivalent" | "patch_equivalent";
+
+export type MergeTrainPhase =
+  | "queued"
+  | "preflight"
+  | "rebasing"
+  | "ai_resolving"
+  | "verifying"
+  | "landing"
+  | "cleanup";
+
+export interface MergeTrainEntry {
+  projectId: string;
+  epicId: string;
+  worktreeId?: string;
+  branch?: string;
+  baseBranch?: string;
+  /** 1-based FIFO position within the project's merge train (1 = currently active). */
+  position: number;
+  phase: MergeTrainPhase;
+  autoResolveConflicts: boolean;
+  sessionId?: string;
+  conflictFiles?: string[];
+  origHead?: string;
+  enqueuedAt: string;
+  updatedAt: string;
+}
 
 export interface EpicDeliveryState {
   projectId: string;
@@ -728,9 +845,14 @@ export interface EpicDeliveryState {
   conflictFiles: string[];
   landedCommit?: string;
   landedAt?: string;
+  landedSource?: EpicLandedSource;
   mode?: EpicLandPolicy["mode"];
   cleanedUp?: boolean;
   cleanupError?: string;
+  train?: MergeTrainEntry;
+  gateId?: string;
+  aiConflictSessionId?: string;
+  rolledBackTo?: string;
 }
 
 export interface EpicAutoRunRecord {
@@ -744,8 +866,38 @@ export interface EpicAutoRunRecord {
   completedTicketIds: string[];
   verifiedHead?: string;
   delivery?: EpicDeliveryState;
+  train?: MergeTrainEntry;
   lastError?: string;
   updatedAt: string;
+}
+
+export const TICKET_VERIFICATION_STATUSES = [
+  "running",
+  "passed",
+  "failed",
+  "timeout",
+  "cancelled",
+] as const;
+
+export type TicketVerificationStatus = (typeof TICKET_VERIFICATION_STATUSES)[number];
+
+export type TicketVerificationSource = "manual" | "autorun";
+
+export interface TicketVerificationRecord {
+  projectId: string;
+  ticketId: string;
+  worktreeId?: string;
+  branch?: string;
+  command: string;
+  status: TicketVerificationStatus;
+  source: TicketVerificationSource;
+  exitCode?: number;
+  durationMs?: number;
+  startedAt: string;
+  finishedAt?: string;
+  summary?: string;
+  outputLog: string;
+  truncated?: boolean;
 }
 
 export interface AppStateSnapshot {
@@ -763,8 +915,10 @@ export interface AppStateSnapshot {
   teamRooms: TeamRoomRecord[];
   ticketEpics: TicketEpicRecord[];
   teamTickets: TeamTicketRecord[];
+  ticketVerifications?: TicketVerificationRecord[];
   uiReviewItems: UiReviewItemRecord[];
   epicAutoRuns?: EpicAutoRunRecord[];
+  mergeTrains?: MergeTrainEntry[];
   teamHub: TeamHubStatus;
   localTempTickets: LocalTempTicketRecord[];
   decisionGates: DecisionGateRecord[];

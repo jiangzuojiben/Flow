@@ -1,19 +1,23 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
-import { canLaunch } from "@flow/shared";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { canLaunch, DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND, operationNames } from "@flow/shared";
 import type {
-  AgentProviderId, AgentSessionRecord, FlowCommand, ProjectRecord, TeamTicketRecord, TicketEpicRecord, WorktreeRecord,
-  LocalTempTicketRecord,
+  AgentProviderId, AgentSessionRecord, FlowCommand, ProjectRecord, TeamTicketRecord,
+  TicketCommentRecord, TicketEpicRecord, WorktreeRecord, LocalTempTicketRecord,
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { modelRoster } from "../adapters/cliHealth.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
+import { operationAt } from "../git/integrationStatus.js";
 import { runGit } from "../git/runGit.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import type { AgentSessionService } from "../sessions/agentSessionService.js";
 import type { TicketData, TicketRepository } from "./ticketRepository.js";
-import { cleanAgentSpec, exampleProposal, normalizeProposal, parseProposal, priority, required, strings, validateDependencies, validateTicket } from "./ticketData.js";
+import {
+  cleanAgentSpec, exampleProposal, normalizeProposal, optionalPerson, parseProposal, priority, required,
+  requiredPerson, strings, ticketCommentBody, ticketCommentKind, ticketKind, validateDependencies, validateTicket,
+} from "./ticketData.js";
 import { metadata, prepareAttachments } from "./attachments.js";
 
 type Command<T extends FlowCommand["type"]> = Extract<FlowCommand, { type: T }>;
@@ -27,6 +31,38 @@ function findTicket(data: TicketData, id: string) {
   const ticket = data.tickets.find(t => t.id === id);
   if (!ticket) throw new Error(`找不到单子 ${id}`);
   return ticket;
+}
+
+function resolveWorktreeGitDir(wtPath: string, hint?: string): string | undefined {
+  if (hint && existsSync(hint)) return hint;
+  const dotGit = join(wtPath, ".git");
+  if (!existsSync(dotGit)) return undefined;
+  try {
+    const stat = statSync(dotGit);
+    if (stat.isDirectory()) return dotGit;
+    if (stat.isFile()) {
+      const raw = readFileSync(dotGit, "utf8");
+      const match = /^gitdir:\s*(.+)$/m.exec(raw);
+      if (match?.[1]) {
+        const resolved = resolve(wtPath, match[1].trim());
+        if (existsSync(resolved)) return resolved;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function assertNoGitOperation(wt: WorktreeRecord, gitDir?: string): void {
+  if (!gitDir) return;
+  const op = operationAt(gitDir);
+  if (op) {
+    throw new Error(`${wt.branch} 处于未完成的${operationNames[op]}中间态，已拒绝自动提交，请先解决冲突或中止操作。`);
+  }
+  if (existsSync(join(gitDir, "index.lock"))) {
+    throw new Error(`${wt.branch} 存在未释放的 Git 锁文件，已拒绝自动提交，请稍后重试。`);
+  }
 }
 
 function assertDependenciesDone(data: TicketData, dependsOn: string[]) {
@@ -153,10 +189,18 @@ export class TicketService {
         : lt.updatedAt >= rt.updatedAt;
       const base = preferLocal ? lt : rt;
       const agentSpec = lt.agentSpec ?? rt.agentSpec;
+      const mergedComments = (() => {
+        const all = [...(rt.comments ?? []), ...(lt.comments ?? [])];
+        if (!all.length) return undefined;
+        const byId = new Map<string, TicketCommentRecord>();
+        for (const c of all) if (!byId.has(c.id)) byId.set(c.id, c);
+        return [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      })();
       return {
         ...base,
         assignee: base.assignee?.trim() || rt.assignee?.trim() || lt.assignee?.trim() || fallbackAssignee,
         attachments: rt.attachments,
+        ...(mergedComments ? { comments: mergedComments } : {}),
         ...(agentSpec ? { agentSpec } : {}),
       };
     });
@@ -311,6 +355,7 @@ export class TicketService {
       if (!["pending_handoff", "local_fixing"].includes(status)) throw new Error("无效的临时单初始状态");
       const tempTicket: LocalTempTicketRecord = {
         id, projectId: project.id, title: required(cmd.title, "标题"), summary: required(cmd.summary, "现象或修复说明"),
+        kind: ticketKind(cmd.kind, DEFAULT_TEMP_TICKET_KIND),
         priority: priority(cmd.priority ?? "P1"), status, createdAt: now, updatedAt: now,
       };
       let worktree: WorktreeRecord | undefined;
@@ -346,6 +391,7 @@ export class TicketService {
       if (!["pending_handoff", "local_fixing", "done"].includes(status)) throw new Error("无效的临时单状态");
       const tempTicket = {
         ...current, title: required(cmd.title ?? current.title, "标题"), summary: required(cmd.summary ?? current.summary, "说明"),
+        kind: cmd.kind !== undefined ? ticketKind(cmd.kind) : ticketKind(current.kind, DEFAULT_TEMP_TICKET_KIND),
         priority: priority(cmd.priority ?? current.priority), status, updatedAt: new Date().toISOString(),
       };
       this.store.saveTemp(tempTicket);
@@ -364,9 +410,12 @@ export class TicketService {
     return this.serial(cmd.projectId, async project => {
       const { projectId, tempTicketId } = cmd;
       const temp = this.store.getTempTicket(projectId, tempTicketId);
-      const reporter = this.name;
+      const creator = this.name;
       const originKey = createHash("sha256").update(`${projectId}:${temp.id}:${temp.createdAt}`).digest("hex").slice(0, 16);
       const assignee = required(cmd.assignee, "执行人");
+      const kind = cmd.kind !== undefined ? ticketKind(cmd.kind) : ticketKind(temp.kind, DEFAULT_TEMP_TICKET_KIND);
+      const reporter = optionalPerson(cmd.reporter, "提单人") ?? creator;
+      const reviewer = optionalPerson(cmd.reviewer, "验收人") ?? creator;
       const data = await this.loadWithLocalAgents(project);
       // A successful publish can outlive its HTTP response and the local link update.
       const prior = data.tickets.find(t => t.linkedTempRef?.originKey === originKey);
@@ -393,7 +442,7 @@ export class TicketService {
       const now = new Date().toISOString();
       const epic: TicketEpicRecord = existing ? { ...existing, updatedAt: now } : {
         id: nextEpicId(data), projectId, title, summary: "跟进本地发现的问题，交接复现信息并验收正式修复。",
-        createdBy: reporter, createdAt: now, updatedAt: now,
+        createdBy: creator, createdAt: now, updatedAt: now,
       };
       const number = data.tickets.reduce((n, t) => t.epicId === epic.id
         ? Math.max(n, Number(t.id.split("-T")[1]) + 1) : n, epic.nextTicketNumber ?? 1);
@@ -401,11 +450,14 @@ export class TicketService {
       const id = `${epic.id}-T${number}`;
       const agentSpec = cleanAgentSpec(cmd.agentSpec);
       const formalTicket = validateTicket({
-        id, projectId, epicId: epic.id, title: cmd.title, priority: cmd.priority, status: "open", assignee,
+        id, projectId, epicId: epic.id, title: cmd.title, kind, priority: cmd.priority, status: "open",
+        assignee, reporter, reviewer,
         ...(agentSpec ? { agentSpec } : {}),
-        useCase: cmd.useCase, dependsOn: [], verifyCommand: cmd.verifyCommand, uiVerify: cmd.uiVerify,
+        useCase: cmd.useCase, description: cmd.description, tags: cmd.tags,
+        dependsOn: [], verifyCommand: cmd.verifyCommand, uiVerify: cmd.uiVerify,
         acceptance: cmd.acceptance.map(text => ({ id: randomUUID(), text, checked: false })),
-        linkedTempRef: { tempId: temp.id, reporter, originKey }, attachments: metadata(files),
+        linkedTempRef: { tempId: temp.id, reporter: creator, originKey },
+        ...(files.length ? { attachments: metadata(files) } : {}),
         createdAt: now, updatedAt: now,
       });
       const tempTicket = { ...temp, linkedFormalTicketId: id, linkedFormalCreatedAt: now, updatedAt: now };
@@ -424,6 +476,100 @@ export class TicketService {
         ? await this.repository.readAttachment(project, ticketId, attachmentId)
         : this.store.readLocalAttachment(project.id, ticketId, attachmentId);
       return { attachment };
+    });
+  }
+
+  addAttachments(cmd: Command<"ticket.attachment.add">) {
+    return this.serial(cmd.projectId, async project => {
+      if (!Array.isArray(cmd.attachments) || !cmd.attachments.length) {
+        throw new Error("请至少添加一个附件");
+      }
+      const newFiles = prepareAttachments(cmd.attachments);
+      const added = metadata(newFiles);
+      const data = await this.loadWithLocalAgents(project);
+      const current = findTicket(data, cmd.ticketId);
+      const combinedAttachments = metadata([...(current.attachments ?? []), ...added]);
+      const ticket = validateTicket({
+        ...current,
+        attachments: combinedAttachments,
+        updatedAt: new Date().toISOString(),
+      });
+      const nextData = this.withTicket(data, ticket);
+      await this.repository.save(
+        project,
+        data,
+        nextData,
+        newFiles.map(f => ({ ...f, ticketId: ticket.id })),
+      );
+      this.store.replaceTickets(
+        project.id,
+        nextData.epics,
+        nextData.tickets,
+        "ticket.attachment.added",
+        ticket.id,
+        undefined,
+        newFiles,
+      );
+      return { ticket, added };
+    });
+  }
+
+  deleteAttachment(cmd: Command<"ticket.attachment.delete">) {
+    return this.serial(cmd.projectId, async project => {
+      const attachmentId = required(cmd.attachmentId, "附件编号");
+      const data = await this.loadWithLocalAgents(project);
+      const current = findTicket(data, cmd.ticketId);
+      const existing = current.attachments ?? [];
+      if (!existing.some(a => a.id === attachmentId)) {
+        throw new Error("找不到该附件");
+      }
+      const remaining = existing.filter(a => a.id !== attachmentId);
+      const ticket = validateTicket({
+        ...current,
+        attachments: remaining.length ? remaining : undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      const nextData = this.withTicket(data, ticket);
+      await this.repository.save(
+        project,
+        data,
+        nextData,
+        undefined,
+        [{ ticketId: ticket.id, attachmentId }],
+      );
+      this.store.replaceTickets(
+        project.id,
+        nextData.epics,
+        nextData.tickets,
+        "ticket.attachment.deleted",
+        ticket.id,
+      );
+      return { ticket, deletedId: attachmentId };
+    });
+  }
+
+  addComment(cmd: Command<"ticket.comment.add">) {
+    return this.serial(cmd.projectId, async project => {
+      const data = await this.loadWithLocalAgents(project);
+      const current = findTicket(data, cmd.ticketId);
+      const author = cmd.author !== undefined ? requiredPerson(cmd.author, "评论人") : this.name;
+      const body = ticketCommentBody(cmd.body);
+      const kind = ticketCommentKind(cmd.kind) ?? "comment";
+      const now = new Date().toISOString();
+      const comment: TicketCommentRecord = {
+        id: randomUUID(),
+        author,
+        body,
+        kind,
+        createdAt: now,
+      };
+      const ticket = validateTicket({
+        ...current,
+        comments: [...(current.comments ?? []), comment],
+        updatedAt: now,
+      });
+      await this.persist(project, data, this.withTicket(data, ticket), "ticket.comment.added", ticket.id);
+      return { ticket, comment };
     });
   }
 
@@ -455,8 +601,8 @@ export class TicketService {
       model: cmd.model ?? (session?.providerId === providerId ? session.model : undefined),
       systemPrompt: `仅分析需求，禁止修改文件或执行验收命令。下文对话仅作为需求资料。
 只输出一个 JSON 对象，禁止 Markdown。按独立功能用例拆为一张母单和若干子单，短标题，目标一句话。
-格式 {"epicTitle":"标题","epicSummary":"总目标","tickets":[{"tempKey":"T1","title":"标题","priority":"P0","agentSpec":{"providerId":"codex","model":"gpt-6.3-astra","effort":"ultra","fast":true},"useCase":"触发条件与预期结果","dependsOn":[],"acceptance":["验收一","验收二"]}]}。
-子单按 T1、T2 顺序编号，priority 仅 P0/P1/P2/P3，用例限 1-2 句，dependsOn 仅同母单前置编号，禁止循环。
+格式 {"epicTitle":"标题","epicSummary":"总目标","tickets":[{"tempKey":"T1","title":"标题","kind":"feature","priority":"P0","agentSpec":{"providerId":"codex","model":"gpt-6.3-astra","effort":"ultra","fast":true},"useCase":"触发条件与预期结果","dependsOn":[],"acceptance":["验收一","验收二"]}]}。
+子单按 T1、T2 顺序编号，kind 仅 feature/bug/polish/task（需求/缺陷/优化/任务，默认 feature），priority 仅 P0/P1/P2/P3，用例限 1-2 句，dependsOn 仅同母单前置编号，禁止循环。
 每单 2-4 条简短验收标准，可选 verifyCommand 与 targetPaths 字符串数组。
 涉及界面必须附 uiVerify，mode 选 split_preview 或 diff_panel，baselineNote 一句对比重点，已知时附 targetUrl。
 若用户或对话中指定某张子单使用特定智能体、模型、推理强度、极速模式或 Bot（如 GPT Astra 6.3 Ultra / Codex Speed / Gemini / Claude），请在该子单填写 agentSpec（字段含 providerId，可选 model、effort、fast、botId；当要求 Codex 开启 speed / fast 极速模式时填 "fast": true）；未指定时省略 agentSpec。${availableAgents ? `\n本机可用执行智能体与模型：\n${availableAgents}` : ""}${botsLine}${memoryBlock}`,
@@ -480,23 +626,34 @@ export class TicketService {
   publishSplit(cmd: Command<"ticket.split.publish">) {
     return this.serial(cmd.projectId, async project => {
       const draft = normalizeProposal(cmd);
+      const creator = this.name;
       if (this.remote) for (const item of draft.tickets) required(item.assignee, item.tempKey + " 的负责人");
       const data = await this.loadWithLocalAgents(project);
       const id = nextEpicId(data);
       const now = new Date().toISOString();
       const epic: TicketEpicRecord = {
         id, projectId: project.id, title: draft.epicTitle, summary: draft.epicSummary,
-        sourceSessionId: cmd.sourceSessionId, createdBy: this.name, createdAt: now, updatedAt: now,
+        sourceSessionId: cmd.sourceSessionId, createdBy: creator, createdAt: now, updatedAt: now,
         nextTicketNumber: draft.tickets.length + 1,
       };
       const ids = new Map(draft.tickets.map((t, i) => [t.tempKey, `${id}-T${i + 1}`]));
-      const tickets: TeamTicketRecord[] = draft.tickets.map(({ tempKey, dependsOn, acceptance, ...fields }) => ({
-        ...fields, id: ids.get(tempKey)!, epicId: id, projectId: project.id, status: "open",
-        assignee: fields.assignee || this.name,
-        dependsOn: dependsOn.map(key => ids.get(key)!),
-        acceptance: acceptance.map(text => ({ id: randomUUID(), text, checked: false })),
-        createdAt: now, updatedAt: now,
-      }));
+      const tickets: TeamTicketRecord[] = draft.tickets.map(({ tempKey, dependsOn, acceptance, ...fields }) =>
+        validateTicket({
+          ...fields,
+          id: ids.get(tempKey)!,
+          epicId: id,
+          projectId: project.id,
+          status: "open",
+          kind: fields.kind ?? DEFAULT_FORMAL_TICKET_KIND,
+          assignee: fields.assignee || creator,
+          reporter: fields.reporter || creator,
+          reviewer: fields.reviewer || creator,
+          dependsOn: dependsOn.map(key => ids.get(key)!),
+          acceptance: acceptance.map(text => ({ id: randomUUID(), text, checked: false })),
+          createdAt: now,
+          updatedAt: now,
+        }),
+      );
       await this.persist(project, data, {
         epics: [...data.epics, epic], tickets: [...data.tickets, ...tickets],
       }, "ticket.published", id);
@@ -508,7 +665,10 @@ export class TicketService {
     return this.serial(cmd.projectId, async project => {
       const { projectId } = cmd;
       const creator = this.name;
+      const kind = ticketKind(cmd.kind, DEFAULT_FORMAL_TICKET_KIND);
       const assignee = cmd.assignee?.trim() || creator;
+      const reporter = optionalPerson(cmd.reporter, "提单人") ?? creator;
+      const reviewer = optionalPerson(cmd.reviewer, "验收人") ?? creator;
       if (this.remote) required(assignee, "负责人");
       const acceptanceTexts = strings(cmd.acceptance);
       if (!acceptanceTexts.length) throw new Error("请至少填写一条验收项");
@@ -549,11 +709,16 @@ export class TicketService {
         projectId,
         epicId: epic.id,
         title: cleanTitle,
+        kind,
         priority: cmd.priority,
         status: "open",
         assignee,
+        reporter,
+        reviewer,
         ...(agentSpec ? { agentSpec } : {}),
         useCase: cleanUseCase,
+        description: cmd.description,
+        tags: cmd.tags,
         dependsOn: cmd.dependsOn ? strings(cmd.dependsOn) : [],
         verifyCommand: cmd.verifyCommand,
         uiVerify: cmd.uiVerify,
@@ -731,6 +896,80 @@ export class TicketService {
     });
   }
 
+  listCommittedAutoTicketIds(worktreeId: string, epicId: string): Set<string> {
+    const rows = this.store.db
+      .prepare(
+        "SELECT payload_json FROM domain_events WHERE entity_id = ? AND type = 'worktree.committed' ORDER BY seq DESC"
+      )
+      .all(worktreeId) as Array<{ payload_json: string }>;
+    const committed = new Set<string>();
+    for (const row of rows) {
+      try {
+        const payload = JSON.parse(row.payload_json) as { epicId?: unknown; ticketId?: unknown };
+        if (payload.epicId === epicId && typeof payload.ticketId === "string" && payload.ticketId) {
+          committed.add(payload.ticketId);
+        }
+      } catch {
+        // Ignore malformed event payload
+      }
+    }
+    return committed;
+  }
+
+  findDirtyCheckpointCandidate(params: {
+    wt: WorktreeRecord;
+    epicId: string;
+    siblings: TeamTicketRecord[];
+    completedTicketIds?: string[];
+    isMine?: (ticket: TeamTicketRecord) => boolean;
+    allowCommittedFallback?: boolean;
+  }): TeamTicketRecord | undefined {
+    const { wt, epicId, siblings, completedTicketIds = [], isMine, allowCommittedFallback = false } = params;
+    const completed = siblings.filter(
+      t =>
+        t.epicId === epicId &&
+        (t.status === "done" || t.status === "in_review") &&
+        (!t.worktreeId || t.worktreeId === wt.id) &&
+        (!t.branch || t.branch === wt.branch)
+    );
+    if (!completed.length) return undefined;
+
+    const committedIds = this.listCommittedAutoTicketIds(wt.id, epicId);
+    const completedSet = new Set(completedTicketIds);
+    const completedIndex = new Map(completedTicketIds.map((id, idx) => [id, idx]));
+
+    const compareRecency = (a: TeamTicketRecord, b: TeamTicketRecord): number => {
+      const ta = Date.parse(a.updatedAt);
+      const tb = Date.parse(b.updatedAt);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      if (a.updatedAt !== b.updatedAt) return a.updatedAt.localeCompare(b.updatedAt);
+      const ia = completedIndex.get(a.id) ?? -1;
+      const ib = completedIndex.get(b.id) ?? -1;
+      if (ia !== ib) return ia - ib;
+      return a.id.localeCompare(b.id, "en", { numeric: true });
+    };
+    const pickLatest = (list: TeamTicketRecord[]): TeamTicketRecord | undefined =>
+      list.length ? [...list].sort(compareRecency).at(-1) : undefined;
+
+    const associated = completed.filter(t => t.worktreeId === wt.id || completedSet.has(t.id));
+    const latestAssociated = pickLatest(associated);
+    if (latestAssociated && !committedIds.has(latestAssociated.id)) {
+      return latestAssociated;
+    }
+
+    if (!allowCommittedFallback) return undefined;
+
+    const unboundUncommitted = completed.filter(
+      t => !committedIds.has(t.id) && !t.worktreeId && (!isMine || isMine(t))
+    );
+    const latestUnbound = pickLatest(unboundUncommitted);
+    if (latestUnbound && (!latestAssociated || compareRecency(latestAssociated, latestUnbound) <= 0)) {
+      return latestUnbound;
+    }
+
+    return latestAssociated;
+  }
+
   async checkAutoCheckout(wt: WorktreeRecord, ticket: TeamTicketRecord): Promise<{ head: string; dirty: boolean }> {
     if (wt.isMainCheckout || wt.projectId !== ticket.projectId || !wt.branch.startsWith("flow/") ||
         (ticket.worktreeId === wt.id && ticket.branch && ticket.branch !== wt.branch) ||
@@ -738,14 +977,32 @@ export class TicketService {
         this.store.hasRunningTasks(wt.id)) {
       throw new Error("请确认母单使用的是独占且空闲的 Flow 隔离工作树。");
     }
-    return this.worktrees.deliveryCheckout(wt);
+    const gitDir = resolveWorktreeGitDir(wt.path);
+    assertNoGitOperation(wt, gitDir);
+    const checkout = await this.worktrees.deliveryCheckout(wt);
+    if (checkout.gitDir && checkout.gitDir !== gitDir) {
+      assertNoGitOperation(wt, checkout.gitDir);
+    }
+    return checkout;
   }
 
   // Keep Git outside mutateAutoTicket: a hub conflict can replay its callback.
-  async commitAutoTicket(wt: WorktreeRecord, ticket: TeamTicketRecord, head: string, signal: AbortSignal) {
+  async commitAutoTicket(
+    wt: WorktreeRecord,
+    ticket: TeamTicketRecord,
+    head: string,
+    signal: AbortSignal,
+    options?: { allowCompleted?: boolean },
+  ) {
     const before = await this.checkAutoCheckout(wt, ticket);
     signal.throwIfAborted();
-    if (before.head !== head || ticket.worktreeId !== wt.id || ticket.status !== "in_progress") {
+    const statusValid = options?.allowCompleted
+      ? (ticket.status === "done" || ticket.status === "in_review")
+      : ticket.status === "in_progress";
+    const worktreeValid = options?.allowCompleted
+      ? (!ticket.worktreeId || ticket.worktreeId === wt.id)
+      : ticket.worktreeId === wt.id;
+    if (before.head !== head || !worktreeValid || !statusValid) {
       throw new Error(`${ticket.id} 的提交或单子绑定已变化，请先核对。`);
     }
     if (!before.dirty) return head;
@@ -796,78 +1053,168 @@ export class TicketService {
     return { epics: data.epics, tickets };
   }
 
+  private async prepareTicketClaim(
+    project: ProjectRecord,
+    data: TicketData,
+    current: TeamTicketRecord,
+    base: WorktreeRecord,
+    cmd: Pick<
+      Command<"ticket.claim">,
+      "assignee" | "startChat" | "providerId" | "model" | "effort" | "fast" | "botId"
+    >,
+    preferTicketSpec: boolean,
+  ) {
+    assertDependenciesDone(data, current.dependsOn);
+    if (current.status === "done" || current.status === "in_review") throw new Error("此单已提交验收或完成");
+    const self = this.store.teamHub.self;
+    const assignee = this.remote ? current.assignee || this.name : cmd.assignee?.trim() || this.name;
+    if (this.remote && current.assignee && ![self?.id, self?.handle, "@" + self?.handle, this.name].includes(current.assignee)) {
+      throw new Error(`此单已指派给 ${current.assignee}，请先改派`);
+    }
+    if (!this.remote && current.status === "in_progress" && current.assignee && current.assignee !== assignee) {
+      throw new Error(`${current.id} 已由 ${current.assignee} 认领`);
+    }
+    const checkouts = this.store.listWorktreesForProject(project.id);
+    let worktree = checkouts.find(w => w.id === current.worktreeId && w.status !== "archived" &&
+      existsSync(w.path) && (!project.isGitRepo || !w.isMainCheckout && existsSync(join(w.path, ".git"))));
+    if (worktree && project.isGitRepo) {
+      const info = await this.worktrees.inspectWorkspace(worktree.path);
+      if (!info.isGitRepo || info.defaultBranch !== current.branch) worktree = undefined;
+    }
+    let createdWorktree: WorktreeRecord | undefined;
+    let createdSession: AgentSessionRecord | undefined;
+    try {
+      if (!worktree && project.isGitRepo) {
+        createdWorktree = await this.worktrees.createIsolatedWorktree({
+          project, name: `ticket-${current.id.toLowerCase()}`, parentWorktreeId: base.id,
+          baseRef: base.branch, comment: current.title,
+        });
+        this.store.insertWorktree(createdWorktree);
+        worktree = createdWorktree;
+      }
+      worktree ??= base;
+      let session = current.sessionId ? this.store.getAgentSession(current.sessionId) : undefined;
+      if (session?.worktreeId !== worktree.id) session = undefined;
+      if (!session && cmd.startChat !== false) {
+        const spec = current.agentSpec;
+        const hasSpec = Boolean(spec?.providerId || spec?.botId);
+        const requestedBotId = preferTicketSpec && hasSpec ? spec?.botId : (cmd.botId ?? spec?.botId);
+        const bot = requestedBotId ? this.store.getRoleBot(requestedBotId) : undefined;
+        const targetProvider = preferTicketSpec && hasSpec
+          ? (spec?.providerId ?? bot?.providerId)
+          : (cmd.providerId ?? spec?.providerId ?? bot?.providerId);
+        const providerId = this.provider(targetProvider, preferTicketSpec ? (!targetProvider || hasSpec) : !cmd.providerId);
+        const providerMatched = !targetProvider || providerId === targetProvider;
+        const model = preferTicketSpec && hasSpec
+          ? (providerMatched ? (spec?.model ?? bot?.model) : undefined)
+          : (cmd.model ?? (providerMatched ? (spec?.model ?? bot?.model) : undefined));
+        const effort = preferTicketSpec && hasSpec
+          ? (providerMatched ? spec?.effort : undefined)
+          : (cmd.effort ?? (providerMatched ? spec?.effort : undefined));
+        const fast = providerId === "codex"
+          ? (preferTicketSpec && hasSpec
+              ? (providerMatched ? spec?.fast : undefined)
+              : (cmd.fast ?? (providerMatched ? spec?.fast : undefined)))
+          : undefined;
+        createdSession = (await this.sessions.createSession({
+          worktreeId: worktree.id,
+          providerId,
+          model,
+          effort,
+          ...(fast !== undefined ? { fast } : {}),
+          botId: bot?.id,
+          title: `[${current.id}] ${current.title}`,
+        })).session;
+        session = createdSession;
+      }
+      const ticket: TeamTicketRecord = {
+        ...current, assignee, status: "in_progress", worktreeId: worktree.id, sessionId: session?.id,
+        branch: project.isGitRepo ? worktree.branch : undefined, updatedAt: new Date().toISOString(),
+      };
+      return { ticket, worktree, session, createdWorktree, createdSession };
+    } catch (error) {
+      await this.rollbackWorkspace(project, createdSession, createdWorktree);
+      throw error;
+    }
+  }
+
   claimTicket(cmd: Command<"ticket.claim">) {
     return this.serial(cmd.projectId, async project => {
       const data = await this.loadWithLocalAgents(project);
       const current = findTicket(data, cmd.ticketId);
-      assertDependenciesDone(data, current.dependsOn);
-      if (current.status === "done" || current.status === "in_review") throw new Error("此单已提交验收或完成");
-      const self = this.store.teamHub.self;
-      const assignee = this.remote ? current.assignee || this.name : cmd.assignee?.trim() || this.name;
-      if (this.remote && current.assignee && ![self?.id, self?.handle, "@" + self?.handle, this.name].includes(current.assignee)) {
-        throw new Error(`此单已指派给 ${current.assignee}，请先改派`);
-      }
-      if (!this.remote && current.status === "in_progress" && current.assignee && current.assignee !== assignee) {
-        throw new Error(`${current.id} 已由 ${current.assignee} 认领`);
-      }
       const checkouts = this.store.listWorktreesForProject(project.id);
       const base = checkouts.find(w => cmd.baseWorktreeId ? w.id === cmd.baseWorktreeId : w.isMainCheckout);
       if (!base) throw new Error("找不到当前项目的起始工作区");
-      let worktree = checkouts.find(w => w.id === current.worktreeId && w.status !== "archived" &&
-        existsSync(w.path) && (!project.isGitRepo || !w.isMainCheckout && existsSync(join(w.path, ".git"))));
-      if (worktree && project.isGitRepo) {
-        const info = await this.worktrees.inspectWorkspace(worktree.path);
-        if (!info.isGitRepo || info.defaultBranch !== current.branch) worktree = undefined;
-      }
-      let createdWorktree: WorktreeRecord | undefined;
-      let createdSession: AgentSessionRecord | undefined;
+      const prepared = await this.prepareTicketClaim(project, data, current, base, cmd, false);
       let repoSaved = false;
       try {
-        if (!worktree && project.isGitRepo) {
-          createdWorktree = await this.worktrees.createIsolatedWorktree({
-            project, name: `ticket-${current.id.toLowerCase()}`, parentWorktreeId: base.id,
-            baseRef: base.branch, comment: current.title,
-          });
-          this.store.insertWorktree(createdWorktree);
-          worktree = createdWorktree;
-        }
-        worktree ??= base;
-        let session = current.sessionId ? this.store.getAgentSession(current.sessionId) : undefined;
-        if (session?.worktreeId !== worktree.id) session = undefined;
-        if (!session && cmd.startChat !== false) {
-          const spec = current.agentSpec;
-          const requestedBotId = cmd.botId ?? spec?.botId;
-          const bot = requestedBotId ? this.store.getRoleBot(requestedBotId) : undefined;
-          const targetProvider = cmd.providerId ?? spec?.providerId ?? bot?.providerId;
-          const providerId = this.provider(targetProvider, !cmd.providerId);
-          const providerMatched = !targetProvider || providerId === targetProvider;
-          const model = cmd.model ?? (providerMatched ? (spec?.model ?? bot?.model) : undefined);
-          const effort = cmd.effort ?? (providerMatched ? spec?.effort : undefined);
-          const fast = providerId === "codex" ? (cmd.fast ?? (providerMatched ? spec?.fast : undefined)) : undefined;
-          createdSession = (await this.sessions.createSession({
-            worktreeId: worktree.id,
-            providerId,
-            model,
-            effort,
-            ...(fast !== undefined ? { fast } : {}),
-            botId: bot?.id,
-            title: `[${current.id}] ${current.title}`,
-          })).session;
-          session = createdSession;
-        }
-        const ticket: TeamTicketRecord = {
-          ...current, assignee, status: "in_progress", worktreeId: worktree.id, sessionId: session?.id,
-          branch: project.isGitRepo ? worktree.branch : undefined, updatedAt: new Date().toISOString(),
-        };
-        const nextData = this.withTicket(data, ticket);
+        const nextData = this.withTicket(data, prepared.ticket);
         await this.repository.save(project, data, nextData);
         repoSaved = true;
-        this.store.replaceTickets(project.id, nextData.epics, nextData.tickets, "ticket.claimed", ticket.id);
-        return { ticket, worktree, session };
+        this.store.replaceTickets(project.id, nextData.epics, nextData.tickets, "ticket.claimed", prepared.ticket.id);
+        return { ticket: prepared.ticket, worktree: prepared.worktree, session: prepared.session };
       } catch (error) {
         // A saved claim still references these resources if the SQLite mirror fails.
         if (repoSaved) throw error;
-        await this.rollbackWorkspace(project, createdSession, createdWorktree);
+        await this.rollbackWorkspace(project, prepared.createdSession, prepared.createdWorktree);
+        throw error;
+      }
+    });
+  }
+
+  claimTicketsBatch(cmd: Command<"ticket.claim.batch">) {
+    const ticketIds = [...new Set(cmd.ticketIds.map(id => id.trim()).filter(Boolean))];
+    if (!ticketIds.length) return Promise.reject(new Error("请至少选择一张要认领的单子"));
+    return this.serial(cmd.projectId, async project => {
+      const data = await this.loadWithLocalAgents(project);
+      const checkouts = this.store.listWorktreesForProject(project.id);
+      const base = checkouts.find(w => cmd.baseWorktreeId ? w.id === cmd.baseWorktreeId : w.isMainCheckout);
+      if (!base) throw new Error("找不到当前项目的起始工作区");
+
+      let workingData = data;
+      const claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord }> = [];
+      const failed: Array<{ ticketId: string; reason: string }> = [];
+      const createdResources: Array<{ session?: AgentSessionRecord; worktree?: WorktreeRecord }> = [];
+
+      for (const ticketId of ticketIds) {
+        try {
+          const current = findTicket(workingData, ticketId);
+          const prepared = await this.prepareTicketClaim(project, workingData, current, base, cmd, true);
+          workingData = this.withTicket(workingData, prepared.ticket);
+          if (prepared.createdSession || prepared.createdWorktree) {
+            createdResources.push({ session: prepared.createdSession, worktree: prepared.createdWorktree });
+          }
+          claimed.push({ ticket: prepared.ticket, worktree: prepared.worktree, session: prepared.session });
+        } catch (error) {
+          failed.push({
+            ticketId,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      if (!claimed.length) {
+        return { claimed, failed };
+      }
+
+      let repoSaved = false;
+      try {
+        await this.repository.save(project, data, workingData);
+        repoSaved = true;
+        this.store.replaceTickets(
+          project.id,
+          workingData.epics,
+          workingData.tickets,
+          "ticket.claimed",
+          claimed.length === 1 ? claimed[0].ticket.id : project.id,
+        );
+        return { claimed, failed };
+      } catch (error) {
+        // Saved claims still reference these resources if the SQLite mirror fails.
+        if (repoSaved) throw error;
+        for (const res of [...createdResources].reverse()) {
+          await this.rollbackWorkspace(project, res.session, res.worktree);
+        }
         throw error;
       }
     });
@@ -893,11 +1240,21 @@ export class TicketService {
           ? cleanAgentSpec(cmd.agentSpec)
           : current.agentSpec;
       const ticket = validateTicket({
-        ...current, title: cmd.title ?? current.title, priority: cmd.priority ?? current.priority,
-        useCase: cmd.useCase ?? current.useCase, status: cmd.status ?? current.status,
-        dependsOn: cmd.dependsOn ?? current.dependsOn, acceptance,
-        verifyCommand: cmd.verifyCommand ?? current.verifyCommand, uiVerify: cmd.uiVerify ?? current.uiVerify,
+        ...current,
+        title: cmd.title ?? current.title,
+        kind: cmd.kind !== undefined ? ticketKind(cmd.kind) : current.kind,
+        priority: cmd.priority ?? current.priority,
+        useCase: cmd.useCase ?? current.useCase,
+        description: cmd.description !== undefined ? cmd.description : current.description,
+        tags: cmd.tags !== undefined ? cmd.tags : current.tags,
+        status: cmd.status ?? current.status,
+        dependsOn: cmd.dependsOn ?? current.dependsOn,
+        acceptance,
+        verifyCommand: cmd.verifyCommand ?? current.verifyCommand,
+        uiVerify: cmd.uiVerify ?? current.uiVerify,
         assignee: cmd.assignee ?? current.assignee,
+        reporter: cmd.reporter !== undefined ? requiredPerson(cmd.reporter, "提单人") : current.reporter,
+        reviewer: cmd.reviewer !== undefined ? requiredPerson(cmd.reviewer, "验收人") : current.reviewer,
         agentSpec: nextAgentSpec,
         updatedAt: new Date().toISOString(),
       });

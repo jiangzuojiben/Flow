@@ -31,7 +31,7 @@ export async function assertHeads(wt: WorktreeRecord, preview: MergePreview, ori
   const source = refs.find(r => r.branch === preview.source);
   if (actual !== "refs/heads/" + preview.target || refs.find(r => r.branch === preview.target)?.head !== preview.targetHead ||
       source?.head !== preview.sourceHead || !preview.sourceId && source.path ||
-      origin && (!source.path || realpathSync(source.path) !== realpathSync(origin.path))) throw new Error(staleIntegration);
+      origin && (!source.path || realpathSync.native(source.path) !== realpathSync.native(origin.path))) throw new Error(staleIntegration);
 }
 
 async function predict(wt: WorktreeRecord, target: string, source: string) {
@@ -57,7 +57,7 @@ export async function compareBranches(wt: WorktreeRecord, trees: WorktreeRecord[
   if (target.info.error || origin?.info.error) throw new Error(target.info.error ?? origin?.info.error);
   if (branch === target.info.branch) throw new Error("请选择其他来源分支。");
   const ref = refs.find(r => r.branch === branch);
-  if (!ref || (ref.path ? !origin || !source || realpathSync(ref.path) !== realpathSync(source.path) : !!origin) ||
+  if (!ref || (ref.path ? !origin || !source || realpathSync.native(ref.path) !== realpathSync.native(source.path) : !!origin) ||
       origin && origin.info.head !== ref.head)
     throw new Error("来源分支或检出位置已变更，请刷新并重新选择。");
   const targetHead = target.info.head, sourceHead = ref.head;

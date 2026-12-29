@@ -20,47 +20,17 @@ import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions
 import { runCommand } from "../workflow/runCommand.js";
 import { EpicDeliveryService } from "./epicDeliveryService.js";
 import type { TicketService } from "./ticketService.js";
+import {
+  cleanVerifyOutput,
+  formatVerifyFailureLog,
+  summarizeVerifyFailure,
+  TicketVerifyService,
+} from "./ticketVerifyService.js";
+
+export { cleanVerifyOutput, formatVerifyFailureLog, summarizeVerifyFailure };
 
 function epicKey(projectId: string, epicId: string): string {
   return `${projectId}:${epicId}`;
-}
-
-const ANSI_PATTERN = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
-const CONTROL_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
-const DIVIDER_LINE_PATTERN = /^[\u23af\u2500\u2501\-=_*\s[\]0-9/]+$/;
-const FAILURE_LINE_PATTERN = /(?:^FAIL\b|AssertionError|TypeError|ReferenceError|SyntaxError|\berror TS\d+|\bError:|\bERR_)/;
-
-export function cleanVerifyOutput(text: string): string {
-  return text
-    .replace(/\r\n?/g, "\n")
-    .replace(ANSI_PATTERN, "")
-    .replace(CONTROL_PATTERN, "");
-}
-
-export function formatVerifyFailureLog(stderr: string, stdout: string, maxChars = 3000): string {
-  const errText = cleanVerifyOutput(stderr).trim();
-  const outText = cleanVerifyOutput(stdout).trim();
-  const sections: string[] = [];
-  if (errText) sections.push(`[stderr]\n${errText}`);
-  if (outText) sections.push(`[stdout]\n${outText}`);
-  const combined = sections.join("\n\n").trim();
-  if (!combined) return "(命令未输出详细错误日志)";
-  if (combined.length <= maxChars) return combined;
-  return `…[前文已截断]\n${combined.slice(-maxChars)}`;
-}
-
-export function summarizeVerifyFailure(stderr: string, stdout: string, maxChars = 240): string {
-  const raw = cleanVerifyOutput(stderr).trim() || cleanVerifyOutput(stdout).trim();
-  if (!raw) return "";
-  const lines = raw
-    .split("\n")
-    .map(line => line.replace(/\s+/g, " ").trim())
-    .filter(line => line.length > 0 && !DIVIDER_LINE_PATTERN.test(line));
-  if (!lines.length) return "";
-  const hitIndex = lines.findIndex(line => FAILURE_LINE_PATTERN.test(line));
-  const picked = hitIndex >= 0 ? lines.slice(hitIndex, hitIndex + 3) : lines.slice(-3);
-  const joined = picked.join(" | ");
-  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
 }
 
 export function isWindowsCodexSandboxed(
@@ -80,7 +50,9 @@ const DEFAULT_MAX_VERIFY_RETRIES = 2;
 export interface EpicAutoRunnerOptions {
   maxVerifyRetries?: number;
   runVerifyCommand?: typeof runCommand;
-  delivery?: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
+  delivery?: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun"> &
+    Partial<Pick<EpicDeliveryService, "getTrainEntry">>;
+  ticketVerify?: TicketVerifyService;
 }
 
 export class EpicAutoRunner {
@@ -93,7 +65,9 @@ export class EpicAutoRunner {
 
   private readonly maxVerifyRetries: number;
   private readonly runVerifyCommand: typeof runCommand;
-  private readonly delivery: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
+  private readonly delivery: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun"> &
+    Partial<Pick<EpicDeliveryService, "getTrainEntry">>;
+  private readonly ticketVerify: TicketVerifyService;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -110,6 +84,10 @@ export class EpicAutoRunner {
     this.maxVerifyRetries = Math.max(0, options?.maxVerifyRetries ?? DEFAULT_MAX_VERIFY_RETRIES);
     this.runVerifyCommand = options?.runVerifyCommand ?? runCommand;
     this.delivery = options?.delivery ?? new EpicDeliveryService(store, worktrees);
+    this.ticketVerify = options?.ticketVerify ?? new TicketVerifyService(store, {
+      runCommand: this.runVerifyCommand,
+      onWorktreeChanged: events.onWorktreeChanged,
+    });
     this.reloadFromStore();
   }
 
@@ -139,9 +117,12 @@ export class EpicAutoRunner {
   }
 
   list(): EpicAutoRunRecord[] {
-    return Array.from(this.records.values()).sort((a, b) =>
-      b.updatedAt.localeCompare(a.updatedAt)
-    );
+    return Array.from(this.records.values())
+      .map(record => {
+        const train = this.delivery.getTrainEntry?.({ projectId: record.projectId, epicId: record.epicId });
+        return train ? { ...record, train } : record;
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   isWorktreeBusy(worktreeId: string, owner?: EpicAutoRunRecord): boolean {
@@ -178,6 +159,7 @@ export class EpicAutoRunner {
     epicId: string;
     baseWorktreeId?: string;
     ifHasMineOnly?: boolean;
+    checkpointDirty?: boolean;
   }): EpicAutoRunRecord | undefined {
     if (this.closing) return undefined;
     const key = epicKey(params.projectId, params.epicId);
@@ -211,7 +193,21 @@ export class EpicAutoRunner {
       snap.worktrees.some(w => w.id === prev.worktreeId && w.status !== "archived" && existsSync(w.path)) &&
       siblings.some(t => t.id === prev.completedTicketIds.at(-1) && this.isMine(t) &&
         t.worktreeId === prev.worktreeId && (t.status === "in_review" || t.status === "done"));
-    if (!hasPendingMine && !retryDelivery) {
+    const reusableWt = !hasPendingMine && !retryDelivery && !params.ifHasMineOnly && params.checkpointDirty === true && project.isGitRepo
+      ? this.resolveReusableIsolatedWorktree(project, siblings, prev?.worktreeId)
+      : undefined;
+    const canCheckpointCompleted = Boolean(
+      reusableWt &&
+      this.tickets.findDirtyCheckpointCandidate({
+        wt: reusableWt,
+        epicId: params.epicId,
+        siblings,
+        completedTicketIds: prev?.completedTicketIds,
+        isMine: t => this.isMine(t),
+        allowCommittedFallback: true,
+      })
+    );
+    if (!hasPendingMine && !retryDelivery && !canCheckpointCompleted) {
       if (params.ifHasMineOnly) return undefined;
       throw new Error("当前母单没有待执行的本人子单");
     }
@@ -243,7 +239,8 @@ export class EpicAutoRunner {
         controller,
         params.projectId,
         params.epicId,
-        params.baseWorktreeId
+        params.baseWorktreeId,
+        params.checkpointDirty
       );
     })().finally(() => {
       if (this.runningTasks.get(key)?.controller === controller) {
@@ -605,7 +602,7 @@ export class EpicAutoRunner {
     const reason = delivery.cleanupError ?? delivery.reason;
     if (policy.autoLand && canLand && reason && delivery.status !== "no_changes") {
       const sessionId = last?.sessionId ?? run.activeSessionId;
-      if (sessionId) this.requestDecision(delivery, sessionId, reason);
+      if (sessionId && !delivery.gateId) this.requestDecision(delivery, sessionId, reason);
       this.patchRun(key, controller, { status: "paused", lastError: reason, delivery });
       return;
     }
@@ -614,15 +611,97 @@ export class EpicAutoRunner {
     });
   }
 
+  private async checkpointDirtyPriorTicket(params: {
+    key: string;
+    controller: AbortController;
+    epic: TicketEpicRecord;
+    epicWt: WorktreeRecord;
+    siblings: TeamTicketRecord[];
+    checkout: { head: string; dirty: boolean };
+    checkpointDirty?: boolean;
+  }): Promise<{ head: string; dirty: boolean }> {
+    const { key, controller, epic, epicWt, siblings, checkout, checkpointDirty } = params;
+    const { signal } = controller;
+
+    if (!checkout.dirty) return checkout;
+    if (checkpointDirty === false) {
+      throw new Error("母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。");
+    }
+
+    const currentRun = this.records.get(key);
+    const priorTicket = this.tickets.findDirtyCheckpointCandidate({
+      wt: epicWt,
+      epicId: epic.id,
+      siblings,
+      completedTicketIds: currentRun?.completedTicketIds,
+      isMine: t => this.isMine(t),
+      allowCommittedFallback: checkpointDirty === true,
+    });
+
+    if (!priorTicket) {
+      throw new Error(
+        checkpointDirty === true
+          ? "母单隔离工作树存在未提交改动，但找不到可收口的前序已完成子单，请先手动核对或提交。"
+          : "母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。"
+      );
+    }
+
+    const priorCheckout = await this.tickets.checkAutoCheckout(epicWt, priorTicket);
+    signal.throwIfAborted();
+    if (!priorCheckout.dirty) return priorCheckout;
+
+    const priorVerifyFailure = await this.verify(
+      epicWt,
+      priorTicket.verifyCommand,
+      `${priorTicket.id} 收口前校验`,
+      signal,
+    );
+    signal.throwIfAborted();
+    if (priorVerifyFailure) {
+      throw new Error(`${priorVerifyFailure}，已拒绝自动收口提交。`);
+    }
+
+    const latestContext = await this.tickets.loadEpicContext(epic.projectId, epic.id);
+    signal.throwIfAborted();
+    const freshPrior = latestContext.siblings.find(t => t.id === priorTicket.id);
+    if (!freshPrior || (freshPrior.status !== "done" && freshPrior.status !== "in_review")) {
+      throw new Error(`${priorTicket.id} 状态已变化，已取消自动收口提交，请先核对。`);
+    }
+
+    const checkpointHead = await this.tickets.commitAutoTicket(
+      epicWt,
+      freshPrior,
+      priorCheckout.head,
+      signal,
+      { allowCompleted: true },
+    );
+    this.events.onWorktreeChanged?.(epicWt.id);
+    signal.throwIfAborted();
+
+    const prevCompleted = this.records.get(key)?.completedTicketIds ?? [];
+    const completedTicketIds = prevCompleted.includes(freshPrior.id)
+      ? prevCompleted
+      : [...prevCompleted, freshPrior.id];
+    this.patchRun(key, controller, {
+      completedTicketIds,
+      verifiedHead: checkpointHead,
+      lastError: undefined,
+    });
+
+    return { head: checkpointHead, dirty: false };
+  }
+
   private async runLoop(
     key: string,
     controller: AbortController,
     projectId: string,
     epicId: string,
-    baseWorktreeId?: string
+    baseWorktreeId?: string,
+    checkpointDirty?: boolean
   ): Promise<void> {
     const { signal } = controller;
     const processedInRun = new Set<string>();
+    let checkpointedDirty = false;
 
     try {
       const initial = await this.tickets.loadEpicContext(projectId, epicId);
@@ -714,9 +793,59 @@ export class EpicAutoRunner {
                 : "等待其他成员完成前置单",
             });
           } else {
+            if (project.isGitRepo && processedInRun.size === 0 && !checkpointedDirty && checkpointDirty !== false) {
+              const currentRun = this.records.get(key);
+              const candidate = this.tickets.findDirtyCheckpointCandidate({
+                wt: epicWt,
+                epicId: epic.id,
+                siblings,
+                completedTicketIds: currentRun?.completedTicketIds,
+                isMine: t => this.isMine(t),
+                allowCommittedFallback: checkpointDirty === true,
+              });
+              if (candidate) {
+                const candidateCheckout = await this.tickets.checkAutoCheckout(epicWt, candidate);
+                signal.throwIfAborted();
+                if (candidateCheckout.dirty) {
+                  await this.checkpointDirtyPriorTicket({
+                    key,
+                    controller,
+                    epic,
+                    epicWt,
+                    siblings,
+                    checkout: candidateCheckout,
+                    checkpointDirty,
+                  });
+                  checkpointedDirty = true;
+                }
+              }
+            }
             await this.finishEpic(key, controller, epicWt, siblings);
           }
           return;
+        }
+
+        let checkout = project.isGitRepo ? await this.tickets.checkAutoCheckout(epicWt, nextTicket) : undefined;
+        signal.throwIfAborted();
+        if (checkout && processedInRun.size && checkout.head !== this.records.get(key)?.verifiedHead) {
+          throw new Error("母单隔离工作树在两张子单之间出现了其他提交，请先核对。");
+        }
+        const resumingInProgress = nextTicket.status === "in_progress" && nextTicket.worktreeId === epicWt.id;
+        if (checkout?.dirty && !resumingInProgress) {
+          if (processedInRun.size === 0 && !checkpointedDirty) {
+            checkout = await this.checkpointDirtyPriorTicket({
+              key,
+              controller,
+              epic,
+              epicWt,
+              siblings,
+              checkout,
+              checkpointDirty,
+            });
+            checkpointedDirty = true;
+          } else {
+            throw new Error("母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。");
+          }
         }
 
         const agentConfig = this.resolveTicketAgent(nextTicket);
@@ -772,14 +901,6 @@ export class EpicAutoRunner {
           return;
         }
 
-        const checkout = project.isGitRepo ? await this.tickets.checkAutoCheckout(epicWt, nextTicket) : undefined;
-        signal.throwIfAborted();
-        if (checkout && processedInRun.size && checkout.head !== this.records.get(key)?.verifiedHead) {
-          throw new Error("母单隔离工作树在两张子单之间出现了其他提交，请先核对。");
-        }
-        if (checkout?.dirty && !(nextTicket.status === "in_progress" && nextTicket.worktreeId === epicWt.id)) {
-          throw new Error("母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。");
-        }
         const claimedTicket = await this.tickets.bindAutoTicket({
           projectId,
           ticketId: nextTicket.id,
@@ -876,12 +997,25 @@ export class EpicAutoRunner {
         const verifyCmd = freshTicket.verifyCommand?.trim();
         if (verifyCmd) {
           for (let attempt = 0; attempt <= this.maxVerifyRetries; attempt += 1) {
-            const cmdRes = await this.runVerifyCommand(epicWt.path, verifyCmd, signal, 180_000);
-            this.events.onWorktreeChanged?.(epicWt.id);
-            if (signal.aborted || this.closing) {
+            const verifyOutcome = await this.ticketVerify.runForAutoRun({
+              project,
+              ticket: freshTicket,
+              worktree: epicWt,
+              command: verifyCmd,
+              signal,
+              timeoutMs: 180_000,
+              runner: this.runVerifyCommand,
+            });
+            if (signal.aborted || this.closing || verifyOutcome.cancelled) {
               this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
               return;
             }
+            const cmdRes = verifyOutcome.commandResult ?? {
+              ok: verifyOutcome.verification.status === "passed",
+              exitCode: verifyOutcome.verification.exitCode ?? 1,
+              stdout: "",
+              stderr: verifyOutcome.verification.outputLog,
+            };
             if (cmdRes.ok) {
               break;
             }

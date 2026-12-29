@@ -2,19 +2,62 @@
 import { createElement } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { EpicDeliveryState } from "@flow/shared";
+import type {
+  EpicAutoRunRecord, EpicDeliveryState, MergeTrainEntry, TeamTicketRecord, TicketEpicRecord, WorktreeRecord,
+} from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { useDesk } from "../../workbench/desk";
-import { EpicLandDialog } from "./EpicLandDialog";
+import { EpicDeliveryControls, EpicLandDialog } from "./EpicLandDialog";
+import { TicketBoard } from "./TicketBoard";
+
+const dates = { createdAt: "2026-01-01", updatedAt: "2026-01-01" };
+
+function makeEpic(id = "E-16", projectId = "project"): TicketEpicRecord {
+  return { ...dates, id, projectId, title: "AI 合入列车", summary: "test", createdBy: "local" };
+}
+
+function makeWorktree(overrides: Partial<WorktreeRecord> = {}): WorktreeRecord {
+  return {
+    ...dates,
+    id: "isolated",
+    projectId: "project",
+    name: "epic-e-16",
+    path: "/isolated",
+    branch: "flow/epic-e-16-abc123",
+    baseRef: "main",
+    baseCommit: "original",
+    isMainCheckout: false,
+    status: "ready",
+    ...overrides,
+  };
+}
+
+function makeTicket(overrides: Partial<TeamTicketRecord> = {}): TeamTicketRecord {
+  return {
+    ...dates,
+    id: "E-16-T1",
+    epicId: "E-16",
+    projectId: "project",
+    title: "子单 1",
+    priority: "P1",
+    useCase: "用例",
+    dependsOn: [],
+    status: "done",
+    acceptance: [{ id: "a1", text: "通过验收", checked: true }],
+    worktreeId: "isolated",
+    branch: "flow/epic-e-16-abc123",
+    ...overrides,
+  };
+}
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   useFlowStore.setState(useFlowStore.getInitialState(), true);
   useDesk.setState(useDesk.getInitialState(), true);
 });
 
 it("opens a conflict chat in the epic checkout and sends the pinned base and literal paths without landing", async () => {
-  const dates = { createdAt: "2026-01-01", updatedAt: "2026-01-01" };
   const epic = { ...dates, id: "E-03", projectId: "project", title: "交付", summary: "test", createdBy: "local" };
   const delivery: EpicDeliveryState = {
     projectId: epic.projectId, epicId: epic.id, status: "conflict", conflictFiles: ["交付 [1].txt"],
@@ -47,4 +90,398 @@ it("opens a conflict chat in the epic checkout and sends the pinned base and lit
   expect(dispatchCommand.mock.calls[1][0].prompt).toContain(delivery.conflictFiles[0]);
   expect(useFlowStore.getState()).toMatchObject({ selectedWorktreeId: "isolated", activeNav: "workspace" });
   expect(useDesk.getState().layouts.isolated.groups[0].tabs).toContainEqual({ kind: "session", id: "resolution" });
+});
+
+it("displays serial merge train queue and AI conflict progress in controls and dialog", async () => {
+  const epic = makeEpic("E-16");
+  const wt = makeWorktree();
+  const trainEntries: MergeTrainEntry[] = [
+    {
+      projectId: "project",
+      epicId: "E-15",
+      worktreeId: "other-wt",
+      branch: "flow/epic-e-15",
+      baseBranch: "main",
+      position: 1,
+      phase: "landing",
+      autoResolveConflicts: false,
+      enqueuedAt: dates.createdAt,
+      updatedAt: dates.updatedAt,
+    },
+    {
+      projectId: "project",
+      epicId: "E-16",
+      worktreeId: wt.id,
+      branch: wt.branch,
+      baseBranch: "main",
+      position: 2,
+      phase: "ai_resolving",
+      autoResolveConflicts: true,
+      sessionId: "ai-session-1",
+      conflictFiles: ["src/app.ts"],
+      enqueuedAt: dates.createdAt,
+      updatedAt: dates.updatedAt,
+    },
+  ];
+  const delivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "blocked",
+    reason: "合入列车 AI 受控变基解冲突中（队列第 2 位）",
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: false, autoResolveConflicts: true },
+    worktreeId: wt.id,
+    branch: wt.branch,
+    baseBranch: "main",
+    conflictFiles: ["src/app.ts"],
+    train: trainEntries[1],
+  };
+  const dispatchCommand = vi.fn().mockResolvedValue({ delivery });
+  useFlowStore.setState({
+    activeNav: "teamwork",
+    selectedWorktreeId: "main",
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      worktrees: [wt],
+      mergeTrains: trainEntries,
+    },
+  });
+
+  render(createElement(EpicDeliveryControls, {
+    epic,
+    siblings: [makeTicket()],
+    syncing: false,
+  }));
+
+  expect(await screen.findByRole("button", { name: /AI 变基解冲突中 2\/2/ })).toBeTruthy();
+  const jumpBtn = screen.getByRole("button", { name: /查看 AI 解冲突/ });
+  fireEvent.click(jumpBtn);
+  expect(useFlowStore.getState()).toMatchObject({ selectedWorktreeId: wt.id, activeNav: "workspace" });
+  expect(useDesk.getState().layouts[wt.id].groups[0].tabs).toContainEqual({ kind: "session", id: "ai-session-1" });
+
+  fireEvent.click(screen.getByRole("button", { name: /AI 变基解冲突中 2\/2/ }));
+  expect(await screen.findByText(/合入列车执行中 · AI 受控变基解冲突/)).toBeTruthy();
+  expect(screen.getByText(/项目级串行 · 共 2 项/)).toBeTruthy();
+  expect(screen.getByText("E-15")).toBeTruthy();
+  expect(screen.getByText("src/app.ts")).toBeTruthy();
+});
+
+it("persists autoResolveConflicts toggle in controls and dialog and allows AI conflict landing", async () => {
+  const epic = makeEpic("E-16");
+  const wt = makeWorktree();
+  const ticket = makeTicket({ status: "done" });
+  const initialDelivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "conflict",
+    conflictFiles: ["src/conflict.ts"],
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: false, autoResolveConflicts: false },
+    worktreeId: wt.id,
+    branch: wt.branch,
+    baseBranch: "main",
+    baseCommit: "base1234",
+    headCommit: "head5678",
+    hasUncommittedChanges: false,
+  };
+  const updatedPolicy = { ...initialDelivery.policy, autoResolveConflicts: true };
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.policy.set") return { policy: updatedPolicy };
+    if (cmd.type === "ticket.epic.delivery.inspect") return { delivery: { ...initialDelivery, policy: updatedPolicy } };
+    if (cmd.type === "ticket.epic.land") {
+      return { delivery: { ...initialDelivery, policy: updatedPolicy, status: "landed", landedCommit: "landed99" } };
+    }
+    return {};
+  });
+  useFlowStore.setState({
+    activeNav: "teamwork",
+    selectedWorktreeId: "main",
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      ticketEpics: [epic],
+      teamTickets: [ticket],
+      worktrees: [wt],
+    },
+  });
+
+  const onPolicyChange = vi.fn();
+  const onResult = vi.fn();
+  render(createElement(EpicLandDialog, {
+    epic,
+    siblings: [ticket],
+    delivery: initialDelivery,
+    summary: { baseCommit: "base1234", headCommit: "head5678", changedFiles: [{ path: "src/conflict.ts", status: "M", additions: 2, deletions: 1 }] },
+    action: "合入主分支",
+    status: "存在冲突",
+    pr: false,
+    checking: false,
+    error: "",
+    canSubmit: true,
+    refresh: vi.fn(),
+    close: vi.fn(),
+    onResult,
+    onPolicyChange,
+  }));
+
+  expect(screen.getByRole("button", { name: "确认合入" }).hasAttribute("disabled")).toBe(true);
+  const checkbox = screen.getByRole("checkbox", { name: /遇冲突时启用 AI 自动变基解冲突/ });
+  fireEvent.click(checkbox);
+
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.policy.set",
+    projectId: epic.projectId,
+    epicId: epic.id,
+    policy: { autoResolveConflicts: true },
+  }));
+  expect(onPolicyChange).toHaveBeenCalledWith(updatedPolicy);
+
+  const landBtn = await screen.findByRole("button", { name: "AI 解冲突并合入" });
+  expect(landBtn.hasAttribute("disabled")).toBe(false);
+  fireEvent.click(landBtn);
+
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.land",
+    projectId: epic.projectId,
+    epicId: epic.id,
+    mode: "squash",
+    cleanupWorktree: false,
+    autoResolveConflicts: true,
+  }));
+  expect(onResult).toHaveBeenCalledWith(expect.objectContaining({ status: "landed", landedCommit: "landed99" }));
+});
+
+it("offers one-click worktree archive in controls and dialog for Squash-equivalent landed epics", async () => {
+  const epic = makeEpic("E-16");
+  const wt = makeWorktree();
+  const squashDelivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "landed",
+    landedSource: "squash_equivalent",
+    landedCommit: "abcdef123456",
+    cleanedUp: false,
+    hasUncommittedChanges: false,
+    reason: "Squash/等价改动已合入目标分支，可一键归档清理隔离工作树。",
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+    worktreeId: wt.id,
+    branch: wt.branch,
+    baseBranch: "main",
+    conflictFiles: [],
+  };
+  const archivedDelivery: EpicDeliveryState = {
+    ...squashDelivery,
+    cleanedUp: true,
+  };
+  let cleaned = false;
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.delivery.inspect") {
+      return { delivery: cleaned ? archivedDelivery : squashDelivery };
+    }
+    if (cmd.type === "ticket.epic.cleanup") {
+      cleaned = true;
+      return { delivery: archivedDelivery };
+    }
+    return {};
+  });
+  useFlowStore.setState({
+    activeNav: "teamwork",
+    selectedWorktreeId: "main",
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      worktrees: [wt],
+    },
+  });
+
+  render(createElement(EpicDeliveryControls, {
+    epic,
+    siblings: [makeTicket()],
+    syncing: false,
+  }));
+
+  expect(await screen.findByRole("button", { name: /Squash 已合入 · 待归档/ })).toBeTruthy();
+  const archiveBtn = screen.getByRole("button", { name: /一键归档工作树/ });
+  fireEvent.click(archiveBtn);
+
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.cleanup",
+    projectId: epic.projectId,
+    epicId: epic.id,
+  }));
+  expect(await screen.findByRole("button", { name: /Squash 已合入 · 已归档/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /一键归档工作树/ })).toBeNull();
+
+  // Also verify the archive button inside EpicLandDialog directly
+  cleaned = false;
+  const onResult = vi.fn();
+  const refresh = vi.fn();
+  render(createElement(EpicLandDialog, {
+    epic,
+    siblings: [makeTicket()],
+    delivery: squashDelivery,
+    action: "合入主分支",
+    status: "Squash 已合入 · 待归档",
+    pr: false,
+    checking: false,
+    error: "",
+    canSubmit: true,
+    refresh,
+    close: vi.fn(),
+    onResult,
+  }));
+
+  const dialogArchiveBtn = screen.getByRole("button", { name: /一键归档清理工作树/ });
+  fireEvent.click(dialogArchiveBtn);
+  await waitFor(() => expect(onResult).toHaveBeenCalledWith(archivedDelivery));
+  expect(refresh).toHaveBeenCalled();
+});
+
+it("shows one-click dirty checkpoint & resume button on TicketBoard when epic auto-run fails due to uncommitted changes", async () => {
+  const epic = makeEpic("E-16");
+  const mainWt = makeWorktree({ id: "main", name: "main", branch: "main", isMainCheckout: true, path: "/repo" });
+  const epicWt = makeWorktree({ id: "isolated", status: "dirty" });
+  const t1 = makeTicket({ id: "E-16-T1", status: "done", assignee: "alice" });
+  const t2 = makeTicket({ id: "E-16-T2", title: "续跑子单", status: "open", dependsOn: ["E-16-T1"], assignee: "alice" });
+  const autoRun: EpicAutoRunRecord = {
+    epicId: epic.id,
+    projectId: epic.projectId,
+    worktreeId: epicWt.id,
+    branch: epicWt.branch,
+    status: "failed",
+    completedTicketIds: ["E-16-T1"],
+    lastError: "母单隔离工作树已有未提交的改动，请先核对再开始下一张子单。",
+    updatedAt: dates.updatedAt,
+  };
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.delivery.inspect") {
+      return {
+        delivery: {
+          projectId: epic.projectId,
+          epicId: epic.id,
+          status: "unavailable",
+          policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+          conflictFiles: [],
+        },
+      };
+    }
+    if (cmd.type === "ticket.epic.autorun") return { autoRun: { ...autoRun, status: "running" } };
+    return {};
+  });
+  useFlowStore.setState({
+    activeNav: "teamwork",
+    selectedWorktreeId: mainWt.id,
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      projects: [{ ...dates, id: "project", name: "Flow", repoPath: "/repo", defaultBranch: "main", isGitRepo: true }],
+      worktrees: [mainWt, epicWt],
+      ticketEpics: [epic],
+      teamTickets: [t1, t2],
+      epicAutoRuns: [autoRun],
+      teamHub: {
+        paired: false,
+        connected: false,
+        self: { id: "u1", name: "alice", handle: "alice", lastSeenAt: dates.updatedAt },
+        members: [],
+      },
+    },
+  });
+
+  render(createElement(TicketBoard, {
+    wt: mainWt,
+    scope: "project",
+    epics: [epic],
+    tickets: [t1, t2],
+    temps: [],
+  }));
+
+  const checkpointBtn = await screen.findByRole("button", { name: /一键收口提交并继续连跑/ });
+  fireEvent.click(checkpointBtn);
+
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.autorun",
+    projectId: epic.projectId,
+    epicId: epic.id,
+    action: "start",
+    baseWorktreeId: mainWt.id,
+    checkpointDirty: true,
+  }));
+});
+
+it("persists autoResolveConflicts toggle from EpicDeliveryControls bar and hides dirty checkpoint button for non-dirty alerts", async () => {
+  const epic = makeEpic("E-16");
+  const mainWt = makeWorktree({ id: "main", name: "main", branch: "main", isMainCheckout: true, path: "/repo" });
+  const epicWt = makeWorktree({ id: "isolated", status: "ready" });
+  const t1 = makeTicket({ id: "E-16-T1", status: "open", assignee: "alice" });
+  const delivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "ready",
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: false, autoResolveConflicts: false },
+    worktreeId: epicWt.id,
+    branch: epicWt.branch,
+    baseBranch: "main",
+    conflictFiles: [],
+  };
+  const updatedPolicy = { ...delivery.policy, autoResolveConflicts: true };
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.delivery.inspect") return { delivery };
+    if (cmd.type === "ticket.epic.policy.set") return { policy: updatedPolicy };
+    return {};
+  });
+  const nonDirtyRun: EpicAutoRunRecord = {
+    epicId: epic.id,
+    projectId: epic.projectId,
+    worktreeId: epicWt.id,
+    branch: epicWt.branch,
+    status: "paused",
+    completedTicketIds: [],
+    lastError: "等待其他成员完成前置单（E-16-T0）",
+    updatedAt: dates.updatedAt,
+  };
+  useFlowStore.setState({
+    activeNav: "teamwork",
+    selectedWorktreeId: mainWt.id,
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      projects: [{ ...dates, id: "project", name: "Flow", repoPath: "/repo", defaultBranch: "main", isGitRepo: true }],
+      worktrees: [mainWt, epicWt],
+      ticketEpics: [epic],
+      teamTickets: [t1],
+      epicAutoRuns: [nonDirtyRun],
+      teamHub: {
+        paired: false,
+        connected: false,
+        self: { id: "u1", name: "alice", handle: "alice", lastSeenAt: dates.updatedAt },
+        members: [],
+      },
+    },
+  });
+
+  render(createElement(TicketBoard, {
+    wt: mainWt,
+    scope: "project",
+    epics: [epic],
+    tickets: [t1],
+    temps: [],
+  }));
+
+  const barToggle = await screen.findByRole("checkbox", { name: "E-16 AI 自动解冲突" });
+  expect((barToggle as HTMLInputElement).checked).toBe(false);
+  expect(screen.queryByRole("button", { name: /一键收口提交并继续连跑/ })).toBeNull();
+
+  fireEvent.click(barToggle);
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.policy.set",
+    projectId: epic.projectId,
+    epicId: epic.id,
+    policy: { autoResolveConflicts: true },
+  }));
+  await waitFor(() => expect((barToggle as HTMLInputElement).checked).toBe(true));
 });

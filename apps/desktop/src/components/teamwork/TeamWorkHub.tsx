@@ -174,7 +174,7 @@ export function TeamWorkHub({
       {subTab === "dispatch" && <DispatchHub key={worktree.projectId} worktree={worktree}/>}
       {subTab === "tickets" && <TicketBoard wt={worktree} scope={ticketScope} tickets={scopedTickets}
         temps={scopedTemps} epics={scopedEpics} initialTicketId={ticketId}/>}
-      {subTab === "ui-review" && <UiReviewHub key={worktree.projectId} projectId={worktree.projectId} items={reviews}
+      {subTab === "ui-review" && <UiReviewHub key={worktree.projectId} projectId={worktree.projectId} worktreeId={worktree.id} items={reviews}
         initialTarget={reviewTarget} openTicket={id => setSubTab("tickets", id)}/>}
 
       {/* Supervisor + Isolated Writer + Cross-Model Read-Only Reviewer */}

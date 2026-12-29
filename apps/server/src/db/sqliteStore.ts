@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { contextUsage, defaultWorkspaceStage, isWorkspaceStage, UI_REVIEW_DECISIONS } from "@flow/shared";
+import { contextUsage, defaultWorkspaceStage, isWorkspaceStage, UI_REVIEW_DECISIONS, UI_REVIEW_KINDS } from "@flow/shared";
 import type {
   AgentSessionRecord,
   AppStateSnapshot,
@@ -11,7 +11,9 @@ import type {
   DomainEventRecord,
   EpicAutoRunRecord,
   FlowCommand,
+  FlowCommandResultMap,
   MainPreviewRecord,
+  MergeTrainEntry,
   PlanRecord,
   ProjectRecord,
   RoleBotRecord,
@@ -25,9 +27,14 @@ import type {
   TicketAgentSpec,
   TicketAttachmentPayload,
   TicketEpicRecord,
+  TicketVerificationRecord,
   TerminalSessionRecord,
   UiReviewDecision,
+  UiReviewFrameImage,
+  UiReviewFrameInput,
+  UiReviewFrameMeta,
   UiReviewItemRecord,
+  UiReviewKind,
   WorkflowDefinitionRecord,
   WorkflowRunRecord,
   WorktreeRecord,
@@ -52,13 +59,12 @@ export function nativeClaimHash(providerId: string, nativeId: string): string {
 
 type Command<T extends FlowCommand["type"]> = Extract<FlowCommand, { type: T }>;
 
-// Keep both BLOBs out of the snapshot query, including when updating just one side.
-const uiReviewQuery = `SELECT r.*,
-  b.id AS before_id, b.name AS before_name, b.mime AS before_mime, length(b.data) AS before_size,
-  a.id AS after_id, a.name AS after_name, a.mime AS after_mime, length(a.data) AS after_size
-  FROM ui_review_items r
-  JOIN ui_review_images b ON b.item_id = r.id AND b.side = 'before'
-  JOIN ui_review_images a ON a.item_id = r.id AND a.side = 'after'`;
+export const UI_REVIEW_MAX_GALLERY_FRAMES = 24;
+export const UI_REVIEW_MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+export const UI_REVIEW_MAX_GALLERY_BYTES = 24 * 1024 * 1024;
+
+// Keep image BLOBs out of metadata/snapshot queries.
+const uiReviewImageMetaColumns = `id, item_id, side, position, label, source_path, name, mime, length(data) AS size_bytes`;
 
 const reviewDemos = [
   ["search", "220px 搜索高亮换行", "在 220px 宽的搜索结果中，高亮词保持完整，长标题自然换行。"],
@@ -83,6 +89,27 @@ function reviewTitle(value: string): string {
   return title;
 }
 
+function defaultFrameLabel(name: string): string {
+  const trimmed = name.trim();
+  const base = trimmed.replace(/\.(?:png|jpe?g|webp)$/i, "").trim();
+  return (base || trimmed || "帧").slice(0, 120);
+}
+
+function reviewFrameLabel(label: string | undefined, fallbackName: string): string {
+  if (label === undefined) return defaultFrameLabel(fallbackName);
+  if (typeof label !== "string" || label.length > 120) throw new Error("帧标签不能超过 120 字");
+  return label.trim() || defaultFrameLabel(fallbackName);
+}
+
+function reviewSourcePath(sourcePath: string | null | undefined): string | null {
+  if (sourcePath == null) return null;
+  if (typeof sourcePath !== "string" || sourcePath.includes("\0") || sourcePath.length > 500) {
+    throw new Error("帧来源路径无效");
+  }
+  const normalized = sourcePath.replaceAll("\\", "/").trim();
+  return normalized || null;
+}
+
 // Keep the executable definition private. Only its version belongs in live snapshots.
 const runColumns = `id, workflow_id, workflow_name, workflow_kind, project_id, worktree_id,
   title, status, input_json, nodes_json, result_json, stop_reason, error, created_at, updated_at,
@@ -104,6 +131,7 @@ export class FlowSqliteStore {
   teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
   private epicAutoRunsProvider: () => EpicAutoRunRecord[] = () => [];
+  private mergeTrainsProvider: () => MergeTrainEntry[] = () => [];
   private dispatchesProvider: () => NonNullable<AppStateSnapshot["dispatches"]> = () => [];
   private liveTurn: (sessionId: string) => AgentSessionRecord["turn"] = () => undefined;
 
@@ -452,6 +480,7 @@ export class FlowSqliteStore {
         id TEXT PRIMARY KEY,
         project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         ticket_id TEXT,
+        kind TEXT NOT NULL DEFAULT 'compare' CHECK (kind IN ('compare', 'gallery')),
         title TEXT NOT NULL,
         description TEXT NOT NULL,
         decision TEXT NOT NULL DEFAULT 'pending',
@@ -463,13 +492,15 @@ export class FlowSqliteStore {
       );
       CREATE INDEX IF NOT EXISTS idx_ui_review_ticket ON ui_review_items (project_id, ticket_id);
       CREATE TABLE IF NOT EXISTS ui_review_images (
+        id TEXT PRIMARY KEY,
         item_id TEXT NOT NULL REFERENCES ui_review_items(id) ON DELETE CASCADE,
-        side TEXT NOT NULL CHECK (side IN ('before', 'after')),
-        id TEXT NOT NULL UNIQUE,
+        side TEXT NOT NULL CHECK (side IN ('before', 'after', 'frame')),
+        position INTEGER NOT NULL DEFAULT 0,
+        label TEXT NOT NULL DEFAULT '',
+        source_path TEXT,
         name TEXT NOT NULL,
         mime TEXT NOT NULL,
-        data BLOB NOT NULL,
-        PRIMARY KEY (item_id, side)
+        data BLOB NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS epic_auto_runs (
@@ -479,6 +510,14 @@ export class FlowSqliteStore {
         status TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (project_id, epic_id)
+      );
+      CREATE TABLE IF NOT EXISTS ticket_verifications (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        ticket_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, ticket_id)
       );
       CREATE TABLE IF NOT EXISTS team_pipelines (
         id TEXT PRIMARY KEY,
@@ -575,6 +614,35 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'duration_ms'").get()) {
       this.db.exec("ALTER TABLE session_messages ADD COLUMN duration_ms INTEGER");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('ui_review_items') WHERE name = 'kind'").get()) {
+      this.db.exec("ALTER TABLE ui_review_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'compare'");
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('ui_review_images') WHERE name = 'position'").get()) {
+      this.runInTx(() => {
+        this.db.exec(`
+          CREATE TABLE ui_review_images_v2 (
+            id TEXT PRIMARY KEY,
+            item_id TEXT NOT NULL REFERENCES ui_review_items(id) ON DELETE CASCADE,
+            side TEXT NOT NULL CHECK (side IN ('before', 'after', 'frame')),
+            position INTEGER NOT NULL DEFAULT 0,
+            label TEXT NOT NULL DEFAULT '',
+            source_path TEXT,
+            name TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            data BLOB NOT NULL
+          );
+          INSERT INTO ui_review_images_v2 (id, item_id, side, position, label, source_path, name, mime, data)
+          SELECT id, item_id, side,
+            CASE WHEN side = 'after' THEN 1 ELSE 0 END,
+            CASE WHEN side = 'before' THEN 'Before' WHEN side = 'after' THEN 'After' ELSE '' END,
+            NULL, name, mime, data
+          FROM ui_review_images;
+          DROP TABLE ui_review_images;
+          ALTER TABLE ui_review_images_v2 RENAME TO ui_review_images;
+        `);
+      });
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_ui_review_images_item ON ui_review_images (item_id, position)");
 
     // Safe additive migrations for existing Step 1/2 SQLite databases
     for (const alterSql of [
@@ -664,6 +732,10 @@ export class FlowSqliteStore {
 
   setEpicAutoRunsProvider(provider: () => EpicAutoRunRecord[]): void {
     this.epicAutoRunsProvider = provider;
+  }
+
+  setMergeTrainsProvider(provider: () => MergeTrainEntry[]): void {
+    this.mergeTrainsProvider = provider;
   }
 
   setDispatchesProvider(provider: FlowSqliteStore["dispatchesProvider"]): void {
@@ -1781,6 +1853,36 @@ export class FlowSqliteStore {
             .run(row.project_id, row.epic_id);
         }
       }
+      const interruptedVerifications = this.db
+        .prepare("SELECT project_id, ticket_id, record_json FROM ticket_verifications WHERE status = 'running'")
+        .all() as Array<{ project_id: string; ticket_id: string; record_json: string }>;
+      for (const row of interruptedVerifications) {
+        try {
+          const parsed = JSON.parse(row.record_json) as TicketVerificationRecord;
+          const startMs = Date.parse(parsed.startedAt);
+          const endMs = Date.parse(interruptedAt);
+          const durationMs = Number.isFinite(startMs) && Number.isFinite(endMs)
+            ? Math.max(0, endMs - startMs)
+            : parsed.durationMs ?? 0;
+          const next: TicketVerificationRecord = {
+            ...parsed,
+            status: "cancelled",
+            durationMs,
+            finishedAt: interruptedAt,
+            summary: "服务重启，验收命令已中断",
+          };
+          this.db
+            .prepare(
+              `UPDATE ticket_verifications SET record_json = ?, status = ?, updated_at = ?
+               WHERE project_id = ? AND ticket_id = ?`
+            )
+            .run(JSON.stringify(next), next.status, interruptedAt, row.project_id, row.ticket_id);
+        } catch {
+          this.db
+            .prepare("DELETE FROM ticket_verifications WHERE project_id = ? AND ticket_id = ?")
+            .run(row.project_id, row.ticket_id);
+        }
+      }
       for (const row of this.db.prepare("SELECT id FROM team_pipelines WHERE status = 'running'").all()) {
         this.updateTeamPipeline(String(row.id), {
           status: "failed", error: "服务中断，评审已停止。请检查工作树中的改动后重新发起评审。",
@@ -2253,6 +2355,7 @@ export class FlowSqliteStore {
       if (this.getHubConfig()?.serverUrl !== config?.serverUrl) {
         this.db.prepare(`UPDATE ui_review_items SET ticket_id = NULL, updated_at = ?
           WHERE (project_id, ticket_id) IN (SELECT project_id, id FROM team_tickets)`).run(new Date().toISOString());
+        this.db.exec("DELETE FROM ticket_verifications");
       }
       this.db.exec("DELETE FROM hub_config; DELETE FROM ticket_epics; DELETE FROM team_tickets");
       if (config) this.db.prepare("INSERT INTO hub_config VALUES (1,?,?,?,?)")
@@ -2268,7 +2371,8 @@ export class FlowSqliteStore {
   getTempTicket(projectId: string, id: string): LocalTempTicketRecord {
     const row = this.db.prepare("SELECT record_json FROM local_temp_tickets WHERE project_id=? AND id=?").get(projectId, id);
     if (!row) throw new Error("找不到本地临时单");
-    return JSON.parse(String(row.record_json));
+    const temp = JSON.parse(String(row.record_json)) as LocalTempTicketRecord;
+    return temp.kind === undefined ? { ...temp, kind: "bug" } : temp;
   }
 
   private writeTemp(ticket: LocalTempTicketRecord) {
@@ -2340,10 +2444,12 @@ export class FlowSqliteStore {
           SET record_json = json_set(json_remove(record_json, '$.linkedFormalTicketId', '$.linkedFormalCreatedAt'), '$.updatedAt', ?)
           WHERE project_id=? AND json_extract(record_json, '$.linkedFormalTicketId')=?`);
         const deleteAgent = this.db.prepare("DELETE FROM local_ticket_agents WHERE project_id=? AND ticket_id=?");
+        const deleteVerify = this.db.prepare("DELETE FROM ticket_verifications WHERE project_id=? AND ticket_id=?");
         const now = new Date().toISOString();
         for (const id of removed) {
           unlink.run(now, projectId, id);
           deleteAgent.run(projectId, id);
+          deleteVerify.run(projectId, id);
           this.unlinkUiReviews(projectId, id);
         }
       }
@@ -2372,12 +2478,30 @@ export class FlowSqliteStore {
       }
       this.db.prepare(`DELETE FROM local_ticket_agents WHERE project_id=?
         AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
+      this.db.prepare(`DELETE FROM ticket_verifications WHERE project_id=?
+        AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
       if (linked) this.writeTemp(linked);
       if (!this.teamHub.paired) {
-        for (const file of files) this.db.prepare("INSERT INTO local_ticket_attachments VALUES (?,?,?,?)")
-          .run(projectId, entityId, file.id, JSON.stringify(file));
-        this.db.prepare(`DELETE FROM local_ticket_attachments WHERE project_id=?
-          AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
+        for (const file of files) {
+          this.db.prepare("INSERT INTO local_ticket_attachments VALUES (?,?,?,?)")
+            .run(projectId, entityId, file.id, JSON.stringify(file));
+        }
+        const validByTicket = new Map<string, Set<string>>();
+        for (const ticket of mergedTickets) {
+          validByTicket.set(ticket.id, new Set((ticket.attachments ?? []).map(a => a.id)));
+        }
+        const removeAttachment = this.db.prepare(
+          "DELETE FROM local_ticket_attachments WHERE project_id=? AND ticket_id=? AND id=?"
+        );
+        for (const row of this.db.prepare(
+          "SELECT ticket_id, id FROM local_ticket_attachments WHERE project_id=?"
+        ).all(projectId) as Array<Record<string, unknown>>) {
+          const tid = String(row.ticket_id);
+          const aid = String(row.id);
+          if (!validByTicket.get(tid)?.has(aid)) {
+            removeAttachment.run(projectId, tid, aid);
+          }
+        }
       }
     });
   }
@@ -2395,28 +2519,130 @@ export class FlowSqliteStore {
     `).get(projectId, ticketId, projectId, ticketId)) throw new Error("当前项目中找不到该单子");
   }
 
-  private getUiReview(projectId: string, itemId: string): UiReviewItemRecord {
-    const row = this.db.prepare(`${uiReviewQuery} WHERE r.project_id = ? AND r.id = ?`).get(projectId, itemId);
+  getUiReview(projectId: string, itemId: string): UiReviewItemRecord {
+    const row = this.db.prepare("SELECT * FROM ui_review_items WHERE project_id = ? AND id = ?").get(projectId, itemId) as Record<string, unknown> | undefined;
     if (!row) throw new Error("当前项目中找不到该评审项");
-    return this.mapUiReview(row);
+    const images = this.db.prepare(`SELECT ${uiReviewImageMetaColumns} FROM ui_review_images
+      WHERE item_id = ? ORDER BY position ASC, rowid ASC`).all(itemId) as Array<Record<string, unknown>>;
+    const mapped = this.mapUiReview(row, images);
+    if (!mapped) throw new Error("当前项目中找不到该评审项");
+    return mapped;
   }
 
-  private writeReviewImage(itemId: string, side: "before" | "after", image: ChatImage): void {
+  private listAllUiReviews(): UiReviewItemRecord[] {
+    const itemRows = this.db.prepare("SELECT * FROM ui_review_items ORDER BY created_at DESC, rowid DESC")
+      .all() as Array<Record<string, unknown>>;
+    if (!itemRows.length) return [];
+    const imageRows = this.db.prepare(`SELECT ${uiReviewImageMetaColumns} FROM ui_review_images
+      ORDER BY item_id, position ASC, rowid ASC`).all() as Array<Record<string, unknown>>;
+    const byItem = new Map<string, Array<Record<string, unknown>>>();
+    for (const img of imageRows) {
+      const key = String(img.item_id);
+      let list = byItem.get(key);
+      if (!list) {
+        list = [];
+        byItem.set(key, list);
+      }
+      list.push(img);
+    }
+    const result: UiReviewItemRecord[] = [];
+    for (const row of itemRows) {
+      const mapped = this.mapUiReview(row, byItem.get(String(row.id)) ?? []);
+      if (mapped) result.push(mapped);
+    }
+    return result;
+  }
+
+  private writeReviewImage(
+    itemId: string,
+    side: "before" | "after" | "frame",
+    image: ChatImage,
+    position: number,
+    label: string,
+    sourcePath: string | null = null
+  ): string {
     if (!image.name.trim() || typeof image.mime !== "string") throw new Error("评审图片无效");
-    this.db.prepare(`INSERT OR REPLACE INTO ui_review_images (item_id, side, id, name, mime, data)
-      VALUES (?, ?, ?, ?, ?, ?)`).run(itemId, side, randomUUID(), image.name, image.mime, Buffer.from(image.base64, "base64"));
+    const id = randomUUID();
+    if (side === "before" || side === "after") {
+      this.db.prepare("DELETE FROM ui_review_images WHERE item_id = ? AND side = ?").run(itemId, side);
+    }
+    this.db.prepare(`INSERT INTO ui_review_images (id, item_id, side, position, label, source_path, name, mime, data)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, itemId, side, position, label, sourcePath, image.name, image.mime, Buffer.from(image.base64, "base64"));
+    return id;
+  }
+
+  private normalizeFramePositions(itemId: string): void {
+    const rows = this.db.prepare("SELECT id FROM ui_review_images WHERE item_id = ? AND side = 'frame' ORDER BY position ASC, rowid ASC")
+      .all(itemId) as Array<{ id: string }>;
+    const stmt = this.db.prepare("UPDATE ui_review_images SET position = ? WHERE id = ?");
+    rows.forEach((row, index) => stmt.run(index, row.id));
+  }
+
+  private validateGalleryFrames(frames: UiReviewFrameInput[], retainedBytes = 0, existingCount = 0): void {
+    if (!Array.isArray(frames)) throw new Error("画廊帧列表无效");
+    const totalCount = existingCount + frames.length;
+    if (totalCount < 1) throw new Error("画廊至少需要 1 张图片");
+    if (totalCount > UI_REVIEW_MAX_GALLERY_FRAMES) {
+      throw new Error(`画廊最多支持 ${UI_REVIEW_MAX_GALLERY_FRAMES} 张图片`);
+    }
+    const images: ChatImage[] = [];
+    for (const frame of frames) {
+      if (!frame || !frame.image) throw new Error("评审图片无效");
+      reviewFrameLabel(frame.label, frame.image.name ?? "");
+      reviewSourcePath(frame.sourcePath);
+      images.push(frame.image);
+    }
+    validateImages(images, retainedBytes, {
+      maxCount: UI_REVIEW_MAX_GALLERY_FRAMES,
+      maxSingleBytes: UI_REVIEW_MAX_IMAGE_BYTES,
+      maxTotalBytes: UI_REVIEW_MAX_GALLERY_BYTES,
+    });
   }
 
   private insertUiReview(id: string, cmd: Omit<Command<"uiReview.create">, "type">, isDemo: boolean): void {
     this.checkReviewTicket(cmd.projectId, cmd.ticketId);
-    validateImages([cmd.before, cmd.after]);
+    const kind: UiReviewKind = cmd.kind ?? (cmd.frames !== undefined && !cmd.before && !cmd.after ? "gallery" : "compare");
+    if (!UI_REVIEW_KINDS.includes(kind)) throw new Error("无效的评审类型");
+    const title = reviewTitle(cmd.title);
+    const description = reviewText(cmd.description ?? "", 8000);
     const now = new Date().toISOString();
+
+    if (kind === "compare") {
+      if (!cmd.before || !cmd.after) throw new Error("对比模式需要提供 Before 与 After 两张图片");
+      const beforeLabel = reviewFrameLabel(cmd.beforeLabel ?? "Before", cmd.before.name ?? "Before");
+      const afterLabel = reviewFrameLabel(cmd.afterLabel ?? "After", cmd.after.name ?? "After");
+      const beforeSource = reviewSourcePath(cmd.beforeSourcePath);
+      const afterSource = reviewSourcePath(cmd.afterSourcePath);
+      validateImages([cmd.before, cmd.after]);
+      this.db.prepare(`INSERT INTO ui_review_items
+        (id, project_id, ticket_id, kind, title, description, is_demo, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        id, cmd.projectId, cmd.ticketId ?? null, kind, title, description, Number(isDemo), now, now
+      );
+      this.writeReviewImage(id, "before", cmd.before, 0, beforeLabel, beforeSource);
+      this.writeReviewImage(id, "after", cmd.after, 1, afterLabel, afterSource);
+      return;
+    }
+
+    const frames = cmd.frames;
+    if (!Array.isArray(frames) || frames.length === 0) throw new Error("画廊模式至少需要 1 张图片");
+    this.validateGalleryFrames(frames);
     this.db.prepare(`INSERT INTO ui_review_items
-      (id, project_id, ticket_id, title, description, is_demo, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, cmd.projectId, cmd.ticketId ?? null, reviewTitle(cmd.title),
-        reviewText(cmd.description ?? "", 8000), Number(isDemo), now, now);
-    this.writeReviewImage(id, "before", cmd.before);
-    this.writeReviewImage(id, "after", cmd.after);
+      (id, project_id, ticket_id, kind, title, description, is_demo, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      id, cmd.projectId, cmd.ticketId ?? null, kind, title, description, Number(isDemo), now, now
+    );
+    frames.forEach((frame, index) => {
+      this.writeReviewImage(
+        id,
+        "frame",
+        frame.image,
+        index,
+        reviewFrameLabel(frame.label, frame.image.name),
+        reviewSourcePath(frame.sourcePath)
+      );
+    });
   }
 
   createUiReview(cmd: Command<"uiReview.create">): UiReviewItemRecord {
@@ -2428,25 +2654,247 @@ export class FlowSqliteStore {
   }
 
   updateUiReview(cmd: Command<"uiReview.update">): UiReviewItemRecord {
-    const { projectId, itemId, before, after } = cmd;
+    const { projectId, itemId, before, after, frames, addFrames, updateFrames, removeFrameIds, frameOrder } = cmd;
     this.appendEvent("uiReview.updated", itemId, { projectId }, () => {
       const item = this.getUiReview(projectId, itemId);
       this.checkReviewTicket(projectId, cmd.ticketId);
       const ticketId = cmd.ticketId === undefined ? item.ticketId : cmd.ticketId;
       const title = cmd.title === undefined ? item.title : reviewTitle(cmd.title);
       const description = cmd.description === undefined ? item.description : reviewText(cmd.description, 8000);
-      const replaced = before !== undefined || after !== undefined;
-      if (replaced) {
-        const retained = (before === undefined ? item.before.sizeBytes : 0) + (after === undefined ? item.after.sizeBytes : 0);
-        validateImages([before, after].filter(image => image !== undefined), retained);
-        if (before) this.writeReviewImage(itemId, "before", before);
-        if (after) this.writeReviewImage(itemId, "after", after);
+      let visualChanged = false;
+
+      if (item.kind === "compare") {
+        if (frames !== undefined || addFrames !== undefined || removeFrameIds !== undefined || frameOrder !== undefined) {
+          throw new Error("对比模式评审项不支持增删画廊帧，请修改 Before/After 图片");
+        }
+        const beforeFrame = item.frames[0];
+        const afterFrame = item.frames[1];
+        let nextBefore = before;
+        let nextAfter = after;
+        let nextBeforeLabel = beforeFrame?.label ?? "Before";
+        let nextAfterLabel = afterFrame?.label ?? "After";
+        let nextBeforeSource = beforeFrame?.sourcePath ?? null;
+        let nextAfterSource = afterFrame?.sourcePath ?? null;
+        let metaPatchedBefore = false;
+        let metaPatchedAfter = false;
+
+        if (updateFrames?.length) {
+          const seen = new Set<string>();
+          for (const patch of updateFrames) {
+            if (!patch || typeof patch.frameId !== "string" || seen.has(patch.frameId)) {
+              throw new Error("无效的帧更新请求");
+            }
+            seen.add(patch.frameId);
+            if (item.before && patch.frameId === item.before.id) {
+              if (patch.label !== undefined) {
+                nextBeforeLabel = reviewFrameLabel(patch.label, patch.image?.name ?? item.before.name);
+                metaPatchedBefore = true;
+              }
+              if (patch.sourcePath !== undefined) {
+                nextBeforeSource = reviewSourcePath(patch.sourcePath);
+                metaPatchedBefore = true;
+              }
+              if (patch.image !== undefined) nextBefore = patch.image;
+            } else if (item.after && patch.frameId === item.after.id) {
+              if (patch.label !== undefined) {
+                nextAfterLabel = reviewFrameLabel(patch.label, patch.image?.name ?? item.after.name);
+                metaPatchedAfter = true;
+              }
+              if (patch.sourcePath !== undefined) {
+                nextAfterSource = reviewSourcePath(patch.sourcePath);
+                metaPatchedAfter = true;
+              }
+              if (patch.image !== undefined) nextAfter = patch.image;
+            } else {
+              throw new Error("找不到要更新的评审帧");
+            }
+          }
+        }
+
+        const replaced = nextBefore !== undefined || nextAfter !== undefined;
+        if (replaced) {
+          const retained = (nextBefore === undefined ? (item.before?.sizeBytes ?? 0) : 0)
+            + (nextAfter === undefined ? (item.after?.sizeBytes ?? 0) : 0);
+          validateImages([nextBefore, nextAfter].filter((img): img is ChatImage => img !== undefined), retained);
+          if (nextBefore) this.writeReviewImage(itemId, "before", nextBefore, 0, nextBeforeLabel, nextBeforeSource);
+          if (nextAfter) this.writeReviewImage(itemId, "after", nextAfter, 1, nextAfterLabel, nextAfterSource);
+          visualChanged = true;
+        }
+        if (!nextBefore && metaPatchedBefore && item.before) {
+          this.db.prepare("UPDATE ui_review_images SET label = ?, source_path = ? WHERE id = ?")
+            .run(nextBeforeLabel, nextBeforeSource, item.before.id);
+        }
+        if (!nextAfter && metaPatchedAfter && item.after) {
+          this.db.prepare("UPDATE ui_review_images SET label = ?, source_path = ? WHERE id = ?")
+            .run(nextAfterLabel, nextAfterSource, item.after.id);
+        }
+      } else {
+        // Gallery mode
+        if (before !== undefined || after !== undefined) {
+          throw new Error("画廊模式评审项请使用帧操作更新图片");
+        }
+        const hasGranular = addFrames !== undefined || updateFrames !== undefined
+          || removeFrameIds !== undefined || frameOrder !== undefined;
+        if (frames !== undefined && hasGranular) {
+          throw new Error("不能同时整体替换帧列表并执行单帧增删改");
+        }
+
+        if (frames !== undefined) {
+          this.validateGalleryFrames(frames);
+          this.db.prepare("DELETE FROM ui_review_images WHERE item_id = ?").run(itemId);
+          frames.forEach((frame, index) => {
+            this.writeReviewImage(
+              itemId,
+              "frame",
+              frame.image,
+              index,
+              reviewFrameLabel(frame.label, frame.image.name),
+              reviewSourcePath(frame.sourcePath)
+            );
+          });
+          visualChanged = true;
+        } else if (hasGranular) {
+          const currentById = new Map(item.frames.map(f => [f.id, f]));
+          const removeSet = new Set<string>();
+          if (removeFrameIds !== undefined) {
+            if (!Array.isArray(removeFrameIds)) throw new Error("无效的删除帧列表");
+            for (const fid of removeFrameIds) {
+              if (typeof fid !== "string" || !currentById.has(fid)) throw new Error("找不到要删除的评审帧");
+              removeSet.add(fid);
+            }
+          }
+
+          const patchMap = new Map<string, NonNullable<typeof updateFrames>[number]>();
+          if (updateFrames !== undefined) {
+            if (!Array.isArray(updateFrames)) throw new Error("无效的帧更新列表");
+            for (const patch of updateFrames) {
+              if (!patch || typeof patch.frameId !== "string" || !currentById.has(patch.frameId) ||
+                  removeSet.has(patch.frameId) || patchMap.has(patch.frameId)) {
+                throw new Error("找不到要更新的评审帧");
+              }
+              const existing = currentById.get(patch.frameId)!;
+              if (patch.label !== undefined) reviewFrameLabel(patch.label, patch.image?.name ?? existing.name);
+              if (patch.sourcePath !== undefined) reviewSourcePath(patch.sourcePath);
+              patchMap.set(patch.frameId, patch);
+            }
+          }
+
+          const additions = addFrames ?? [];
+          if (addFrames !== undefined && !Array.isArray(addFrames)) throw new Error("无效的新增帧列表");
+          const survivingCount = item.frames.length - removeSet.size;
+          const finalCount = survivingCount + additions.length;
+          if (finalCount < 1) throw new Error("画廊至少需要保留 1 张图片");
+          if (finalCount > UI_REVIEW_MAX_GALLERY_FRAMES) {
+            throw new Error(`画廊最多支持 ${UI_REVIEW_MAX_GALLERY_FRAMES} 张图片`);
+          }
+
+          let retainedBytes = 0;
+          const newImages: ChatImage[] = [];
+          for (const frame of item.frames) {
+            if (removeSet.has(frame.id)) continue;
+            const patch = patchMap.get(frame.id);
+            if (patch?.image) {
+              if (!patch.image.name.trim() || typeof patch.image.mime !== "string") throw new Error("评审图片无效");
+              newImages.push(patch.image);
+            } else {
+              retainedBytes += frame.sizeBytes;
+            }
+          }
+          for (const added of additions) {
+            if (!added || !added.image || !added.image.name.trim()) throw new Error("评审图片无效");
+            reviewFrameLabel(added.label, added.image.name);
+            reviewSourcePath(added.sourcePath);
+            newImages.push(added.image);
+          }
+          if (newImages.length) {
+            validateImages(newImages, retainedBytes, {
+              maxCount: UI_REVIEW_MAX_GALLERY_FRAMES,
+              maxSingleBytes: UI_REVIEW_MAX_IMAGE_BYTES,
+              maxTotalBytes: UI_REVIEW_MAX_GALLERY_BYTES,
+            });
+          }
+
+          // Validate frameOrder BEFORE mutating if provided
+          const expectedIdsBeforeAdd = item.frames.filter(f => !removeSet.has(f.id)).map(f => f.id);
+          if (frameOrder !== undefined) {
+            if (additions.length > 0) {
+              throw new Error("调整帧顺序不能与新增帧同时执行");
+            }
+            if (!Array.isArray(frameOrder) || frameOrder.length !== expectedIdsBeforeAdd.length) {
+              throw new Error("帧顺序列表必须包含全部保留帧");
+            }
+            const orderSet = new Set(frameOrder);
+            if (orderSet.size !== expectedIdsBeforeAdd.length ||
+                expectedIdsBeforeAdd.some(fid => !orderSet.has(fid))) {
+              throw new Error("帧顺序列表包含无效或缺失的帧 ID");
+            }
+          }
+
+          // Apply removals
+          if (removeSet.size > 0) {
+            const delStmt = this.db.prepare("DELETE FROM ui_review_images WHERE item_id = ? AND id = ?");
+            for (const fid of removeSet) delStmt.run(itemId, fid);
+            visualChanged = true;
+          }
+
+          // Apply patches (replacing an image generates a new ID so stale reads fail)
+          const idRemap = new Map<string, string>();
+          for (const [fid, patch] of patchMap) {
+            const existing = currentById.get(fid)!;
+            const nextLabel = patch.label !== undefined
+              ? reviewFrameLabel(patch.label, patch.image?.name ?? existing.name)
+              : existing.label;
+            const nextSource = patch.sourcePath !== undefined
+              ? reviewSourcePath(patch.sourcePath)
+              : (existing.sourcePath ?? null);
+            if (patch.image) {
+              const posRow = this.db.prepare("SELECT position FROM ui_review_images WHERE item_id = ? AND id = ?")
+                .get(itemId, fid) as { position: number };
+              this.db.prepare("DELETE FROM ui_review_images WHERE item_id = ? AND id = ?").run(itemId, fid);
+              const newId = this.writeReviewImage(itemId, "frame", patch.image, posRow.position, nextLabel, nextSource);
+              idRemap.set(fid, newId);
+              visualChanged = true;
+            } else {
+              this.db.prepare("UPDATE ui_review_images SET label = ?, source_path = ? WHERE item_id = ? AND id = ?")
+                .run(nextLabel, nextSource, itemId, fid);
+            }
+          }
+
+          // Apply additions
+          if (additions.length > 0) {
+            const maxPosRow = this.db.prepare("SELECT COALESCE(MAX(position), -1) AS max_pos FROM ui_review_images WHERE item_id = ? AND side = 'frame'")
+              .get(itemId) as { max_pos: number };
+            let nextPos = Number(maxPosRow.max_pos) + 1;
+            for (const added of additions) {
+              this.writeReviewImage(
+                itemId,
+                "frame",
+                added.image,
+                nextPos++,
+                reviewFrameLabel(added.label, added.image.name),
+                reviewSourcePath(added.sourcePath)
+              );
+            }
+            visualChanged = true;
+          }
+
+          // Apply explicit reorder or compact positions
+          if (frameOrder !== undefined) {
+            const posStmt = this.db.prepare("UPDATE ui_review_images SET position = ? WHERE item_id = ? AND id = ?");
+            frameOrder.forEach((fid, index) => {
+              posStmt.run(index, itemId, idRemap.get(fid) ?? fid);
+            });
+          } else {
+            this.normalizeFramePositions(itemId);
+          }
+        }
       }
-      // A prior decision only applies to the exact pair of images reviewed.
+
+      // A prior decision only applies to the exact visual evidence reviewed.
       this.db.prepare(`UPDATE ui_review_items SET ticket_id = ?, title = ?, description = ?,
         decision = ?, decision_note = ?, decided_at = ?, updated_at = ? WHERE project_id = ? AND id = ?`)
-        .run(ticketId ?? null, title, description, replaced ? "pending" : item.decision,
-          replaced ? null : item.decisionNote ?? null, replaced ? null : item.decidedAt ?? null,
+        .run(ticketId ?? null, title, description, visualChanged ? "pending" : item.decision,
+          visualChanged ? null : item.decisionNote ?? null, visualChanged ? null : item.decidedAt ?? null,
           new Date().toISOString(), projectId, itemId);
     });
     return this.getUiReview(projectId, itemId);
@@ -2473,14 +2921,114 @@ export class FlowSqliteStore {
     return this.getUiReview(projectId, itemId);
   }
 
-  readUiReviewImage({ projectId, itemId, ticketId, imageId }: Command<"uiReview.image.read">): ChatImage {
-    const row = this.db.prepare(`SELECT i.name, i.mime, i.data FROM ui_review_images i
-      JOIN ui_review_items r ON r.id = i.item_id
-      WHERE r.project_id = ? AND r.id = ? AND r.ticket_id IS ? AND i.id = ?`)
-      .get(projectId, itemId, ticketId ?? null, imageId);
-    if (!row) throw new Error("找不到该评审图片");
-    return { name: String(row.name), mime: String(row.mime) as ChatImage["mime"],
-      base64: Buffer.from(row.data as Uint8Array).toString("base64") };
+  readUiReviewImage({ projectId, itemId, ticketId, imageId, imageIds }: Command<"uiReview.image.read">): FlowCommandResultMap["uiReview.image.read"] {
+    if (imageId !== undefined && imageIds !== undefined) {
+      throw new Error("不能同时指定 imageId 和 imageIds");
+    }
+    if (imageId !== undefined) {
+      const row = this.db.prepare(`SELECT i.name, i.mime, i.data FROM ui_review_images i
+        JOIN ui_review_items r ON r.id = i.item_id
+        WHERE r.project_id = ? AND r.id = ? AND r.ticket_id IS ? AND i.id = ?`)
+        .get(projectId, itemId, ticketId ?? null, imageId);
+      if (!row) throw new Error("找不到该评审图片");
+      return {
+        image: {
+          name: String(row.name),
+          mime: String(row.mime) as ChatImage["mime"],
+          base64: Buffer.from(row.data as Uint8Array).toString("base64"),
+        },
+      };
+    }
+
+    const itemRow = this.db.prepare(`SELECT id FROM ui_review_items
+      WHERE project_id = ? AND id = ? AND ticket_id IS ?`)
+      .get(projectId, itemId, ticketId ?? null);
+    if (!itemRow) throw new Error("找不到该评审图片");
+    const rows = this.db.prepare(`SELECT id, side, label, source_path, name, mime, data
+      FROM ui_review_images WHERE item_id = ? ORDER BY position ASC, rowid ASC`)
+      .all(itemId) as Array<Record<string, unknown>>;
+    const toFrameImage = (row: Record<string, unknown>): UiReviewFrameImage => ({
+      id: String(row.id),
+      label: String(row.label || (row.side === "before" ? "Before" : row.side === "after" ? "After" : row.name)),
+      ...(row.source_path ? { sourcePath: String(row.source_path) } : {}),
+      image: {
+        name: String(row.name),
+        mime: String(row.mime) as ChatImage["mime"],
+        base64: Buffer.from(row.data as Uint8Array).toString("base64"),
+      },
+    });
+    let selected: UiReviewFrameImage[];
+    if (imageIds !== undefined) {
+      if (!Array.isArray(imageIds) || imageIds.length === 0) throw new Error("找不到该评审图片");
+      const byId = new Map(rows.map(r => [String(r.id), r]));
+      selected = imageIds.map(id => {
+        const row = byId.get(id);
+        if (!row) throw new Error("找不到该评审图片");
+        return toFrameImage(row);
+      });
+    } else {
+      selected = rows.map(toFrameImage);
+    }
+    if (!selected.length) throw new Error("找不到该评审图片");
+    return { image: selected[0].image, images: selected };
+  }
+
+  getTicketSummary(projectId: string, ticketId: string): { id: string; title: string; worktreeId?: string; sessionId?: string } | undefined {
+    const teamRow = this.db.prepare("SELECT record_json FROM team_tickets WHERE project_id = ? AND id = ?")
+      .get(projectId, ticketId) as { record_json: string } | undefined;
+    if (teamRow) {
+      const ticket = JSON.parse(teamRow.record_json) as TeamTicketRecord;
+      return { id: ticket.id, title: ticket.title, worktreeId: ticket.worktreeId, sessionId: ticket.sessionId };
+    }
+    const tempRow = this.db.prepare("SELECT record_json FROM local_temp_tickets WHERE project_id = ? AND id = ?")
+      .get(projectId, ticketId) as { record_json: string } | undefined;
+    if (tempRow) {
+      const ticket = JSON.parse(tempRow.record_json) as LocalTempTicketRecord;
+      return { id: ticket.id, title: ticket.title, worktreeId: ticket.worktreeId, sessionId: ticket.sessionId };
+    }
+    return undefined;
+  }
+
+  listSessionImageMeta(sessionId: string): Array<{
+    sessionId: string;
+    messageId: string;
+    imageIndex: number;
+    name: string;
+    mime: ChatImage["mime"];
+    sizeBytes: number;
+    createdAt: string;
+  }> {
+    const rows = this.db.prepare(`SELECT m.session_id, i.message_id, i.position, i.name, i.mime,
+      length(i.data) AS size_bytes, m.created_at
+      FROM session_images i
+      JOIN session_messages m ON m.id = i.message_id
+      WHERE m.session_id = ?
+      ORDER BY m.created_at DESC, i.position ASC`)
+      .all(sessionId) as Array<Record<string, unknown>>;
+    return rows.map(r => ({
+      sessionId: String(r.session_id),
+      messageId: String(r.message_id),
+      imageIndex: Number(r.position),
+      name: String(r.name),
+      mime: String(r.mime) as ChatImage["mime"],
+      sizeBytes: Number(r.size_bytes),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  readSessionImage(projectId: string, sessionId: string, messageId: string, imageIndex: number): ChatImage {
+    const row = this.db.prepare(`SELECT i.name, i.mime, i.data
+      FROM session_images i
+      JOIN session_messages m ON m.id = i.message_id
+      JOIN agent_sessions s ON s.id = m.session_id
+      WHERE s.project_id = ? AND s.id = ? AND m.id = ? AND i.position = ?`)
+      .get(projectId, sessionId, messageId, imageIndex);
+    if (!row) throw new Error("找不到该会话图片");
+    return {
+      name: String(row.name),
+      mime: String(row.mime) as ChatImage["mime"],
+      base64: Buffer.from(row.data as Uint8Array).toString("base64"),
+    };
   }
 
   seedUiReviewDemo(projectId: string): UiReviewItemRecord[] {
@@ -2491,7 +3039,7 @@ export class FlowSqliteStore {
       // Insert in reverse so the newest-first snapshot starts with the search example.
       for (const [key, title, description] of reviewDemos.toReversed()) {
         const id = randomUUID();
-        this.insertUiReview(id, { projectId, title, description,
+        this.insertUiReview(id, { projectId, kind: "compare", title, description,
           before: demoImage(key, "before"), after: demoImage(key, "after") }, true);
         items.unshift(this.getUiReview(projectId, id));
       }
@@ -2499,18 +3047,51 @@ export class FlowSqliteStore {
     return items;
   }
 
-  private mapUiReview(row: Record<string, unknown>): UiReviewItemRecord {
-    const image = (side: "before" | "after") => ({
-      id: String(row[`${side}_id`]), name: String(row[`${side}_name`]),
-      mime: String(row[`${side}_mime`]) as ChatImage["mime"], sizeBytes: Number(row[`${side}_size`]),
+  private mapUiReview(row: Record<string, unknown>, imageRows: Array<Record<string, unknown>>): UiReviewItemRecord | undefined {
+    const kind: UiReviewKind = row.kind === "gallery" ? "gallery" : "compare";
+    const toFrame = (img: Record<string, unknown>): UiReviewFrameMeta => ({
+      id: String(img.id),
+      name: String(img.name),
+      mime: String(img.mime) as ChatImage["mime"],
+      sizeBytes: Number(img.size_bytes),
+      label: String(img.label || (img.side === "before" ? "Before" : img.side === "after" ? "After" : img.name)),
+      ...(img.source_path ? { sourcePath: String(img.source_path) } : {}),
     });
-    return {
-      id: String(row.id), projectId: String(row.project_id), ticketId: row.ticket_id ? String(row.ticket_id) : undefined,
-      title: String(row.title), description: String(row.description), before: image("before"), after: image("after"),
+
+    const base = {
+      id: String(row.id),
+      projectId: String(row.project_id),
+      ticketId: row.ticket_id ? String(row.ticket_id) : undefined,
+      kind,
+      title: String(row.title),
+      description: String(row.description),
       decision: String(row.decision) as UiReviewDecision,
       decisionNote: row.decision_note ? String(row.decision_note) : undefined,
-      decidedAt: row.decided_at ? String(row.decided_at) : undefined, isDemo: Boolean(row.is_demo),
-      createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+      decidedAt: row.decided_at ? String(row.decided_at) : undefined,
+      isDemo: Boolean(row.is_demo),
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+    };
+
+    if (kind === "compare") {
+      const beforeRow = imageRows.find(img => img.side === "before");
+      const afterRow = imageRows.find(img => img.side === "after");
+      if (!beforeRow || !afterRow) return undefined;
+      const beforeFrame = toFrame(beforeRow);
+      const afterFrame = toFrame(afterRow);
+      return {
+        ...base,
+        before: { id: beforeFrame.id, name: beforeFrame.name, mime: beforeFrame.mime, sizeBytes: beforeFrame.sizeBytes },
+        after: { id: afterFrame.id, name: afterFrame.name, mime: afterFrame.mime, sizeBytes: afterFrame.sizeBytes },
+        frames: [beforeFrame, afterFrame],
+      };
+    }
+
+    const frames = imageRows.filter(img => img.side === "frame").map(toFrame);
+    if (!frames.length) return undefined;
+    return {
+      ...base,
+      frames,
     };
   }
 
@@ -2554,6 +3135,91 @@ export class FlowSqliteStore {
       payload: JSON.parse(String(r.payload_json)) as Record<string, unknown>, createdAt: String(r.created_at),
     }));
     return { events, more: rows.length > limit, nextSince: events.at(-1)?.seq ?? since ?? 0 };
+  }
+
+  getTeamTicket(projectId: string, ticketId: string): TeamTicketRecord | undefined {
+    const row = this.db
+      .prepare("SELECT record_json FROM team_tickets WHERE project_id = ? AND id = ?")
+      .get(projectId, ticketId) as { record_json?: unknown } | undefined;
+    if (!row?.record_json) return undefined;
+    try {
+      const ticket = JSON.parse(String(row.record_json)) as TeamTicketRecord;
+      return ticket.kind === undefined ? { ...ticket, kind: "feature" as const } : ticket;
+    } catch {
+      return undefined;
+    }
+  }
+
+  getTicketVerification(projectId: string, ticketId: string): TicketVerificationRecord | undefined {
+    const row = this.db
+      .prepare("SELECT record_json FROM ticket_verifications WHERE project_id = ? AND ticket_id = ?")
+      .get(projectId, ticketId) as { record_json?: unknown } | undefined;
+    if (!row?.record_json) return undefined;
+    try {
+      return JSON.parse(String(row.record_json)) as TicketVerificationRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  listTicketVerifications(projectId?: string): TicketVerificationRecord[] {
+    const rows = (projectId
+      ? this.db
+          .prepare("SELECT record_json FROM ticket_verifications WHERE project_id = ? ORDER BY updated_at DESC")
+          .all(projectId)
+      : this.db
+          .prepare("SELECT record_json FROM ticket_verifications ORDER BY updated_at DESC")
+          .all()) as Array<{ record_json: string }>;
+    const items: TicketVerificationRecord[] = [];
+    for (const row of rows) {
+      try {
+        items.push(JSON.parse(row.record_json) as TicketVerificationRecord);
+      } catch {
+        // Ignore corrupted rows
+      }
+    }
+    return items;
+  }
+
+  upsertTicketVerification(record: TicketVerificationRecord, eventType?: string): TicketVerificationRecord {
+    const updatedAt = record.finishedAt ?? record.startedAt;
+    const write = () => {
+      this.db
+        .prepare(
+          `INSERT INTO ticket_verifications (project_id, ticket_id, record_json, status, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(project_id, ticket_id) DO UPDATE SET
+             record_json = excluded.record_json,
+             status = excluded.status,
+             updated_at = excluded.updated_at`
+        )
+        .run(record.projectId, record.ticketId, JSON.stringify(record), record.status, updatedAt);
+    };
+    if (eventType) {
+      this.appendEvent(
+        eventType,
+        record.ticketId,
+        {
+          projectId: record.projectId,
+          ticketId: record.ticketId,
+          worktreeId: record.worktreeId,
+          status: record.status,
+          source: record.source,
+          exitCode: record.exitCode,
+          durationMs: record.durationMs,
+        },
+        write
+      );
+    } else {
+      write();
+    }
+    return record;
+  }
+
+  deleteTicketVerification(projectId: string, ticketId: string): void {
+    this.db
+      .prepare("DELETE FROM ticket_verifications WHERE project_id = ? AND ticket_id = ?")
+      .run(projectId, ticketId);
   }
 
   getSnapshot(): AppStateSnapshot {
@@ -2605,6 +3271,7 @@ export class FlowSqliteStore {
 
     const queues = queuePreviews(this.db);
     const epicAutoRuns = this.epicAutoRunsProvider();
+    const mergeTrains = this.mergeTrainsProvider();
     const dispatches = this.dispatchesProvider();
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
@@ -2623,14 +3290,21 @@ export class FlowSqliteStore {
       ticketEpics: this.db.prepare("SELECT record_json FROM ticket_epics").all()
         .map(r => JSON.parse(String(r.record_json)) as TicketEpicRecord),
       teamTickets: this.db.prepare("SELECT record_json FROM team_tickets").all()
-        .map(r => JSON.parse(String(r.record_json)) as TeamTicketRecord),
-      uiReviewItems: this.db.prepare(`${uiReviewQuery} ORDER BY r.created_at DESC, r.rowid DESC`).all()
-        .map(r => this.mapUiReview(r)),
+        .map(r => {
+          const ticket = JSON.parse(String(r.record_json)) as TeamTicketRecord;
+          return ticket.kind === undefined ? { ...ticket, kind: "feature" as const } : ticket;
+        }),
+      ticketVerifications: this.listTicketVerifications(),
+      uiReviewItems: this.listAllUiReviews(),
       ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
+      ...(mergeTrains.length ? { mergeTrains } : {}),
       ...(dispatches.length ? { dispatches } : {}),
       teamHub: this.teamHub,
       localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()
-        .map(r => JSON.parse(String(r.record_json)) as LocalTempTicketRecord),
+        .map(r => {
+          const temp = JSON.parse(String(r.record_json)) as LocalTempTicketRecord;
+          return temp.kind === undefined ? { ...temp, kind: "bug" as const } : temp;
+        }),
       decisionGates: gateRows.map((r) => this.mapGate(r)),
       ...this.agentState(),
       recentEvents: this.listEvents(undefined, 40).events.reverse(),

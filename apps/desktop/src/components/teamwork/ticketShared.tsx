@@ -1,18 +1,22 @@
 import { useState } from "react";
-import { ANTIGRAVITY_EFFORTS, canLaunch, supportsEffort } from "@flow/shared";
+import { Bug, ListTodo, Sparkles, Users, Wand2 } from "lucide-react";
+import {
+  ANTIGRAVITY_EFFORTS, canLaunch, DEFAULT_FORMAL_TICKET_KIND, isTicketKind, supportsEffort, TICKET_KINDS,
+} from "@flow/shared";
 import type {
-  AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketPriority, TicketStatus, WorktreeRecord,
+  AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketEpicRecord,
+  TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
-import { preparePreview } from "../../workbench/BrowserTab";
 import { useBuffers } from "../../workbench/desk";
 import { projectTintColor } from "../../workbench/Features";
-import { effortNames, providerNames, splitTab } from "../../workbench/tabs";
-import { AgentIcon, Avatar } from "../../workbench/ui";
+import { effortNames, providerNames } from "../../workbench/tabs";
+import { AgentIcon, Avatar, IconButton } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import { textLogs } from "./TicketAttachments";
 import { useTicketReview } from "./TicketReview";
+import { openTicketSplitPreview } from "./TicketReviewStages";
 import { useAgentModels } from "../../workbench/useAgentModels";
 
 export const STATUS_LABELS: Record<TicketStatus, string> = {
@@ -24,6 +28,96 @@ export const STATUS_LABELS: Record<TicketStatus, string> = {
 
 export const STATUS_KEYS: TicketStatus[] = ["open", "in_progress", "in_review", "done"];
 export const PRIORITIES: TicketPriority[] = ["P0", "P1", "P2", "P3"];
+export const TICKET_KIND_KEYS: readonly TicketKind[] = TICKET_KINDS;
+
+export const TICKET_KIND_LABELS: Record<TicketKind, string> = {
+  feature: "需求",
+  bug: "缺陷",
+  polish: "优化",
+  task: "任务",
+};
+
+export const TICKET_KIND_KEYWORDS: Record<TicketKind, readonly string[]> = {
+  feature: ["feature", "feat", "req", "requirement", "story", "需求", "新需求", "功能", "新功能"],
+  bug: ["bug", "defect", "fix", "bugfix", "issue", "error", "缺陷", "故障", "问题", "报错"],
+  polish: ["polish", "optimize", "optimization", "opt", "perf", "improve", "improvement", "refactor", "enhance", "enhancement", "ux", "优化", "改进", "体验", "体验优化", "性能", "重构"],
+  task: ["task", "chore", "ops", "doc", "docs", "test", "infra", "任务", "杂项", "事项", "工程", "工单"],
+};
+
+export function resolveTicketKind(kind?: TicketKind, fallback: TicketKind = DEFAULT_FORMAL_TICKET_KIND): TicketKind {
+  return isTicketKind(kind) ? kind : fallback;
+}
+
+export function normalizeTicketKindAlias(raw: unknown): TicketKind | undefined {
+  if (typeof raw !== "string" || !raw.trim()) return undefined;
+  const key = raw.trim().toLowerCase();
+  if (isTicketKind(key)) return key;
+  for (const kind of TICKET_KIND_KEYS) {
+    if (TICKET_KIND_KEYWORDS[kind].includes(key)) return kind;
+  }
+  return undefined;
+}
+
+export function resolveTicketReporter(
+  ticket: Pick<TeamTicketRecord, "reporter" | "linkedTempRef">,
+  epic?: Pick<TicketEpicRecord, "createdBy">,
+): string {
+  return ticket.reporter?.trim()
+    || ticket.linkedTempRef?.reporter?.trim()
+    || epic?.createdBy?.trim()
+    || "";
+}
+
+export function resolveTicketReviewer(
+  ticket: Pick<TeamTicketRecord, "reviewer" | "reporter" | "linkedTempRef">,
+  epic?: Pick<TicketEpicRecord, "createdBy">,
+): string {
+  return ticket.reviewer?.trim()
+    || resolveTicketReporter(ticket, epic);
+}
+
+function TicketKindIcon({ kind, size = 11 }: { kind: TicketKind; size?: number }) {
+  switch (kind) {
+    case "bug": return <Bug size={size}/>;
+    case "polish": return <Wand2 size={size}/>;
+    case "task": return <ListTodo size={size}/>;
+    case "feature":
+    default: return <Sparkles size={size}/>;
+  }
+}
+
+export function TicketKindBadge({
+  kind,
+  fallback = DEFAULT_FORMAL_TICKET_KIND,
+  compact,
+}: {
+  kind?: TicketKind;
+  fallback?: TicketKind;
+  compact?: boolean;
+}) {
+  const resolved = resolveTicketKind(kind, fallback);
+  const label = TICKET_KIND_LABELS[resolved];
+  return <span
+    className={"ticket-kind-badge" + (compact ? " is-compact" : "")}
+    data-kind={resolved}
+    title={`单子类别：${label}`}
+  >
+    <TicketKindIcon kind={resolved} size={compact ? 10 : 11}/>
+    <span>{label}</span>
+  </span>;
+}
+
+export function parseTagsInput(raw: string): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const part of raw.split(/[,，、\s]+/)) {
+    const tag = part.trim();
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    result.push(tag);
+  }
+  return result;
+}
 
 export function isMineTicket(assignee: string | undefined, self?: TeamMemberRecord): boolean {
   const trimmed = assignee?.trim();
@@ -44,14 +138,50 @@ export function worktreeForProject(projectId: string, preferred?: WorktreeRecord
 }
 
 export function ticketBrief(ticket: TeamTicketRecord) {
+  const kindLabel = TICKET_KIND_LABELS[resolveTicketKind(ticket.kind)];
   return [
-    `[${ticket.id} · ${ticket.priority}] ${ticket.title}`,
+    `[${ticket.id} · ${kindLabel} · ${ticket.priority}] ${ticket.title}`,
     ticket.useCase,
     ticket.targetPaths?.length && "涉及文件：" + ticket.targetPaths.join("、"),
     ...ticket.acceptance.map(i => `- [${i.checked ? "x" : " "}] ${i.text}`),
     ticket.verifyCommand && "验收命令：" + ticket.verifyCommand,
     ticket.uiVerify?.baselineNote && "对比重点：" + ticket.uiVerify.baselineNote,
   ].filter(Boolean).join("\n");
+}
+
+export interface TicketClaimState {
+  canStart: boolean;
+  canClaim: boolean;
+  waiting: string[];
+  otherOwner: boolean;
+  reason?: string;
+}
+
+export function getTicketClaimState(
+  ticket: TeamTicketRecord,
+  siblings: TeamTicketRecord[],
+  hub: { paired?: boolean; self?: TeamMemberRecord },
+  worktrees: WorktreeRecord[],
+): TicketClaimState {
+  const mine = isAssignedTo(ticket.assignee, hub.self);
+  const localCheckout = worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
+  const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
+  const canStart = ticket.status === "open" || (ticket.status === "in_progress" && mine && !localCheckout);
+  const otherOwner = Boolean(hub.paired && !mine && ticket.assignee);
+  const canClaim = canStart && waiting.length === 0 && !otherOwner;
+  let reason: string | undefined;
+  if (!canStart) {
+    reason = ticket.status === "done"
+      ? "单子已完成"
+      : ticket.status === "in_review"
+        ? "单子待验收"
+        : "单子已在开发中";
+  } else if (otherOwner) {
+    reason = "请由指定负责人开工，或先改派";
+  } else if (waiting.length) {
+    reason = "请先完成前置单 " + waiting.join("、");
+  }
+  return { canStart, canClaim, waiting, otherOwner, reason };
 }
 
 export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecord) {
@@ -78,6 +208,78 @@ export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: Worktre
   if (!buffers.prompts[session.id]) buffers.setPrompt(session.id, { text, attachments: [] });
 }
 
+export interface BatchClaimResult {
+  claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: { id: string } }>;
+  failed: Array<{ projectId: string; ticketId: string; reason: string }>;
+}
+
+export async function batchClaimTickets(
+  tickets: TeamTicketRecord[],
+  fallbackWt?: WorktreeRecord,
+): Promise<BatchClaimResult> {
+  const byProject = new Map<string, TeamTicketRecord[]>();
+  for (const ticket of tickets) {
+    const group = byProject.get(ticket.projectId);
+    if (group) group.push(ticket);
+    else byProject.set(ticket.projectId, [ticket]);
+  }
+
+  const fallbackDraft = desk().createDraft(flow().snapshot);
+  const fallbackAgent = {
+    providerId: fallbackDraft.providerId,
+    ...(fallbackDraft.providerId === "codex" && fallbackDraft.fast ? { fast: true } : {}),
+  };
+
+  const claimed: BatchClaimResult["claimed"] = [];
+  const failed: BatchClaimResult["failed"] = [];
+
+  for (const [projectId, group] of byProject) {
+    const base = worktreeForProject(projectId, fallbackWt);
+    if (!base) {
+      for (const ticket of group) {
+        failed.push({ projectId, ticketId: ticket.id, reason: "找不到该单子所属项目的工作区" });
+      }
+      continue;
+    }
+    try {
+      const result = await flow().dispatchCommand({
+        type: "ticket.claim.batch",
+        projectId,
+        ticketIds: group.map(t => t.id),
+        baseWorktreeId: base.id,
+        ...fallbackAgent,
+      });
+      claimed.push(...result.claimed);
+      for (const item of result.failed) {
+        failed.push({ projectId, ticketId: item.ticketId, reason: item.reason });
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      for (const ticket of group) {
+        failed.push({ projectId, ticketId: ticket.id, reason });
+      }
+    }
+  }
+
+  const buffers = useBuffers.getState();
+  for (const item of claimed) {
+    if (!item.session || !item.worktree) continue;
+    desk().open(item.worktree.id, { kind: "session", id: item.session.id });
+    if (!buffers.prompts[item.session.id]) {
+      let logs = "";
+      try { logs = await textLogs(item.ticket); } catch { /* ignore attachment read failure */ }
+      const text = ticketBrief(item.ticket) + logs;
+      if (!useBuffers.getState().prompts[item.session.id]) {
+        useBuffers.getState().setPrompt(item.session.id, { text, attachments: [] });
+      }
+    }
+  }
+
+  return { claimed, failed };
+}
+
+export { openTicketSplitPreview };
+
 export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecord, review = false) {
   const { snapshot } = flow();
   const worktrees = snapshot.worktrees.filter(w => w.projectId === ticket.projectId && w.status !== "archived");
@@ -85,16 +287,19 @@ export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecor
     ?? worktrees.find(w => Boolean(ticket.branch) && w.branch === ticket.branch);
   const project = snapshot.projects.find(p => p.id === ticket.projectId);
   const folderFallback = project?.isGitRepo === false && !ticket.branch;
+  const hasVisualReviews = Boolean(
+    snapshot.uiReviewItems?.some(item => item.projectId === ticket.projectId && item.ticketId === ticket.id)
+  );
   if (!matched && !folderFallback) {
     if (!review) {
       return notice(ticket.branch
         ? `本机未检出分支 ${ticket.branch}，请先基于该分支新建工作区`
         : "本机没有此单的关联工作区");
     }
-    if (ticket.uiVerify?.mode !== "split_preview") {
+    if (ticket.uiVerify?.mode !== "split_preview" && !hasVisualReviews) {
       if (!ticket.branch) return notice("本机没有此单的关联工作区");
       if (project?.isGitRepo) show({ type: "newWorktree", project, baseRef: ticket.branch });
-      return notice(`请先检出单子分支 ${ticket.branch} 后再对比代码差异`);
+      return notice(`请先检出单子分支 ${ticket.branch} 后再验收该单子`);
     }
   }
   const wt = matched ?? worktreeForProject(ticket.projectId, fallbackWt);
@@ -104,18 +309,12 @@ export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecor
   else flow().selectWorktree(wt.id);
   if (!review) return;
 
-  useTicketReview.setState({ target: { wtId: wt.id, ticketId: ticket.id } });
-  if (ticket.uiVerify?.mode === "split_preview") {
-    const id = `browser:ticket:${wt.id}:${ticket.id}`;
-    if (ticket.uiVerify.targetUrl) {
-      try { preparePreview(id, ticket.uiVerify.targetUrl); }
-      catch (err) { notice((err as Error).message); }
-    }
-    desk().configure({ rightOpen: false });
-    desk().update(wt.id, layout => splitTab(layout, { kind: "browser", id }, "right"));
-  } else {
-    desk().showPanel("diff", false);
-    void flow().refreshDiff(wt.id);
+  // Effect-first three-stage acceptance workbench: default to Visual Acceptance.
+  // Never force-open code diff inspector/tab, and never open a blank browser when targetUrl is missing.
+  desk().configure({ rightOpen: false });
+  useTicketReview.setState({ target: { wtId: wt.id, ticketId: ticket.id, stage: "visual" } });
+  if (ticket.uiVerify?.mode === "split_preview" && ticket.uiVerify.targetUrl?.trim()) {
+    openTicketSplitPreview(wt.id, ticket);
   }
 }
 
@@ -360,16 +559,94 @@ export function TicketAgentField({
   </div>;
 }
 
-export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRecord; disabled?: boolean }) {
+export function TicketPersonField({
+  label,
+  value = "",
+  onChange,
+  required = false,
+  disabled,
+  placeholder,
+}: {
+  label: string;
+  value?: string;
+  onChange: (value: string) => void;
+  required?: boolean;
+  disabled?: boolean;
+  placeholder?: string;
+}) {
+  const members = useFlowStore(s => s.snapshot.teamHub.members);
+  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name);
+  const [manual, setManual] = useState(false);
+  const other = Boolean(value) && !members.some(m => isAssignedTo(value, m));
+  const effectivePlaceholder = placeholder ?? (selfName ? `默认 ${selfName}` : `填写${label}`);
+
+  if (!members.length || manual || other) {
+    return <div className="ticket-row ticket-assignee">
+      <input
+        aria-label={label}
+        required={required}
+        disabled={disabled}
+        placeholder={effectivePlaceholder}
+        value={value}
+        onChange={e => onChange(e.target.value)}
+      />
+      {!!members.length && (
+        <IconButton label={`选择团队成员作为${label}`} disabled={disabled} onClick={() => { setManual(false); onChange(""); }}>
+          <Users size={14}/>
+        </IconButton>
+      )}
+    </div>;
+  }
+
+  return <select
+    aria-label={label}
+    required={required}
+    disabled={disabled}
+    value={value}
+    onChange={e => {
+      if (e.target.value === "__manual__") { setManual(true); onChange(""); }
+      else onChange(e.target.value);
+    }}
+  >
+    <option value="">{placeholder ?? (selfName ? `默认 ${selfName}` : `选择${label}`)}</option>
+    {members.map(m => {
+      const duplicate = members.some(n => n.id !== m.id && n.name === m.name);
+      const optionLabel = duplicate ? `${m.name} · @${m.handle}` : m.name;
+      return <option key={m.id} value={duplicate ? "@" + m.handle : isAssignedTo(value, m) ? value : m.name}>
+        {m.online ? "● " : "○ "}{optionLabel}
+      </option>;
+    })}
+    <option value="__manual__">手动填写…</option>
+  </select>;
+}
+
+function InlinePersonCell({
+  ticket,
+  field,
+  label,
+  value,
+  emptyLabel,
+  titleHint,
+  disabled,
+}: {
+  ticket: TeamTicketRecord;
+  field: "assignee" | "reviewer";
+  label: string;
+  value: string;
+  emptyLabel: string;
+  titleHint?: string;
+  disabled?: boolean;
+}) {
   const hub = useFlowStore(s => s.snapshot.teamHub);
   const members = hub.members;
-  const mine = isAssignedTo(ticket.assignee, hub.self);
+  const mine = isAssignedTo(value, hub.self);
   const [editing, setEditing] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const commit = async (next: string) => {
     const trimmed = next.trim();
-    if (!trimmed || trimmed === (ticket.assignee ?? "")) {
+    const explicit = field === "assignee" ? (ticket.assignee ?? "") : (ticket.reviewer ?? "");
+    if (!trimmed || trimmed === explicit || (trimmed === value && explicit === value)) {
       setEditing(null);
       return;
     }
@@ -379,7 +656,7 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
         type: "ticket.update",
         projectId: ticket.projectId,
         ticketId: ticket.id,
-        assignee: trimmed,
+        ...(field === "assignee" ? { assignee: trimmed } : { reviewer: trimmed }),
       });
       setEditing(null);
     } finally {
@@ -391,10 +668,10 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
     return <div className="inline-assignee-edit" onClick={e => e.stopPropagation()}>
       <input
         autoFocus
-        aria-label={`${ticket.id} 负责人`}
+        aria-label={`${ticket.id} ${label}`}
         value={editing}
         disabled={saving}
-        placeholder="输入负责人"
+        placeholder={`输入${label}`}
         onChange={e => setEditing(e.target.value)}
         onBlur={() => report(commit(editing))}
         onKeyDown={e => {
@@ -405,40 +682,41 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
     </div>;
   }
 
-  const currentVal = ticket.assignee ?? "";
-  const inRoster = members.some(m => isAssignedTo(currentVal, m));
+  const inRoster = members.some(m => isAssignedTo(value, m));
 
   if (members.length > 0) {
     const selectVal = inRoster
       ? (() => {
-          const matched = members.find(m => isAssignedTo(currentVal, m))!;
+          const matched = members.find(m => isAssignedTo(value, m))!;
           const duplicate = members.some(n => n.id !== matched.id && n.name === matched.name);
           return duplicate ? "@" + matched.handle : matched.name;
         })()
-      : currentVal ? "__custom__" : "";
+      : value ? "__custom__" : "";
     return <div className="inline-assignee-wrap" onClick={e => e.stopPropagation()}>
       <select
-        aria-label={`${ticket.id} 负责人`}
+        aria-label={`${ticket.id} ${label}`}
         className="bitable-assignee-select"
         data-mine={mine}
+        data-role={field}
         disabled={disabled || saving}
+        title={titleHint}
         value={selectVal}
         onChange={e => {
           const val = e.target.value;
           if (val === "__manual__") {
-            setEditing(currentVal);
+            setEditing(value);
           } else if (val && val !== "__custom__") {
             report(commit(val));
           }
         }}
       >
-        {!currentVal && <option value="">未指派</option>}
-        {!inRoster && currentVal && <option value="__custom__">{currentVal}</option>}
+        {!value && <option value="">{emptyLabel}</option>}
+        {!inRoster && value && <option value="__custom__">{value}</option>}
         {members.map(m => {
           const duplicate = members.some(n => n.id !== m.id && n.name === m.name);
           const optionValue = duplicate ? "@" + m.handle : m.name;
-          const label = duplicate ? `${m.name} · @${m.handle}` : m.name;
-          return <option key={m.id} value={optionValue}>{m.online ? "● " : "○ "}{label}</option>;
+          const optionLabel = duplicate ? `${m.name} · @${m.handle}` : m.name;
+          return <option key={m.id} value={optionValue}>{m.online ? "● " : "○ "}{optionLabel}</option>;
         })}
         <option value="__manual__">手动改派…</option>
       </select>
@@ -449,14 +727,52 @@ export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRec
     type="button"
     className="bitable-person-btn"
     data-mine={mine}
+    data-role={field}
     disabled={disabled || saving}
-    title="点击修改负责人"
+    title={titleHint ?? `点击修改${label}`}
     onClick={e => {
       e.stopPropagation();
-      setEditing(currentVal);
+      setEditing(value);
     }}
   >
-    <span className="person-avatar">{(currentVal || "?").slice(0, 1).toUpperCase()}</span>
-    <span className="truncate">{currentVal || "未指派"}</span>
+    <span className="person-avatar">{(value || "?").slice(0, 1).toUpperCase()}</span>
+    <span className="truncate">{value || emptyLabel}</span>
   </button>;
+}
+
+export function InlineAssigneeCell({ ticket, disabled }: { ticket: TeamTicketRecord; disabled?: boolean }) {
+  return <InlinePersonCell
+    ticket={ticket}
+    field="assignee"
+    label="负责人"
+    value={ticket.assignee ?? ""}
+    emptyLabel="未指派"
+    titleHint={ticket.assignee ? `负责人：${ticket.assignee}（点击改派）` : "点击指派负责人"}
+    disabled={disabled}
+  />;
+}
+
+export function InlineReviewerCell({
+  ticket,
+  epic,
+  disabled,
+}: {
+  ticket: TeamTicketRecord;
+  epic?: Pick<TicketEpicRecord, "createdBy">;
+  disabled?: boolean;
+}) {
+  const resolved = resolveTicketReviewer(ticket, epic);
+  const isFallback = !ticket.reviewer?.trim() && Boolean(resolved);
+  const titleHint = resolved
+    ? (isFallback ? `验收人：${resolved}（默认回退，点击改派）` : `验收人：${resolved}（点击改派）`)
+    : "点击指派验收人";
+  return <InlinePersonCell
+    ticket={ticket}
+    field="reviewer"
+    label="验收人"
+    value={resolved}
+    emptyLabel="未指定"
+    titleHint={titleHint}
+    disabled={disabled}
+  />;
 }

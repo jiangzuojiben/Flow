@@ -2,10 +2,10 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { TeamMemberRecord, TicketAttachmentPayload } from "@flow/shared";
+import type { TeamMemberRecord, TeamTicketRecord, TicketAttachmentPayload } from "@flow/shared";
 import { metadata, prepareAttachments } from "../tickets/attachments.js";
-import { required, validateTicketData } from "../tickets/ticketData.js";
-import type { TicketData, TicketUpload } from "../tickets/ticketRepository.js";
+import { required, validateTicket, validateTicketData } from "../tickets/ticketData.js";
+import type { TicketAttachmentDeletion, TicketData, TicketUpload } from "../tickets/ticketRepository.js";
 
 export class HubError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
@@ -98,10 +98,20 @@ export class HubStore {
   load(key: string): TicketData {
     const records = (table: string) => this.db.prepare(`SELECT record_json FROM ${table} WHERE project_key=?`)
       .all(key).map(row => JSON.parse(String(row.record_json)));
-    return { epics: records("hub_epics"), tickets: records("hub_tickets"), revision: this.meta("rev:" + key) ?? "0" };
+    const tickets = (records("hub_tickets") as TeamTicketRecord[]).map(ticket =>
+      ticket.kind === undefined ? { ...ticket, kind: "feature" as const } : ticket
+    );
+    return { epics: records("hub_epics"), tickets, revision: this.meta("rev:" + key) ?? "0" };
   }
 
-  save(key: string, input: TicketData & { expectedRevision?: string; attachments?: TicketUpload[] }) {
+  save(
+    key: string,
+    input: TicketData & {
+      expectedRevision?: string;
+      attachments?: TicketUpload[];
+      deletedAttachments?: TicketAttachmentDeletion[];
+    },
+  ) {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const current = this.meta("rev:" + key) ?? "0";
@@ -117,6 +127,17 @@ export class HubStore {
         group.push(upload);
         pending.set(upload.ticketId, group);
       }
+      const deletions = input.deletedAttachments ?? [];
+      if (!Array.isArray(deletions)) throw new Error("待删除附件列表无效");
+      const pendingDeletes = new Map<string, Set<string>>();
+      for (const item of deletions) {
+        if (!item || typeof item !== "object") throw new Error("待删除附件格式无效");
+        const tid = required(item.ticketId, "附件所属单号");
+        const aid = required(item.attachmentId, "待删除附件编号");
+        const set = pendingDeletes.get(tid) ?? new Set<string>();
+        set.add(aid);
+        pendingDeletes.set(tid, set);
+      }
       for (const ticket of tickets) required(ticket.assignee, "负责人");
       for (const [table, rows] of [["hub_epics", epics], ["hub_tickets", tickets]] as const) {
         const remove = this.db.prepare(`DELETE FROM ${table} WHERE project_key=? AND id=?`);
@@ -131,13 +152,27 @@ export class HubStore {
         for (const row of rows) upsert.run(key, row.id, JSON.stringify(row));
       }
 
+      const removeAttachment = this.db.prepare(
+        "DELETE FROM hub_attachments WHERE project_key=? AND ticket_id=? AND id=?"
+      );
       const insert = this.db.prepare("INSERT INTO hub_attachments VALUES (?,?,?,?,?)");
       const list = this.db.prepare("SELECT id,meta_json FROM hub_attachments WHERE project_key=? AND ticket_id=?");
       for (const ticket of tickets) {
+        const toDelete = pendingDeletes.get(ticket.id);
+        if (toDelete) {
+          pendingDeletes.delete(ticket.id);
+          for (const attachmentId of toDelete) {
+            if (!removeAttachment.run(key, ticket.id, attachmentId).changes) {
+              throw new HubError(404, "找不到要删除的附件");
+            }
+          }
+        }
         const files = pending.get(ticket.id);
         if (files) {
           pending.delete(ticket.id);
+          const existingIds = new Set(list.all(key, ticket.id).map(row => String(row.id)));
           for (const file of prepareAttachments(files, files.map(f => f.id))) {
+            if (existingIds.has(file.id)) throw new Error("附件编号重复");
             insert.run(key, ticket.id, file.id, JSON.stringify(metadata([file])[0]), JSON.stringify(file));
           }
         }
@@ -149,10 +184,46 @@ export class HubStore {
         }
       }
       if (pending.size) throw new Error("找不到附件所属单子");
+      if (pendingDeletes.size) throw new Error("找不到待删除附件所属单子");
       const revision = String(Number(current) + 1);
       this.setMeta("rev:" + key, revision);
       this.db.exec("COMMIT");
       return { ok: true, revision };
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  deleteAttachment(key: string, ticketId: string, attachmentId: string, expectedRevision?: string) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.meta("rev:" + key) ?? "0";
+      if (expectedRevision !== undefined && String(expectedRevision) !== current) {
+        throw new HubError(409, "团队单子已更新，请同步后重试");
+      }
+      const row = this.db.prepare("SELECT record_json FROM hub_tickets WHERE project_key=? AND id=?")
+        .get(key, ticketId);
+      if (!row) throw new HubError(404, `找不到单子 ${ticketId}`);
+      const ticket = JSON.parse(String(row.record_json)) as TeamTicketRecord;
+      const existing = ticket.attachments ?? [];
+      if (!existing.some(a => a.id === attachmentId)) throw new HubError(404, "找不到附件");
+      if (!this.db.prepare("DELETE FROM hub_attachments WHERE project_key=? AND ticket_id=? AND id=?")
+        .run(key, ticketId, attachmentId).changes) {
+        throw new HubError(404, "找不到附件");
+      }
+      const nextAttachments = existing.filter(a => a.id !== attachmentId);
+      const updated = validateTicket({
+        ...ticket,
+        attachments: nextAttachments.length ? nextAttachments : undefined,
+        updatedAt: new Date().toISOString(),
+      });
+      this.db.prepare("UPDATE hub_tickets SET record_json=? WHERE project_key=? AND id=?")
+        .run(JSON.stringify(updated), key, ticketId);
+      const revision = String(Number(current) + 1);
+      this.setMeta("rev:" + key, revision);
+      this.db.exec("COMMIT");
+      return { ok: true, revision, deletedId: attachmentId, ticket: updated };
     } catch (err) {
       this.db.exec("ROLLBACK");
       throw err;

@@ -12,6 +12,7 @@ import type {
   EpicDeliveryState,
   EpicLandPolicy,
   MainPreviewRecord,
+  MergeTrainEntry,
   PermissionPolicy,
   PlanDecisionAction,
   PlanDecisionsExport,
@@ -30,17 +31,28 @@ import type {
   LocalTempTicketRecord,
   TicketAgentSpec,
   TicketAttachmentInput,
+  TicketAttachmentMeta,
   TicketAttachmentPayload,
   TicketChecklistItem,
+  TicketCommentKind,
+  TicketCommentRecord,
   TicketEpicRecord,
+  TicketKind,
   TicketPriority,
   TicketSplitDraftItem,
   TicketSplitProposal,
   TicketStatus,
   TicketUiVerifySlot,
+  TicketVerificationRecord,
   TerminalSessionRecord,
+  UiReviewArtifactCandidate,
+  UiReviewCaptureSource,
   UiReviewDecision,
+  UiReviewFrameImage,
+  UiReviewFrameInput,
+  UiReviewFramePatch,
   UiReviewItemRecord,
+  UiReviewKind,
   WorkflowDefinitionRecord,
   WorkflowKind,
   WorkflowNodeDef,
@@ -571,10 +583,16 @@ export type FlowCommand =
       type: "uiReview.create";
       projectId: string;
       ticketId?: string;
+      kind?: UiReviewKind;
       title: string;
       description?: string;
-      before: ChatImage;
-      after: ChatImage;
+      before?: ChatImage;
+      after?: ChatImage;
+      beforeLabel?: string;
+      afterLabel?: string;
+      beforeSourcePath?: string;
+      afterSourcePath?: string;
+      frames?: UiReviewFrameInput[];
     }
   | {
       type: "uiReview.update";
@@ -586,6 +604,16 @@ export type FlowCommand =
       description?: string;
       before?: ChatImage;
       after?: ChatImage;
+      /** Replace all frames in a gallery item. */
+      frames?: UiReviewFrameInput[];
+      /** Append frames to a gallery item. */
+      addFrames?: UiReviewFrameInput[];
+      /** Update individual frame metadata or replace its image. */
+      updateFrames?: UiReviewFramePatch[];
+      /** Remove specific frames from a gallery item by frameId. */
+      removeFrameIds?: string[];
+      /** Reorder remaining gallery frames by exact permutation of frame IDs. */
+      frameOrder?: string[];
     }
   | { type: "uiReview.delete"; projectId: string; itemId: string }
   | { type: "uiReview.decide"; projectId: string; itemId: string; decision: UiReviewDecision; note?: string }
@@ -595,7 +623,36 @@ export type FlowCommand =
       itemId: string;
       /** Must match the item's current ticket when linked. */
       ticketId?: string;
-      imageId: string;
+      /** Single image/frame ID (returns `{ image }`). */
+      imageId?: string;
+      /** Multiple frame IDs, or omit both imageId and imageIds to read all frames (returns `{ image, images }`). */
+      imageIds?: string[];
+    }
+  | {
+      type: "uiReview.artifacts.scan";
+      projectId: string;
+      worktreeId?: string;
+      ticketId?: string;
+      sessionId?: string;
+      limit?: number;
+    }
+  | {
+      type: "uiReview.artifact.read";
+      projectId: string;
+      worktreeId?: string;
+      source: UiReviewCaptureSource;
+    }
+  | {
+      type: "uiReview.capture";
+      projectId: string;
+      worktreeId?: string;
+      ticketId?: string;
+      /** When set, append captured frames to this existing gallery item; otherwise create a new item. */
+      itemId?: string;
+      kind?: UiReviewKind;
+      title?: string;
+      description?: string;
+      sources: UiReviewCaptureSource[];
     }
   /** Replace only the built-in examples in this project. */
   | { type: "uiReview.seedDemo"; projectId: string }
@@ -605,6 +662,7 @@ export type FlowCommand =
       baseWorktreeId?: string;
       title: string;
       summary: string;
+      kind?: TicketKind;
       priority?: TicketPriority;
       status?: Exclude<LocalTempTicketRecord["status"], "done">;
       startLocalFix?: boolean;
@@ -616,6 +674,7 @@ export type FlowCommand =
       tempTicketId: string;
       title?: string;
       summary?: string;
+      kind?: TicketKind;
       priority?: TicketPriority;
       status?: LocalTempTicketRecord["status"];
     }
@@ -627,9 +686,14 @@ export type FlowCommand =
       epicId?: string;
       epicTitle?: string;
       title: string;
+      kind?: TicketKind;
       priority: TicketPriority;
       useCase: string;
+      description?: string;
+      tags?: string[];
       assignee: string;
+      reporter?: string;
+      reviewer?: string;
       agentSpec?: TicketAgentSpec;
       acceptance: string[];
       verifyCommand?: string;
@@ -637,6 +701,26 @@ export type FlowCommand =
       attachments?: TicketAttachmentInput[];
     }
   | { type: "ticket.attachment.read"; projectId: string; ticketId: string; attachmentId: string }
+  | {
+      type: "ticket.attachment.add";
+      projectId: string;
+      ticketId: string;
+      attachments: TicketAttachmentInput[];
+    }
+  | {
+      type: "ticket.attachment.delete";
+      projectId: string;
+      ticketId: string;
+      attachmentId: string;
+    }
+  | {
+      type: "ticket.comment.add";
+      projectId: string;
+      ticketId: string;
+      body: string;
+      kind?: TicketCommentKind;
+      author?: string;
+    }
   | {
       type: "ticket.split.propose";
       projectId: string;
@@ -661,9 +745,14 @@ export type FlowCommand =
       epicTitle?: string;
       epicSummary?: string;
       title: string;
+      kind?: TicketKind;
       priority: TicketPriority;
       useCase: string;
+      description?: string;
+      tags?: string[];
       assignee?: string;
+      reporter?: string;
+      reviewer?: string;
       agentSpec?: TicketAgentSpec;
       dependsOn?: string[];
       acceptance: string[];
@@ -683,6 +772,16 @@ export type FlowCommand =
       epicId: string;
       mode?: EpicLandPolicy["mode"];
       cleanupWorktree?: boolean;
+      autoResolveConflicts?: boolean;
+    }
+  | {
+      type: "ticket.epic.train.list";
+      projectId?: string;
+    }
+  | {
+      type: "ticket.epic.cleanup";
+      projectId: string;
+      epicId: string;
     }
   | {
       type: "ticket.epic.policy.set";
@@ -696,6 +795,7 @@ export type FlowCommand =
       epicId: string;
       action: "start" | "stop";
       baseWorktreeId?: string;
+      checkpointDirty?: boolean;
     }
   | {
       type: "ticket.claim";
@@ -711,12 +811,28 @@ export type FlowCommand =
       botId?: string;
     }
   | {
+      type: "ticket.claim.batch";
+      projectId: string;
+      ticketIds: string[];
+      baseWorktreeId?: string;
+      assignee?: string;
+      startChat?: boolean;
+      providerId?: AgentProviderId;
+      model?: string;
+      effort?: string;
+      fast?: boolean;
+      botId?: string;
+    }
+  | {
       type: "ticket.update";
       projectId: string;
       ticketId: string;
       title?: string;
+      kind?: TicketKind;
       priority?: TicketPriority;
       useCase?: string;
+      description?: string;
+      tags?: string[];
       status?: TicketStatus;
       expectedStatus?: TicketStatus;
       dependsOn?: string[];
@@ -725,10 +841,21 @@ export type FlowCommand =
       verifyCommand?: string;
       uiVerify?: TicketUiVerifySlot;
       assignee?: string;
+      reporter?: string;
+      reviewer?: string;
       agentSpec?: TicketAgentSpec | null;
     }
   | { type: "ticket.delete"; projectId: string; ticketId: string }
   | { type: "ticket.sync"; projectId: string }
+  | {
+      type: "ticket.verify.run";
+      projectId: string;
+      ticketId: string;
+      worktreeId?: string;
+      command?: string;
+      timeoutMs?: number;
+      action?: "run" | "cancel";
+    }
   | {
       type: "team.pipeline.start";
       projectId: string;
@@ -961,24 +1088,37 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "uiReview.update": { item: UiReviewItemRecord };
   "uiReview.delete": { deletedId: string };
   "uiReview.decide": { item: UiReviewItemRecord };
-  "uiReview.image.read": { image: ChatImage };
+  "uiReview.image.read": { image: ChatImage; images?: UiReviewFrameImage[] };
+  "uiReview.artifacts.scan": { worktreeId: string; artifacts: UiReviewArtifactCandidate[]; truncated: boolean };
+  "uiReview.artifact.read": { image: ChatImage; sourcePath: string };
+  "uiReview.capture": { item: UiReviewItemRecord; capturedCount: number };
   "uiReview.seedDemo": { items: UiReviewItemRecord[] };
   "ticket.temp.create": { tempTicket: LocalTempTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.temp.update": { tempTicket: LocalTempTicketRecord };
   "ticket.temp.delete": { deletedId: string };
   "ticket.temp.spawnFormal": { tempTicket: LocalTempTicketRecord; epic: TicketEpicRecord; formalTicket: TeamTicketRecord };
   "ticket.attachment.read": { attachment: TicketAttachmentPayload };
+  "ticket.attachment.add": { ticket: TeamTicketRecord; added: TicketAttachmentMeta[] };
+  "ticket.attachment.delete": { ticket: TeamTicketRecord; deletedId: string };
+  "ticket.comment.add": { ticket: TeamTicketRecord; comment: TicketCommentRecord };
   "ticket.split.propose": { proposal: TicketSplitProposal };
   "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
   "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
   "ticket.epic.land": { delivery: EpicDeliveryState };
+  "ticket.epic.train.list": { entries: MergeTrainEntry[] };
+  "ticket.epic.cleanup": { delivery: EpicDeliveryState };
   "ticket.epic.policy.set": { policy: EpicLandPolicy };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
+  "ticket.claim.batch": {
+    claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord }>;
+    failed: Array<{ ticketId: string; reason: string }>;
+  };
   "ticket.update": { ticket: TeamTicketRecord };
   "ticket.delete": { deletedId: string };
   "ticket.sync": { syncedEpics: number; syncedTickets: number; remoteSynced: boolean; note: string };
+  "ticket.verify.run": { verification?: TicketVerificationRecord; cancelled?: boolean };
   "team.pipeline.start": { pipeline: TeamReviewPipelineRecord };
   "team.room.create": { room: TeamRoomRecord };
   "team.room.send": { room: TeamRoomRecord; messages: TeamRoomMessageRecord[] };

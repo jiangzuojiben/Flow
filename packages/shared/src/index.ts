@@ -1,7 +1,19 @@
 export type * from "./domain.js";
 export type * from "./gitHistory.js";
 export * from "./gitPatch.ts";
-export { defaultWorkspaceStage, isWorkspaceStage, UI_REVIEW_DECISIONS, workspaceStages } from "./domain.ts";
+export {
+  DEFAULT_FORMAL_TICKET_KIND,
+  DEFAULT_TEMP_TICKET_KIND,
+  defaultWorkspaceStage,
+  isTicketKind,
+  isWorkspaceStage,
+  TICKET_COMMENT_KINDS,
+  TICKET_KINDS,
+  TICKET_VERIFICATION_STATUSES,
+  UI_REVIEW_DECISIONS,
+  UI_REVIEW_KINDS,
+  workspaceStages,
+} from "./domain.ts";
 export type * from "./rpc.js";
 export * from "./agentCatalog.ts";
 export * from "./skillSources.ts";

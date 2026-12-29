@@ -43,9 +43,11 @@ export async function createFlowHubServer({ dataDir, port = 4318, host = "0.0.0.
       res.end(JSON.stringify(data));
     };
     try {
-      const path = new URL(req.url ?? "/", "http://localhost").pathname;
+      const url = new URL(req.url ?? "/", "http://localhost");
+      const path = url.pathname;
       const get = req.method === "GET";
       const post = req.method === "POST";
+      const del = req.method === "DELETE";
       if (get && path === "/api/hub/health") return send(200, { ok: true, hubName: store.hubName });
       if (post && path === "/api/hub/pair") {
         const { token, id } = store.pair(await body(req, 4096));
@@ -70,6 +72,17 @@ export async function createFlowHubServer({ dataDir, port = 4318, host = "0.0.0.
           }
         } else if (get) {
           return send(200, store.attachment(key, decodeURIComponent(project[3]), decodeURIComponent(project[4])));
+        } else if (del) {
+          const expectedRevision = url.searchParams.get("revision") ?? undefined;
+          const result = store.deleteAttachment(
+            key,
+            decodeURIComponent(project[3]),
+            decodeURIComponent(project[4]),
+            expectedRevision,
+          );
+          send(200, result);
+          broadcast({ kind: "hub.project.updated", projectKey: key, revision: result.revision });
+          return;
         }
       }
       throw new HubError(404, "未知接口");

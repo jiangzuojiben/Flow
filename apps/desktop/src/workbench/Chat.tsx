@@ -147,7 +147,7 @@ export function RewindDialog({ message, worktreeId, close }: {
 }
 
 export type DisplayMessage = SessionMessageRecord & { author?: { name: string; bot?: RoleBotRecord } };
-type Checkout = Pick<WorktreeRecord, "id" | "path">;
+type Checkout = Pick<WorktreeRecord, "id" | "path" | "projectId">;
 const Message = memo(function Message({ message, highlighted, wt, memory }: {
   message: DisplayMessage; highlighted: boolean; wt?: Checkout; memory: TimelineMemory;
 }) {
@@ -162,7 +162,7 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
     </div>}
     {message.status === "streaming" && <TurnStatus message={message}/>}
     <Thinking message={message} details={details}/>
-    <ToolActivity wt={wt} tools={message.toolEvents} details={details}/>
+    <ToolActivity wt={wt} tools={message.toolEvents} details={details} sessionId={message.sessionId}/>
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
     {message.content && <div className={"message-body " + message.status}>
@@ -195,7 +195,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
-  const checkout = useMemo(() => wt && { id: wt.id, path: wt.path }, [wt?.id, wt?.path]);
+  const checkout = useMemo(() => wt && { id: wt.id, path: wt.path, projectId: wt.projectId }, [wt?.id, wt?.path, wt?.projectId]);
   const conversation = wt && messages[0]?.sessionId;
   const lastUser = messages.findLast(m => m.role === "user")?.id;
   const previousUser = useRef(lastUser);

@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, GitBranch, GitMerge, GitPullRequest, LoaderCircle, MessageSquare, RefreshCw } from "lucide-react";
+import {
+  AlertTriangle, Archive, CheckCircle2, ExternalLink, GitBranch, GitMerge, GitPullRequest,
+  LoaderCircle, MessageSquare, RefreshCw, ShieldAlert, Sparkles,
+} from "lucide-react";
 import { chooseAgent } from "@flow/shared";
 import type {
-  EpicAutoRunRecord, EpicDeliveryState, EpicLandPolicy, TeamTicketRecord, TicketEpicRecord, WorktreeDiffSnapshot,
+  EpicAutoRunRecord, EpicDeliveryState, EpicLandPolicy, MergeTrainEntry, MergeTrainPhase,
+  TeamTicketRecord, TicketEpicRecord, WorktreeDiffSnapshot, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report } from "../../workbench/actions";
@@ -30,9 +34,86 @@ const labels = {
   landed: "已合入",
 };
 
-function statusText(state: EpicDeliveryState, pr: boolean) {
+const TRAIN_PHASE_SHORT: Record<MergeTrainPhase, string> = {
+  queued: "排队等待合入",
+  preflight: "列车预检中",
+  rebasing: "列车变基中",
+  ai_resolving: "AI 解冲突中",
+  verifying: "门禁校验中",
+  landing: "合入写入中",
+  cleanup: "清理工作树中",
+};
+
+const TRAIN_PHASE_DETAIL: Record<MergeTrainPhase, string> = {
+  queued: "排队等待项目串行合入列车",
+  preflight: "合入列车执行中 · 无头交付预检",
+  rebasing: "合入列车执行中 · 变基对齐最新基准分支",
+  ai_resolving: "合入列车执行中 · AI 受控变基解冲突（仅限 1 轮）",
+  verifying: "合入列车执行中 · 编译与门禁验收校验",
+  landing: "合入列车执行中 · 写入目标基准分支",
+  cleanup: "合入列车执行中 · 清理隔离工作树",
+};
+
+const TRAIN_STEPS: Array<{ phase: MergeTrainPhase; label: string }> = [
+  { phase: "queued", label: "排队" },
+  { phase: "preflight", label: "预检" },
+  { phase: "rebasing", label: "变基" },
+  { phase: "ai_resolving", label: "AI 解冲突" },
+  { phase: "verifying", label: "校验" },
+  { phase: "landing", label: "合入" },
+  { phase: "cleanup", label: "清理" },
+];
+
+function isEquivalentLanded(state?: EpicDeliveryState): boolean {
+  return state?.status === "landed" &&
+    (state.landedSource === "squash_equivalent" || state.landedSource === "patch_equivalent");
+}
+
+function hasLiveIsolatedWorktree(state: EpicDeliveryState | undefined, worktrees: WorktreeRecord[]): boolean {
+  if (!state?.worktreeId || state.cleanedUp) return false;
+  if (!worktrees.length) return true;
+  return worktrees.some(w => w.id === state.worktreeId && !w.isMainCheckout && w.status !== "archived");
+}
+
+function canArchiveLandedWorktree(
+  state: EpicDeliveryState | undefined,
+  worktrees: WorktreeRecord[],
+  train?: MergeTrainEntry | null,
+): boolean {
+  return Boolean(
+    !train &&
+    state?.status === "landed" &&
+    !state.cleanedUp &&
+    !state.hasUncommittedChanges &&
+    state.branch?.startsWith("flow/epic-") &&
+    hasLiveIsolatedWorktree(state, worktrees),
+  );
+}
+
+function trainChipLabel(entry: MergeTrainEntry, queueLength: number): string {
+  const posTag = queueLength > 1 ? ` ${entry.position}/${queueLength}` : "";
+  if (entry.phase === "queued") {
+    return queueLength > 1 ? `合入排队 ${entry.position}/${queueLength}` : `合入排队 #${entry.position}`;
+  }
+  if (entry.phase === "ai_resolving") {
+    return `AI 变基解冲突中${posTag}`;
+  }
+  return `${TRAIN_PHASE_SHORT[entry.phase]}${posTag}`;
+}
+
+function statusText(
+  state: EpicDeliveryState,
+  pr: boolean,
+  hasLocalWt: boolean,
+  train?: MergeTrainEntry | null,
+  queueLength = 0,
+) {
+  if (train) return trainChipLabel(train, queueLength);
   if (state.status === "ready" && pr) return "待创建 PR";
   if (state.status === "landed") {
+    if (isEquivalentLanded(state)) {
+      return state.cleanedUp || !hasLocalWt ? "Squash 已合入 · 已归档" : "Squash 已合入 · 待归档";
+    }
     return `已合入 ${state.landedCommit?.slice(0, 8) ?? ""}${state.cleanupError ? " · 清理未完成" : ""}`;
   }
   return labels[state.status];
@@ -77,25 +158,43 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
   const [error, setError] = useState("");
   const [checking, setChecking] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [archiving, setArchiving] = useState(false);
   const [open, setOpen] = useState(false);
   const [revision, setRevision] = useState(0);
   const allDone = siblings.every(t => t.status === "done");
   const running = autoRun?.status === "running";
-  const showStatus = siblings.every(t => t.status === "done" || t.status === "in_review") ||
-    !!autoRun?.delivery || autoRun?.status === "completed";
-  const worktrees = siblings.map(t => t.worktreeId).join(",");
+  const worktrees = useFlowStore(s => s.snapshot.worktrees);
+  const mergeTrains = useFlowStore(s => s.snapshot.mergeTrains);
   const defaultBranch = useFlowStore(s => s.snapshot.projects.find(p => p.id === projectId)?.defaultBranch);
+  const projectTrain = (mergeTrains ?? [])
+    .filter(e => e.projectId === projectId)
+    .sort((a, b) => a.position - b.position);
+  const liveTrain = projectTrain.find(e => e.epicId === epicId) ?? autoRun?.train ?? null;
+  const showStatus = siblings.every(t => t.status === "done" || t.status === "in_review") ||
+    !!autoRun?.delivery || autoRun?.status === "completed" ||
+    delivery?.status === "landed" || Boolean(liveTrain);
+  const worktreesKey = siblings.map(t => t.worktreeId).join(",");
   const nonDefaultBase = defaultBranch && delivery?.baseBranch && delivery.baseBranch !== defaultBranch;
   const landed = autoRun?.delivery?.landedCommit;
   const previousLand = useRef(landed);
+  const wasInTrain = useRef(Boolean(liveTrain));
 
   useEffect(() => {
     if (landed && previousLand.current !== landed && autoRun?.delivery?.status === "landed") {
       setDelivery(autoRun.delivery);
-      notifyLanded(autoRun.delivery);
+      if (!isEquivalentLanded(autoRun.delivery)) {
+        notifyLanded(autoRun.delivery);
+      }
     }
     previousLand.current = landed;
   }, [landed, autoRun?.delivery]);
+
+  useEffect(() => {
+    if (wasInTrain.current && !liveTrain) {
+      setRevision(n => n + 1);
+    }
+    wasInTrain.current = Boolean(liveTrain);
+  }, [liveTrain]);
 
   useEffect(() => {
     if (syncing) return;
@@ -109,7 +208,8 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
         const { delivery: next } = await flow().dispatchCommand({ type: "ticket.epic.delivery.inspect", projectId, epicId });
         if (signal.aborted) return;
         setDelivery(next);
-        if (showStatus && next.worktreeId && (next.status === "ready" || next.status === "conflict" || next.status === "base_dirty")) {
+        if ((showStatus || open) && next.worktreeId &&
+            (next.status === "ready" || next.status === "conflict" || next.status === "base_dirty")) {
           const changes = await readSummary(next, signal);
           if (!signal.aborted) setSummary(changes);
         }
@@ -121,10 +221,11 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
     }
     void inspect();
     return () => controller.abort();
-  }, [projectId, epicId, worktrees, allDone, showStatus, autoRun?.status, landed, syncing, revision]);
+  }, [projectId, epicId, worktreesKey, allDone, showStatus, open, autoRun?.status, landed, syncing, revision]);
 
   const strategy = delivery?.policy.autoLand ? "auto" : prOnly ? "pr" : "manual";
   const pr = strategy === "pr";
+  const autoResolveConflicts = Boolean(delivery?.policy.autoResolveConflicts);
   const busy = syncing || checking || saving;
   const changeStrategy = async (value: string) => {
     setSaving(true);
@@ -145,33 +246,112 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
     }
   };
 
+  const toggleAutoResolve = async (enabled: boolean) => {
+    setSaving(true);
+    try {
+      const { policy } = await flow().dispatchCommand({
+        type: "ticket.epic.policy.set", projectId, epicId, policy: { autoResolveConflicts: enabled },
+      });
+      setDelivery(prev => prev && { ...prev, policy });
+      notice(enabled ? `${epicId} 已开启 AI 自动变基解冲突` : `${epicId} 已关闭 AI 自动变基解冲突`);
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const refresh = () => {
     setChecking(true);
     setRevision(n => n + 1);
   };
   const showDialog = () => {
     setOpen(true);
-    refresh();
+    if (!liveTrain) refresh();
   };
-  const ready = delivery?.status === "ready";
+
+  const archiveWorktree = async () => {
+    if (archiving || !delivery) return;
+    setArchiving(true);
+    try {
+      const { delivery: next } = await flow().dispatchCommand({
+        type: "ticket.epic.cleanup", projectId, epicId,
+      });
+      setDelivery(next);
+      setSummary(undefined);
+      notice(next.cleanupError || `${epicId} 隔离工作树已归档清理`);
+      refresh();
+    } finally {
+      setArchiving(false);
+    }
+  };
+
+  const ready = !liveTrain && delivery?.status === "ready";
+  const canAutoResolveConflict = !liveTrain && !pr && delivery?.status === "conflict" &&
+    autoResolveConflicts && !delivery.hasUncommittedChanges;
+  const hasLocalWt = hasLiveIsolatedWorktree(delivery, worktrees);
+  const canArchive = canArchiveLandedWorktree(delivery, worktrees, liveTrain);
   const action = pr ? "创建 PR" : nonDefaultBase ? "合入基准分支" : "合入主分支";
-  const status = nonDefaultBase && delivery?.status === "base_dirty" ? "基准分支有未提交改动" :
-    delivery ? statusText(delivery, pr) : "代码预检中…";
+  const status = liveTrain
+    ? trainChipLabel(liveTrain, projectTrain.length)
+    : nonDefaultBase && delivery?.status === "base_dirty"
+      ? "基准分支有未提交改动"
+      : delivery
+        ? statusText(delivery, pr, hasLocalWt, null, projectTrain.length)
+        : "代码预检中…";
+  const chipStatus = liveTrain
+    ? (liveTrain.phase === "ai_resolving" ? "ai_resolving" : "train")
+    : (error ? "blocked" : delivery?.status);
+  const chipTitle = liveTrain
+    ? [
+        TRAIN_PHASE_DETAIL[liveTrain.phase],
+        `队列第 ${liveTrain.position}/${Math.max(projectTrain.length, liveTrain.position)} 位`,
+        liveTrain.branch,
+        liveTrain.conflictFiles?.length ? `冲突文件：${liveTrain.conflictFiles.join("、")}` : "",
+      ].filter(Boolean).join(" · ")
+    : error || delivery?.cleanupError || delivery?.reason || [status, delivery?.branch, delivery?.landedCommit].filter(Boolean).join(" · ");
+
   return <div className="epic-delivery" role="group" aria-label={`${epicId} 代码交付`}>
     {(showStatus || error) && (
-      <button type="button" className="epic-delivery-chip" data-status={error ? "blocked" : delivery?.status}
-        title={error || delivery?.cleanupError || delivery?.reason || [status, delivery?.branch, delivery?.landedCommit].filter(Boolean).join(" · ")}
+      <button type="button" className="epic-delivery-chip" data-status={chipStatus}
+        title={chipTitle}
         disabled={saving} onClick={showDialog}>
-        {checking ? <LoaderCircle className="animate-spin" size={12}/> :
+        {liveTrain ? (
+          liveTrain.phase === "ai_resolving"
+            ? <Sparkles size={12} className="animate-pulse"/>
+            : <LoaderCircle className="animate-spin" size={12}/>
+        ) : checking ? <LoaderCircle className="animate-spin" size={12}/> :
           delivery?.status === "landed" ? <CheckCircle2 size={12}/> : <GitBranch size={12}/>}
-        {error && (!delivery || ready) ? "预检失败 · 重试" : status}
-        {ready && <span className="truncate">{delivery.branch}</span>}
+        {!liveTrain && error && (!delivery || ready) ? "预检失败 · 重试" : status}
+        {(ready || Boolean(liveTrain)) && (liveTrain?.branch ?? delivery?.branch) &&
+          <span className="truncate">{liveTrain?.branch ?? delivery?.branch}</span>}
         {ready && summary && <span>{summary.changedFiles.length} 个文件</span>}
-        {error && delivery && !ready && <AlertTriangle size={12}/>}
+        {!liveTrain && error && delivery && !ready && <AlertTriangle size={12}/>}
+      </button>
+    )}
+    {liveTrain?.phase === "ai_resolving" && liveTrain.sessionId && liveTrain.worktreeId && (
+      <button
+        type="button"
+        className="epic-autorun-btn is-ai-train"
+        title="打开合入列车正在运行的 AI 变基解冲突会话"
+        onClick={() => openChat(liveTrain.worktreeId!, liveTrain.sessionId!)}
+      >
+        <Sparkles size={11}/>
+        <span>查看 AI 解冲突</span>
+      </button>
+    )}
+    {canArchive && (
+      <button
+        type="button"
+        className="epic-autorun-btn is-archive"
+        disabled={busy || archiving || running}
+        title="该母单改动已确认合入目标分支，一键归档并清理本地隔离工作树及临时分支"
+        onClick={() => report(archiveWorktree())}
+      >
+        {archiving ? <LoaderCircle size={11} className="animate-spin"/> : <Archive size={11}/>}
+        <span>{archiving ? "归档中…" : "一键归档工作树"}</span>
       </button>
     )}
     <select className="epic-delivery-policy" aria-label={`${epicId} 落地策略`} value={delivery ? strategy : ""}
-      disabled={busy || !delivery || open}
+      disabled={busy || !delivery || open || Boolean(liveTrain)}
       title="本机策略 · 安全自动合入在连跑结束且校验通过后执行，手动交付需先完成子单验收"
       onChange={e => report(changeStrategy(e.target.value))}>
       {!delivery && <option value="">{checking ? "读取策略…" : "策略不可用"}</option>}
@@ -179,19 +359,44 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
       <option value="auto">安全自动合入</option>
       <option value="pr">仅创建 PR</option>
     </select>
-    {allDone && ready && (
+    {!pr && delivery && delivery.status !== "landed" && (
+      <label
+        className="epic-delivery-toggle"
+        data-active={autoResolveConflicts}
+        title="合入遇到冲突时进入串行合入列车，由 AI 在隔离工作树执行 1 轮受控变基解冲突与编译校验门禁；门禁失败自动无损回滚并转人工决策"
+      >
+        <input
+          type="checkbox"
+          aria-label={`${epicId} AI 自动解冲突`}
+          checked={autoResolveConflicts}
+          disabled={busy || open || Boolean(liveTrain)}
+          onChange={e => report(toggleAutoResolve(e.target.checked))}
+        />
+        <Sparkles size={11}/>
+        <span>AI 解冲突</span>
+      </label>
+    )}
+    {allDone && !liveTrain && (ready || canAutoResolveConflict) && (
       <button type="button" className="epic-autorun-btn is-start" disabled={busy || running} onClick={showDialog}>
-        {pr ? <GitPullRequest size={12}/> : <GitMerge size={12}/>}{action}
+        {pr ? <GitPullRequest size={12}/> : canAutoResolveConflict ? <Sparkles size={12}/> : <GitMerge size={12}/>}
+        {canAutoResolveConflict ? "AI 解冲突并合入" : action}
       </button>
     )}
     {open && <EpicLandDialog epic={epic} siblings={siblings} delivery={delivery} summary={summary} action={action} status={status}
-      pr={pr} checking={busy} error={error} canSubmit={allDone && !running} refresh={refresh}
-      close={() => setOpen(false)} onResult={next => {
+      pr={pr} checking={busy} error={error} canSubmit={allDone && !running} train={liveTrain} refresh={refresh}
+      close={() => setOpen(false)}
+      onPolicyChange={policy => setDelivery(prev => prev && { ...prev, policy })}
+      onResult={next => {
+        const wasLanded = delivery?.status === "landed";
         setDelivery(next);
         setSummary(undefined);
-        if (next.status === "landed") {
-          setOpen(false);
-          notifyLanded(next, summary);
+        if (next.status === "landed" && !wasLanded) {
+          if (isEquivalentLanded(next) && !next.cleanedUp) {
+            notice(`${epicId} 已识别为 Squash/等价已合入，可一键归档清理隔离工作树`);
+          } else {
+            setOpen(false);
+            notifyLanded(next, summary);
+          }
         }
       }}/>}
   </div>;
@@ -239,6 +444,49 @@ function ChangeSummary({ summary }: { summary: Summary }) {
   </section>;
 }
 
+function MergeTrainQueueSection({
+  entries,
+  currentEpicId,
+  onOpenSession,
+}: {
+  entries: MergeTrainEntry[];
+  currentEpicId: string;
+  onOpenSession: (worktreeId: string, sessionId: string) => void;
+}) {
+  if (!entries.length) return null;
+  return <section className="epic-train-queue">
+    <h3>合入列车队列 <small>项目级串行 · 共 {entries.length} 项</small></h3>
+    <ul className="epic-land-list epic-train-list">
+      {entries.map(entry => {
+        const isCurrent = entry.epicId === currentEpicId;
+        return <li key={`${entry.projectId}:${entry.epicId}`} className={isCurrent ? "is-current" : undefined}>
+          <span className="epic-train-pos">#{entry.position}</span>
+          <code>{entry.epicId}</code>
+          {isCurrent && <span className="epic-train-self">当前</span>}
+          {entry.branch && <code className="truncate" title={entry.branch}>{entry.branch}</code>}
+          <span className="epic-train-phase" data-phase={entry.phase}>
+            {entry.phase === "ai_resolving"
+              ? <Sparkles size={11}/>
+              : entry.position === 1 && entry.phase !== "queued"
+                ? <LoaderCircle size={11} className="animate-spin"/>
+                : null}
+            {TRAIN_PHASE_SHORT[entry.phase]}
+          </span>
+          {entry.phase === "ai_resolving" && entry.sessionId && entry.worktreeId && (
+            <button
+              type="button"
+              className="epic-train-link"
+              onClick={() => onOpenSession(entry.worktreeId!, entry.sessionId!)}
+            >
+              <ExternalLink size={11}/>查看会话
+            </button>
+          )}
+        </li>;
+      })}
+    </ul>
+  </section>;
+}
+
 // Let GitHub CLI select the push remote interactively. Never interpolate ticket text into the shell.
 async function startPr(state: EpicDeliveryState) {
   const { baseBranch, worktreeId } = state;
@@ -278,7 +526,8 @@ async function resolveConflict(state: EpicDeliveryState) {
 }
 
 export function EpicLandDialog({
-  epic, siblings, delivery, summary, action, status, pr, checking, error, canSubmit, refresh, close, onResult,
+  epic, siblings, delivery, summary, action, status, pr, checking, error, canSubmit, train,
+  refresh, close, onResult, onPolicyChange,
 }: {
   epic: TicketEpicRecord;
   siblings: TeamTicketRecord[];
@@ -290,23 +539,104 @@ export function EpicLandDialog({
   checking: boolean;
   error: string;
   canSubmit: boolean;
+  train?: MergeTrainEntry | null;
   refresh: () => void;
   close: () => void;
   onResult: (delivery: EpicDeliveryState) => void;
+  onPolicyChange?: (policy: EpicLandPolicy) => void;
 }) {
+  const worktrees = useFlowStore(s => s.snapshot.worktrees);
+  const storeTrains = useFlowStore(s => s.snapshot.mergeTrains);
+  const projectTrain = (storeTrains ?? [])
+    .filter(e => e.projectId === epic.projectId)
+    .sort((a, b) => a.position - b.position);
+  const liveTrain = train !== undefined
+    ? train
+    : (projectTrain.find(e => e.epicId === epic.id) ?? delivery?.train ?? null);
+  const visibleQueue = projectTrain.length
+    ? projectTrain
+    : (liveTrain ? [liveTrain] : []);
+
   const [mode, setMode] = useState<EpicLandPolicy["mode"]>();
   const [cleanup, setCleanup] = useState<boolean>();
+  const [autoResolveOverride, setAutoResolveOverride] = useState<boolean>();
+  const [savingPolicy, setSavingPolicy] = useState(false);
+  const [archiving, setArchiving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
+
+  useEffect(() => {
+    setAutoResolveOverride(undefined);
+  }, [delivery?.policy.autoResolveConflicts]);
+
   const selectedMode = mode ?? delivery?.policy.mode ?? "squash";
   const cleanupWorktree = cleanup ?? delivery?.policy.cleanupWorktree ?? false;
-  const ready = delivery?.status === "ready";
-  const landed = delivery?.status === "landed";
+  const autoResolveConflicts = autoResolveOverride ?? Boolean(delivery?.policy.autoResolveConflicts);
+  const ready = !liveTrain && delivery?.status === "ready";
+  const landed = !liveTrain && delivery?.status === "landed";
+  const equivalentLanded = !liveTrain && isEquivalentLanded(delivery);
+  const hasLocalWt = hasLiveIsolatedWorktree(delivery, worktrees);
+  const canArchive = canArchiveLandedWorktree(delivery, worktrees, liveTrain);
+  const canAutoResolveLand = !liveTrain && !pr && delivery?.status === "conflict" &&
+    autoResolveConflicts && !delivery.hasUncommittedChanges;
   const advanced = !pr && ready && summary && summary.baseCommit !== delivery.baseCommit;
   const commands = [...new Set([...siblings.map(t => t.verifyCommand?.trim()), delivery?.policy.verifyCommand?.trim()].filter(Boolean))];
-  const busy = checking || submitting;
-  const checkText = error ? "预检失败" : ready ? "预检通过" : status;
-  const disabled = busy || !canSubmit || !ready || !summary || !!error || !!failure || (pr && delivery.hasUncommittedChanges);
+  const busy = checking || submitting || archiving;
+  const checkStatus = liveTrain
+    ? (liveTrain.phase === "ai_resolving" ? "ai_resolving" : "train")
+    : delivery?.status;
+  const checkText = liveTrain
+    ? TRAIN_PHASE_DETAIL[liveTrain.phase]
+    : error
+      ? "预检失败"
+      : ready
+        ? "预检通过"
+        : equivalentLanded
+          ? (delivery?.cleanedUp || !hasLocalWt ? "Squash/等价已合入 · 工作树已归档" : "Squash/等价已合入 · 可一键归档工作树")
+          : status;
+  const disabled = busy || savingPolicy || Boolean(liveTrain) || !canSubmit ||
+    (!ready && !canAutoResolveLand) || !summary || !!error || !!failure ||
+    Boolean(pr && delivery?.hasUncommittedChanges);
+
+  const persistAutoResolve = async (enabled: boolean) => {
+    setSavingPolicy(true);
+    setFailure("");
+    try {
+      const { policy } = await flow().dispatchCommand({
+        type: "ticket.epic.policy.set",
+        projectId: epic.projectId,
+        epicId: epic.id,
+        policy: { autoResolveConflicts: enabled },
+      });
+      setAutoResolveOverride(Boolean(policy.autoResolveConflicts));
+      onPolicyChange?.(policy);
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const archive = async () => {
+    if (archiving || busy || !delivery) return;
+    setArchiving(true);
+    setFailure("");
+    try {
+      const { delivery: next } = await flow().dispatchCommand({
+        type: "ticket.epic.cleanup",
+        projectId: epic.projectId,
+        epicId: epic.id,
+      });
+      onResult(next);
+      notice(next.cleanupError || `${epic.id} 隔离工作树已归档清理`);
+      refresh();
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : String(err));
+    } finally {
+      setArchiving(false);
+    }
+  };
+
   const submit = async () => {
     if (disabled || !delivery) return;
     setSubmitting(true);
@@ -322,7 +652,9 @@ export function EpicLandDialog({
         setFailure("母单或子单状态已变化，请重新核对验收进度。");
         return;
       }
-      if (latest.status !== "ready" || latest.worktreeId !== delivery.worktreeId || latest.branch !== delivery.branch ||
+      const statusStillValid = latest.status === "ready" ||
+        (canAutoResolveLand && latest.status === "conflict" && !latest.hasUncommittedChanges);
+      if (!statusStillValid || latest.worktreeId !== delivery.worktreeId || latest.branch !== delivery.branch ||
           latest.headCommit !== delivery.headCommit || latest.baseCommit !== delivery.baseCommit ||
           latest.baseBranch !== delivery.baseBranch || latest.baseWorktreeId !== delivery.baseWorktreeId ||
           latest.hasUncommittedChanges !== delivery.hasUncommittedChanges || (pr && latest.policy.autoLand) ||
@@ -337,7 +669,13 @@ export function EpicLandDialog({
         await startPr(latest);
         close();
       } else {
-        const result = await flow().dispatchCommand({ type: "ticket.epic.land", ...target, mode: selectedMode, cleanupWorktree });
+        const result = await flow().dispatchCommand({
+          type: "ticket.epic.land",
+          ...target,
+          mode: selectedMode,
+          cleanupWorktree,
+          autoResolveConflicts,
+        });
         onResult(result.delivery);
       }
     } catch (err) {
@@ -347,47 +685,123 @@ export function EpicLandDialog({
     }
   };
 
-  return <Modal title={landed ? "代码交付详情" : action} width={590}
-    close={() => { if (!submitting) close(); }}>
+  const activeTrainStepIdx = liveTrain ? TRAIN_STEPS.findIndex(s => s.phase === liveTrain.phase) : -1;
+  const visibleTrainSteps = liveTrain
+    ? TRAIN_STEPS.filter(s => s.phase !== "ai_resolving" || liveTrain.autoResolveConflicts || liveTrain.phase === "ai_resolving")
+    : [];
+  const dialogTitle = liveTrain ? "合入列车进度" : landed ? "代码交付详情" : action;
+  const branchName = liveTrain?.branch ?? delivery?.branch;
+  const baseBranchName = liveTrain?.baseBranch ?? delivery?.baseBranch;
+
+  return <Modal title={dialogTitle} width={610}
+    close={() => { if ((!submitting || Boolean(liveTrain)) && !archiving) close(); }}>
     <div className="form-body epic-land">
       <div>
         <strong>{epic.id} · {epic.title}</strong>
-        {delivery?.branch && <div className="epic-land-branches">
-          <GitBranch size={13}/><code>{delivery.branch}</code> → <code>{delivery.baseBranch}</code>
+        {branchName && <div className="epic-land-branches">
+          <GitBranch size={13}/><code>{branchName}</code> → <code>{baseBranchName}</code>
         </div>}
       </div>
-      <section className="epic-land-check" data-status={delivery?.status} aria-live="polite">
+      <section className="epic-land-check" data-status={checkStatus} aria-live="polite">
         <h3>
-          {checking ? "正在预检…" : checkText}
-          <button type="button" className="epic-autorun-btn" disabled={busy}
+          {checking && !liveTrain ? "正在预检…" : checkText}
+          <button type="button" className="epic-autorun-btn" disabled={busy || Boolean(liveTrain)}
             onClick={() => { setFailure(""); refresh(); }}>
-            <RefreshCw size={12} className={checking ? "animate-spin" : ""}/>重新预检
+            <RefreshCw size={12} className={checking && !liveTrain ? "animate-spin" : ""}/>重新预检
           </button>
         </h3>
-        {!checking && delivery && <>
+        {liveTrain && <>
+          <ol className="epic-train-steps" aria-label="合入列车阶段进度">
+            {visibleTrainSteps.map(step => {
+              const stepIdx = TRAIN_STEPS.findIndex(s => s.phase === step.phase);
+              const state = stepIdx < activeTrainStepIdx ? "done" : stepIdx === activeTrainStepIdx ? "active" : "pending";
+              return <li key={step.phase} data-state={state} data-phase={step.phase}>
+                {state === "active" && (step.phase === "ai_resolving"
+                  ? <Sparkles size={11}/>
+                  : <LoaderCircle size={11} className="animate-spin"/>)}
+                {state === "done" && <CheckCircle2 size={11}/>}
+                <span>{step.label}</span>
+              </li>;
+            })}
+          </ol>
+          <p>
+            当前位于项目串行合入队列第 <strong>{liveTrain.position}</strong> 位
+            {visibleQueue.length > 1 ? `（共 ${visibleQueue.length} 项排队）` : ""}
+            · {liveTrain.autoResolveConflicts ? "已开启 AI 受控变基解冲突与门禁校验" : "未开启 AI 自动解冲突"}
+          </p>
+          {liveTrain.conflictFiles && liveTrain.conflictFiles.length > 0 && (
+            <ul className="epic-land-list">
+              {liveTrain.conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}
+            </ul>
+          )}
+          {liveTrain.sessionId && liveTrain.worktreeId && (
+            <div className="epic-land-inline-actions">
+              <button
+                type="button"
+                className="epic-autorun-btn is-ai-train"
+                onClick={() => { openChat(liveTrain.worktreeId!, liveTrain.sessionId!); close(); }}
+              >
+                <Sparkles size={12}/>打开 AI 变基解冲突会话
+              </button>
+            </div>
+          )}
+        </>}
+        {!liveTrain && !checking && delivery && <>
           {delivery.reason && <p>{delivery.reason}</p>}
+          {delivery.rolledBackTo && (
+            <p className="epic-land-warning">
+              已无损回滚至 <code>{delivery.rolledBackTo.slice(0, 8)}</code>，等待人工确认或处理冲突。
+            </p>
+          )}
           {delivery.conflictFiles.length > 0 && <ul className="epic-land-list">
             {delivery.conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}
           </ul>}
-          {delivery.status === "conflict" && delivery.baseCommit && delivery.worktreeId &&
-            <button type="button" className="epic-autorun-btn" disabled={busy} onClick={async () => {
-              setSubmitting(true);
-              try {
-                await resolveConflict(delivery);
-                close();
-              } catch (err) {
-                setFailure(err instanceof Error ? err.message : String(err));
-              } finally {
-                setSubmitting(false);
-              }
-            }}><MessageSquare size={13}/>在隔离工作树中让智能体解冲突</button>}
+          {(delivery.status === "conflict" || delivery.aiConflictSessionId || delivery.gateId) && (
+            <div className="epic-land-inline-actions">
+              {delivery.status === "conflict" && delivery.baseCommit && delivery.worktreeId && (
+                <button type="button" className="epic-autorun-btn" disabled={busy} onClick={async () => {
+                  setSubmitting(true);
+                  try {
+                    await resolveConflict(delivery);
+                    close();
+                  } catch (err) {
+                    setFailure(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setSubmitting(false);
+                  }
+                }}><MessageSquare size={13}/>在隔离工作树中让智能体解冲突</button>
+              )}
+              {delivery.aiConflictSessionId && delivery.worktreeId && (
+                <button type="button" className="epic-autorun-btn is-ai-train" disabled={busy} onClick={() => {
+                  openChat(delivery.worktreeId!, delivery.aiConflictSessionId!);
+                  close();
+                }}><Sparkles size={12}/>查看上次 AI 解冲突会话</button>
+              )}
+              {delivery.gateId && (
+                <button type="button" className="epic-autorun-btn" disabled={busy} onClick={() => {
+                  flow().setActiveNav("inbox");
+                  close();
+                }}><ShieldAlert size={12}/>查看人工决策门禁</button>
+              )}
+            </div>
+          )}
           {advanced && <>
             <p>基准已前进至 <code>{delivery.baseCommit?.slice(0, 8)}</code>。合入前会在隔离工作树中按需变基并重新校验。</p>
             {commands.length ? <ul className="epic-land-list">
               {commands.map(cmd => <li key={cmd}><code>{cmd}</code></li>)}
             </ul> : <p className="epic-land-warning">未配置验收命令，将仅检查 Git 状态和变基结果。</p>}
           </>}
-          {landed && <p>{delivery.landedCommit} · {delivery.cleanupError || (delivery.cleanedUp ? "工作树已清理" : "工作树已保留")}</p>}
+          {canAutoResolveLand && (
+            <p className="epic-land-hint">
+              已启用 AI 自动解冲突：点击下方按钮将进入项目串行合入列车，由 AI 在隔离工作树执行 1 轮受控变基解冲突并通过编译校验门禁后合入；门禁失败将自动无损回滚。
+            </p>
+          )}
+          {delivery.status === "conflict" && autoResolveConflicts && delivery.hasUncommittedChanges && (
+            <p className="epic-land-warning">隔离工作树存在未提交改动，无法自动变基解冲突，请先提交后再试。</p>
+          )}
+          {landed && <p>
+            {delivery.landedCommit} · {delivery.cleanupError || (delivery.cleanedUp ? "工作树已清理" : hasLocalWt ? "隔离工作树仍保留在本地" : "工作树已清理")}
+          </p>}
           {!landed && !canSubmit && <p>请等待连跑结束并完成全部子单验收。</p>}
           {ready && delivery.hasUncommittedChanges && <p className="epic-land-warning">
             {pr ? "隔离工作树有未提交改动，请先提交再创建 PR。" : "隔离工作树有未提交改动，合入时会一并提交，包括新增文件。"}
@@ -395,26 +809,61 @@ export function EpicLandDialog({
         </>}
         {(error || failure) && <p className="error-text" role="alert">{error || failure}</p>}
       </section>
-      {!checking && delivery?.worktreeId && !landed &&
+      <MergeTrainQueueSection
+        entries={visibleQueue}
+        currentEpicId={epic.id}
+        onOpenSession={(worktreeId, sessionId) => { openChat(worktreeId, sessionId); close(); }}
+      />
+      {!checking && !liveTrain && delivery?.worktreeId && !landed &&
         <CommitList state={delivery} summary={summary} siblings={siblings}/>}
-      {!checking && summary && !landed && <ChangeSummary summary={summary}/>}
+      {!checking && !liveTrain && summary && !landed && <ChangeSummary summary={summary}/>}
       {!landed && (pr ?
         <p>将在隔离工作树中使用 GitHub CLI 推送分支并创建 PR。请先安装并登录 gh，按终端提示确认远端。保留本地工作树。</p> :
         <div className="epic-land-options">
           <div role="group" aria-label="合入方式">
-            <label><input type="radio" name="mode" checked={selectedMode === "squash"} disabled={busy}
+            <label><input type="radio" name="mode" checked={selectedMode === "squash"} disabled={busy || Boolean(liveTrain)}
               onChange={() => setMode("squash")}/>Squash · 压缩为一个提交</label>
-            <label><input type="radio" name="mode" checked={selectedMode === "merge"} disabled={busy}
+            <label><input type="radio" name="mode" checked={selectedMode === "merge"} disabled={busy || Boolean(liveTrain)}
               onChange={() => setMode("merge")}/>Merge · 保留提交历史</label>
           </div>
-          <label><input type="checkbox" checked={cleanupWorktree} disabled={busy}
+          <label><input type="checkbox" checked={cleanupWorktree} disabled={busy || Boolean(liveTrain)}
             onChange={e => setCleanup(e.target.checked)}/>合入后清理工作树及本地临时分支</label>
+          <label className="epic-land-ai-option">
+            <input
+              type="checkbox"
+              checked={autoResolveConflicts}
+              disabled={busy || savingPolicy || Boolean(liveTrain)}
+              onChange={e => void persistAutoResolve(e.target.checked)}
+            />
+            <span>
+              遇冲突时启用 AI 自动变基解冲突
+              <small>（进入串行合入列车，仅限 1 轮受控解冲突与编译校验门禁，失败自动无损回滚）</small>
+            </span>
+          </label>
         </div>
       )}
       <footer>
-        <button type="button" className="secondary" disabled={submitting} onClick={close}>{landed ? "关闭详情" : "取消"}</button>
+        <button type="button" className="secondary" disabled={(submitting && !liveTrain) || archiving} onClick={close}>
+          {landed ? "关闭详情" : liveTrain ? "后台运行并关闭" : "取消"}
+        </button>
+        {landed && canArchive && (
+          <button type="button" className="primary" disabled={busy || archiving} onClick={() => void archive()}>
+            {archiving ? <LoaderCircle size={13} className="animate-spin"/> : <Archive size={13}/>}
+            {archiving ? "归档清理中…" : "一键归档清理工作树"}
+          </button>
+        )}
         {!landed && <button type="button" className="primary" disabled={disabled} onClick={() => void submit()}>
-          {submitting ? "处理中…" : pr ? "推送并创建 PR" : advanced ? "变基校验并合入" : "确认合入"}
+          {liveTrain
+            ? TRAIN_PHASE_SHORT[liveTrain.phase]
+            : submitting
+              ? "处理中…"
+              : pr
+                ? "推送并创建 PR"
+                : canAutoResolveLand
+                  ? "AI 解冲突并合入"
+                  : advanced
+                    ? "变基校验并合入"
+                    : "确认合入"}
         </button>}
       </footer>
     </div>

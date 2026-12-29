@@ -52,7 +52,9 @@ import { GitTicketRepository } from "./tickets/ticketRepository.js";
 import { TicketService } from "./tickets/ticketService.js";
 import { EpicAutoRunner } from "./tickets/epicAutoRunner.js";
 import { EpicDeliveryService } from "./tickets/epicDeliveryService.js";
+import { TicketVerifyService } from "./tickets/ticketVerifyService.js";
 import { HubClient } from "./hub/hubClient.js";
+import { captureUiReviewArtifacts, readUiReviewArtifact, scanUiReviewArtifacts } from "./uiReview/artifacts.js";
 
 export interface FlowServerOptions {
   dataDir: string;
@@ -73,7 +75,8 @@ export interface FlowServerHandle {
   workflows: WorkflowEngine;
   teamwork: TeamWorkEngine;
   tickets: TicketService;
-  executeCommand: <C extends FlowCommand>(cmd: C) => Promise<FlowCommandResultMap[C["type"]]>;
+  ticketVerify: TicketVerifyService;
+  executeCommand: <C extends FlowCommand>(cmd: C, signal?: AbortSignal) => Promise<FlowCommandResultMap[C["type"]]>;
   close: () => Promise<void>;
 }
 
@@ -92,6 +95,7 @@ function setCors(res: ServerResponse): void {
 }
 
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.writableEnded || res.destroyed) return;
   setCors(res);
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
   res.end(JSON.stringify(body));
@@ -102,7 +106,7 @@ async function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 12 * 1024 * 1024) throw new Error("请求内容超过 12 MB");
+    if (size > 36 * 1024 * 1024) throw new Error("请求内容超过 36 MB");
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
   const raw = Buffer.concat(chunks).toString("utf8");
@@ -246,6 +250,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   });
 
   const tickets = new TicketService(store, new GitTicketRepository(dataDir), worktrees, sessions, adapters);
+  const ticketVerify = new TicketVerifyService(store, {
+    onWorktreeChanged: refreshWorktree,
+  });
   const epicRunner = new EpicAutoRunner(store, tickets, worktrees, sessions, adapters, {
     onStateChanged: () => {
       if (!closing && clients.size) {
@@ -257,7 +264,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     delivery: {
       getPolicy: target => delivery.getPolicy(target),
       finishAutoRun: auto => trackLanding(auto.run.projectId, delivery.finishAutoRun(auto)),
+      getTrainEntry: target => delivery.getTrainEntry(target),
     },
+    ticketVerify,
   });
   store.setEpicAutoRunsProvider(() => epicRunner.list());
   const hub = new HubClient(store, tickets, () => broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() }));
@@ -290,6 +299,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       forks.inProgress(id) ||
       [...preparingCheckouts.values()].includes(id) ||
       epicRunner.isWorktreeBusy(id, owner) ||
+      ticketVerify.isWorktreeBusy(id) ||
       dispatcher.isBusy(id) ||
       store.hasRunningTasks(id)
     ) {
@@ -346,7 +356,15 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       ptys.closeForWorktree(id);
     },
     refresh: refreshWorktree,
+    onTrainChanged: () => {
+      if (!closing && clients.size) {
+        broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
+      }
+    },
+    sessions,
+    adapters,
   });
+  store.setMergeTrainsProvider(() => delivery.listMergeTrain());
 
   function assertMainNotInPreview(wt: WorktreeRecord, actionLabel: string) {
     if (!wt.isMainCheckout) return;
@@ -367,8 +385,10 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       if (projectId) ensureGitIdle(store.listWorktreesForProject(projectId).find(w => w.isMainCheckout)?.id);
     }
     if ((gitOperations.size || rewinds.busy || /^(files\.(save|create|mkdir|rename)|worktree\.checkpoint|workflow\.run\.(start|resume)|team\.pipeline\.start)$/.test(cmd.type))
-      && cmd.type !== "session.rewind" && !cmd.type.startsWith("delivery.")) {
+      && cmd.type !== "session.rewind" && cmd.type !== "session.abort" && !cmd.type.startsWith("delivery.")) {
       const id = cmd.type === "session.fork" || cmd.type === "session.rewind.preview" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
+        cmd.type === "ticket.verify.run"
+          ? (cmd.action === "cancel" ? undefined : cmd.worktreeId ?? store.getTeamTicket(cmd.projectId, cmd.ticketId)?.worktreeId) :
         "worktreeId" in cmd ? cmd.worktreeId :
         cmd.type === "worktree.preview.refresh" || cmd.type === "worktree.preview.stop"
           ? store.listWorktreesForProject(cmd.projectId).find((w) => w.isMainCheckout)?.id :
@@ -376,7 +396,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
         "sessionId" in cmd && cmd.sessionId ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
       ensureGitIdle(id);
-      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim") &&
+      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim" || cmd.type === "ticket.claim.batch") &&
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
@@ -1154,7 +1174,13 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "uiReview.decide":
         return { item: store.decideUiReview(cmd) } as FlowCommandResultMap[C["type"]];
       case "uiReview.image.read":
-        return { image: store.readUiReviewImage(cmd) } as FlowCommandResultMap[C["type"]];
+        return store.readUiReviewImage(cmd) as FlowCommandResultMap[C["type"]];
+      case "uiReview.artifacts.scan":
+        return await scanUiReviewArtifacts(store, cmd) as FlowCommandResultMap[C["type"]];
+      case "uiReview.artifact.read":
+        return await readUiReviewArtifact(store, cmd) as FlowCommandResultMap[C["type"]];
+      case "uiReview.capture":
+        return await captureUiReviewArtifacts(store, cmd) as FlowCommandResultMap[C["type"]];
       case "uiReview.seedDemo":
         return { items: store.seedUiReviewDemo(cmd.projectId) } as FlowCommandResultMap[C["type"]];
       case "ticket.temp.create":
@@ -1167,6 +1193,12 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.spawnFormal(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.attachment.read":
         return await tickets.readAttachment(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.attachment.add":
+        return await tickets.addAttachments(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.attachment.delete":
+        return await tickets.deleteAttachment(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.comment.add":
+        return await tickets.addComment(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.split.propose":
         return await tickets.proposeSplit(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.split.publish":
@@ -1175,18 +1207,28 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.createTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.claim":
         return await tickets.claimTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.claim.batch":
+        return await tickets.claimTicketsBatch(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.update":
         return await tickets.updateTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.delete":
         return await tickets.deleteTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.sync":
         return await tickets.sync(cmd.projectId) as FlowCommandResultMap[C["type"]];
+      case "ticket.verify.run":
+        return await ticketVerify.run(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "ticket.epic.delivery.inspect":
         return { delivery: await delivery.inspect(cmd) } as FlowCommandResultMap[C["type"]];
       case "ticket.epic.policy.set":
         return { policy: delivery.setPolicy(cmd) } as FlowCommandResultMap[C["type"]];
       case "ticket.epic.land": {
         return { delivery: await trackLanding(cmd.projectId, delivery.land(cmd)) } as FlowCommandResultMap[C["type"]];
+      }
+      case "ticket.epic.train.list": {
+        return { entries: delivery.listMergeTrain(cmd.projectId) } as FlowCommandResultMap[C["type"]];
+      }
+      case "ticket.epic.cleanup": {
+        return { delivery: await trackLanding(cmd.projectId, delivery.cleanupEpic(cmd)) } as FlowCommandResultMap[C["type"]];
       }
       case "ticket.epic.autorun": {
         const autoRun = cmd.action === "stop"
@@ -1195,6 +1237,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
               projectId: cmd.projectId,
               epicId: cmd.epicId,
               baseWorktreeId: cmd.baseWorktreeId,
+              ...(cmd.checkpointDirty !== undefined ? { checkpointDirty: cmd.checkpointDirty === true } : {}),
             });
         return { autoRun } as FlowCommandResultMap[C["type"]];
       }
@@ -1368,8 +1411,15 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
-        const controller = cmd.type === "files.symbols" || cmd.type === "files.find" || cmd.type === "files.search" || cmd.type === "session.sideQuestion" ? new AbortController() : undefined;
-        if (controller) res.once("close", () => controller.abort());
+        const controller =
+          cmd.type === "files.symbols" ||
+          cmd.type === "files.find" ||
+          cmd.type === "files.search" ||
+          cmd.type === "session.sideQuestion" ||
+          cmd.type === "ticket.verify.run"
+            ? new AbortController()
+            : undefined;
+        if (controller) res.once("close", () => { if (!res.writableEnded) controller.abort(); });
         // Side answers belong only to this request, never the shared WS feed.
         if (cmd.type === "session.sideQuestion" && req.headers.accept === "application/x-ndjson") {
           setCors(res);
@@ -1527,13 +1577,15 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     workflows,
     teamwork,
     tickets,
+    ticketVerify,
     executeCommand,
     close: async () => {
       closing = true;
       indexes.close();
       await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);
-      await Promise.all([epicRunner.close(), dispatcher.close()]);
+      await Promise.all([epicRunner.close(), ticketVerify.close(), dispatcher.close()]);
+      delivery.close();
       await Promise.allSettled(landings.keys());
       await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), rewinds.close(), teamwork.disposeAll(), agents.flush(), quotas.close()]);

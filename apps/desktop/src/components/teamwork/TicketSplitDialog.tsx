@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { LoaderCircle, Plus, Trash2 } from "lucide-react";
+import { DEFAULT_FORMAL_TICKET_KIND } from "@flow/shared";
 import type {
-  AgentProviderId, TicketPriority, TicketSplitDraftItem, TicketSplitProposal, TicketUiVerifyMode,
+  AgentProviderId, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal, TicketUiVerifyMode,
 } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, show, type Overlay } from "../../workbench/actions";
@@ -10,7 +11,10 @@ import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { openDispatchDraft } from "./dispatchDesk";
 import { splitDispatch } from "./dispatchPlan";
-import { TicketAgentField, worktreeForProject } from "./ticketShared";
+import {
+  resolveTicketKind, TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
+  TicketPersonField, worktreeForProject,
+} from "./ticketShared";
 
 const modes = {
   none: "无需面板对比", split_preview: "分屏页面预览对比", diff_panel: "代码差异面板对比",
@@ -22,9 +26,21 @@ function DraftCard({ item, siblings, update, remove }: {
 }) {
   const { tempKey, dependsOn } = item;
   const paired = useFlowStore(s => s.snapshot.teamHub.paired);
+  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name ?? "");
+  const resolvedKind = resolveTicketKind(item.kind);
   return <section className="ticket-draft" aria-label={tempKey}>
     <div className="ticket-row">
       <strong>{tempKey}</strong>
+      <span className="ticket-kind-picker" title={`切换 ${tempKey} 类别`}>
+        <TicketKindBadge kind={resolvedKind} compact/>
+        <select
+          aria-label={`${tempKey} 类别`}
+          value={resolvedKind}
+          onChange={e => update({ kind: e.target.value as TicketKind })}
+        >
+          {TICKET_KIND_KEYS.map(k => <option key={k} value={k}>{TICKET_KIND_LABELS[k]}</option>)}
+        </select>
+      </span>
       <select aria-label="优先级" className="ticket-priority" data-priority={item.priority} value={item.priority}
         onChange={e => update({ priority: e.target.value as TicketPriority })}>
         {["P0", "P1", "P2", "P3"].map(p => <option key={p}>{p}</option>)}
@@ -32,6 +48,26 @@ function DraftCard({ item, siblings, update, remove }: {
       <input required aria-label="子单标题" placeholder="子单标题" value={item.title} onChange={e => update({ title: e.target.value })}/>
       <AssigneeField required={paired} value={item.assignee} onChange={assignee => update({ assignee })}/>
       <IconButton label={`删除 ${tempKey}`} onClick={remove}><Trash2/></IconButton>
+    </div>
+    <div className="form-pair ticket-people-pair">
+      <label className="ticket-inline-person-label">
+        <span>提单人</span>
+        <TicketPersonField
+          label={`${tempKey} 提单人`}
+          value={item.reporter ?? selfName}
+          placeholder={selfName ? `默认 ${selfName}` : "默认当前用户"}
+          onChange={reporter => update({ reporter: reporter || undefined })}
+        />
+      </label>
+      <label className="ticket-inline-person-label">
+        <span>验收人</span>
+        <TicketPersonField
+          label={`${tempKey} 验收人`}
+          value={item.reviewer ?? item.reporter ?? selfName}
+          placeholder={selfName ? `默认 ${selfName}` : "默认当前用户"}
+          onChange={reviewer => update({ reviewer: reviewer || undefined })}
+        />
+      </label>
     </div>
     <textarea required aria-label="用例" rows={1} placeholder="一句话描述触发条件与预期结果" value={item.useCase}
       onChange={e => update({ useCase: e.target.value })}/>
@@ -87,11 +123,23 @@ export function TicketSplitDialog({
   wt, sessionId, initialPrompt, providerId, model, initialDraft,
 }: Extract<Overlay, { type: "ticketSplit" }>) {
   const projects = useFlowStore(s => s.snapshot.projects);
+  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name?.trim() ?? "");
   const scope = useTicketScope(s => s.scope);
   const [projectId, setProjectId] = useState(wt.projectId);
   const targetWt = worktreeForProject(projectId, wt) ?? wt;
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
-  const [draft, setDraft] = useState<TicketSplitProposal>(() => initialDraft ?? { epicTitle: "", epicSummary: "", tickets: [] });
+  const hydrateProposal = (proposal: TicketSplitProposal): TicketSplitProposal => ({
+    ...proposal,
+    tickets: proposal.tickets.map(t => ({
+      ...t,
+      kind: resolveTicketKind(t.kind),
+      reporter: t.reporter?.trim() || selfName || undefined,
+      reviewer: t.reviewer?.trim() || t.reporter?.trim() || selfName || undefined,
+    })),
+  });
+  const [draft, setDraft] = useState<TicketSplitProposal>(() =>
+    initialDraft ? hydrateProposal(initialDraft) : { epicTitle: "", epicSummary: "", tickets: [] }
+  );
   const [busy, setBusy] = useState<"propose" | "publish">();
   const [error, setError] = useState("");
   const agents = useFlowStore(s => s.snapshot.installedAgents);
@@ -113,7 +161,7 @@ export function TicketSplitDialog({
           type: "ticket.split.propose", projectId: targetWt.projectId, worktreeId: targetWt.id, sessionId, prompt,
           providerId: provider, model: provider === providerId ? model : undefined,
         });
-        setDraft(proposal);
+        setDraft(hydrateProposal(proposal));
       } else {
         const missing = tickets.find(t => !t.assignee?.trim());
         if (flow().snapshot.teamHub.paired && missing) throw new Error(`请为 ${missing.tempKey} 指定负责人`);
@@ -122,7 +170,13 @@ export function TicketSplitDialog({
           projectId: targetWt.projectId,
           sourceSessionId: sessionId,
           ...draft,
-          tickets: tickets.map(t => ({ ...t, acceptance: t.acceptance.map(line => line.trim()).filter(Boolean) })),
+          tickets: tickets.map(t => ({
+            ...t,
+            kind: resolveTicketKind(t.kind),
+            reporter: t.reporter?.trim() || selfName || undefined,
+            reviewer: t.reviewer?.trim() || t.reporter?.trim() || selfName || undefined,
+            acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
+          })),
         });
         show(null);
         flow().setActiveNav("teamwork");
@@ -139,7 +193,14 @@ export function TicketSplitDialog({
   const add = () => {
     const number = Math.max(0, ...tickets.map(t => Number(t.tempKey.slice(1)))) + 1;
     setDraft({ ...draft, tickets: [...tickets, {
-      tempKey: "T" + number, priority: "P1", title: "", useCase: "", dependsOn: [], acceptance: [],
+      tempKey: "T" + number,
+      kind: DEFAULT_FORMAL_TICKET_KIND,
+      priority: "P1",
+      title: "",
+      useCase: "",
+      ...(selfName ? { reporter: selfName, reviewer: selfName } : {}),
+      dependsOn: [],
+      acceptance: [],
     }] });
   };
   return <Modal title="AI 拆单" width={700} close={close}>

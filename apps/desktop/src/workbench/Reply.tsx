@@ -1,14 +1,17 @@
 import { Children, isValidElement, useMemo, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
-import { isAgentId } from "@flow/shared";
+import { DEFAULT_FORMAL_TICKET_KIND, isAgentId } from "@flow/shared";
 import type {
-  AgentProviderId, TicketAgentSpec, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
+  AgentProviderId, TicketAgentSpec, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
   TicketUiVerifySlot, WorktreeRecord,
 } from "@flow/shared";
 import remarkGfm from "remark-gfm";
 import { ArrowRight, Check, Copy, LoaderCircle, MessageSquareCode, SlidersHorizontal, Tickets, Zap } from "lucide-react";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
-import { TicketAgentBadge } from "../components/teamwork/ticketShared";
+import {
+  normalizeTicketKindAlias, parseTagsInput, resolveTicketKind, TICKET_KIND_KEYS, TICKET_KIND_LABELS,
+  TicketAgentBadge, TicketKindBadge,
+} from "../components/teamwork/ticketShared";
 import { IconButton } from "./ui";
 import { copyText, flow, notice, openChat, openFileAt, show } from "./actions";
 import { fileLocation } from "./fileSearch";
@@ -192,15 +195,35 @@ function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
     const explicitTitle = typeof rec.title === "string" ? rec.title.trim() : "";
     if (idx === 0 && explicitTitle) hasFirstExplicitTitle = true;
     const title = explicitTitle || `子单 ${tempKey}`;
+    const kind: TicketKind =
+      normalizeTicketKindAlias(rec.kind ?? rec.type ?? rec.category ?? rec.ticketKind)
+      ?? DEFAULT_FORMAL_TICKET_KIND;
     const prioUpper = typeof rec.priority === "string" ? rec.priority.trim().toUpperCase() : "";
     const priority: TicketPriority =
       prioUpper === "P0" || prioUpper === "P1" || prioUpper === "P2" || prioUpper === "P3"
         ? prioUpper
         : "P1";
-    const assignee = typeof rec.assignee === "string" && rec.assignee.trim() ? rec.assignee.trim() : undefined;
+    const pickPerson = (...vals: unknown[]) => {
+      for (const v of vals) {
+        if (typeof v === "string" && v.trim()) return v.trim();
+      }
+      return undefined;
+    };
+    const assignee = pickPerson(rec.assignee, rec.owner);
+    const reporter = pickPerson(rec.reporter, rec.creator, rec.createdBy, rec.author);
+    const reviewer = pickPerson(rec.reviewer, rec.verifier, rec.accepter, rec.qa);
     const useCaseVal = rec.useCase ?? rec.summary ?? rec.description;
     const rawUseCase = (typeof useCaseVal === "string" && useCaseVal.trim()) || title;
     const useCase = truncateChars(rawUseCase, 200);
+    const description = typeof rec.description === "string" && rec.description.trim() && rec.description.trim() !== rawUseCase
+      ? rec.description.trim()
+      : undefined;
+    const rawTags = Array.isArray(rec.tags)
+      ? [...new Set(rec.tags.map(t => (typeof t === "string" ? t.trim() : "")).filter(Boolean))]
+      : typeof rec.tags === "string" && rec.tags.trim()
+        ? parseTagsInput(rec.tags)
+        : undefined;
+    const tags = rawTags?.length ? rawTags.slice(0, 20) : undefined;
 
     const accVal = rec.acceptance ?? rec.acceptanceCriteria ?? rec.criteria;
     const rawAcceptance = Array.isArray(accVal)
@@ -232,10 +255,15 @@ function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
     return {
       tempKey,
       title,
+      kind,
       priority,
       ...(assignee ? { assignee } : {}),
+      ...(reporter ? { reporter } : {}),
+      ...(reviewer ? { reviewer } : {}),
       ...(agentSpec ? { agentSpec } : {}),
       useCase,
+      ...(description ? { description } : {}),
+      ...(tags ? { tags } : {}),
       dependsOn: rawDeps,
       acceptance,
       ...(verifyCommand ? { verifyCommand } : {}),
@@ -290,7 +318,8 @@ function FlowTicketProposalCard({
   sessionId?: string;
 }) {
   const fullWt = useFlowStore(s => wtId ? s.snapshot.worktrees.find(w => w.id === wtId) : undefined);
-  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name);
+  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name?.trim() ?? "");
+  const members = useFlowStore(s => s.snapshot.teamHub.members);
   const existingEpic = useFlowStore(s =>
     fullWt
       ? s.snapshot.ticketEpics.find(
@@ -301,6 +330,7 @@ function FlowTicketProposalCard({
       : undefined
   );
 
+  const [itemEdits, setItemEdits] = useState<Record<string, { kind?: TicketKind; reporter?: string; reviewer?: string }>>({});
   const [publishing, setPublishing] = useState(false);
   const [publishedId, setPublishedId] = useState<string>();
   const [error, setError] = useState("");
@@ -311,6 +341,28 @@ function FlowTicketProposalCard({
       ? s.snapshot.epicAutoRuns?.find(r => r.projectId === fullWt.projectId && r.epicId === activeEpicId)
       : undefined
   );
+
+  const updateItemEdit = (tempKey: string, patch: { kind?: TicketKind; reporter?: string; reviewer?: string }) => {
+    setItemEdits(prev => ({ ...prev, [tempKey]: { ...prev[tempKey], ...patch } }));
+  };
+
+  const effectiveTickets: TicketSplitDraftItem[] = proposal.tickets.map(t => {
+    const edit = itemEdits[t.tempKey];
+    const kind = edit?.kind ?? resolveTicketKind(t.kind);
+    const reporter = (edit?.reporter !== undefined ? edit.reporter : (t.reporter ?? selfName)).trim() || undefined;
+    const reviewer = (edit?.reviewer !== undefined ? edit.reviewer : (t.reviewer ?? t.reporter ?? selfName)).trim() || undefined;
+    return {
+      ...t,
+      kind,
+      ...(reporter ? { reporter } : {}),
+      ...(reviewer ? { reviewer } : {}),
+    };
+  });
+
+  const effectiveProposal: TicketSplitProposal = {
+    ...proposal,
+    tickets: effectiveTickets,
+  };
 
   const openBoard = () => {
     if (!fullWt) return;
@@ -324,10 +376,13 @@ function FlowTicketProposalCard({
     setPublishing(true);
     setError("");
     try {
-      const fallbackOwner = selfName?.trim() || undefined;
-      const tickets = proposal.tickets.map(t => ({
+      const fallbackOwner = selfName || undefined;
+      const tickets = effectiveTickets.map(t => ({
         ...t,
+        kind: resolveTicketKind(t.kind),
         assignee: t.assignee?.trim() || fallbackOwner,
+        reporter: t.reporter?.trim() || fallbackOwner,
+        reviewer: t.reviewer?.trim() || t.reporter?.trim() || fallbackOwner,
         acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
       }));
       const result = await flow().dispatchCommand({
@@ -348,6 +403,46 @@ function FlowTicketProposalCard({
     }
   };
 
+  const renderInlinePersonControl = (
+    tempKey: string,
+    role: "reporter" | "reviewer",
+    roleLabel: string,
+    value: string,
+  ) => {
+    const onChange = (next: string) => updateItemEdit(tempKey, role === "reporter" ? { reporter: next } : { reviewer: next });
+    if (activeEpicId || !fullWt) {
+      return value ? <span className="flow-proposal-tag">{roleLabel} {value}</span> : null;
+    }
+    const memberValues = members.map(m => {
+      const duplicate = members.some(n => n.id !== m.id && n.name === m.name);
+      return { id: m.id, value: duplicate ? "@" + m.handle : m.name, label: duplicate ? `${m.name} · @${m.handle}` : m.name };
+    });
+    const hasCustom = Boolean(value) && !memberValues.some(m => m.value === value);
+    return <label className="flow-proposal-person-chip">
+      <span>{roleLabel}</span>
+      {members.length > 0 ? (
+        <select
+          aria-label={`${tempKey} ${roleLabel}`}
+          disabled={publishing}
+          value={value}
+          onChange={e => onChange(e.target.value)}
+        >
+          {!value && <option value="">{selfName || "默认本人"}</option>}
+          {hasCustom && <option value={value}>{value}</option>}
+          {memberValues.map(m => <option key={m.id} value={m.value}>{m.label}</option>)}
+        </select>
+      ) : (
+        <input
+          aria-label={`${tempKey} ${roleLabel}`}
+          disabled={publishing}
+          value={value}
+          placeholder={selfName || "默认本人"}
+          onChange={e => onChange(e.target.value)}
+        />
+      )}
+    </label>;
+  };
+
   return <section className="flow-proposal-card" aria-label={`拆单提案 ${proposal.epicTitle}`}>
     <header className="flow-proposal-head">
       <span className="flow-proposal-icon"><Tickets size={15}/></span>
@@ -360,22 +455,46 @@ function FlowTicketProposalCard({
     <p className="flow-proposal-summary">{proposal.epicSummary}</p>
 
     <div className="flow-proposal-list">
-      {proposal.tickets.map(t => (
-        <div key={t.tempKey} className="flow-proposal-item">
+      {effectiveTickets.map(t => {
+        const edit = itemEdits[t.tempKey];
+        const resolvedKind = resolveTicketKind(t.kind);
+        const reporterVal = edit?.reporter !== undefined ? edit.reporter : (t.reporter ?? selfName);
+        const reviewerVal = edit?.reviewer !== undefined ? edit.reviewer : (t.reviewer ?? t.reporter ?? selfName);
+        return <div key={t.tempKey} className="flow-proposal-item">
           <div className="flow-proposal-item-main">
             <code className="flow-proposal-key">{t.tempKey}</code>
+            {!activeEpicId && fullWt ? (
+              <span className="ticket-kind-picker" title={`切换 ${t.tempKey} 类别`}>
+                <TicketKindBadge kind={resolvedKind} compact/>
+                <select
+                  aria-label={`${t.tempKey} 类别`}
+                  disabled={publishing}
+                  value={resolvedKind}
+                  onChange={e => updateItemEdit(t.tempKey, { kind: e.target.value as TicketKind })}
+                >
+                  {TICKET_KIND_KEYS.map(k => <option key={k} value={k}>{TICKET_KIND_LABELS[k]}</option>)}
+                </select>
+              </span>
+            ) : (
+              <TicketKindBadge kind={resolvedKind} compact/>
+            )}
             <span className="ticket-priority" data-priority={t.priority}>{t.priority}</span>
             <strong className="flow-proposal-title">{t.title}</strong>
             {t.agentSpec && <TicketAgentBadge spec={t.agentSpec}/>}
             {t.assignee && <span className="flow-proposal-tag is-owner">@{t.assignee}</span>}
+            {t.tags?.map(tag => <span key={tag} className="ticket-tag-pill">#{tag}</span>)}
             {t.dependsOn.length > 0 && (
               <span className="flow-proposal-tag">前置 {t.dependsOn.join("、")}</span>
             )}
             <span className="flow-proposal-tag">验收 {t.acceptance.length} 项</span>
           </div>
           <p className="flow-proposal-usecase">{t.useCase}</p>
-        </div>
-      ))}
+          <div className="flow-proposal-people">
+            {renderInlinePersonControl(t.tempKey, "reporter", "提单", reporterVal)}
+            {renderInlinePersonControl(t.tempKey, "reviewer", "验收", reviewerVal)}
+          </div>
+        </div>;
+      })}
     </div>
 
     {error && <p className="flow-proposal-error" role="alert">{error}</p>}
@@ -422,7 +541,7 @@ function FlowTicketProposalCard({
                 type: "ticketSplit",
                 wt: fullWt,
                 sessionId,
-                initialDraft: proposal,
+                initialDraft: effectiveProposal,
               })}
             >
               <SlidersHorizontal size={13}/>调整并另存
@@ -437,7 +556,7 @@ function FlowTicketProposalCard({
             <button type="button" className="secondary" disabled={publishing}
               title="复制提案和依赖到分派草稿，不入池、不自动开工" onClick={() => {
                 try {
-                  openDispatchDraft(fullWt, splitDispatch(fullWt, proposal, flow().snapshot));
+                  openDispatchDraft(fullWt, splitDispatch(fullWt, effectiveProposal, flow().snapshot));
                 } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
               }}>转为分派草稿</button>
             <button
@@ -448,7 +567,7 @@ function FlowTicketProposalCard({
                 type: "ticketSplit",
                 wt: fullWt,
                 sessionId,
-                initialDraft: proposal,
+                initialDraft: effectiveProposal,
               })}
             >
               <SlidersHorizontal size={13}/>审阅并调整入池

@@ -1,7 +1,8 @@
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import type { ChatImage, UiReviewItemRecord, WsServerMessage } from "@flow/shared";
@@ -14,6 +15,14 @@ const png: ChatImage = {
 const webp: ChatImage = {
   mime: "image/webp", name: "修改后.webp",
   base64: "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
+};
+const jpegBytes = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+  0x00, 0x01, 0x00, 0x00, 0xff, 0xd9,
+]);
+const jpeg: ChatImage = {
+  mime: "image/jpeg", name: "渲染帧.jpg",
+  base64: jpegBytes.toString("base64"),
 };
 const draft = { type: "uiReview.create", title: "搜索高亮", before: png, after: webp } as const;
 
@@ -47,10 +56,13 @@ describe("local UI reviews", () => {
     const created = next();
     const { item } = await server.executeCommand({ ...draft, projectId, title: " 搜索高亮 " });
     const itemId = item.id;
-    expect(item).toMatchObject({ projectId, title: draft.title, decision: "pending", isDemo: false });
+    expect(item).toMatchObject({ projectId, kind: "compare", title: draft.title, decision: "pending", isDemo: false });
+    expect(item.before).toBeDefined();
+    expect(item.after).toBeDefined();
+    expect(item.frames).toHaveLength(2);
     const message = await created;
     expect(message).toMatchObject({ kind: "domain.event", event: { type: "uiReview.created", entityId: itemId },
-      snapshot: { uiReviewItems: [{ id: itemId, before: { id: item.before.id } }] } });
+      snapshot: { uiReviewItems: [{ id: itemId, kind: "compare", before: { id: item.before!.id } }] } });
     expect(JSON.stringify(message)).not.toContain(png.base64);
     expect(JSON.stringify(message)).not.toContain(webp.base64);
     ws.close();
@@ -62,8 +74,8 @@ describe("local UI reviews", () => {
     await server.close();
     server = await start();
     expect(items()).toEqual([decided]);
-    expect(await read(item, item.before.id)).toEqual({ image: png });
-    expect(await read(item, item.after.id)).toEqual({ image: webp });
+    expect(await read(item, item.before!.id)).toEqual({ image: png });
+    expect(await read(item, item.after!.id)).toEqual({ image: webp });
 
     const run = server.executeCommand;
     const events: string[] = [];
@@ -74,13 +86,13 @@ describe("local UI reviews", () => {
     expect(changed).toMatchObject({ before: item.before, decision: "pending" });
     expect(changed.decidedAt).toBeUndefined();
     expect(changed.decisionNote).toBeUndefined();
-    expect(changed.after.id).not.toBe(item.after.id);
-    await expect(read(item, item.after.id)).rejects.toThrow(/图片/);
-    expect(await read(changed, changed.after.id)).toEqual({ image: png });
+    expect(changed.after!.id).not.toBe(item.after!.id);
+    await expect(read(item, item.after!.id)).rejects.toThrow(/图片/);
+    expect(await read(changed, changed.after!.id)).toEqual({ image: png });
     await run({ type: "uiReview.decide", projectId, itemId, decision: "approved" });
     expect(await run({ type: "uiReview.delete", projectId, itemId })).toEqual({ deletedId: itemId });
     expect(items()).toEqual([]);
-    await expect(read(item, item.before.id)).rejects.toThrow(/图片/);
+    await expect(read(item, item.before!.id)).rejects.toThrow(/图片/);
     expect(events).toEqual(["uiReview.updated", "uiReview.updated", "uiReview.decided", "uiReview.deleted"]);
     expect(server.store.db.prepare("SELECT 1 FROM ui_review_images").get()).toBeUndefined();
   });
@@ -95,11 +107,11 @@ describe("local UI reviews", () => {
     const { item } = await run({ ...draft, projectId, ticketId });
     const { item: second } = await run({ ...draft, projectId, ticketId });
     const itemId = item.id;
-    expect(await read(item, item.before.id)).toEqual({ image: png });
-    await expect(read({ ...item, projectId: other }, item.before.id)).rejects.toThrow(/图片/);
-    await expect(read({ ...item, ticketId: undefined }, item.before.id)).rejects.toThrow(/图片/);
-    await expect(read({ ...item, ticketId: "wrong" }, item.before.id)).rejects.toThrow(/图片/);
-    await expect(read(second, item.before.id)).rejects.toThrow(/图片/);
+    expect(await read(item, item.before!.id)).toEqual({ image: png });
+    await expect(read({ ...item, projectId: other }, item.before!.id)).rejects.toThrow(/图片/);
+    await expect(read({ ...item, ticketId: undefined }, item.before!.id)).rejects.toThrow(/图片/);
+    await expect(read({ ...item, ticketId: "wrong" }, item.before!.id)).rejects.toThrow(/图片/);
+    await expect(read(second, item.before!.id)).rejects.toThrow(/图片/);
     await expect(run({ type: "uiReview.update", projectId, itemId, ticketId: "missing" })).rejects.toThrow(/单子/);
     await expect(run({ type: "uiReview.update", projectId: other, itemId, title: "改名" })).rejects.toThrow();
     await expect(run({ type: "uiReview.decide", projectId: other, itemId, decision: "approved" })).rejects.toThrow();
@@ -107,11 +119,11 @@ describe("local UI reviews", () => {
     expect(items()).toContainEqual(item);
     await run({ type: "ticket.delete", projectId, ticketId });
     expect(items().every(r => !r.ticketId)).toBe(true);
-    await expect(read(item, item.before.id)).rejects.toThrow(/图片/);
+    await expect(read(item, item.before!.id)).rejects.toThrow(/图片/);
     const { tempTicket } = await run({ type: "ticket.temp.create", projectId, title: "搜索", summary: "换行" });
     const { item: linked } = await run({ type: "uiReview.update", projectId, itemId, ticketId: tempTicket.id });
     expect(linked.ticketId).toBe(tempTicket.id);
-    expect(await read(linked, item.before.id)).toEqual({ image: png });
+    expect(await read(linked, item.before!.id)).toEqual({ image: png });
     await run({ type: "uiReview.update", projectId, itemId, ticketId: null });
     expect(items().find(r => r.id === itemId)?.ticketId).toBeUndefined();
     await run({ type: "project.remove", projectId });
@@ -138,7 +150,7 @@ describe("local UI reviews", () => {
     await expect(run({ ...update, after: { ...png, base64: bytes.toString("base64") } })).rejects.toThrow(/6 MB/);
     expect(events).toEqual([]);
     expect(items()).toEqual([item]);
-    expect(await read(item, item.before.id)).toEqual({ image: png });
+    expect(await read(item, item.before!.id)).toEqual({ image: png });
     expect(server.store.getSnapshot().recentEvents).toEqual(initial);
   });
 
@@ -153,7 +165,7 @@ describe("local UI reviews", () => {
       self: { id: "test", handle: "test", name: "test", lastSeenAt: ticket.createdAt } });
     server.store.replaceTickets(projectId, [], [{ ...ticket, title: "同号新单" }], "ticket.synced");
     expect(items().find(r => r.id === item.id)?.ticketId).toBeUndefined();
-    await expect(read(item, item.before.id)).rejects.toThrow(/图片/);
+    await expect(read(item, item.before!.id)).rejects.toThrow(/图片/);
     expect(items()).toContainEqual(local);
     await run({ type: "ticket.temp.delete", projectId, tempTicketId: tempTicket.id });
     expect(items()).toHaveLength(2);
@@ -169,8 +181,8 @@ describe("local UI reviews", () => {
     expect(first.items.length).toBeGreaterThanOrEqual(3);
     expect(first.items.some(r => r.title.includes("220px") && r.title.includes("高亮换行"))).toBe(true);
     for (const example of first.items) {
-      const { image: before } = await read(example, example.before.id);
-      const { image: after } = await read(example, example.after.id);
+      const { image: before } = await read(example, example.before!.id);
+      const { image: after } = await read(example, example.after!.id);
       expect(before.base64).not.toEqual(after.base64);
       for (const image of [before, after]) {
         expect(image.mime).toBe("image/png");
@@ -188,6 +200,470 @@ describe("local UI reviews", () => {
     expect(snapshots[0].filter(r => r.projectId === projectId && r.isDemo)).toEqual(reset.items);
     expect(reset.items.map(r => r.title)).toEqual(first.items.map(r => r.title));
     expect(reset.items.every(r => r.isDemo && r.decision === "pending")).toBe(true);
-    await expect(read(first.items[0], first.items[0].before.id)).rejects.toThrow(/图片/);
+    await expect(read(first.items[0], first.items[0].before!.id)).rejects.toThrow(/图片/);
+  });
+
+  it("supports gallery CRUD, multi-frame reads, single-frame add/edit/remove/reorder, and persistence", async () => {
+    const run = server.executeCommand;
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`);
+    const next = async (): Promise<WsServerMessage> => JSON.parse(String((await once(ws, "message"))[0]));
+    await next(); // initial snapshot
+    const createdEvent = next();
+
+    const { item } = await run({
+      type: "uiReview.create",
+      projectId,
+      kind: "gallery",
+      title: "  多帧渲染验收  ",
+      description: "检查三态渲染帧",
+      frames: [
+        { image: png, label: "初始态", sourcePath: "shots\\01-init.png" },
+        { image: webp, label: "交互态", sourcePath: "shots/02-hover.webp" },
+      ],
+    });
+    expect(item).toMatchObject({
+      projectId,
+      kind: "gallery",
+      title: "多帧渲染验收",
+      description: "检查三态渲染帧",
+      decision: "pending",
+      isDemo: false,
+    });
+    expect(item.before).toBeUndefined();
+    expect(item.after).toBeUndefined();
+    expect(item.frames).toHaveLength(2);
+    expect(item.frames[0]).toMatchObject({ label: "初始态", sourcePath: "shots/01-init.png", mime: "image/png" });
+    expect(item.frames[1]).toMatchObject({ label: "交互态", sourcePath: "shots/02-hover.webp", mime: "image/webp" });
+
+    // WS snapshot never leaks base64 blobs
+    const wsMsg = await createdEvent;
+    expect(wsMsg).toMatchObject({ kind: "domain.event", event: { type: "uiReview.created", entityId: item.id } });
+    expect(JSON.stringify(wsMsg)).not.toContain(png.base64);
+    expect(JSON.stringify(wsMsg)).not.toContain(webp.base64);
+    ws.close();
+
+    // Single-frame read & multi-frame read (explicit subset and all frames)
+    expect(await read(item, item.frames[0].id)).toEqual({ image: png });
+    const allRead = await run({ type: "uiReview.image.read", projectId, itemId: item.id });
+    expect(allRead.image).toEqual(png);
+    expect(allRead.images).toEqual([
+      { id: item.frames[0].id, label: "初始态", sourcePath: "shots/01-init.png", image: png },
+      { id: item.frames[1].id, label: "交互态", sourcePath: "shots/02-hover.webp", image: webp },
+    ]);
+    const reversedRead = await run({
+      type: "uiReview.image.read", projectId, itemId: item.id,
+      imageIds: [item.frames[1].id, item.frames[0].id],
+    });
+    expect(reversedRead.images?.map(f => f.id)).toEqual([item.frames[1].id, item.frames[0].id]);
+    await expect(run({
+      type: "uiReview.image.read", projectId, itemId: item.id, imageIds: [item.frames[0].id, "missing-id"],
+    })).rejects.toThrow(/图片/);
+    await expect(run({
+      type: "uiReview.image.read", projectId, itemId: item.id, imageId: item.frames[0].id, imageIds: [item.frames[0].id],
+    })).rejects.toThrow(/imageId/);
+
+    // Approve first so we can verify metadata-only edit preserves decision while image change resets it
+    await run({ type: "uiReview.decide", projectId, itemId: item.id, decision: "approved", note: "效果达标" });
+
+    // Metadata-only frame patch keeps frame ID and preserves decision
+    const { item: relabeled } = await run({
+      type: "uiReview.update",
+      projectId,
+      itemId: item.id,
+      updateFrames: [{ frameId: item.frames[0].id, label: "首屏默认态", sourcePath: null }],
+    });
+    expect(relabeled.decision).toBe("approved");
+    expect(relabeled.decisionNote).toBe("效果达标");
+    expect(relabeled.frames[0].id).toBe(item.frames[0].id);
+    expect(relabeled.frames[0].label).toBe("首屏默认态");
+    expect(relabeled.frames[0].sourcePath).toBeUndefined();
+
+    // Add a third frame (resets decision to pending)
+    const { item: appended } = await run({
+      type: "uiReview.update",
+      projectId,
+      itemId: item.id,
+      addFrames: [{ image: jpeg, label: "结算弹窗", sourcePath: "shots/03-modal.jpg" }],
+    });
+    expect(appended.decision).toBe("pending");
+    expect(appended.decisionNote).toBeUndefined();
+    expect(appended.frames).toHaveLength(3);
+    expect(appended.frames[2]).toMatchObject({ label: "结算弹窗", sourcePath: "shots/03-modal.jpg", mime: "image/jpeg" });
+
+    // Replace second frame's image -> generates new ID, invalidates old ID
+    const oldSecondId = appended.frames[1].id;
+    const { item: replacedFrame } = await run({
+      type: "uiReview.update",
+      projectId,
+      itemId: item.id,
+      updateFrames: [{ frameId: oldSecondId, label: "交互态 v2", image: png }],
+    });
+    expect(replacedFrame.frames[1].id).not.toBe(oldSecondId);
+    expect(replacedFrame.frames[1].label).toBe("交互态 v2");
+    await expect(read(replacedFrame, oldSecondId)).rejects.toThrow(/图片/);
+    expect(await read(replacedFrame, replacedFrame.frames[1].id)).toEqual({ image: png });
+
+    // Reorder frames
+    const reorderedIds = [replacedFrame.frames[2].id, replacedFrame.frames[0].id, replacedFrame.frames[1].id];
+    const { item: reordered } = await run({
+      type: "uiReview.update",
+      projectId,
+      itemId: item.id,
+      frameOrder: reorderedIds,
+    });
+    expect(reordered.frames.map(f => f.id)).toEqual(reorderedIds);
+
+    // Remove two frames (leaving 1), then reject removing the last remaining frame
+    const { item: pruned } = await run({
+      type: "uiReview.update",
+      projectId,
+      itemId: item.id,
+      removeFrameIds: [reorderedIds[1], reorderedIds[2]],
+    });
+    expect(pruned.frames.map(f => f.id)).toEqual([reorderedIds[0]]);
+    await expect(read(pruned, reorderedIds[1])).rejects.toThrow(/图片/);
+    await expect(run({
+      type: "uiReview.update", projectId, itemId: item.id, removeFrameIds: [reorderedIds[0]],
+    })).rejects.toThrow(/至少/);
+
+    // Reject cross-kind updates
+    await expect(run({ type: "uiReview.update", projectId, itemId: item.id, before: png })).rejects.toThrow(/画廊/);
+    const { item: compareItem } = await run({ ...draft, projectId });
+    await expect(run({
+      type: "uiReview.update", projectId, itemId: compareItem.id, addFrames: [{ image: png }],
+    })).rejects.toThrow(/对比/);
+
+    // Full frames replace + restart persistence
+    const { item: fullReplaced } = await run({
+      type: "uiReview.update",
+      projectId,
+      itemId: item.id,
+      frames: [{ image: webp, label: "最终定稿" }],
+    });
+    expect(fullReplaced.frames).toHaveLength(1);
+    expect(fullReplaced.frames[0].id).not.toBe(reorderedIds[0]);
+    await server.close();
+    server = await start();
+    const persisted = items().find(r => r.id === item.id);
+    expect(persisted).toEqual(fullReplaced);
+    expect(await read(persisted!, persisted!.frames[0].id)).toEqual({ image: webp });
+
+    await server.executeCommand({ type: "uiReview.delete", projectId, itemId: item.id });
+    await expect(read(persisted!, persisted!.frames[0].id)).rejects.toThrow(/图片/);
+  });
+
+  it("migrates legacy Before/After SQLite tables without data loss and supports new gallery items", async () => {
+    const legacyDir = mkdtempSync(join(root, "legacy-data-"));
+    const legacyDbPath = join(legacyDir, "state.sqlite");
+    const legacyRepo = mkdtempSync(join(root, "legacy-repo-"));
+    const now = "2026-01-01T00:00:00.000Z";
+    const legacyDb = new DatabaseSync(legacyDbPath);
+    legacyDb.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        repo_path TEXT NOT NULL UNIQUE,
+        default_branch TEXT NOT NULL,
+        is_git_repo INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE ui_review_items (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        ticket_id TEXT,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        decision TEXT NOT NULL DEFAULT 'pending',
+        decision_note TEXT,
+        decided_at TEXT,
+        is_demo INTEGER NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE ui_review_images (
+        item_id TEXT NOT NULL REFERENCES ui_review_items(id) ON DELETE CASCADE,
+        side TEXT NOT NULL CHECK (side IN ('before', 'after')),
+        id TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        mime TEXT NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (item_id, side)
+      );
+    `);
+    legacyDb.prepare("INSERT INTO projects VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("proj-legacy", "legacy", legacyRepo, "main", 0, now, now);
+    legacyDb.prepare("INSERT INTO ui_review_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run("item-legacy", "proj-legacy", null, "旧版对比项", "历史数据", "approved", "通过", now, 0, now, now);
+    legacyDb.prepare("INSERT INTO ui_review_images VALUES (?, ?, ?, ?, ?, ?)")
+      .run("item-legacy", "before", "img-before-old", png.name, png.mime, Buffer.from(png.base64, "base64"));
+    legacyDb.prepare("INSERT INTO ui_review_images VALUES (?, ?, ?, ?, ?, ?)")
+      .run("item-legacy", "after", "img-after-old", webp.name, webp.mime, Buffer.from(webp.base64, "base64"));
+    legacyDb.close();
+
+    const migrated = await createFlowServer({ dataDir: legacyDir, port: 0 });
+    try {
+      const legacyItems = migrated.store.getSnapshot().uiReviewItems;
+      expect(legacyItems).toHaveLength(1);
+      expect(legacyItems[0]).toMatchObject({
+        id: "item-legacy",
+        projectId: "proj-legacy",
+        kind: "compare",
+        title: "旧版对比项",
+        decision: "approved",
+        decisionNote: "通过",
+        before: { id: "img-before-old", name: png.name, mime: png.mime },
+        after: { id: "img-after-old", name: webp.name, mime: webp.mime },
+      });
+      expect(legacyItems[0].frames).toMatchObject([
+        { id: "img-before-old", label: "Before", name: png.name },
+        { id: "img-after-old", label: "After", name: webp.name },
+      ]);
+      expect(await migrated.executeCommand({
+        type: "uiReview.image.read", projectId: "proj-legacy", itemId: "item-legacy", imageId: "img-before-old",
+      })).toEqual({ image: png });
+      expect(await migrated.executeCommand({
+        type: "uiReview.image.read", projectId: "proj-legacy", itemId: "item-legacy", imageId: "img-after-old",
+      })).toEqual({ image: webp });
+
+      // Can now also insert multi-frame gallery items in the migrated DB
+      const { item: gallery } = await migrated.executeCommand({
+        type: "uiReview.create",
+        projectId: "proj-legacy",
+        kind: "gallery",
+        title: "迁移后新建画廊",
+        frames: [{ image: png, label: "帧 1" }, { image: jpeg, label: "帧 2" }],
+      });
+      expect(gallery.kind).toBe("gallery");
+      expect(gallery.frames).toHaveLength(2);
+    } finally {
+      await migrated.close();
+    }
+  });
+
+  it("scans workspace and session visual artifacts and captures them into new or existing ticket reviews", async () => {
+    const run = server.executeCommand;
+    const repoPath = mkdtempSync(join(root, "capture-repo-"));
+    const imported = await run({ type: "project.import", repoPath });
+    const pid = imported.project.id;
+    const wtId = imported.mainWorktree.id;
+
+    // Prepare workspace files
+    mkdirSync(join(repoPath, "screenshots"), { recursive: true });
+    mkdirSync(join(repoPath, "artifacts", "nested"), { recursive: true });
+    mkdirSync(join(repoPath, "node_modules", "pkg"), { recursive: true });
+    writeFileSync(join(repoPath, "screenshots", "01-home.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(repoPath, "screenshots", "02-detail.webp"), Buffer.from(webp.base64, "base64"));
+    writeFileSync(join(repoPath, "artifacts", "nested", "03-modal.jpg"), jpegBytes);
+    writeFileSync(join(repoPath, "screenshots", "readme.txt"), "not an image");
+    writeFileSync(join(repoPath, "screenshots", "icon.svg"), "<svg/>");
+    writeFileSync(join(repoPath, "node_modules", "pkg", "ignored.png"), Buffer.from(png.base64, "base64"));
+    // Oversized image (> 6 MB)
+    const oversized = Buffer.alloc(6 * 1024 * 1024 + 64);
+    Buffer.from(png.base64, "base64").copy(oversized);
+    writeFileSync(join(repoPath, "screenshots", "huge.png"), oversized);
+
+    // Create a ticket and a session referencing one workspace file + an embedded session image
+    const { ticket } = await run({
+      type: "ticket.create", projectId: pid, title: "视觉采集联调", priority: "P0",
+      useCase: "扫描与导入", acceptance: ["能导入截图"],
+    });
+    const sessionId = "sess-visual-1";
+    const msgId = "msg-visual-1";
+    const now = new Date().toISOString();
+    server.store.insertAgentSession({
+      id: sessionId, projectId: pid, worktreeId: wtId, title: "截图会话", providerId: "codex",
+      surface: "chat", policy: "worktree_write", status: "idle", createdAt: now, updatedAt: now,
+    });
+    server.store.insertSessionMessage({
+      id: msgId, sessionId, role: "assistant", source: "chat",
+      content: "已生成渲染截图 `artifacts/nested/03-modal.jpg` 请验收",
+      toolEvents: [{
+        id: "tool-1", name: "capture", summary: "save screenshot", status: "done",
+        files: [{ path: "artifacts/nested/03-modal.jpg", action: "add" }],
+      }],
+      status: "completed", createdAt: now,
+    }, [webp]);
+
+    // Scan workspace + session artifacts
+    const scan = await run({ type: "uiReview.artifacts.scan", projectId: pid, worktreeId: wtId, sessionId });
+    expect(scan.worktreeId).toBe(wtId);
+    const paths = scan.artifacts.filter(a => a.relativePath).map(a => a.relativePath);
+    expect(paths).toContain("screenshots/01-home.png");
+    expect(paths).toContain("screenshots/02-detail.webp");
+    expect(paths).toContain("artifacts/nested/03-modal.jpg");
+    expect(paths).toContain("screenshots/huge.png");
+    expect(paths).not.toContain("screenshots/readme.txt");
+    expect(paths).not.toContain("screenshots/icon.svg");
+    expect(paths).not.toContain("node_modules/pkg/ignored.png");
+    expect(scan.artifacts.find(a => a.relativePath === "screenshots/huge.png")?.tooLarge).toBe(true);
+    // Session artifacts should be ranked first
+    expect(scan.artifacts[0].source === "session_file" || scan.artifacts[0].source === "session_image").toBe(true);
+    const sessionFile = scan.artifacts.find(a => a.relativePath === "artifacts/nested/03-modal.jpg");
+    expect(sessionFile).toMatchObject({ source: "session_file", sessionId, messageId: msgId });
+    const embedded = scan.artifacts.find(a => a.source === "session_image");
+    expect(embedded).toMatchObject({ sessionId, messageId: msgId, imageIndex: 0, name: webp.name, mime: webp.mime });
+
+    // Capture workspace files into a new gallery review linked to the ticket
+    const captured = await run({
+      type: "uiReview.capture",
+      projectId: pid,
+      worktreeId: wtId,
+      ticketId: ticket.id,
+      title: "工作区多帧采集",
+      sources: [
+        { relativePath: "screenshots/01-home.png", label: "首页" },
+        { relativePath: "screenshots/02-detail.webp" },
+      ],
+    });
+    expect(captured.capturedCount).toBe(2);
+    expect(captured.item).toMatchObject({
+      projectId: pid,
+      ticketId: ticket.id,
+      kind: "gallery",
+      title: "工作区多帧采集",
+    });
+    expect(captured.item.frames).toMatchObject([
+      { label: "首页", sourcePath: "screenshots/01-home.png", name: "01-home.png", mime: "image/png" },
+      { label: "02-detail", sourcePath: "screenshots/02-detail.webp", name: "02-detail.webp", mime: "image/webp" },
+    ]);
+    expect(await read(captured.item, captured.item.frames[0].id)).toEqual({ image: { ...png, name: "01-home.png" } });
+
+    // Approve, then append another workspace file + session embedded image to the existing gallery item
+    await run({ type: "uiReview.decide", projectId: pid, itemId: captured.item.id, decision: "approved" });
+    const appended = await run({
+      type: "uiReview.capture",
+      projectId: pid,
+      worktreeId: wtId,
+      ticketId: ticket.id,
+      itemId: captured.item.id,
+      sources: [
+        { relativePath: "artifacts/nested/03-modal.jpg", label: "弹窗" },
+        { sessionImage: { sessionId, messageId: msgId, imageIndex: 0 }, label: "会话证据" },
+      ],
+    });
+    expect(appended.capturedCount).toBe(2);
+    expect(appended.item.decision).toBe("pending");
+    expect(appended.item.frames).toHaveLength(4);
+    expect(appended.item.frames[2]).toMatchObject({ label: "弹窗", sourcePath: "artifacts/nested/03-modal.jpg", mime: "image/jpeg" });
+    expect(appended.item.frames[3]).toMatchObject({
+      label: "会话证据", sourcePath: `session://${sessionId}/${msgId}#0`, mime: "image/webp",
+    });
+    expect(await read(appended.item, appended.item.frames[2].id)).toEqual({ image: { ...jpeg, name: "03-modal.jpg" } });
+    expect(await read(appended.item, appended.item.frames[3].id)).toEqual({ image: webp });
+
+    // Capture 2 workspace paths into a compare item
+    const compareCaptured = await run({
+      type: "uiReview.capture",
+      projectId: pid,
+      worktreeId: wtId,
+      ticketId: ticket.id,
+      kind: "compare",
+      title: "前后对比采集",
+      sources: [
+        { relativePath: "screenshots/01-home.png", label: "改造前" },
+        { relativePath: "screenshots/02-detail.webp", label: "改造后" },
+      ],
+    });
+    expect(compareCaptured.item.kind).toBe("compare");
+    expect(compareCaptured.item.before?.name).toBe("01-home.png");
+    expect(compareCaptured.item.after?.name).toBe("02-detail.webp");
+    expect(compareCaptured.item.frames).toMatchObject([
+      { label: "改造前", sourcePath: "screenshots/01-home.png" },
+      { label: "改造后", sourcePath: "screenshots/02-detail.webp" },
+    ]);
+  });
+
+  it("blocks path traversal, symlinks, disguised files, oversized files, and cross-project captures", async () => {
+    const run = server.executeCommand;
+    const repoPath = mkdtempSync(join(root, "secure-repo-"));
+    const outsidePng = join(root, "secret-outside.png");
+    writeFileSync(outsidePng, Buffer.from(png.base64, "base64"));
+
+    const imported = await run({ type: "project.import", repoPath });
+    const pid = imported.project.id;
+    const wtId = imported.mainWorktree.id;
+    const otherPid = await addProject();
+
+    mkdirSync(join(repoPath, ".git"), { recursive: true });
+    writeFileSync(join(repoPath, ".git", "hidden.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(repoPath, "fake.png"), "not actually png bytes at all");
+    writeFileSync(join(repoPath, "empty.png"), Buffer.alloc(0));
+    writeFileSync(join(repoPath, "vector.svg"), "<svg/>");
+    writeFileSync(join(repoPath, "valid.png"), Buffer.from(png.base64, "base64"));
+    const huge = Buffer.alloc(6 * 1024 * 1024 + 10);
+    Buffer.from(png.base64, "base64").copy(huge);
+    writeFileSync(join(repoPath, "huge.png"), huge);
+
+    let symlinkCreated = false;
+    try {
+      symlinkSync(outsidePng, join(repoPath, "escape-link.png"));
+      symlinkCreated = true;
+    } catch {
+      // Unprivileged Windows environments may disallow file symlinks
+    }
+
+    const beforeCount = items().length;
+    const attempt = (relativePath: string) => run({
+      type: "uiReview.capture", projectId: pid, worktreeId: wtId, sources: [{ relativePath }],
+    });
+
+    // Traversal, absolute path, .git segment, symlink escape
+    await expect(attempt("../secret-outside.png")).rejects.toThrow(/工作区/);
+    await expect(attempt("sub/../../secret-outside.png")).rejects.toThrow(/工作区/);
+    await expect(attempt(outsidePng)).rejects.toThrow(/工作区/);
+    await expect(attempt(".git/hidden.png")).rejects.toThrow(/工作区/);
+    if (symlinkCreated) {
+      await expect(attempt("escape-link.png")).rejects.toThrow(/符号链接|工作区/);
+    }
+
+    // Unsupported format, disguised magic bytes, empty file, oversized file, missing file
+    await expect(attempt("vector.svg")).rejects.toThrow(/PNG/);
+    await expect(attempt("fake.png")).rejects.toThrow(/格式/);
+    await expect(attempt("empty.png")).rejects.toThrow(/空/);
+    await expect(attempt("huge.png")).rejects.toThrow(/6 MB/);
+    await expect(attempt("missing.png")).rejects.toThrow(/找不到/);
+
+    // Atomic batch: if second file is invalid/oversized, nothing is created
+    await expect(run({
+      type: "uiReview.capture",
+      projectId: pid,
+      worktreeId: wtId,
+      sources: [{ relativePath: "valid.png" }, { relativePath: "huge.png" }],
+    })).rejects.toThrow(/6 MB/);
+
+    // Cross-project worktree rejection
+    await expect(run({
+      type: "uiReview.capture",
+      projectId: otherPid,
+      worktreeId: wtId,
+      sources: [{ relativePath: "valid.png" }],
+    })).rejects.toThrow(/工作区/);
+
+    // Safe single-artifact read for workspace thumbnails & lightbox previews
+    expect(await run({
+      type: "uiReview.artifact.read",
+      projectId: pid,
+      worktreeId: wtId,
+      source: { relativePath: "valid.png" },
+    })).toEqual({
+      sourcePath: "valid.png",
+      image: { ...png, name: "valid.png" },
+    });
+    await expect(run({
+      type: "uiReview.artifact.read",
+      projectId: pid,
+      worktreeId: wtId,
+      source: { relativePath: "../secret-outside.png" },
+    })).rejects.toThrow(/工作区/);
+    await expect(run({
+      type: "uiReview.artifact.read",
+      projectId: pid,
+      worktreeId: wtId,
+      source: { relativePath: "fake.png" },
+    })).rejects.toThrow(/格式/);
+
+    expect(items()).toHaveLength(beforeCount);
   });
 });

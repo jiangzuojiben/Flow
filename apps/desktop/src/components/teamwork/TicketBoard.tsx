@@ -1,10 +1,12 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BookOpen, CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch, LoaderCircle,
-  Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, X,
+  AlertTriangle, BookOpen, CheckCircle2, CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch,
+  GitCommitHorizontal, LoaderCircle, Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, X,
 } from "lucide-react";
+import { DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND } from "@flow/shared";
 import type {
-  EpicAutoRunRecord, LocalTempTicketRecord, TeamTicketRecord, TicketEpicRecord, TicketPriority, TicketStatus, WorktreeRecord,
+  EpicAutoRunRecord, LocalTempTicketRecord, TeamMemberRecord, TeamTicketRecord, TicketEpicRecord, TicketKind,
+  TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
 import { flow, notice, openChat, report, show } from "../../workbench/actions";
@@ -19,14 +21,69 @@ import { EpicDeliveryControls } from "./EpicLandDialog";
 import { TicketDrawer } from "./TicketDrawer";
 import { setTicketStatus } from "./TicketReview";
 import {
-  enterTicket, InlineAssigneeCell, isMineTicket, PRIORITIES, ProjectBadge, startTicket,
-  STATUS_KEYS, STATUS_LABELS, TicketAgentBadge, ticketKey, worktreeForProject,
+  batchClaimTickets, enterTicket, getTicketClaimState, InlineAssigneeCell, InlineReviewerCell, isMineTicket, PRIORITIES,
+  ProjectBadge, resolveTicketKind, resolveTicketReporter, resolveTicketReviewer, startTicket, STATUS_KEYS,
+  STATUS_LABELS, TICKET_KIND_KEYS, TICKET_KIND_KEYWORDS, TICKET_KIND_LABELS, TicketAgentBadge, TicketKindBadge,
+  ticketKey, worktreeForProject,
 } from "./ticketShared";
 
+function TriCheckbox({
+  checked,
+  indeterminate,
+  disabled,
+  ariaLabel,
+  title,
+  onChange,
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  disabled?: boolean;
+  ariaLabel: string;
+  title?: string;
+  onChange: () => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = Boolean(indeterminate && !checked);
+  }, [checked, indeterminate]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      className="bitable-checkbox"
+      aria-label={ariaLabel}
+      title={title}
+      checked={checked}
+      disabled={disabled}
+      onClick={e => e.stopPropagation()}
+      onChange={onChange}
+    />
+  );
+}
+
 type ViewMode = "table" | "kanban";
-type ViewPreset = "all" | "mine" | "review" | "temp";
+type ViewPreset = "all" | "mine" | "reported" | "review" | "temp";
+type GroupByMode = "epic" | "status" | "assignee" | "reporter" | "flat";
+type SortByMode = "default" | "priority" | "updated" | "id";
 
 const VIEW_MODE_KEY = "flow.ticketViewMode";
+const GROUP_BY_KEY = "flow.ticketGroupBy";
+const SORT_BY_KEY = "flow.ticketSortBy";
+
+const GROUP_BY_OPTIONS: { value: GroupByMode; label: string }[] = [
+  { value: "epic", label: "按母单分组" },
+  { value: "status", label: "按状态分组" },
+  { value: "assignee", label: "按负责人分组" },
+  { value: "reporter", label: "按提单人分组" },
+  { value: "flat", label: "平铺显示" },
+];
+
+const SORT_BY_OPTIONS: { value: SortByMode; label: string }[] = [
+  { value: "default", label: "默认排序" },
+  { value: "priority", label: "按优先级" },
+  { value: "updated", label: "按更新时间" },
+  { value: "id", label: "按单号" },
+];
 
 function loadViewMode(): ViewMode {
   try {
@@ -34,6 +91,87 @@ function loadViewMode(): ViewMode {
   } catch {
     return "table";
   }
+}
+
+function loadGroupBy(): GroupByMode {
+  try {
+    const raw = localStorage.getItem(GROUP_BY_KEY);
+    if (raw === "epic" || raw === "status" || raw === "assignee" || raw === "reporter" || raw === "flat") {
+      return raw;
+    }
+  } catch { /* ignore */ }
+  return "epic";
+}
+
+function loadSortBy(): SortByMode {
+  try {
+    const raw = localStorage.getItem(SORT_BY_KEY);
+    if (raw === "default" || raw === "priority" || raw === "updated" || raw === "id") {
+      return raw;
+    }
+  } catch { /* ignore */ }
+  return "default";
+}
+
+function matchesPersonFilter(candidate: string, filter: string, members: TeamMemberRecord[]): boolean {
+  const clean = candidate.trim();
+  if (filter === "__unassigned__") return !clean;
+  if (!clean) return false;
+  if (clean === filter) return true;
+  const matchedMember = members.find(m => isAssignedTo(filter, m));
+  return matchedMember ? isAssignedTo(clean, matchedMember) : false;
+}
+
+function collectPersonOptions(
+  values: string[],
+  members: TeamMemberRecord[],
+  self?: TeamMemberRecord,
+  includeUnassigned = false,
+): { value: string; label: string }[] {
+  const seen = new Set<string>();
+  const options: { value: string; label: string; isSelf: boolean }[] = [];
+  let hasEmpty = false;
+  for (const raw of values) {
+    const clean = raw.trim();
+    if (!clean) {
+      hasEmpty = true;
+      continue;
+    }
+    const member = members.find(m => isAssignedTo(clean, m));
+    const canonical = member ? member.name : clean;
+    const dedupeKey = member ? `member:${member.id}` : `raw:${clean.toLowerCase()}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    const isSelf = isAssignedTo(canonical, self);
+    options.push({
+      value: canonical,
+      label: isSelf ? `${canonical} (我)` : canonical,
+      isSelf,
+    });
+  }
+  options.sort((a, b) => {
+    if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
+    return a.value.localeCompare(b.value, "zh-CN");
+  });
+  const result = options.map(({ value, label }) => ({ value, label }));
+  if (includeUnassigned && hasEmpty) {
+    result.push({ value: "__unassigned__", label: "未指派" });
+  }
+  return result;
+}
+
+export function isDirtyWorktreeRunAlert(
+  autoRun?: EpicAutoRunRecord,
+  worktree?: WorktreeRecord,
+): boolean {
+  if (!autoRun || (autoRun.status !== "paused" && autoRun.status !== "failed")) return false;
+  const text = `${autoRun.lastError ?? ""} ${autoRun.delivery?.reason ?? ""}`;
+  if (/未提交|脏工作树|偏离验收时的提交/.test(text)) return true;
+  if (autoRun.delivery?.hasUncommittedChanges) return true;
+  if (worktree && !worktree.isMainCheckout && worktree.status === "dirty" && Boolean(autoRun.lastError)) {
+    return true;
+  }
+  return false;
 }
 
 export function TicketBoard({
@@ -55,19 +193,30 @@ export function TicketBoard({
   const hub = snap.teamHub;
 
   const [viewMode, setViewMode] = useState<ViewMode>(loadViewMode);
+  const [groupBy, setGroupBy] = useState<GroupByMode>(loadGroupBy);
+  const [sortBy, setSortBy] = useState<SortByMode>(loadSortBy);
   const [preset, setPreset] = useState<ViewPreset>("all");
   const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState<"" | TicketKind>("");
   const [priorityFilter, setPriorityFilter] = useState("");
   const [statusFilter, setStatusFilter] = useState("");
+  const [assigneeFilter, setAssigneeFilter] = useState("");
+  const [reviewerFilter, setReviewerFilter] = useState("");
+  const [reporterFilter, setReporterFilter] = useState("");
+  const [tagFilter, setTagFilter] = useState("");
+  const [onlyMyReview, setOnlyMyReview] = useState(false);
 
   const [creatingTemp, setCreatingTemp] = useState(false);
   const [quickDialogSeed, setQuickDialogSeed] = useState<QuickTicketSeed | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [busyTicketKey, setBusyTicketKey] = useState<string | null>(null);
   const [busyEpicKey, setBusyEpicKey] = useState<string | null>(null);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [batchClaiming, setBatchClaiming] = useState(false);
 
   // Collapsible states
   const [collapsedEpics, setCollapsedEpics] = useState<Record<string, boolean>>({});
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [tempCollapsed, setTempCollapsed] = useState(false);
 
   // Drawer selection (projectId + ticketId avoids cross-project E-01-T1 collisions)
@@ -81,6 +230,7 @@ export function TicketBoard({
   const [inlineProjectId, setInlineProjectId] = useState(wt.projectId);
   const [inlineEpicId, setInlineEpicId] = useState("");
   const [inlineTitle, setInlineTitle] = useState("");
+  const [inlineKind, setInlineKind] = useState<TicketKind>(DEFAULT_FORMAL_TICKET_KIND);
   const [inlinePriority, setInlinePriority] = useState<TicketPriority>("P1");
   const [inlineAssignee, setInlineAssignee] = useState(hub.self?.name ?? "");
   const [inlineBusy, setInlineBusy] = useState(false);
@@ -95,11 +245,40 @@ export function TicketBoard({
     try { localStorage.setItem(VIEW_MODE_KEY, mode); } catch { /* ignore */ }
   };
 
+  const changeGroupBy = (next: GroupByMode) => {
+    setGroupBy(next);
+    try { localStorage.setItem(GROUP_BY_KEY, next); } catch { /* ignore */ }
+  };
+
+  const changeSortBy = (next: SortByMode) => {
+    setSortBy(next);
+    try { localStorage.setItem(SORT_BY_KEY, next); } catch { /* ignore */ }
+  };
+
   const resetFilters = () => {
     setQuery("");
+    setKindFilter("");
     setPriorityFilter("");
     setStatusFilter("");
+    setAssigneeFilter("");
+    setReviewerFilter("");
+    setReporterFilter("");
+    setTagFilter("");
+    setOnlyMyReview(false);
   };
+
+  const epicsByKey = useMemo(
+    () => new Map(epics.map(e => [ticketKey(e), e])),
+    [epics]
+  );
+
+  const epicOf = (ticket: Pick<TeamTicketRecord, "projectId" | "epicId">) =>
+    epicsByKey.get(`${ticket.projectId}:${ticket.epicId}`);
+
+  const reporterOf = (ticket: TeamTicketRecord) => resolveTicketReporter(ticket, epicOf(ticket));
+  const reviewerOf = (ticket: TeamTicketRecord) => resolveTicketReviewer(ticket, epicOf(ticket));
+  const isMyReview = (ticket: TeamTicketRecord) =>
+    ticket.status === "in_review" && isAssignedTo(reviewerOf(ticket), hub.self);
 
   const projectNames = useMemo(
     () => new Map(snap.projects.map(p => [p.id, p.name])),
@@ -173,9 +352,20 @@ export function TicketBoard({
     () => tickets.filter(t => isAssignedTo(t.assignee, hub.self)).length,
     [tickets, hub.self]
   );
+  const reportedCount = useMemo(
+    () => tickets.filter(t => isAssignedTo(resolveTicketReporter(t, epicsByKey.get(`${t.projectId}:${t.epicId}`)), hub.self)).length,
+    [tickets, epicsByKey, hub.self]
+  );
   const reviewCount = useMemo(
     () => tickets.filter(t => t.status === "in_review").length,
     [tickets]
+  );
+  const myReviewCount = useMemo(
+    () => tickets.filter(t =>
+      t.status === "in_review" &&
+      isAssignedTo(resolveTicketReviewer(t, epicsByKey.get(`${t.projectId}:${t.epicId}`)), hub.self)
+    ).length,
+    [tickets, epicsByKey, hub.self]
   );
   const activeTempsCount = useMemo(
     () => temps.filter(t => t.status !== "done").length,
@@ -186,38 +376,95 @@ export function TicketBoard({
     [temps]
   );
 
+  // Dynamic filter dropdown options
+  const assigneeOptions = useMemo(
+    () => collectPersonOptions(tickets.map(t => t.assignee ?? ""), hub.members, hub.self, true),
+    [tickets, hub.members, hub.self]
+  );
+  const reviewerOptions = useMemo(
+    () => collectPersonOptions(
+      tickets.map(t => resolveTicketReviewer(t, epicsByKey.get(`${t.projectId}:${t.epicId}`))),
+      hub.members,
+      hub.self,
+    ),
+    [tickets, epicsByKey, hub.members, hub.self]
+  );
+  const reporterOptions = useMemo(
+    () => collectPersonOptions(
+      tickets.map(t => resolveTicketReporter(t, epicsByKey.get(`${t.projectId}:${t.epicId}`))),
+      hub.members,
+      hub.self,
+    ),
+    [tickets, epicsByKey, hub.members, hub.self]
+  );
+  const tagOptions = useMemo(() => {
+    const set = new Set<string>();
+    for (const t of tickets) {
+      for (const tag of t.tags ?? []) {
+        if (tag.trim()) set.add(tag.trim());
+      }
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, "zh-CN"));
+  }, [tickets]);
+
   const needle = query.trim().toLowerCase();
 
   const filteredTickets = useMemo(() => {
     if (preset === "temp") return [];
     return tickets.filter(t => {
+      const epic = epicsByKey.get(`${t.projectId}:${t.epicId}`);
+      const reporter = resolveTicketReporter(t, epic);
+      const reviewer = resolveTicketReviewer(t, epic);
+      const kind = resolveTicketKind(t.kind, DEFAULT_FORMAL_TICKET_KIND);
+
       if (preset === "mine" && !isAssignedTo(t.assignee, hub.self)) return false;
-      if (preset === "review" && t.status !== "in_review") return false;
+      if (preset === "reported" && !isAssignedTo(reporter, hub.self)) return false;
+      if (preset === "review") {
+        if (t.status !== "in_review") return false;
+        if (onlyMyReview && !isAssignedTo(reviewer, hub.self)) return false;
+      }
+      if (kindFilter && kind !== kindFilter) return false;
       if (priorityFilter && t.priority !== priorityFilter) return false;
       if (statusFilter) {
         if (["pending_handoff", "local_fixing"].includes(statusFilter)) return false;
         if (t.status !== statusFilter) return false;
       }
+      if (assigneeFilter && !matchesPersonFilter(t.assignee ?? "", assigneeFilter, hub.members)) return false;
+      if (reviewerFilter && !matchesPersonFilter(reviewer, reviewerFilter, hub.members)) return false;
+      if (reporterFilter && !matchesPersonFilter(reporter, reporterFilter, hub.members)) return false;
+      if (tagFilter && !(t.tags ?? []).includes(tagFilter)) return false;
       if (needle) {
         const projName = (projectNames.get(t.projectId) ?? "").toLowerCase();
+        const kindHit = TICKET_KIND_KEYWORDS[kind].some(kw => kw.includes(needle) || needle.includes(kw));
+        const tagHit = (t.tags ?? []).some(tag => tag.toLowerCase().includes(needle));
         const hit =
+          kindHit ||
+          tagHit ||
           t.id.toLowerCase().includes(needle) ||
           t.title.toLowerCase().includes(needle) ||
           (t.assignee ?? "").toLowerCase().includes(needle) ||
+          reporter.toLowerCase().includes(needle) ||
+          reviewer.toLowerCase().includes(needle) ||
           (t.agentSpec?.providerId ?? "").toLowerCase().includes(needle) ||
           (t.agentSpec?.model ?? "").toLowerCase().includes(needle) ||
           t.useCase.toLowerCase().includes(needle) ||
+          (t.description ?? "").toLowerCase().includes(needle) ||
           projName.includes(needle);
         if (!hit) return false;
       }
       return true;
     });
-  }, [tickets, preset, hub.self, priorityFilter, statusFilter, needle, projectNames]);
+  }, [
+    tickets, epicsByKey, preset, hub.self, hub.members, onlyMyReview, kindFilter, priorityFilter, statusFilter,
+    assigneeFilter, reviewerFilter, reporterFilter, tagFilter, needle, projectNames,
+  ]);
 
   const filteredTemps = useMemo(() => {
-    if (preset === "mine" || preset === "review") return [];
+    if (preset === "mine" || preset === "reported" || preset === "review") return [];
     if (statusFilter && ["open", "in_progress", "in_review"].includes(statusFilter)) return [];
     return temps.filter(t => {
+      const kind = resolveTicketKind(t.kind, DEFAULT_TEMP_TICKET_KIND);
+      if (kindFilter && kind !== kindFilter) return false;
       if (priorityFilter && t.priority !== priorityFilter) return false;
       if (statusFilter) {
         if (t.status !== statusFilter) return false;
@@ -226,7 +473,9 @@ export function TicketBoard({
       }
       if (needle) {
         const projName = (projectNames.get(t.projectId) ?? "").toLowerCase();
+        const kindHit = TICKET_KIND_KEYWORDS[kind].some(kw => kw.includes(needle) || needle.includes(kw));
         const hit =
+          kindHit ||
           t.id.toLowerCase().includes(needle) ||
           t.title.toLowerCase().includes(needle) ||
           t.summary.toLowerCase().includes(needle) ||
@@ -235,7 +484,38 @@ export function TicketBoard({
       }
       return true;
     });
-  }, [temps, preset, priorityFilter, statusFilter, needle, projectNames]);
+  }, [temps, preset, kindFilter, priorityFilter, statusFilter, needle, projectNames]);
+
+  const compareTickets = (a: TeamTicketRecord, b: TeamTicketRecord, context: "epic" | "table" | "kanban"): number => {
+    if (preset === "review" && sortBy === "default") {
+      const am = isMyReview(a);
+      const bm = isMyReview(b);
+      if (am !== bm) return am ? -1 : 1;
+    }
+    if (sortBy === "priority") {
+      const pa = PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
+      if (pa !== 0) return pa;
+      const ua = b.updatedAt.localeCompare(a.updatedAt);
+      return ua !== 0 ? ua : a.id.localeCompare(b.id, "en", { numeric: true });
+    }
+    if (sortBy === "updated") {
+      const ua = b.updatedAt.localeCompare(a.updatedAt);
+      return ua !== 0 ? ua : a.id.localeCompare(b.id, "en", { numeric: true });
+    }
+    if (sortBy === "id") {
+      return a.id.localeCompare(b.id, "en", { numeric: true });
+    }
+    // default sort
+    if (context === "kanban") {
+      const pa = PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
+      return pa !== 0 ? pa : b.updatedAt.localeCompare(a.updatedAt);
+    }
+    if (context === "epic") {
+      return a.id.localeCompare(b.id, "en", { numeric: true });
+    }
+    const epicCmp = b.epicId.localeCompare(a.epicId, "en", { numeric: true });
+    return epicCmp !== 0 ? epicCmp : a.id.localeCompare(b.id, "en", { numeric: true });
+  };
 
   // Siblings lookup by projectId:epicId for prerequisite checks
   const siblingsByEpic = useMemo(() => {
@@ -251,6 +531,91 @@ export function TicketBoard({
     }
     return map;
   }, [tickets]);
+
+  const claimStateByKey = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getTicketClaimState>>();
+    for (const t of filteredTickets) {
+      const siblings = siblingsByEpic.get(`${t.projectId}:${t.epicId}`) ?? [t];
+      map.set(ticketKey(t), getTicketClaimState(t, siblings, hub, snap.worktrees));
+    }
+    return map;
+  }, [filteredTickets, siblingsByEpic, hub, snap.worktrees]);
+
+  const visibleClaimableTickets = useMemo(
+    () => filteredTickets.filter(t => claimStateByKey.get(ticketKey(t))?.canClaim),
+    [filteredTickets, claimStateByKey]
+  );
+
+  const visibleClaimableKeySet = useMemo(
+    () => new Set(visibleClaimableTickets.map(ticketKey)),
+    [visibleClaimableTickets]
+  );
+
+  const selectedKeySet = useMemo(
+    () => new Set(selectedKeys.filter(k => visibleClaimableKeySet.has(k))),
+    [selectedKeys, visibleClaimableKeySet]
+  );
+
+  const selectedClaimableTickets = useMemo(
+    () => visibleClaimableTickets.filter(t => selectedKeySet.has(ticketKey(t))),
+    [visibleClaimableTickets, selectedKeySet]
+  );
+
+  const toggleSelectTicket = (key: string) => {
+    if (!visibleClaimableKeySet.has(key)) return;
+    setSelectedKeys(prev => {
+      const cleaned = prev.filter(k => visibleClaimableKeySet.has(k));
+      return cleaned.includes(key) ? cleaned.filter(k => k !== key) : [...cleaned, key];
+    });
+  };
+
+  const toggleSelectTickets = (keys: string[]) => {
+    const valid = keys.filter(k => visibleClaimableKeySet.has(k));
+    if (!valid.length) return;
+    setSelectedKeys(prev => {
+      const cleaned = prev.filter(k => visibleClaimableKeySet.has(k));
+      const allSelected = valid.every(k => cleaned.includes(k));
+      if (allSelected) {
+        const drop = new Set(valid);
+        return cleaned.filter(k => !drop.has(k));
+      }
+      const merged = new Set(cleaned);
+      for (const k of valid) merged.add(k);
+      return [...merged];
+    });
+  };
+
+  const selectAllVisibleClaimable = () => {
+    setSelectedKeys(visibleClaimableTickets.map(ticketKey));
+  };
+
+  const clearBatchSelection = () => {
+    setSelectedKeys([]);
+  };
+
+  const runBatchClaim = async () => {
+    if (batchClaiming || !selectedClaimableTickets.length) return;
+    setBatchClaiming(true);
+    try {
+      const targets = selectedClaimableTickets;
+      const { claimed, failed } = await batchClaimTickets(targets, wt);
+      if (claimed.length) {
+        const claimedKeySet = new Set(claimed.map(c => ticketKey(c.ticket)));
+        setSelectedKeys(prev => prev.filter(k => !claimedKeySet.has(k)));
+      }
+      if (claimed.length && !failed.length) {
+        notice(`已批量认领 ${claimed.length} 张单子（${claimed.map(c => c.ticket.id).join("、")}），已分别准备隔离工作区与会话`);
+      } else if (claimed.length && failed.length) {
+        const firstFail = failed[0];
+        notice(`已批量认领 ${claimed.length} 张单子，${failed.length} 张未能认领（${firstFail.ticketId}：${firstFail.reason}）`);
+      } else if (failed.length) {
+        const firstFail = failed[0];
+        throw new Error(`批量认领失败（${firstFail.ticketId}：${firstFail.reason}）`);
+      }
+    } finally {
+      setBatchClaiming(false);
+    }
+  };
 
   const sortedEpics = useMemo(() => {
     return epics.toSorted((a, b) => {
@@ -359,9 +724,12 @@ export function TicketBoard({
         projectId: inlineTargetProjectId,
         epicId: validInlineEpicId || undefined,
         title: cleanTitle,
+        kind: inlineKind,
         priority: inlinePriority,
         useCase: cleanTitle.slice(0, 200),
         assignee: inlineAssignee.trim() || undefined,
+        reporter: hub.self?.name || undefined,
+        reviewer: hub.self?.name || undefined,
         acceptance: ["完成功能实现并通过验收"],
       });
       setInlineTitle("");
@@ -391,7 +759,10 @@ export function TicketBoard({
     });
   };
 
-  const hasFilters = Boolean(query || priorityFilter || statusFilter);
+  const hasFilters = Boolean(
+    query || kindFilter || priorityFilter || statusFilter || assigneeFilter || reviewerFilter || reporterFilter || tagFilter || onlyMyReview
+  );
+  const tableColSpan = scope === "all" ? 11 : 10;
   const splitTargetWt = worktreeForProject(wt.projectId, wt) ?? wt;
   const currentProject = snap.projects.find(p => p.id === wt.projectId);
   const memoryCount = scope === "all"
@@ -406,7 +777,11 @@ export function TicketBoard({
     return map;
   }, [snap.epicAutoRuns]);
 
-  const runEpicAutoAction = async (epic: TicketEpicRecord, action: "start" | "stop") => {
+  const runEpicAutoAction = async (
+    epic: TicketEpicRecord,
+    action: "start" | "stop",
+    options?: { checkpointDirty?: boolean },
+  ) => {
     const eKey = ticketKey(epic);
     if (busyEpicKey === eKey) return;
     setBusyEpicKey(eKey);
@@ -418,8 +793,15 @@ export function TicketBoard({
         epicId: epic.id,
         action,
         baseWorktreeId: baseWt?.id,
+        ...(options?.checkpointDirty ? { checkpointDirty: true } : {}),
       });
-      notice(action === "start" ? `${epic.id} 已启动自动连跑` : `${epic.id} 已暂停连跑`);
+      notice(
+        action === "stop"
+          ? `${epic.id} 已暂停连跑`
+          : options?.checkpointDirty
+            ? `${epic.id} 已触发一键收口提交并继续连跑`
+            : `${epic.id} 已启动自动连跑`
+      );
     } finally {
       setBusyEpicKey(prev => (prev === eKey ? null : prev));
     }
@@ -481,6 +863,14 @@ export function TicketBoard({
     const hasRunAlert = autoRun?.status === "paused" || autoRun?.status === "failed";
     const showInterruptedAlert = !hasRunAlert && Boolean(interruptedEntry);
     const shouldResumeLabel = hasRunAlert || showInterruptedAlert;
+    const epicWorktreeId = autoRun?.worktreeId ?? siblings.find(t => t.worktreeId)?.worktreeId;
+    const epicWorktree = epicWorktreeId
+      ? snap.worktrees.find(w => w.id === epicWorktreeId && w.status !== "archived")
+      : undefined;
+    const showDirtyCheckpointBtn =
+      hasRunAlert &&
+      isDirtyWorktreeRunAlert(autoRun, epicWorktree) &&
+      (unfinishedMine.length > 0 || siblings.some(t => t.status === "done" || t.status === "in_review"));
 
     return <div className="epic-autorun-controls" onClick={e => e.stopPropagation()}>
       {hasRunAlert && (
@@ -503,6 +893,19 @@ export function TicketBoard({
             <span className="truncate">{autoRun.lastError || "连跑已暂停"}</span>
           </span>
         )
+      )}
+
+      {showDirtyCheckpointBtn && (
+        <button
+          type="button"
+          className="epic-autorun-btn is-checkpoint"
+          disabled={busy}
+          title="先执行前序已完成子单验收并安全收口提交隔离工作树未提交改动，随后自动继续连跑"
+          onClick={() => report(runEpicAutoAction(epic, "start", { checkpointDirty: true }))}
+        >
+          <GitCommitHorizontal size={12}/>
+          <span>{busy ? "收口续跑中…" : "一键收口提交并继续连跑"}</span>
+        </button>
       )}
 
       {showInterruptedAlert && interruptedEntry && (
@@ -565,16 +968,14 @@ export function TicketBoard({
   const renderPrimaryAction = (ticket: TeamTicketRecord, siblings: TeamTicketRecord[]) => {
     const key = ticketKey(ticket);
     const busy = busyTicketKey === key;
-    const mine = isAssignedTo(ticket.assignee, hub.self);
     const localCheckout = snap.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
     const previewWt = resolveTicketPreviewWorktree(ticket, snap);
     const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
     const isPreviewingThis = Boolean(previewWt && activePreview?.sourceWorktreeId === previewWt.id);
     const isPreviewingOther = Boolean(previewWt && activePreview && activePreview.sourceWorktreeId !== previewWt.id);
     const otherSource = isPreviewingOther && activePreview ? previewSourceInfo(snap, activePreview) : undefined;
-    const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
-    const canStart = ticket.status === "open" || (ticket.status === "in_progress" && mine && !localCheckout);
-    const otherOwner = hub.paired && !mine && !!ticket.assignee;
+    const claimState = claimStateByKey.get(key) ?? getTicketClaimState(ticket, siblings, hub, snap.worktrees);
+    const { canStart, waiting, otherOwner } = claimState;
     const canReview = ticket.status === "in_review" || (ticket.uiVerify && ticket.uiVerify.mode !== "none");
 
     return <div className="bitable-actions-cell" onClick={e => e.stopPropagation()}>
@@ -610,7 +1011,7 @@ export function TicketBoard({
         <button
           type="button"
           className="bitable-action-btn is-primary"
-          disabled={busy || !!waiting.length || otherOwner}
+          disabled={busy || batchClaiming || !!waiting.length || otherOwner}
           title={otherOwner ? "请由指定负责人开工，或先改派" : waiting.length ? "请先完成前置单 " + waiting.join("、") : undefined}
           onClick={() => report(runTicketAction(ticket, () => startTicket(ticket, wt)))}
         >
@@ -655,27 +1056,372 @@ export function TicketBoard({
     </div>;
   };
 
+  const renderTicketRow = (ticket: TeamTicketRecord, siblings: TeamTicketRecord[]) => {
+    const tKey = ticketKey(ticket);
+    const epic = epicOf(ticket);
+    const reporter = resolveTicketReporter(ticket, epic);
+    const claimState = claimStateByKey.get(tKey) ?? getTicketClaimState(ticket, siblings, hub, snap.worktrees);
+    const waiting = claimState.waiting;
+    const checkedCount = ticket.acceptance.filter(i => i.checked).length;
+    const isSelected = activeTicket?.projectId === ticket.projectId && activeTicket?.id === ticket.id;
+    const myReview = isMyReview(ticket);
+    const isBatchChecked = selectedKeySet.has(tKey);
+    const visibleTags = ticket.tags?.slice(0, 3) ?? [];
+    const extraTagCount = Math.max(0, (ticket.tags?.length ?? 0) - visibleTags.length);
+
+    return <tr
+      key={tKey}
+      id={`formal-${ticket.projectId}-${ticket.id}`}
+      tabIndex={0}
+      className={
+        "bitable-row" +
+        (isSelected ? " is-selected" : "") +
+        (myReview ? " is-my-review" : "") +
+        (isBatchChecked ? " is-batch-checked" : "")
+      }
+      onClick={() => setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id })}
+      onKeyDown={e => {
+        if (e.key === "Enter" && e.target === e.currentTarget) {
+          setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id });
+        }
+      }}
+    >
+      <td className="col-select" onClick={e => e.stopPropagation()}>
+        <input
+          type="checkbox"
+          className="bitable-checkbox"
+          aria-label={`选择认领 ${ticket.id}`}
+          title={claimState.canClaim ? `勾选以批量认领 ${ticket.id}` : claimState.reason}
+          checked={isBatchChecked}
+          disabled={!claimState.canClaim || batchClaiming}
+          onChange={() => toggleSelectTicket(tKey)}
+        />
+      </td>
+      <td className="col-id">
+        <div className="bitable-id-cell">
+          <code>{ticket.id}</code>
+          {waiting.length > 0 && (
+            <span className="ticket-block" title={`等待前置单 ${waiting.join("、")} 完成`}>
+              阻塞
+            </span>
+          )}
+        </div>
+      </td>
+      <td className="col-title">
+        <div className="bitable-title-cell">
+          <TicketKindBadge kind={ticket.kind} compact/>
+          <span className="bitable-title-text truncate" title={ticket.title}>{ticket.title}</span>
+          {myReview && (
+            <span className="bitable-my-review-badge" title="该单子已提交验收，当前验收人为你">
+              待我验收
+            </span>
+          )}
+          {visibleTags.map(tag => (
+            <button
+              key={tag}
+              type="button"
+              className={"ticket-tag-pill" + (tagFilter === tag ? " is-active" : "")}
+              title={`按标签「${tag}」筛选`}
+              onClick={e => {
+                e.stopPropagation();
+                setTagFilter(prev => prev === tag ? "" : tag);
+              }}
+            >
+              #{tag}
+            </button>
+          ))}
+          {extraTagCount > 0 && (
+            <span className="ticket-tag-pill is-more" title={ticket.tags?.slice(3).join("、")}>
+              +{extraTagCount}
+            </span>
+          )}
+          {renderSessionHealthBadge(ticket)}
+          {ticket.agentSpec && <TicketAgentBadge spec={ticket.agentSpec}/>}
+          {!!ticket.attachments?.length && (
+            <span className="bitable-meta-tag" title={`${ticket.attachments.length} 个附件`}>
+              <Paperclip size={11}/>{ticket.attachments.length}
+            </span>
+          )}
+          {ticket.linkedTempRef && (
+            <span className="bitable-meta-tag is-temp"
+              title={`源自 ${ticket.linkedTempRef.reporter} 临时单 ${ticket.linkedTempRef.tempId}`}>
+              {ticket.linkedTempRef.tempId}
+            </span>
+          )}
+          {ticket.branch && (
+            <span className="bitable-meta-tag" title={`关联分支：${ticket.branch}`}>
+              <GitBranch size={11}/>
+            </span>
+          )}
+        </div>
+      </td>
+      {scope === "all" && (
+        <td className="col-project">
+          <ProjectBadge projectId={ticket.projectId}/>
+        </td>
+      )}
+      <td className="col-priority" onClick={e => e.stopPropagation()}>
+        <select
+          aria-label={`${ticket.id} 优先级`}
+          className="bitable-priority-select"
+          data-priority={ticket.priority}
+          value={ticket.priority}
+          onChange={e => report(flow().dispatchCommand({
+            type: "ticket.update",
+            projectId: ticket.projectId,
+            ticketId: ticket.id,
+            priority: e.target.value as TicketPriority,
+          }))}
+        >
+          {PRIORITIES.map(p => <option key={p} value={p}>{p}</option>)}
+        </select>
+      </td>
+      <td className="col-status" onClick={e => e.stopPropagation()}>
+        <select
+          aria-label={`${ticket.id} 状态`}
+          className="bitable-status-select"
+          data-status={ticket.status}
+          value={ticket.status}
+          onChange={e => report(setTicketStatus(ticket, e.target.value as TicketStatus))}
+        >
+          {STATUS_KEYS.map(k => <option key={k} value={k}>{STATUS_LABELS[k]}</option>)}
+        </select>
+      </td>
+      <td className="col-assignee" onClick={e => e.stopPropagation()}>
+        <InlineAssigneeCell ticket={ticket}/>
+      </td>
+      <td className="col-reviewer" onClick={e => e.stopPropagation()}>
+        <InlineReviewerCell ticket={ticket} epic={epic}/>
+      </td>
+      <td className="col-reporter">
+        <span
+          className="bitable-reporter-pill"
+          data-mine={isAssignedTo(reporter, hub.self)}
+          title={reporter ? `提单人：${reporter}` : "未记录提单人"}
+        >
+          <span className="person-avatar">{(reporter || "?").slice(0, 1).toUpperCase()}</span>
+          <span className="truncate">{reporter || "未记录"}</span>
+        </span>
+      </td>
+      <td className="col-checks">
+        <button
+          type="button"
+          className="bitable-check-pill"
+          data-complete={checkedCount === ticket.acceptance.length && ticket.acceptance.length > 0}
+          title="打开右侧详情抽屉查看与勾选验收项"
+          onClick={e => {
+            e.stopPropagation();
+            setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id });
+          }}
+        >
+          <CheckSquare size={11}/>
+          <span>{checkedCount}/{ticket.acceptance.length}</span>
+        </button>
+      </td>
+      <td className="col-actions">
+        {renderPrimaryAction(ticket, siblings)}
+      </td>
+    </tr>;
+  };
+
+  const renderGroupedTableBodies = () => {
+    if (groupBy === "flat") {
+      const sorted = filteredTickets.toSorted((a, b) => compareTickets(a, b, "table"));
+      if (!sorted.length) return null;
+      return <tbody className="bitable-flat-body">
+        {sorted.map(ticket => renderTicketRow(ticket, siblingsByEpic.get(`${ticket.projectId}:${ticket.epicId}`) ?? [ticket]))}
+      </tbody>;
+    }
+
+    if (groupBy === "status") {
+      return STATUS_KEYS.map(st => {
+        const shown = filteredTickets
+          .filter(t => t.status === st)
+          .toSorted((a, b) => compareTickets(a, b, "table"));
+        if (!shown.length) return null;
+        const gKey = `status:${st}`;
+        const collapsed = !!collapsedGroups[gKey];
+        return <tbody key={gKey} className="bitable-epic-group">
+          <tr className="bitable-group-row">
+            <td colSpan={tableColSpan}>
+              <div className="bitable-group-bar">
+                <button
+                  type="button"
+                  className="bitable-group-toggle"
+                  aria-expanded={!collapsed}
+                  onClick={() => setCollapsedGroups(prev => ({ ...prev, [gKey]: !collapsed }))}
+                >
+                  {collapsed ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}
+                  <span className="kanban-status-dot" data-status={st}/>
+                  <span>{STATUS_LABELS[st]}</span>
+                </button>
+                <span className="kanban-col-count">{shown.length} 张</span>
+              </div>
+            </td>
+          </tr>
+          {!collapsed && shown.map(ticket =>
+            renderTicketRow(ticket, siblingsByEpic.get(`${ticket.projectId}:${ticket.epicId}`) ?? [ticket])
+          )}
+        </tbody>;
+      });
+    }
+
+    if (groupBy === "assignee" || groupBy === "reporter") {
+      const map = new Map<string, { label: string; isSelf: boolean; isEmpty: boolean; items: TeamTicketRecord[] }>();
+      for (const ticket of filteredTickets) {
+        const raw = groupBy === "assignee" ? (ticket.assignee ?? "") : reporterOf(ticket);
+        const clean = raw.trim();
+        const member = clean ? hub.members.find(m => isAssignedTo(clean, m)) : undefined;
+        const label = member ? member.name : (clean || (groupBy === "assignee" ? "未指派" : "未记录"));
+        const key = member ? `m:${member.id}` : clean ? `r:${clean.toLowerCase()}` : "__empty__";
+        const existing = map.get(key);
+        if (existing) {
+          existing.items.push(ticket);
+        } else {
+          map.set(key, {
+            label,
+            isSelf: Boolean(clean) && isAssignedTo(label, hub.self),
+            isEmpty: !clean,
+            items: [ticket],
+          });
+        }
+      }
+      const entries = [...map.entries()].sort(([, a], [, b]) => {
+        if (a.isEmpty !== b.isEmpty) return a.isEmpty ? 1 : -1;
+        if (a.isSelf !== b.isSelf) return a.isSelf ? -1 : 1;
+        return a.label.localeCompare(b.label, "zh-CN");
+      });
+      return entries.map(([key, group]) => {
+        const gKey = `${groupBy}:${key}`;
+        const collapsed = !!collapsedGroups[gKey];
+        const shown = group.items.toSorted((a, b) => compareTickets(a, b, "table"));
+        const doneCount = shown.filter(t => t.status === "done").length;
+        const pct = shown.length ? Math.round((doneCount / shown.length) * 100) : 0;
+        return <tbody key={gKey} className="bitable-epic-group">
+          <tr className="bitable-group-row">
+            <td colSpan={tableColSpan}>
+              <div className="bitable-group-bar">
+                <button
+                  type="button"
+                  className="bitable-group-toggle"
+                  aria-expanded={!collapsed}
+                  onClick={() => setCollapsedGroups(prev => ({ ...prev, [gKey]: !collapsed }))}
+                >
+                  {collapsed ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}
+                  <span className="person-avatar">{group.isEmpty ? "?" : group.label.slice(0, 1).toUpperCase()}</span>
+                  <span>{groupBy === "assignee" ? "负责人" : "提单人"}：{group.label}{group.isSelf ? "（我）" : ""}</span>
+                </button>
+                <span className="bitable-epic-progress">
+                  <span className="bitable-progress-track">
+                    <span className="bitable-progress-fill" style={{ width: `${pct}%` }}/>
+                  </span>
+                  <span>已完成 {doneCount}/{shown.length}</span>
+                </span>
+              </div>
+            </td>
+          </tr>
+          {!collapsed && shown.map(ticket =>
+            renderTicketRow(ticket, siblingsByEpic.get(`${ticket.projectId}:${ticket.epicId}`) ?? [ticket])
+          )}
+        </tbody>;
+      });
+    }
+
+    // Default: groupBy === "epic"
+    return sortedEpics.map(epic => {
+      const eKey = ticketKey(epic);
+      const siblings = siblingsByEpic.get(eKey) ?? [];
+      const shown = filteredTickets
+        .filter(t => t.projectId === epic.projectId && t.epicId === epic.id)
+        .toSorted((a, b) => compareTickets(a, b, "epic"));
+      if (!shown.length) return null;
+      const collapsed = !!collapsedEpics[eKey];
+      const doneCount = siblings.filter(t => t.status === "done").length;
+      const pct = siblings.length ? Math.round((doneCount / siblings.length) * 100) : 0;
+      const epicClaimableKeys = shown
+        .filter(t => claimStateByKey.get(ticketKey(t))?.canClaim)
+        .map(ticketKey);
+      const epicSelectedCount = epicClaimableKeys.filter(k => selectedKeySet.has(k)).length;
+
+      return <tbody key={eKey} className="bitable-epic-group">
+        <tr className="bitable-group-row">
+          <td colSpan={tableColSpan}>
+            <div className="bitable-group-bar">
+              {epicClaimableKeys.length > 0 && (
+                <TriCheckbox
+                  ariaLabel={`全选 ${epic.id} 可认领单子`}
+                  title={`选择 ${epic.id} 下 ${epicClaimableKeys.length} 张可认领单子`}
+                  checked={epicSelectedCount === epicClaimableKeys.length}
+                  indeterminate={epicSelectedCount > 0 && epicSelectedCount < epicClaimableKeys.length}
+                  disabled={batchClaiming}
+                  onChange={() => toggleSelectTickets(epicClaimableKeys)}
+                />
+              )}
+              <button
+                type="button"
+                className="bitable-group-toggle"
+                aria-expanded={!collapsed}
+                onClick={() => setCollapsedEpics(prev => ({ ...prev, [eKey]: !collapsed }))}
+              >
+                {collapsed ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}
+                {scope === "all" && <ProjectBadge projectId={epic.projectId}/>}
+                <span className="bitable-epic-title">{epic.id} · {epic.title}</span>
+              </button>
+              <span className="bitable-epic-progress" title={`子单已完成 ${doneCount}/${siblings.length}`}>
+                <span className="bitable-progress-track">
+                  <span className="bitable-progress-fill" style={{ width: `${pct}%` }}/>
+                </span>
+                <span>子单 {doneCount}/{siblings.length}</span>
+              </span>
+              <span className="bitable-epic-desc truncate" title={epic.summary}>{epic.summary}</span>
+              {renderEpicControls(epic, siblings)}
+              <button
+                type="button"
+                className="bitable-group-add"
+                onClick={() => openInlineCreate(epic.projectId, epic.id)}
+              >
+                <Plus size={12}/>添加子单
+              </button>
+            </div>
+          </td>
+        </tr>
+        {!collapsed && shown.map(ticket => renderTicketRow(ticket, siblings))}
+      </tbody>;
+    });
+  };
+
   return <div className="ticket-board-shell">
     {/* Feishu-style Top View Presets + Actions Bar */}
     <div className="feishu-topbar">
       <div className="feishu-presets" role="tablist" aria-label="单子快捷视图">
         <button type="button" role="tab" aria-selected={preset === "all"}
-          className="feishu-preset-tab" onClick={() => { setPreset("all"); if (["pending_handoff", "local_fixing"].includes(statusFilter)) setStatusFilter(""); }}>
+          className="feishu-preset-tab" onClick={() => { setPreset("all"); setOnlyMyReview(false); if (["pending_handoff", "local_fixing"].includes(statusFilter)) setStatusFilter(""); }}>
           <span>全部单子</span>
           <span className="preset-count">{tickets.length}</span>
         </button>
         <button type="button" role="tab" aria-selected={preset === "mine"}
-          className="feishu-preset-tab is-mine" onClick={() => { setPreset("mine"); if (["pending_handoff", "local_fixing"].includes(statusFilter)) setStatusFilter(""); }}>
+          className="feishu-preset-tab is-mine" onClick={() => { setPreset("mine"); setOnlyMyReview(false); if (["pending_handoff", "local_fixing"].includes(statusFilter)) setStatusFilter(""); }}>
           <span>指派给我</span>
           <span className="preset-count">{mineCount}</span>
         </button>
+        <button type="button" role="tab" aria-selected={preset === "reported"}
+          className="feishu-preset-tab is-reported" onClick={() => { setPreset("reported"); setOnlyMyReview(false); if (["pending_handoff", "local_fixing"].includes(statusFilter)) setStatusFilter(""); }}>
+          <span>我提的单子</span>
+          <span className="preset-count">{reportedCount}</span>
+        </button>
         <button type="button" role="tab" aria-selected={preset === "review"}
-          className="feishu-preset-tab" onClick={() => { setPreset("review"); setStatusFilter(""); }}>
+          className={"feishu-preset-tab is-review" + (myReviewCount > 0 ? " has-my-review" : "")}
+          onClick={() => { setPreset("review"); setStatusFilter(""); }}>
           <span>待验收</span>
+          {myReviewCount > 0 && (
+            <span className="preset-review-mine-badge" title={`其中 ${myReviewCount} 张待当前用户验收`}>
+              待我 {myReviewCount}
+            </span>
+          )}
           <span className="preset-count">{reviewCount}</span>
         </button>
         <button type="button" role="tab" aria-selected={preset === "temp"}
-          className="feishu-preset-tab" onClick={() => { setPreset("temp"); if (["open", "in_progress", "in_review"].includes(statusFilter)) setStatusFilter(""); }}>
+          className="feishu-preset-tab" onClick={() => { setPreset("temp"); setOnlyMyReview(false); if (["open", "in_progress", "in_review"].includes(statusFilter)) setStatusFilter(""); }}>
           <span>本地临时单</span>
           {pendingHandoffCount > 0 ? (
             <span className="preset-handoff-badge">待流转 · {pendingHandoffCount}</span>
@@ -723,14 +1469,16 @@ export function TicketBoard({
       </div>
     </div>
 
-    {/* Feishu-style Lightweight Filter Bar */}
+    {/* Feishu-style Multi-dimensional Filter, Group & Sort Bar */}
     <div className="feishu-filterbar">
       <div className="feishu-search">
         <Search size={13}/>
         <input
           aria-label="搜索单子"
           value={query}
-          placeholder={scope === "all" ? "搜索单号、标题、负责人、项目…" : "搜索单号、标题、负责人…"}
+          placeholder={scope === "all"
+            ? "搜单号、标题、类别、人员、标签、项目…"
+            : "搜单号、标题、类别、负责人/验收人/提单人、标签…"}
           onChange={e => setQuery(e.target.value)}
         />
         {query && (
@@ -739,6 +1487,11 @@ export function TicketBoard({
           </button>
         )}
       </div>
+
+      <select aria-label="类别筛选" value={kindFilter} onChange={e => setKindFilter(e.target.value as "" | TicketKind)}>
+        <option value="">全部类别</option>
+        {TICKET_KIND_KEYS.map(k => <option key={k} value={k}>{TICKET_KIND_LABELS[k]}</option>)}
+      </select>
 
       <select aria-label="优先级筛选" value={priorityFilter} onChange={e => setPriorityFilter(e.target.value)}>
         <option value="">全部优先级</option>
@@ -759,6 +1512,53 @@ export function TicketBoard({
         </select>
       )}
 
+      {preset !== "temp" && (
+        <>
+          <select aria-label="负责人筛选" value={assigneeFilter} onChange={e => setAssigneeFilter(e.target.value)}>
+            <option value="">全部负责人</option>
+            {assigneeOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
+
+          <select aria-label="验收人筛选" value={reviewerFilter} onChange={e => setReviewerFilter(e.target.value)}>
+            <option value="">全部验收人</option>
+            {reviewerOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
+
+          <select aria-label="提单人筛选" value={reporterFilter} onChange={e => setReporterFilter(e.target.value)}>
+            <option value="">全部提单人</option>
+            {reporterOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
+
+          <select aria-label="标签筛选" value={tagFilter} onChange={e => setTagFilter(e.target.value)}>
+            <option value="">全部标签</option>
+            {tagOptions.map(tag => <option key={tag} value={tag}>#{tag}</option>)}
+          </select>
+
+          <span className="feishu-filter-divider" aria-hidden="true"/>
+
+          <select
+            aria-label="分组方式"
+            className="feishu-view-pref-select"
+            disabled={viewMode === "kanban"}
+            title={viewMode === "kanban" ? "看板视图固定按状态分列" : "切换表格分组方式（自动记住偏好）"}
+            value={groupBy}
+            onChange={e => changeGroupBy(e.target.value as GroupByMode)}
+          >
+            {GROUP_BY_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
+
+          <select
+            aria-label="排序方式"
+            className="feishu-view-pref-select"
+            title="切换单子排序方式（自动记住偏好）"
+            value={sortBy}
+            onChange={e => changeSortBy(e.target.value as SortByMode)}
+          >
+            {SORT_BY_OPTIONS.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+          </select>
+        </>
+      )}
+
       {hasFilters && (
         <button type="button" className="feishu-filter-reset" onClick={resetFilters}>
           重置筛选
@@ -772,6 +1572,41 @@ export function TicketBoard({
           : `显示 ${filteredTickets.length} / ${tickets.length} 张正式单${scope === "all" ? ` · 跨 ${snap.projects.length} 个项目` : ""}`}
       </span>
     </div>
+
+    {preset !== "temp" && selectedClaimableTickets.length > 0 && (
+      <div className="ticket-batch-bar" role="region" aria-label="批量认领操作栏">
+        <span className="ticket-batch-count">
+          已选 <strong>{selectedClaimableTickets.length}</strong> 张可认领单子
+        </span>
+        <button
+          type="button"
+          className="primary"
+          disabled={batchClaiming || busyTicketKey !== null}
+          onClick={() => report(runBatchClaim())}
+        >
+          {batchClaiming ? <LoaderCircle size={13} className="animate-spin"/> : <Play size={12}/>}
+          <span>{batchClaiming ? "批量认领中…" : `批量认领开工 (${selectedClaimableTickets.length})`}</span>
+        </button>
+        {selectedClaimableTickets.length < visibleClaimableTickets.length && (
+          <button
+            type="button"
+            className="secondary"
+            disabled={batchClaiming}
+            onClick={selectAllVisibleClaimable}
+          >
+            全选可认领 ({visibleClaimableTickets.length})
+          </button>
+        )}
+        <button
+          type="button"
+          className="feishu-filter-reset"
+          disabled={batchClaiming}
+          onClick={clearBatchSelection}
+        >
+          取消选择
+        </button>
+      </div>
+    )}
 
     {creatingTemp && <TempTicketDialog wt={wt} close={() => setCreatingTemp(false)}/>}
     {selectedTemp && <TempTicketDialog wt={wt} temp={selectedTemp} close={() => setSelectedRef(null)}/>}
@@ -873,177 +1708,59 @@ export function TicketBoard({
               </section>
             )}
 
+            {preset === "review" && myReviewCount > 0 && (
+              <section className="review-focus-banner" aria-label="待我验收提示">
+                <CheckCircle2 size={14}/>
+                <strong>有 {myReviewCount} 张单子待你验收</strong>
+                <span className="review-focus-sub">已优先置顶并高亮标注，点击「对比验收」或行内抽屉即可核验。</span>
+                <span className="spacer"/>
+                <div className="review-focus-switch" role="group" aria-label="待验收范围">
+                  <button type="button" aria-pressed={!onlyMyReview} onClick={() => setOnlyMyReview(false)}>
+                    全部待验收 ({reviewCount})
+                  </button>
+                  <button type="button" aria-pressed={onlyMyReview} onClick={() => setOnlyMyReview(true)}>
+                    仅看待我验收 ({myReviewCount})
+                  </button>
+                </div>
+              </section>
+            )}
+
             {/* VIEW A: Feishu Multi-dimensional Table View */}
             {viewMode === "table" && (
               <div className="bitable-container">
                 <table className="bitable-table">
                   <thead>
                     <tr>
+                      <th className="col-select">
+                        <TriCheckbox
+                          ariaLabel="全选当前可认领单子"
+                          title={visibleClaimableTickets.length
+                            ? `全选当前可见的 ${visibleClaimableTickets.length} 张可认领单子`
+                            : "当前没有可认领的单子"}
+                          checked={visibleClaimableTickets.length > 0 && selectedClaimableTickets.length === visibleClaimableTickets.length}
+                          indeterminate={selectedClaimableTickets.length > 0 && selectedClaimableTickets.length < visibleClaimableTickets.length}
+                          disabled={batchClaiming || visibleClaimableTickets.length === 0}
+                          onChange={() => toggleSelectTickets(visibleClaimableTickets.map(ticketKey))}
+                        />
+                      </th>
                       <th className="col-id">单号</th>
                       <th className="col-title">标题</th>
                       {scope === "all" && <th className="col-project">项目</th>}
                       <th className="col-priority">优先级</th>
                       <th className="col-status">状态</th>
                       <th className="col-assignee">负责人</th>
+                      <th className="col-reviewer">验收人</th>
+                      <th className="col-reporter">提单人</th>
                       <th className="col-checks">验收进度</th>
                       <th className="col-actions">操作</th>
                     </tr>
                   </thead>
-                  {sortedEpics.map(epic => {
-                    const eKey = ticketKey(epic);
-                    const siblings = siblingsByEpic.get(eKey) ?? [];
-                    const shown = filteredTickets.filter(t => t.projectId === epic.projectId && t.epicId === epic.id)
-                      .sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
-                    if (!shown.length) return null;
-                    const collapsed = !!collapsedEpics[eKey];
-                    const doneCount = siblings.filter(t => t.status === "done").length;
-                    const pct = siblings.length ? Math.round((doneCount / siblings.length) * 100) : 0;
-                    const colSpan = scope === "all" ? 8 : 7;
-
-                    return <tbody key={eKey} className="bitable-epic-group">
-                      <tr className="bitable-group-row">
-                        <td colSpan={colSpan}>
-                          <div className="bitable-group-bar">
-                            <button
-                              type="button"
-                              className="bitable-group-toggle"
-                              aria-expanded={!collapsed}
-                              onClick={() => setCollapsedEpics(prev => ({ ...prev, [eKey]: !collapsed }))}
-                            >
-                              {collapsed ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}
-                              {scope === "all" && <ProjectBadge projectId={epic.projectId}/>}
-                              <span className="bitable-epic-title">{epic.id} · {epic.title}</span>
-                            </button>
-                            <span className="bitable-epic-progress" title={`子单已完成 ${doneCount}/${siblings.length}`}>
-                              <span className="bitable-progress-track">
-                                <span className="bitable-progress-fill" style={{ width: `${pct}%` }}/>
-                              </span>
-                              <span>子单 {doneCount}/{siblings.length}</span>
-                            </span>
-                            <span className="bitable-epic-desc truncate" title={epic.summary}>{epic.summary}</span>
-                            {renderEpicControls(epic, siblings)}
-                            <button
-                              type="button"
-                              className="bitable-group-add"
-                              onClick={() => openInlineCreate(epic.projectId, epic.id)}
-                            >
-                              <Plus size={12}/>添加子单
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                      {!collapsed && shown.map(ticket => {
-                        const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
-                        const checkedCount = ticket.acceptance.filter(i => i.checked).length;
-                        const isSelected = activeTicket?.projectId === ticket.projectId && activeTicket?.id === ticket.id;
-
-                        return <tr
-                          key={ticketKey(ticket)}
-                          id={`formal-${ticket.projectId}-${ticket.id}`}
-                          tabIndex={0}
-                          className={"bitable-row" + (isSelected ? " is-selected" : "")}
-                          onClick={() => setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id })}
-                          onKeyDown={e => {
-                            if (e.key === "Enter" && e.target === e.currentTarget) {
-                              setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id });
-                            }
-                          }}
-                        >
-                          <td className="col-id">
-                            <div className="bitable-id-cell">
-                              <code>{ticket.id}</code>
-                              {waiting.length > 0 && (
-                                <span className="ticket-block" title={`等待前置单 ${waiting.join("、")} 完成`}>
-                                  阻塞
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="col-title">
-                            <div className="bitable-title-cell">
-                              <span className="bitable-title-text truncate" title={ticket.title}>{ticket.title}</span>
-                              {renderSessionHealthBadge(ticket)}
-                              {ticket.agentSpec && <TicketAgentBadge spec={ticket.agentSpec}/>}
-                              {!!ticket.attachments?.length && (
-                                <span className="bitable-meta-tag" title={`${ticket.attachments.length} 个附件`}>
-                                  <Paperclip size={11}/>{ticket.attachments.length}
-                                </span>
-                              )}
-                              {ticket.linkedTempRef && (
-                                <span className="bitable-meta-tag is-temp"
-                                  title={`源自 ${ticket.linkedTempRef.reporter} 临时单 ${ticket.linkedTempRef.tempId}`}>
-                                  {ticket.linkedTempRef.tempId}
-                                </span>
-                              )}
-                              {ticket.branch && (
-                                <span className="bitable-meta-tag" title={`关联分支：${ticket.branch}`}>
-                                  <GitBranch size={11}/>
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          {scope === "all" && (
-                            <td className="col-project">
-                              <ProjectBadge projectId={ticket.projectId}/>
-                            </td>
-                          )}
-                          <td className="col-priority" onClick={e => e.stopPropagation()}>
-                            <select
-                              aria-label={`${ticket.id} 优先级`}
-                              className="bitable-priority-select"
-                              data-priority={ticket.priority}
-                              value={ticket.priority}
-                              onChange={e => report(flow().dispatchCommand({
-                                type: "ticket.update",
-                                projectId: ticket.projectId,
-                                ticketId: ticket.id,
-                                priority: e.target.value as TicketPriority,
-                              }))}
-                            >
-                              {PRIORITIES.map(p => <option key={p} value={p}>{p}</option>)}
-                            </select>
-                          </td>
-                          <td className="col-status" onClick={e => e.stopPropagation()}>
-                            <select
-                              aria-label={`${ticket.id} 状态`}
-                              className="bitable-status-select"
-                              data-status={ticket.status}
-                              value={ticket.status}
-                              onChange={e => report(setTicketStatus(ticket, e.target.value as TicketStatus))}
-                            >
-                              {STATUS_KEYS.map(k => <option key={k} value={k}>{STATUS_LABELS[k]}</option>)}
-                            </select>
-                          </td>
-                          <td className="col-assignee" onClick={e => e.stopPropagation()}>
-                            <InlineAssigneeCell ticket={ticket}/>
-                          </td>
-                          <td className="col-checks">
-                            <button
-                              type="button"
-                              className="bitable-check-pill"
-                              data-complete={checkedCount === ticket.acceptance.length && ticket.acceptance.length > 0}
-                              title="打开右侧详情抽屉查看与勾选验收项"
-                              onClick={e => {
-                                e.stopPropagation();
-                                setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id });
-                              }}
-                            >
-                              <CheckSquare size={11}/>
-                              <span>{checkedCount}/{ticket.acceptance.length}</span>
-                            </button>
-                          </td>
-                          <td className="col-actions">
-                            {renderPrimaryAction(ticket, siblings)}
-                          </td>
-                        </tr>;
-                      })}
-                    </tbody>;
-                  })}
+                  {renderGroupedTableBodies()}
 
                   {/* Quick inline create footer row */}
                   <tfoot>
                     <tr className="bitable-quick-row">
-                      <td colSpan={scope === "all" ? 8 : 7}>
+                      <td colSpan={tableColSpan}>
                         {!inlineOpen ? (
                           <button type="button" className="bitable-quick-trigger" onClick={() => openInlineCreate()}>
                             <Plus size={14}/>
@@ -1078,6 +1795,16 @@ export function TicketBoard({
                               {inlineProjectEpics.map(e => (
                                 <option key={e.id} value={e.id}>{e.id} · {e.title.slice(0, 18)}</option>
                               ))}
+                            </select>
+                            <select
+                              aria-label="快速建单类别"
+                              className="bitable-kind-select"
+                              data-kind={inlineKind}
+                              value={inlineKind}
+                              disabled={inlineBusy}
+                              onChange={e => setInlineKind(e.target.value as TicketKind)}
+                            >
+                              {TICKET_KIND_KEYS.map(k => <option key={k} value={k}>{TICKET_KIND_LABELS[k]}</option>)}
                             </select>
                             <select
                               aria-label="快速建单优先级"
@@ -1119,6 +1846,7 @@ export function TicketBoard({
                                   projectId: inlineTargetProjectId,
                                   epicId: validInlineEpicId || undefined,
                                   title: inlineTitle,
+                                  kind: inlineKind,
                                   priority: inlinePriority,
                                   assignee: inlineAssignee,
                                 });
@@ -1173,10 +1901,11 @@ export function TicketBoard({
                 {STATUS_KEYS.map(colStatus => {
                   const colTickets = filteredTickets
                     .filter(t => t.status === colStatus)
-                    .toSorted((a, b) => {
-                      const pa = PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
-                      return pa !== 0 ? pa : b.updatedAt.localeCompare(a.updatedAt);
-                    });
+                    .toSorted((a, b) => compareTickets(a, b, "kanban"));
+                  const colClaimableKeys = colTickets
+                    .filter(t => claimStateByKey.get(ticketKey(t))?.canClaim)
+                    .map(ticketKey);
+                  const colSelectedCount = colClaimableKeys.filter(k => selectedKeySet.has(k)).length;
                   const isDropTarget = dropColumn === colStatus;
 
                   return <section
@@ -1214,6 +1943,16 @@ export function TicketBoard({
                     }}
                   >
                     <header className="kanban-col-header">
+                      {colClaimableKeys.length > 0 && (
+                        <TriCheckbox
+                          ariaLabel={`全选${STATUS_LABELS[colStatus]}列可认领单子`}
+                          title={`选择${STATUS_LABELS[colStatus]}列全部 ${colClaimableKeys.length} 张可认领单子`}
+                          checked={colSelectedCount === colClaimableKeys.length}
+                          indeterminate={colSelectedCount > 0 && colSelectedCount < colClaimableKeys.length}
+                          disabled={batchClaiming}
+                          onChange={() => toggleSelectTickets(colClaimableKeys)}
+                        />
+                      )}
                       <span className="kanban-status-dot" data-status={colStatus}/>
                       <strong>{STATUS_LABELS[colStatus]}</strong>
                       <span className="kanban-col-count">{colTickets.length}</span>
@@ -1231,21 +1970,33 @@ export function TicketBoard({
 
                     <div className="kanban-col-cards">
                       {colTickets.map(ticket => {
+                        const tKey = ticketKey(ticket);
+                        const epic = epicOf(ticket);
+                        const reporter = resolveTicketReporter(ticket, epic);
+                        const reviewer = resolveTicketReviewer(ticket, epic);
                         const siblings = siblingsByEpic.get(`${ticket.projectId}:${ticket.epicId}`) ?? [];
-                        const waiting = ticket.dependsOn.filter(
-                          dep => !siblings.some(s => s.id === dep && s.status === "done")
-                        );
+                        const claimState = claimStateByKey.get(tKey) ?? getTicketClaimState(ticket, siblings, hub, snap.worktrees);
+                        const waiting = claimState.waiting;
                         const checkedCount = ticket.acceptance.filter(i => i.checked).length;
                         const mine = isAssignedTo(ticket.assignee, hub.self);
+                        const myReview = isMyReview(ticket);
                         const isSelected =
                           activeTicket?.projectId === ticket.projectId && activeTicket?.id === ticket.id;
+                        const isBatchChecked = selectedKeySet.has(tKey);
+                        const visibleTags = ticket.tags?.slice(0, 4) ?? [];
+                        const extraTagCount = Math.max(0, (ticket.tags?.length ?? 0) - visibleTags.length);
 
                         return <article
-                          key={ticketKey(ticket)}
+                          key={tKey}
                           id={`formal-${ticket.projectId}-${ticket.id}`}
                           draggable
                           tabIndex={0}
-                          className={"kanban-card" + (isSelected ? " is-selected" : "")}
+                          className={
+                            "kanban-card" +
+                            (isSelected ? " is-selected" : "") +
+                            (myReview ? " is-my-review" : "") +
+                            (isBatchChecked ? " is-batch-checked" : "")
+                          }
                           onDragStart={e => {
                             const ref = { projectId: ticket.projectId, ticketId: ticket.id };
                             draggingRef.current = ref;
@@ -1264,9 +2015,25 @@ export function TicketBoard({
                           }}
                         >
                           <div className="kanban-card-top">
+                            {claimState.canClaim && (
+                              <input
+                                type="checkbox"
+                                className="bitable-checkbox"
+                                aria-label={`选择认领 ${ticket.id}`}
+                                title={`勾选以批量认领 ${ticket.id}`}
+                                checked={isBatchChecked}
+                                disabled={batchClaiming}
+                                onClick={e => e.stopPropagation()}
+                                onChange={() => toggleSelectTicket(tKey)}
+                              />
+                            )}
+                            <TicketKindBadge kind={ticket.kind} compact/>
                             <span className="ticket-priority" data-priority={ticket.priority}>{ticket.priority}</span>
                             <code>{ticket.id}</code>
                             {scope === "all" && <ProjectBadge projectId={ticket.projectId}/>}
+                            {myReview && (
+                              <span className="bitable-my-review-badge">待我验收</span>
+                            )}
                             {waiting.length > 0 && (
                               <span className="ticket-block" title={`等待前置单 ${waiting.join("、")}`}>
                                 阻塞
@@ -1277,11 +2044,51 @@ export function TicketBoard({
 
                           <strong className="kanban-card-title">{ticket.title}</strong>
                           <p className="kanban-card-desc">{ticket.useCase}</p>
+                          {visibleTags.length > 0 && (
+                            <div className="kanban-card-tags">
+                              {visibleTags.map(tag => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  className={"ticket-tag-pill" + (tagFilter === tag ? " is-active" : "")}
+                                  title={`按标签「${tag}」筛选`}
+                                  onClick={e => {
+                                    e.stopPropagation();
+                                    setTagFilter(prev => prev === tag ? "" : tag);
+                                  }}
+                                >
+                                  #{tag}
+                                </button>
+                              ))}
+                              {extraTagCount > 0 && (
+                                <span className="ticket-tag-pill is-more" title={ticket.tags?.slice(4).join("、")}>
+                                  +{extraTagCount}
+                                </span>
+                              )}
+                            </div>
+                          )}
                           {ticket.agentSpec && (
                             <div className="kanban-card-agent">
                               <TicketAgentBadge spec={ticket.agentSpec}/>
                             </div>
                           )}
+
+                          <div className="kanban-card-people">
+                            <span
+                              className="kanban-person-meta"
+                              data-mine={isAssignedTo(reporter, hub.self)}
+                              title={`提单人：${reporter || "未记录"}`}
+                            >
+                              提单：{reporter || "未记录"}
+                            </span>
+                            <span
+                              className="kanban-person-meta"
+                              data-mine={isAssignedTo(reviewer, hub.self)}
+                              title={`验收人：${reviewer || "未指定"}`}
+                            >
+                              验收：{reviewer || "未指定"}
+                            </span>
+                          </div>
 
                           <div className="kanban-card-foot">
                             <span className="kanban-assignee" data-mine={mine} title={`负责人：${ticket.assignee || "未指派"}`}>

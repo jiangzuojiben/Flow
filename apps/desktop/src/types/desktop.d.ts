@@ -71,6 +71,11 @@ export type ProjectSetup = {
 export type EditorTarget = { projectId: string; worktreeId?: string; path: string };
 export type EditorId = "code" | "cursor" | "zed";
 
+export type CloseGuardState = {
+  activeAiTasks: number;
+  hasUnsavedChanges?: boolean;
+};
+
 export interface FlowDesktopBridge {
   setupProject?: (request: ProjectSetup) => Promise<string | null>;
   onSetupProgress?: (callback: (id: string, status: string) => void) => () => void;
@@ -83,6 +88,7 @@ export interface FlowDesktopBridge {
   getHostname: () => Promise<string>;
   getFilePath: (file: File) => string;
   keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
+  setCloseGuardState: (state: CloseGuardState) => void;
   notify: (target: ConversationNotice, muteFocused: boolean) => Promise<boolean>;
   onNotificationClick: (callback: (target: ConversationNotice) => void) => () => void;
   onNotificationFailed: (callback: () => void) => () => void;

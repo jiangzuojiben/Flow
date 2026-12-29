@@ -1,15 +1,563 @@
-import { useEffect, useState } from "react";
-import { Check, Columns2, Copy, GitBranch, Link2, Plus, Trash2, X } from "lucide-react";
-import type { TeamTicketRecord, TicketEpicRecord, TicketPriority, TicketStatus, WorktreeRecord } from "@flow/shared";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AtSign, Check, Columns2, Copy, Eye, GitBranch, Link2, MessageSquare, PencilLine, Plus, RotateCcw, Send, Trash2,
+  UserCheck, X,
+} from "lucide-react";
+import Markdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import type {
+  TeamHubStatus, TeamTicketRecord, TicketEpicRecord, TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
+} from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { copyText, flow, notice, report, show } from "../../workbench/actions";
-import { IconButton } from "../../workbench/ui";
+import { IconButton, relativeTime } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
-import { TicketFiles } from "./TicketAttachments";
-import { setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
 import {
-  enterTicket, InlineAssigneeCell, PRIORITIES, ProjectBadge, startTicket, STATUS_KEYS, STATUS_LABELS, TicketAgentField,
+  extractClipboardFiles, TicketFiles, useTicketAttachmentUploader,
+} from "./TicketAttachments";
+import { RejectTicketDialog, setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
+import {
+  enterTicket, InlineAssigneeCell, InlineReviewerCell, parseTagsInput, PRIORITIES, ProjectBadge,
+  resolveTicketKind, resolveTicketReporter, resolveTicketReviewer, startTicket, STATUS_LABELS,
+  TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
 } from "./ticketShared";
+
+const DESCRIPTION_LIMIT = 8000;
+const COMMENT_LIMIT = 4000;
+const USE_CASE_LIMIT = 200;
+const MAX_TAGS = 20;
+const TAG_LIMIT = 32;
+
+const WORKFLOW_STEPS: readonly { key: TicketStatus; label: string }[] = [
+  { key: "open", label: "待认领" },
+  { key: "in_progress", label: "开发中" },
+  { key: "in_review", label: "待验收" },
+  { key: "done", label: "已结单" },
+];
+
+function resolveTicketBody(ticket: Pick<TeamTicketRecord, "description" | "useCase">): string {
+  return ticket.description ?? ticket.useCase ?? "";
+}
+
+function deriveUseCaseSummary(markdown: string, fallbackTitle: string): string {
+  const plain = markdown
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^\s{0,3}(?:#{1,6}\s+|>\s?|[-*+]\s+(?:\[[ xX]\]\s+)?|\d+\.\s+)/gm, "")
+    .replace(/[`*_~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  const source = plain || fallbackTitle.trim();
+  return Array.from(source).slice(0, USE_CASE_LIMIT).join("");
+}
+
+function InlineReporterCell({
+  ticket,
+  epic,
+  disabled,
+}: {
+  ticket: TeamTicketRecord;
+  epic?: Pick<TicketEpicRecord, "createdBy">;
+  disabled?: boolean;
+}) {
+  const hub = useFlowStore(s => s.snapshot.teamHub);
+  const members = hub.members;
+  const value = resolveTicketReporter(ticket, epic);
+  const mine = isAssignedTo(value, hub.self);
+  const isFallback = !ticket.reporter?.trim() && Boolean(value);
+  const titleHint = value
+    ? (isFallback ? `提单人：${value}（默认回退，点击修改）` : `提单人：${value}（点击修改）`)
+    : "点击填写提单人";
+  const [editing, setEditing] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  const commit = async (next: string) => {
+    const trimmed = next.trim();
+    if (!trimmed || trimmed === value) {
+      setEditing(null);
+      return;
+    }
+    setSaving(true);
+    try {
+      await flow().dispatchCommand({
+        type: "ticket.update",
+        projectId: ticket.projectId,
+        ticketId: ticket.id,
+        reporter: trimmed,
+      });
+      setEditing(null);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (editing !== null) {
+    return <div className="inline-assignee-edit" onClick={e => e.stopPropagation()}>
+      <input
+        autoFocus
+        aria-label={`${ticket.id} 提单人`}
+        value={editing}
+        disabled={saving}
+        placeholder="输入提单人"
+        onChange={e => setEditing(e.target.value)}
+        onBlur={() => report(commit(editing))}
+        onKeyDown={e => {
+          if (e.key === "Enter") { e.preventDefault(); report(commit(editing)); }
+          if (e.key === "Escape") { e.preventDefault(); setEditing(null); }
+        }}
+      />
+    </div>;
+  }
+
+  const inRoster = members.some(m => isAssignedTo(value, m));
+
+  if (members.length > 0) {
+    const selectVal = inRoster
+      ? (() => {
+          const matched = members.find(m => isAssignedTo(value, m))!;
+          const duplicate = members.some(n => n.id !== matched.id && n.name === matched.name);
+          return duplicate ? "@" + matched.handle : matched.name;
+        })()
+      : value ? "__custom__" : "";
+    return <div className="inline-assignee-wrap" onClick={e => e.stopPropagation()}>
+      <select
+        aria-label={`${ticket.id} 提单人`}
+        className="bitable-assignee-select"
+        data-mine={mine}
+        data-role="reporter"
+        disabled={disabled || saving}
+        title={titleHint}
+        value={selectVal}
+        onChange={e => {
+          const val = e.target.value;
+          if (val === "__manual__") {
+            setEditing(value);
+          } else if (val && val !== "__custom__") {
+            report(commit(val));
+          }
+        }}
+      >
+        {!value && <option value="">未填写</option>}
+        {!inRoster && value && <option value="__custom__">{value}</option>}
+        {members.map(m => {
+          const duplicate = members.some(n => n.id !== m.id && n.name === m.name);
+          const optionValue = duplicate ? "@" + m.handle : m.name;
+          const optionLabel = duplicate ? `${m.name} · @${m.handle}` : m.name;
+          return <option key={m.id} value={optionValue}>{m.online ? "● " : "○ "}{optionLabel}</option>;
+        })}
+        <option value="__manual__">手动填写…</option>
+      </select>
+    </div>;
+  }
+
+  return <button
+    type="button"
+    className="bitable-person-btn"
+    data-mine={mine}
+    data-role="reporter"
+    disabled={disabled || saving}
+    title={titleHint}
+    onClick={e => {
+      e.stopPropagation();
+      setEditing(value);
+    }}
+  >
+    <span className="person-avatar">{(value || "?").slice(0, 1).toUpperCase()}</span>
+    <span className="truncate">{value || "未填写"}</span>
+  </button>;
+}
+
+interface MentionCandidate {
+  key: string;
+  name: string;
+  handle?: string;
+  insertText: string;
+  online?: boolean;
+  isSelf: boolean;
+  source: "hub" | "participant";
+}
+
+function findMentionTrigger(text: string, cursor: number): { start: number; query: string } | null {
+  const before = text.slice(0, cursor);
+  const match = /(?:^|[\s\n(（[【,:：;；])@([^\s@]{0,32})$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  const start = before.length - query.length - 1;
+  return { start, query };
+}
+
+function buildMentionCandidates(
+  hub: TeamHubStatus,
+  ticket: TeamTicketRecord,
+  epic?: TicketEpicRecord,
+  siblings: TeamTicketRecord[] = [],
+): MentionCandidate[] {
+  const result: MentionCandidate[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const member of hub.members) {
+    const duplicate = hub.members.some(other => other.id !== member.id && other.name === member.name);
+    const insertText = duplicate ? member.handle : member.name;
+    seenKeys.add(member.name.toLowerCase());
+    seenKeys.add(member.handle.toLowerCase());
+    result.push({
+      key: `hub:${member.id}`,
+      name: member.name,
+      handle: member.handle,
+      insertText,
+      online: Boolean(member.online),
+      isSelf: isAssignedTo(member.id, hub.self),
+      source: "hub",
+    });
+  }
+
+  const extras = [
+    hub.self?.name,
+    ticket.assignee,
+    ticket.reviewer,
+    ticket.reporter,
+    epic?.createdBy,
+    ...siblings.flatMap(s => [s.assignee, s.reviewer, s.reporter]),
+    ...(ticket.comments?.map(c => c.author) ?? []),
+  ];
+
+  for (const raw of extras) {
+    const clean = raw?.trim().replace(/^@/, "");
+    if (!clean) continue;
+    const lowered = clean.toLowerCase();
+    if (seenKeys.has(lowered)) continue;
+    if (hub.members.some(m => isAssignedTo(clean, m))) continue;
+    seenKeys.add(lowered);
+    result.push({
+      key: `p:${lowered}`,
+      name: clean,
+      insertText: clean,
+      isSelf: isAssignedTo(clean, hub.self),
+      source: "participant",
+    });
+  }
+
+  result.sort((a, b) => {
+    if (a.source !== b.source) return a.source === "hub" ? -1 : 1;
+    if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+
+  return result;
+}
+
+function formatCommentTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function renderCommentBody(body: string) {
+  const parts = body.split(/(@[^\s@，。；：、,.!?)）\]】]+)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("@") && part.length > 1
+      ? <span key={idx} className="drawer-comment-mention">{part}</span>
+      : <span key={idx}>{part}</span>
+  );
+}
+
+function TicketComments({
+  ticket,
+  epic,
+  siblings,
+  disabled,
+}: {
+  ticket: TeamTicketRecord;
+  epic?: TicketEpicRecord;
+  siblings: TeamTicketRecord[];
+  disabled?: boolean;
+}) {
+  const hub = useFlowStore(s => s.snapshot.teamHub);
+  const [draft, setDraft] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [activeMentionIdx, setActiveMentionIdx] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    setDraft("");
+    setCursorPos(0);
+    setMentionDismissedAt(null);
+    setActiveMentionIdx(0);
+    setError("");
+  }, [ticket.projectId, ticket.id]);
+
+  const comments = ticket.comments ?? [];
+  const rejectCount = comments.filter(c => c.kind === "reject").length;
+
+  const allCandidates = useMemo(
+    () => buildMentionCandidates(hub, ticket, epic, siblings),
+    [hub, ticket, epic, siblings],
+  );
+
+  const mention = useMemo(() => findMentionTrigger(draft, cursorPos), [draft, cursorPos]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!mention || mention.start === mentionDismissedAt) return [];
+    const q = mention.query.trim().toLowerCase();
+    if (!q) return allCandidates;
+    return allCandidates.filter(c =>
+      c.name.toLowerCase().includes(q) ||
+      (c.handle && c.handle.toLowerCase().includes(q))
+    );
+  }, [mention, mentionDismissedAt, allCandidates]);
+
+  const showMentionMenu = mentionCandidates.length > 0;
+  const safeMentionIdx = showMentionMenu ? Math.min(activeMentionIdx, mentionCandidates.length - 1) : 0;
+
+  const insertMention = (candidate: MentionCandidate) => {
+    if (!mention) return;
+    const before = draft.slice(0, mention.start);
+    const after = draft.slice(cursorPos);
+    const inserted = `@${candidate.insertText} `;
+    const nextDraft = before + inserted + after;
+    const nextCursor = before.length + inserted.length;
+    setDraft(nextDraft);
+    setCursorPos(nextCursor);
+    setMentionDismissedAt(null);
+    setActiveMentionIdx(0);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const triggerMentionInsert = () => {
+    const el = inputRef.current;
+    const pos = el?.selectionStart ?? draft.length;
+    const before = draft.slice(0, pos);
+    const after = draft.slice(el?.selectionEnd ?? pos);
+    const needsSpace = before.length > 0 && !/[\s\n(（[【,:：;；]$/.test(before);
+    const inserted = (needsSpace ? " " : "") + "@";
+    const nextDraft = before + inserted + after;
+    const nextCursor = before.length + inserted.length;
+    setDraft(nextDraft);
+    setCursorPos(nextCursor);
+    setMentionDismissedAt(null);
+    setActiveMentionIdx(0);
+    requestAnimationFrame(() => {
+      const target = inputRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const charLen = Array.from(draft.trim()).length;
+  const overLimit = charLen > COMMENT_LIMIT;
+
+  const submitComment = async () => {
+    const clean = draft.trim();
+    if (!clean || sending || disabled) return;
+    if (Array.from(clean).length > COMMENT_LIMIT) {
+      setError(`评论内容请控制在 ${COMMENT_LIMIT} 字以内`);
+      return;
+    }
+    setSending(true);
+    setError("");
+    try {
+      await flow().dispatchCommand({
+        type: "ticket.comment.add",
+        projectId: ticket.projectId,
+        ticketId: ticket.id,
+        body: clean,
+        kind: "comment",
+      });
+      setDraft("");
+      setCursorPos(0);
+      setMentionDismissedAt(null);
+      setActiveMentionIdx(0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      flow().clearError();
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return <section className="drawer-section drawer-comments-section" aria-label="评论讨论区">
+    <div className="drawer-section-head">
+      <span className="drawer-comments-title">
+        <MessageSquare size={12}/>
+        评论讨论 ({comments.length})
+      </span>
+      <div className="drawer-comments-meta">
+        {rejectCount > 0 && (
+          <span className="drawer-reject-summary-pill">
+            <RotateCcw size={10}/>含 {rejectCount} 条打回记录
+          </span>
+        )}
+        {hub.connected && <small className="drawer-hub-live-tag">Hub 实时同步</small>}
+      </div>
+    </div>
+
+    {comments.length > 0 ? (
+      <div className="drawer-comment-list" role="list" aria-label="单子评论列表">
+        {comments.map(comment => {
+          const kind = comment.kind ?? "comment";
+          const isReject = kind === "reject";
+          const isStatusChange = kind === "status_change";
+          const isMine = isAssignedTo(comment.author, hub.self);
+          return <article
+            key={comment.id}
+            role="listitem"
+            className={
+              "drawer-comment-item" +
+              (isReject ? " is-reject" : isStatusChange ? " is-status-change" : "")
+            }
+            data-comment-kind={kind}
+          >
+            <header className="drawer-comment-head">
+              <span className="person-avatar drawer-comment-avatar" data-reject={isReject}>
+                {(comment.author || "?").slice(0, 1).toUpperCase()}
+              </span>
+              <strong className="drawer-comment-author truncate" data-mine={isMine}>
+                {comment.author}{isMine ? " (我)" : ""}
+              </strong>
+              {isReject && (
+                <span className="drawer-comment-badge is-reject">
+                  <RotateCcw size={10}/>打回修改
+                </span>
+              )}
+              {isStatusChange && (
+                <span className="drawer-comment-badge is-status">状态变更</span>
+              )}
+              <time
+                className="drawer-comment-time"
+                dateTime={comment.createdAt}
+                title={formatCommentTimestamp(comment.createdAt)}
+              >
+                {relativeTime(comment.createdAt)}
+              </time>
+            </header>
+            <div className="drawer-comment-body">{renderCommentBody(comment.body)}</div>
+          </article>;
+        })}
+      </div>
+    ) : (
+      <p className="drawer-muted">暂无评论，输入 @ 可快速选择团队成员，Ctrl+Enter 发送</p>
+    )}
+
+    <div className="drawer-comment-composer">
+      {showMentionMenu && (
+        <div className="drawer-mention-menu" role="listbox" aria-label="选择团队成员">
+          <div className="drawer-mention-head">提及团队成员（↑↓ 切换，Enter 选择）</div>
+          {mentionCandidates.map((member, idx) => (
+            <button
+              key={member.key}
+              type="button"
+              role="option"
+              aria-selected={idx === safeMentionIdx}
+              className={"drawer-mention-option" + (idx === safeMentionIdx ? " is-active" : "")}
+              onMouseDown={e => e.preventDefault()}
+              onMouseEnter={() => setActiveMentionIdx(idx)}
+              onClick={() => insertMention(member)}
+            >
+              <span className="person-avatar">{member.name.slice(0, 1).toUpperCase()}</span>
+              <span className="drawer-mention-name truncate">{member.name}</span>
+              {member.handle && <span className="drawer-mention-handle truncate">@{member.handle}</span>}
+              {member.isSelf && <span className="drawer-mention-self">我</span>}
+              {member.source === "hub" && (
+                <span className="hub-dot" data-online={Boolean(member.online)} aria-label={member.online ? "在线" : "离线"}/>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <textarea
+        ref={inputRef}
+        aria-label="发表评论"
+        className="drawer-comment-input"
+        rows={3}
+        value={draft}
+        disabled={disabled || sending}
+        placeholder="发表评论，输入 @ 选择团队成员，Ctrl+Enter 快速发送…"
+        onChange={e => {
+          setDraft(e.target.value);
+          setCursorPos(e.target.selectionStart ?? e.target.value.length);
+          setMentionDismissedAt(null);
+          setActiveMentionIdx(0);
+          if (error) setError("");
+        }}
+        onClick={e => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+        onKeyUp={e => {
+          if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) {
+            setCursorPos(e.currentTarget.selectionStart ?? draft.length);
+          }
+        }}
+        onKeyDown={e => {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            void submitComment();
+            return;
+          }
+          if (!showMentionMenu) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setActiveMentionIdx(i => (i + 1) % mentionCandidates.length);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setActiveMentionIdx(i => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+          } else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            insertMention(mentionCandidates[safeMentionIdx]);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (mention) setMentionDismissedAt(mention.start);
+          }
+        }}
+      />
+
+      <div className="drawer-comment-toolbar">
+        <button
+          type="button"
+          className="drawer-mention-trigger"
+          disabled={disabled || sending || allCandidates.length === 0}
+          title={allCandidates.length ? "插入 @ 提及团队成员" : "暂无可提及成员"}
+          aria-label="提及团队成员"
+          onClick={triggerMentionInsert}
+        >
+          <AtSign size={12}/>提及成员
+        </button>
+        {charLen > 0 && (
+          <small className={"drawer-char-count" + (overLimit ? " is-over-limit" : "")}>
+            {charLen}/{COMMENT_LIMIT}
+          </small>
+        )}
+        <span className="spacer"/>
+        <small className="drawer-comment-shortcut">Ctrl+Enter 发送</small>
+        <button
+          type="button"
+          className="primary drawer-comment-send"
+          disabled={disabled || sending || !draft.trim() || overLimit}
+          onClick={() => void submitComment()}
+        >
+          <Send size={12}/>{sending ? "发送中…" : "发送评论"}
+        </button>
+      </div>
+
+      {error && <span role="alert" className="error-text">{error}</span>}
+    </div>
+  </section>;
+}
 
 export function TicketDrawer({
   ticket,
@@ -30,23 +578,61 @@ export function TicketDrawer({
   );
   const mine = isAssignedTo(ticket.assignee, hub.self);
 
+  const initialBody = resolveTicketBody(ticket);
   const [title, setTitle] = useState(ticket.title);
-  const [useCase, setUseCase] = useState(ticket.useCase);
+  const [bodyText, setBodyText] = useState(initialBody);
   const [verifyCommand, setVerifyCommand] = useState(ticket.verifyCommand ?? "");
+  const [descMode, setDescMode] = useState<"edit" | "preview">(() => (initialBody.trim() ? "preview" : "edit"));
   const [newCheck, setNewCheck] = useState("");
+  const [newTag, setNewTag] = useState("");
   const [busy, setBusy] = useState(false);
+  const [fileDragging, setFileDragging] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
 
-  // Sync draft fields when switching tickets or when external updates arrive cleanly
+  const drawerRef = useRef<HTMLElement>(null);
+  const syncedRef = useRef({
+    key: `${ticket.projectId}:${ticket.id}`,
+    title: ticket.title,
+    body: initialBody,
+    verifyCommand: ticket.verifyCommand ?? "",
+  });
+
+  const uploader = useTicketAttachmentUploader(ticket, busy);
+  const uploaderRef = useRef(uploader);
+  uploaderRef.current = uploader;
+
+  // Reset all draft fields when switching tickets; preserve unsaved text edits on metadata-only updates.
   useEffect(() => {
-    setTitle(ticket.title);
-    setUseCase(ticket.useCase);
-    setVerifyCommand(ticket.verifyCommand ?? "");
-    setNewCheck("");
-  }, [ticket.projectId, ticket.id, ticket.updatedAt]);
+    const nextKey = `${ticket.projectId}:${ticket.id}`;
+    const nextBody = resolveTicketBody(ticket);
+    const nextVerify = ticket.verifyCommand ?? "";
+    const prev = syncedRef.current;
+
+    if (prev.key !== nextKey) {
+      setTitle(ticket.title);
+      setBodyText(nextBody);
+      setVerifyCommand(nextVerify);
+      setDescMode(nextBody.trim() ? "preview" : "edit");
+      setNewCheck("");
+      setNewTag("");
+      setRejecting(false);
+    } else {
+      setTitle(curr => (curr === prev.title ? ticket.title : curr));
+      setBodyText(curr => (curr === prev.body ? nextBody : curr));
+      setVerifyCommand(curr => (curr === prev.verifyCommand ? nextVerify : curr));
+    }
+
+    syncedRef.current = {
+      key: nextKey,
+      title: ticket.title,
+      body: nextBody,
+      verifyCommand: nextVerify,
+    };
+  }, [ticket.projectId, ticket.id, ticket.updatedAt, ticket.title, ticket.description, ticket.useCase, ticket.verifyCommand]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !document.querySelector(".popup, dialog[open]")) {
+      if (e.key === "Escape" && !document.querySelector(".popup, dialog[open], .drawer-mention-menu")) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
           (e.target as HTMLElement).blur();
@@ -60,9 +646,31 @@ export function TicketDrawer({
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose]);
 
+  // Allow Ctrl+V screenshot paste while drawer is open even when focus is on document.body
+  useEffect(() => {
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (document.querySelector(".popup, dialog[open]")) return;
+      const target = e.target as HTMLElement | null;
+      if (target && drawerRef.current?.contains(target)) return;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
+        return;
+      }
+      const files = extractClipboardFiles(e.clipboardData);
+      if (!files.length) return;
+      e.preventDefault();
+      void uploaderRef.current.uploadFiles(files);
+    };
+    window.addEventListener("paste", onWindowPaste);
+    return () => window.removeEventListener("paste", onWindowPaste);
+  }, []);
+
+  const bodyLen = Array.from(bodyText).length;
+  const bodyOverLimit = bodyLen > DESCRIPTION_LIMIT;
+  const bodyDirty = bodyText.trim() !== initialBody.trim();
   const dirty =
     title.trim() !== ticket.title ||
-    useCase.trim() !== ticket.useCase ||
+    bodyDirty ||
     verifyCommand.trim() !== (ticket.verifyCommand ?? "");
 
   const run = async (action: () => Promise<unknown>) => {
@@ -74,20 +682,75 @@ export function TicketDrawer({
 
   const saveFields = () => run(async () => {
     const cleanTitle = title.trim();
-    const cleanUseCase = useCase.trim();
+    const cleanBody = bodyText.trim();
     if (!cleanTitle) throw new Error("标题不能为空");
-    if (!cleanUseCase) throw new Error("用例描述不能为空");
-    if (Array.from(cleanUseCase).length > 200) throw new Error("用例描述请控制在 200 字以内");
+    if (Array.from(cleanBody).length > DESCRIPTION_LIMIT) {
+      throw new Error(`正文描述请控制在 ${DESCRIPTION_LIMIT} 字以内`);
+    }
+    const nextUseCase = bodyDirty ? deriveUseCaseSummary(cleanBody, cleanTitle) : ticket.useCase;
+    const nextBody = bodyDirty ? (cleanBody || nextUseCase) : initialBody;
+    const nextVerify = verifyCommand.trim();
     await flow().dispatchCommand({
       type: "ticket.update",
       projectId: ticket.projectId,
       ticketId: ticket.id,
       title: cleanTitle,
-      useCase: cleanUseCase,
-      verifyCommand: verifyCommand.trim(),
+      ...(bodyDirty ? { description: cleanBody, useCase: nextUseCase } : {}),
+      verifyCommand: nextVerify,
     });
+    setTitle(cleanTitle);
+    if (bodyDirty) setBodyText(nextBody);
+    setVerifyCommand(nextVerify);
+    syncedRef.current = {
+      key: `${ticket.projectId}:${ticket.id}`,
+      title: cleanTitle,
+      body: nextBody,
+      verifyCommand: nextVerify,
+    };
     notice(`${ticket.id} 已保存`);
   });
+
+  const addTags = () => {
+    const parsed = parseTagsInput(newTag);
+    if (!parsed.length) return;
+    const current = ticket.tags ?? [];
+    const next = [...current];
+    for (const tag of parsed) {
+      if (Array.from(tag).length > TAG_LIMIT || /[\x00-\x1f]/.test(tag)) {
+        return notice(`标签长度不能超过 ${TAG_LIMIT} 字`);
+      }
+      if (!next.includes(tag)) next.push(tag);
+    }
+    if (next.length === current.length) {
+      setNewTag("");
+      return notice("标签已存在");
+    }
+    if (next.length > MAX_TAGS) {
+      return notice(`标签数量不能超过 ${MAX_TAGS} 个`);
+    }
+    report(run(async () => {
+      await flow().dispatchCommand({
+        type: "ticket.update",
+        projectId: ticket.projectId,
+        ticketId: ticket.id,
+        tags: next,
+      });
+      setNewTag("");
+    }));
+  };
+
+  const removeTag = (tagToRemove: string) => {
+    const current = ticket.tags ?? [];
+    const next = current.filter(t => t !== tagToRemove);
+    report(run(async () => {
+      await flow().dispatchCommand({
+        type: "ticket.update",
+        projectId: ticket.projectId,
+        ticketId: ticket.id,
+        tags: next,
+      });
+    }));
+  };
 
   const addCheckItem = () => {
     const text = newCheck.trim();
@@ -128,6 +791,38 @@ export function TicketDrawer({
     }));
   };
 
+  const handleDrawerPaste = (e: React.ClipboardEvent<HTMLElement>) => {
+    const files = extractClipboardFiles(e.clipboardData);
+    if (!files.length) return;
+    e.preventDefault();
+    void uploader.uploadFiles(files);
+  };
+
+  const handleDrawerDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    if (!fileDragging) setFileDragging(true);
+  };
+
+  const handleDrawerDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setFileDragging(false);
+    }
+  };
+
+  const handleDrawerDrop = (e: React.DragEvent<HTMLElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    setFileDragging(false);
+    const files = Array.from(e.dataTransfer.files ?? []);
+    if (files.length) void uploader.uploadFiles(files);
+  };
+
+  const resolvedKind = resolveTicketKind(ticket.kind);
+  const resolvedReviewer = resolveTicketReviewer(ticket, epic);
+  const isMyReview = isAssignedTo(resolvedReviewer, hub.self);
+  const currentStepIdx = WORKFLOW_STEPS.findIndex(s => s.key === ticket.status);
+  const tags = ticket.tags ?? [];
   const otherSiblings = siblings.filter(s => s.id !== ticket.id);
   const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
   const checkedCount = ticket.acceptance.filter(i => i.checked).length;
@@ -135,10 +830,19 @@ export function TicketDrawer({
   const otherOwner = hub.paired && !mine && !!ticket.assignee;
   const canReview = ticket.status === "in_review" || (ticket.uiVerify && ticket.uiVerify.mode !== "none");
 
-  return <aside className="ticket-drawer" aria-label={`单子详情 ${ticket.id}`}>
+  return <aside
+    ref={drawerRef}
+    className={"ticket-drawer" + (fileDragging ? " is-file-dragging" : "")}
+    aria-label={`单子详情 ${ticket.id}`}
+    onPaste={handleDrawerPaste}
+    onDragOver={handleDrawerDragOver}
+    onDragLeave={handleDrawerDragLeave}
+    onDrop={handleDrawerDrop}
+  >
     <header className="drawer-header">
       <div className="drawer-header-meta">
         <code className="drawer-ticket-id">{ticket.id}</code>
+        <TicketKindBadge kind={resolvedKind} compact/>
         <ProjectBadge projectId={ticket.projectId}/>
         <span className="truncate drawer-epic-tag" title={epic?.title}>
           {epic ? `${epic.id} · ${epic.title}` : ticket.epicId}
@@ -159,6 +863,57 @@ export function TicketDrawer({
       </div>
     </header>
 
+    {/* Feishu-style Horizontal 4-Stage Workflow Stepper */}
+    <div className="drawer-workflow-bar">
+      <nav className="drawer-stepper" aria-label="单子状态流程">
+        {WORKFLOW_STEPS.map((step, idx) => {
+          const isCurrent = idx === currentStepIdx;
+          const isPassed = idx < currentStepIdx;
+          const stepState = isCurrent ? "current" : isPassed ? "passed" : "upcoming";
+          const blockedByDep = ticket.status === "open" && step.key !== "open" && waiting.length > 0;
+          return <div key={step.key} className="drawer-step-slot">
+            {idx > 0 && <span className="drawer-step-connector" data-passed={idx <= currentStepIdx} aria-hidden="true"/>}
+            <button
+              type="button"
+              className="drawer-step-node"
+              data-state={stepState}
+              data-status={step.key}
+              aria-current={isCurrent ? "step" : undefined}
+              disabled={busy}
+              title={
+                isCurrent
+                  ? `当前阶段：${step.label}`
+                  : blockedByDep
+                    ? `点击流转至「${step.label}」（需先完成前置单：${waiting.join("、")}）`
+                    : `点击直接流转至「${step.label}」`
+              }
+              onClick={() => {
+                if (isCurrent) return;
+                report(run(() => setTicketStatus(ticket, step.key)));
+              }}
+            >
+              <span className="drawer-step-dot" aria-hidden="true">
+                {(isPassed || (isCurrent && step.key === "done")) ? <Check size={10} strokeWidth={3}/> : idx + 1}
+              </span>
+              <span className="drawer-step-label">{step.label}</span>
+            </button>
+          </div>;
+        })}
+      </nav>
+
+      {ticket.status === "in_review" && (
+        <div className="drawer-review-banner" data-mine={isMyReview}>
+          <UserCheck size={13}/>
+          <span className="drawer-review-label">当前验收人</span>
+          <strong className="truncate">{resolvedReviewer || "未指定"}</strong>
+          {isMyReview && <span className="bitable-my-review-badge">待我验收</span>}
+          {!ticket.reviewer?.trim() && resolvedReviewer && (
+            <span className="drawer-review-fallback">默认提单人/开单人</span>
+          )}
+        </div>
+      )}
+    </div>
+
     <div className="drawer-body">
       <div className="drawer-title-box">
         <input
@@ -170,7 +925,7 @@ export function TicketDrawer({
           onKeyDown={e => {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
               e.preventDefault();
-              if (dirty) report(saveFields());
+              if (dirty && !bodyOverLimit) report(saveFields());
             }
           }}
         />
@@ -178,17 +933,25 @@ export function TicketDrawer({
 
       <div className="drawer-props-grid">
         <div className="drawer-prop-row">
-          <span className="drawer-prop-key">状态</span>
-          <select
-            aria-label="单子状态"
-            className="bitable-status-select"
-            data-status={ticket.status}
-            disabled={busy}
-            value={ticket.status}
-            onChange={e => report(run(() => setTicketStatus(ticket, e.target.value as TicketStatus)))}
-          >
-            {STATUS_KEYS.map(k => <option key={k} value={k}>{STATUS_LABELS[k]}</option>)}
-          </select>
+          <span className="drawer-prop-key">类别</span>
+          <div className="drawer-kind-row">
+            <TicketKindBadge kind={resolvedKind} compact/>
+            <select
+              aria-label="单子类别"
+              className="bitable-kind-select drawer-kind-select"
+              data-kind={resolvedKind}
+              disabled={busy}
+              value={resolvedKind}
+              onChange={e => report(run(() => flow().dispatchCommand({
+                type: "ticket.update",
+                projectId: ticket.projectId,
+                ticketId: ticket.id,
+                kind: e.target.value as TicketKind,
+              })))}
+            >
+              {TICKET_KIND_KEYS.map(k => <option key={k} value={k}>{TICKET_KIND_LABELS[k]}</option>)}
+            </select>
+          </div>
         </div>
 
         <div className="drawer-prop-row">
@@ -216,6 +979,54 @@ export function TicketDrawer({
         </div>
 
         <div className="drawer-prop-row">
+          <span className="drawer-prop-key">验收人</span>
+          <InlineReviewerCell ticket={ticket} epic={epic} disabled={busy}/>
+        </div>
+
+        <div className="drawer-prop-row">
+          <span className="drawer-prop-key">提单人</span>
+          <InlineReporterCell ticket={ticket} epic={epic} disabled={busy}/>
+        </div>
+
+        <div className="drawer-prop-row is-tags">
+          <span className="drawer-prop-key">标签</span>
+          <div className="drawer-tags-editor">
+            {tags.length > 0 && (
+              <div className="drawer-tags-list">
+                {tags.map(tag => (
+                  <button
+                    key={tag}
+                    type="button"
+                    className="ticket-tag-pill drawer-tag-pill"
+                    disabled={busy}
+                    title={`点击移除标签「${tag}」`}
+                    aria-label={`移除标签 ${tag}`}
+                    onClick={() => removeTag(tag)}
+                  >
+                    <span>{tag}</span>
+                    <X size={10}/>
+                  </button>
+                ))}
+              </div>
+            )}
+            <input
+              aria-label="添加标签"
+              className="drawer-tag-input"
+              value={newTag}
+              disabled={busy}
+              placeholder={tags.length ? "+ 回车添加标签" : "输入标签，回车添加…"}
+              onChange={e => setNewTag(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  addTags();
+                }
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="drawer-prop-row">
           <span className="drawer-prop-key">执行模型</span>
           <TicketAgentField
             compact
@@ -235,17 +1046,77 @@ export function TicketDrawer({
 
       <section className="drawer-section">
         <div className="drawer-section-head">
-          <span>用例描述</span>
-          <small>{Array.from(useCase).length}/200</small>
+          <span>正文描述</span>
+          <div className="drawer-desc-tools">
+            <small className={"drawer-char-count" + (bodyOverLimit ? " is-over-limit" : "")}>
+              {bodyLen}/{DESCRIPTION_LIMIT}
+            </small>
+            <div className="drawer-mode-switch" role="group" aria-label="正文编辑与预览切换">
+              <button
+                type="button"
+                aria-pressed={descMode === "edit"}
+                onClick={() => setDescMode("edit")}
+              >
+                <PencilLine size={11}/>编辑
+              </button>
+              <button
+                type="button"
+                aria-pressed={descMode === "preview"}
+                onClick={() => setDescMode("preview")}
+              >
+                <Eye size={11}/>预览
+              </button>
+            </div>
+          </div>
         </div>
-        <textarea
-          aria-label="用例描述"
-          rows={3}
-          maxLength={200}
-          value={useCase}
-          placeholder="描述触发条件与预期结果"
-          onChange={e => setUseCase(e.target.value)}
-        />
+
+        {descMode === "edit" ? (
+          <textarea
+            aria-label="正文描述"
+            className="drawer-markdown-textarea"
+            rows={7}
+            value={bodyText}
+            placeholder="支持 Markdown（标题、列表、任务清单、代码块、表格等），最多 8000 字；Ctrl+S 快速保存"
+            onChange={e => setBodyText(e.target.value)}
+            onKeyDown={e => {
+              if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+                e.preventDefault();
+                if (dirty && !bodyOverLimit) report(saveFields());
+              }
+            }}
+          />
+        ) : (
+          <div
+            className="drawer-markdown-preview"
+            aria-label="正文描述预览"
+            title="双击切换到编辑模式"
+            onDoubleClick={() => setDescMode("edit")}
+          >
+            {bodyText.trim() ? (
+              <Markdown
+                remarkPlugins={[remarkGfm]}
+                skipHtml
+                components={{
+                  img: ({ alt }) => <span className="drawer-md-img-fallback">{alt || "图片"}</span>,
+                  a: ({ href, children }) => href && /^https?:\/\//i.test(href)
+                    ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
+                    : <span>{children}</span>,
+                }}
+              >
+                {bodyText}
+              </Markdown>
+            ) : (
+              <button type="button" className="drawer-md-empty" onClick={() => setDescMode("edit")}>
+                暂无正文描述，点击开始编写 Markdown（最多 8000 字）…
+              </button>
+            )}
+          </div>
+        )}
+        {bodyOverLimit && (
+          <span role="alert" className="error-text">
+            正文描述已超出 {DESCRIPTION_LIMIT} 字上限，请精简后再保存
+          </span>
+        )}
       </section>
 
       <section className="drawer-section">
@@ -258,16 +1129,22 @@ export function TicketDrawer({
           value={verifyCommand}
           placeholder="例如：npm test 或 vitest run（可选）"
           onChange={e => setVerifyCommand(e.target.value)}
+          onKeyDown={e => {
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+              e.preventDefault();
+              if (dirty && !bodyOverLimit) report(saveFields());
+            }
+          }}
         />
         {dirty && (
           <div className="drawer-save-bar">
             <span className="drawer-dirty-hint">有未保存的文本修改</span>
             <button type="button" className="secondary" disabled={busy} onClick={() => {
               setTitle(ticket.title);
-              setUseCase(ticket.useCase);
+              setBodyText(initialBody);
               setVerifyCommand(ticket.verifyCommand ?? "");
             }}>还原</button>
-            <button type="button" className="primary" disabled={busy} onClick={() => report(saveFields())}>
+            <button type="button" className="primary" disabled={busy || bodyOverLimit} onClick={() => report(saveFields())}>
               <Check size={13}/>保存修改
             </button>
           </div>
@@ -335,7 +1212,7 @@ export function TicketDrawer({
             placeholder="新增验收项，按回车添加…"
             onChange={e => setNewCheck(e.target.value)}
             onKeyDown={e => {
-              if (e.key === "Enter") {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 addCheckItem();
               }
@@ -350,8 +1227,9 @@ export function TicketDrawer({
       <section className="drawer-section">
         <div className="drawer-section-head">
           <span>附件 ({ticket.attachments?.length ?? 0})</span>
+          <small>支持点击、拖拽或 Ctrl+V 贴图</small>
         </div>
-        {ticket.attachments?.length ? <TicketFiles ticket={ticket}/> : <p className="drawer-muted">暂无截图或日志附件</p>}
+        <TicketFiles ticket={ticket} editable disabled={busy} uploader={uploader}/>
       </section>
 
       {(ticket.branch || ticket.linkedTempRef || (ticket.uiVerify && ticket.uiVerify.mode !== "none") || !!ticket.targetPaths?.length) && (
@@ -380,6 +1258,8 @@ export function TicketDrawer({
           </div>
         </section>
       )}
+
+      <TicketComments ticket={ticket} epic={epic} siblings={siblings} disabled={busy}/>
     </div>
 
     <footer className="drawer-footer">
@@ -406,7 +1286,7 @@ export function TicketDrawer({
       {ticket.status === "in_review" && (
         <>
           <button type="button" className="secondary" disabled={busy}
-            onClick={() => report(run(() => setTicketStatus(ticket, "in_progress")))}>
+            onClick={() => setRejecting(true)}>
             打回修改
           </button>
           <button type="button" className="primary" disabled={busy}
@@ -435,5 +1315,12 @@ export function TicketDrawer({
         </>
       )}
     </footer>
+
+    {rejecting && (
+      <RejectTicketDialog
+        ticket={ticket}
+        close={() => setRejecting(false)}
+      />
+    )}
   </aside>;
 }

@@ -5,15 +5,15 @@ import {
   Search, Sparkles, Trash2, Undo2, X,
 } from "lucide-react";
 import {
-  UI_REVIEW_DECISIONS, type ChatImage, type LocalTempTicketRecord, type TeamTicketRecord,
+  UI_REVIEW_DECISIONS, type LocalTempTicketRecord, type TeamTicketRecord,
   type UiReviewDecision, type UiReviewItemRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { IconButton, Modal } from "../../workbench/ui";
 import { PRIORITIES } from "../teamwork/ticketShared";
 import { setTicketStatus } from "../teamwork/TicketReview";
-import { UiCompareCanvas } from "./UiCompareCanvas";
 import { UiReviewFormDialog } from "./UiReviewFormDialog";
+import { UiVisualReviewStage, useReviewFrames } from "./UiVisualReviewStage";
 
 type Review = UiReviewItemRecord;
 type Ticket = TeamTicketRecord | LocalTempTicketRecord;
@@ -26,36 +26,14 @@ const decisions = {
 };
 const shortcuts = [
   ["搜索标题或 ID", "/"], ["上一项 / 下一项", "← / →　或　K / J"], ["撤销最近决策", "Ctrl / ⌘ + Z"],
-  ["画布内切换并排 / 滑杆 / 翻转", "1 / 2 / 3"], ["滑杆微调", "← / →"], ["翻转模式切换或长按预览", "Space"],
+  ["对比模式切换并排 / 滑杆 / 翻转", "1 / 2 / 3"], ["画廊模式切换胶片条 / 网格", "1 / 2"],
+  ["滑杆微调 / 灯箱切换帧", "← / →"], ["翻转模式切换或长按预览", "Space"],
   ["快捷键说明", "?"], ["关闭浮层", "Esc"],
 ];
 
 function DecisionIcon({ value }: { value: UiReviewDecision }) {
   const { icon: Icon, color } = decisions[value];
   return <Icon className={color} size={15} aria-hidden="true"/>;
-}
-
-// Snapshots contain metadata only. Keep just the current pair, even when reads resolve out of order.
-function useReviewImages(item?: Review) {
-  const dispatch = useFlowStore(s => s.dispatchCommand);
-  const [images, setImages] = useState<{ before: ChatImage; after: ChatImage }>();
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  const { id: itemId, ticketId, projectId } = item ?? {};
-  const beforeId = item?.before.id;
-  const afterId = item?.after.id;
-  useLayoutEffect(() => {
-    setImages(undefined);
-    setFailed(false);
-    if (!projectId || !itemId || !beforeId || !afterId) return;
-    let active = true;
-    const read = (imageId: string) => dispatch({ type: "uiReview.image.read", projectId, itemId, ticketId, imageId });
-    Promise.all([read(beforeId), read(afterId)]).then(([before, after]) => {
-      if (active) setImages({ before: before.image, after: after.image });
-    }, () => { if (active) setFailed(true); });
-    return () => { active = false; };
-  }, [projectId, itemId, ticketId, beforeId, afterId, attempt, dispatch]);
-  return { images, failed, retry: () => setAttempt(n => n + 1) };
 }
 
 function exportMarkdown(project: string, decided: Review[]) {
@@ -177,12 +155,16 @@ function DecisionBar({ item, disabled, decide }: {
   </footer>;
 }
 
-export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
-  projectId: string; items: Review[]; initialTarget?: { ticketId: string; create: boolean };
+export function UiReviewHub({ projectId, worktreeId, items, initialTarget, openTicket }: {
+  projectId: string; worktreeId?: string; items: Review[];
+  initialTarget?: { ticketId?: string; itemId?: string; create: boolean };
   openTicket: (id: string) => void;
 }) {
   const { snapshot, dispatchCommand, connected } = useFlowStore();
   const project = snapshot.projects.find(p => p.id === projectId)?.name ?? projectId;
+  const resolvedWorktreeId = worktreeId
+    ?? snapshot.worktrees.find(w => w.projectId === projectId && w.isMainCheckout)?.id
+    ?? snapshot.worktrees.find(w => w.projectId === projectId)?.id;
   const tickets = [...snapshot.teamTickets, ...snapshot.localTempTickets].filter(t => t.projectId === projectId);
   const byTicket = new Map(tickets.map(t => [t.id, t]));
   const hub = useRef<HTMLDivElement>(null);
@@ -192,10 +174,16 @@ export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState("");
   const [priority, setPriority] = useState("");
-  const [ticketFilter, setTicketFilter] = useState(initialTarget?.ticketId);
+  const [ticketFilter, setTicketFilter] = useState(initialTarget?.ticketId || undefined);
   const filteredTicket = byTicket.get(ticketFilter ?? "");
-  const [selected, setSelected] = useState<string>();
+  const [selected, setSelected] = useState<string | undefined>(initialTarget?.itemId);
   const [dialog, setDialog] = useState<Dialog | undefined>(initialTarget?.create ? "create" : undefined);
+  useEffect(() => {
+    if (!initialTarget) return;
+    setTicketFilter(initialTarget.ticketId || undefined);
+    if (initialTarget.itemId) setSelected(initialTarget.itemId);
+    if (initialTarget.create) setDialog("create");
+  }, [initialTarget]);
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [last, setLast] = useState<{ previous: Review; saved: Review }>();
@@ -220,9 +208,12 @@ export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
   const index = Math.max(0, visible.findIndex(item => item.id === selected));
   const current = visible[index];
   const currentTicket = byTicket.get(current?.ticketId ?? "");
-  const { images, failed, retry } = useReviewImages(current);
-  const undoTarget = last && items.find(i => i.id === last.saved.id && i.before.id === last.saved.before.id &&
-    i.after.id === last.saved.after.id && i.decision === last.saved.decision && i.decidedAt === last.saved.decidedAt);
+  const { frames, before, after, loading: mediaLoading, failed, retry } = useReviewFrames(current);
+  const compareImages = before && after ? { before, after } : undefined;
+  const mediaReady = Boolean(frames?.length);
+  const undoTarget = last && items.find(i => i.id === last.saved.id && i.before?.id === last.saved.before?.id &&
+    i.after?.id === last.saved.after?.id && i.frames.map(f => f.id).join(",") === last.saved.frames.map(f => f.id).join(",") &&
+    i.decision === last.saved.decision && i.decidedAt === last.saved.decidedAt);
 
   function clearFilters() {
     setTicketFilter(undefined);
@@ -306,7 +297,7 @@ export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
     function key(e: KeyboardEvent) {
       const root = hub.current;
       if (!root || e.defaultPrevented || e.isComposing || e.altKey || dialog || root.closest("[inert]") ||
-        document.querySelector('dialog[open], .popup, .ui-compare[data-expanded="true"]')) return;
+        document.querySelector('dialog[open], .popup, .ui-compare[data-expanded="true"], .ui-gallery[data-expanded="true"], [data-visual-lightbox="true"]')) return;
       const target = e.target;
       if (target instanceof HTMLElement && (target.closest("input, textarea, [contenteditable=true]") ||
         (target !== document.body && !root.contains(target) && !target.closest(".team-navigation")))) return;
@@ -405,7 +396,9 @@ export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
                 <span className="sr-only">{decisions[item.decision].label}</span>
                 <span className="min-w-0">
                   <span className="block truncate font-medium">{item.title}</span>
-                  <span className="mt-0.5 block font-mono text-[10px] text-neutral-400">{item.id.slice(0, 8)}</span>
+                  <span className="mt-0.5 block font-mono text-[10px] text-neutral-400">
+                    {item.id.slice(0, 8)} · {item.kind === "gallery" ? `画廊 ${item.frames.length} 帧` : "对比"}
+                  </span>
                 </span>
               </button>)}
             </section>;
@@ -427,6 +420,9 @@ export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
                 <span className={decisions[current.decision].color}>{decisions[current.decision].label}</span>
               </span>
               <h2 className="min-w-24 flex-1 truncate text-sm font-semibold" title={current.title}>{current.title}</h2>
+              <span className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] text-neutral-300">
+                {current.kind === "gallery" ? `多图画廊 · ${current.frames.length} 帧` : "Before/After 对比"}
+              </span>
               <IconButton label="编辑评审项" disabled={busy} onClick={() => setDialog({ type: "edit", item: current })}><Pencil/></IconButton>
               <IconButton label="删除评审项" disabled={busy} onClick={() => setDialog({ type: "delete", item: current })}><Trash2/></IconButton>
               <div className="ml-1 flex items-center gap-1.5 border-l border-white/10 pl-2">
@@ -442,29 +438,34 @@ export function UiReviewHub({ projectId, items, initialTarget, openTicket }: {
               <p className="max-h-16 select-text overflow-auto whitespace-pre-wrap [overflow-wrap:anywhere]">{current.description}</p>
             </div>
           </div>
-          <div className="relative flex min-h-[260px] flex-1">
-            <UiCompareCanvas before={images?.before} after={images?.after}/>
-            {!images && <div className="absolute inset-0 flex items-center justify-center gap-2 bg-neutral-900 text-neutral-400">
-              {failed ? <>截图加载失败<button className="secondary" onClick={retry}>重试</button></> : "正在读取截图…"}
-            </div>}
-          </div>
-          <DecisionBar key={current.id + current.updatedAt} item={current} disabled={busy || !images} decide={decide}/>
+          <UiVisualReviewStage
+            kind={current.kind}
+            before={before}
+            after={after}
+            frames={frames}
+            loading={mediaLoading}
+            failed={failed}
+            onRetry={retry}
+          />
+          <DecisionBar key={current.id + current.updatedAt} item={current} disabled={busy || !mediaReady} decide={decide}/>
         </> : <div className="m-auto flex flex-col items-center gap-3 p-5 text-center">
           <GalleryHorizontal className="text-neutral-400" size={30}/>
           {filteredTicket && <TicketBadge ticket={filteredTicket} open={openTicket}/>}
-          <h2 className="text-base font-semibold">{items.length || ticketFilter ? "没有匹配的评审项" : "对比 UI 变更"}</h2>
+          <h2 className="text-base font-semibold">{items.length || ticketFilter ? "没有匹配的评审项" : "对比或检视 UI 渲染效果"}</h2>
           {items.length || ticketFilter ? <button className="secondary" onClick={clearFilters}>清除筛选</button> :
             <>
-              <p className="text-neutral-400">上传 Before 与 After 截图，或载入示例体验三种对比模式。</p>
+              <p className="text-neutral-400">上传多图渲染画廊或 Before / After 对比截图，也可载入示例体验。</p>
               <button className="secondary" disabled={busy} onClick={seed}><Sparkles size={14}/>体验内置示例</button>
             </>}
         </div>}
       </div>
     </div>
     {(dialog === "create" || typeof dialog === "object" && dialog.type === "edit") &&
-      <UiReviewFormDialog projectId={projectId} tickets={tickets} close={close}
+      <UiReviewFormDialog projectId={projectId} worktreeId={resolvedWorktreeId} tickets={tickets} close={close}
         initialTicket={dialog === "create" && filteredTicket && "epicId" in filteredTicket ? filteredTicket : undefined}
-        item={dialog === "create" ? undefined : dialog.item} images={dialog === "create" ? undefined : images}
+        item={dialog === "create" ? undefined : dialog.item}
+        images={dialog === "create" ? undefined : compareImages}
+        frames={dialog === "create" ? undefined : frames}
         loadDemo={hasDemo ? undefined : loadDemo}
         onSaved={item => { setSaveFailed(false); reveal(item); }}/>}
     {(dialog === "reset" || typeof dialog === "object" && dialog.type === "delete") &&
