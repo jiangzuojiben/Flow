@@ -22,8 +22,10 @@ const names: Record<string, string> = {
   Read: "读取", Write: "写入", Edit: "编辑", MultiEdit: "编辑", Bash: "运行命令",
 };
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
+const QUOTED_IMAGE_PATH_RE = /(["'`])((?:[A-Za-z]:[\\/]|\/|\.[\\/])?[^\s"'`\r\n&|;<>][^"'`\r\n&|;<>]*\.(?:png|jpe?g|webp))\1/gi;
 const IMAGE_PATH_RE = /(?:^|[\s"'`(,=:[{])((?:[A-Za-z]:[\\/]|\/|\.[\\/])?[A-Za-z0-9_.\u4e00-\u9fff-]+(?:[\\/][A-Za-z0-9_.\u4e00-\u9fff-]+)*\.(?:png|jpe?g|webp))(?=$|[\s"'`),:;\]}!?])/gi;
 const VIEW_TOOL_NAMES = new Set(["Read", "read_file", "view_file", "inspect_image"]);
+const IGNORED_TEXT_TOOLS = new Set(["list_workspace", "search", "todo_list", "web_search", "webSearch", "fetch"]);
 
 type Checkout = Pick<WorktreeRecord, "id" | "path"> & { projectId?: string };
 
@@ -75,12 +77,17 @@ export function extractToolImages(tools: SessionToolEvent[], rootPath?: string):
       if (file.action === "delete") continue;
       upsert(file.path, file.action === "read" ? "viewed" : "produced", true, tool.status);
     }
+    if (IGNORED_TEXT_TOOLS.has(tool.name)) continue;
     const textKind = VIEW_TOOL_NAMES.has(tool.name) ? "viewed" : "produced";
     for (const text of [tool.summary, tool.outputPreview]) {
       if (!text) continue;
+      const masked = text.replace(QUOTED_IMAGE_PATH_RE, (full, _quote, candidate: string) => {
+        upsert(candidate, textKind, false, tool.status);
+        return " ".repeat(full.length);
+      });
       IMAGE_PATH_RE.lastIndex = 0;
       let match: RegExpExecArray | null;
-      while ((match = IMAGE_PATH_RE.exec(text)) !== null) {
+      while ((match = IMAGE_PATH_RE.exec(masked)) !== null) {
         upsert(match[1], textKind, false, tool.status);
       }
     }
