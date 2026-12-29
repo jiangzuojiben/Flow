@@ -1,4 +1,4 @@
-// Run after npm run build. Optional single suite: --suite=safety|review|cleanup|usage|language.
+// Run after npm run build. Optional single suite: --suite=safety|links|review|cleanup|usage|language.
 // Use only the harness's temporary Git repositories, offline agent and recorder PTYs.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -7,7 +7,9 @@ import { isAbsolute, join, relative } from "node:path";
 import { withDesktopHarness } from "./desktop-check-harness.mjs";
 
 const selected = process.argv.find(arg => arg.startsWith("--suite="))?.slice("--suite=".length);
-const checks = { safety: checkSafety, review: checkReview, cleanup: checkCleanup, usage: checkUsage, language: checkLanguage };
+const checks = {
+  safety: checkSafety, links: checkLinks, review: checkReview, cleanup: checkCleanup, usage: checkUsage, language: checkLanguage,
+};
 if (selected && !Object.hasOwn(checks, selected)) throw new Error("Unknown suite " + selected);
 for (const [name, run] of Object.entries(checks)) {
   if (selected && name !== selected) continue;
@@ -248,6 +250,81 @@ async function checkSafety(ctx) {
   console.log("Workspace cross-surface safety checks passed");
 }
 
+async function checkLinks(ctx) {
+  const { page, project, notes, importProjectViaPath, server, snapshot, composer, search, dialog, until, press, button } = ctx;
+  mkdirSync(join(project, "test"));
+  writeFileSync(join(project, "test", "queue.ts"), "export const a = 1;\n");
+  mkdirSync(join(notes, "src"));
+  writeFileSync(join(notes, "src", "queue.ts"), "export const b = 1;\n");
+  writeFileSync(join(notes, "foreign.ts"), "export const c = 1;\n");
+  await importProjectViaPath();
+  const chat = async (wt, title) => {
+    const { session } = await server.executeCommand({
+      type: "session.create", providerId: "mock", surface: "chat", title, worktreeId: wt.id, policy: "plan_readonly",
+    });
+    const tab = page.getByRole("tab", { name: title, exact: true });
+    await tab.click();
+    await page.locator(".context-provider").filter({ hasText: "Mock" }).first().waitFor();
+    return { session, tab };
+  };
+  const first = await chat(snapshot().worktrees[0], "链接测试");
+  const editor = page.locator(".editor-content .cm-content:focus");
+  const caret = () => editor.evaluate(el => {
+    const { doc, selection } = el.cmTile.root.view.state;
+    const pos = selection.main.head;
+    const line = doc.lineAt(pos);
+    return [line.number, pos - line.from + 1];
+  });
+  const markdown = "[链接冒号](src/queue.ts:4:9) [片段定位](src/queue.ts#L4C9) [只跳行](src/queue.ts:4)";
+  await composer.fill(markdown);
+  await button("发送").click();
+  await button("链接冒号").waitFor();
+  await page.locator(".live-turn").waitFor({ state: "hidden" });
+  for (const [label, column] of [["链接冒号", 9], ["只跳行", 1], ["片段定位", 9]]) {
+    await button(label).click();
+    await editor.waitFor();
+    await until(async () => {
+      const [line, col] = await caret();
+      return line === 4 && col === column;
+    }, "Incorrect editor position for " + label);
+    await first.tab.click();
+  }
+
+  const open = async path => {
+    await press("Control+p");
+    await search.fill(path);
+    await dialog.getByRole("option").filter({ hasText: path }).first().click();
+    await editor.waitFor();
+    await first.tab.click();
+  };
+  const list = page.getByRole("listbox", { name: "引用工作区文件" });
+  const choices = list.getByRole("option");
+  const suggest = async query => {
+    await composer.fill("检查 @" + query);
+    await choices.first().waitFor();
+    const names = await choices.allInnerTexts();
+    await composer.fill("");
+    await list.waitFor({ state: "hidden" });
+    return names;
+  };
+  for (const path of ["test/queue.ts", "src/queue.ts"]) {
+    await open(path);
+    assert.equal((await suggest("queue"))[0], path);
+  }
+  const src = await suggest("src/");
+  assert.ok(src.length > 0 && src.every(path => path.startsWith("src/")));
+  const other = (await server.executeCommand({ type: "project.import", repoPath: notes })).mainWorktree;
+  await page.locator('[data-worktree="' + other.id + '"]').click();
+  const second = await chat(other, "第二项目");
+  const names = await suggest("");
+  assert.ok(names.includes("foreign.ts") && !names.includes("test/queue.ts"));
+  assert.ok(names.some(path => path.startsWith("src/") && path.includes("进入目录")));
+  const messages = ({ session }) => server.store.listSessionMessages(session.id).filter(m => m.role === "user").map(m => m.content);
+  assert.deepEqual(messages(first), [markdown]);
+  assert.deepEqual(messages(second), []);
+  console.log("Markdown columns, directory suggestions and per-worktree recent files passed");
+}
+
 async function checkReview(ctx) {
   const { app, page, project, git, server, press, dialog, button, importProjectViaPath, shot, until, snapshot } = ctx;
   page.setDefaultTimeout(12000);
@@ -359,7 +436,25 @@ async function checkReview(ctx) {
   assert.equal(terminals().length, 2);
   assert.deepEqual(writes, [[second.id, "npm test"]]);
   assert.equal(git("diff", "--cached", "--name-only").length, 0);
-  console.log("100 paths, diff navigation, isolated review and new terminal checks passed");
+  // Identical labels in two projects must still select the exact existing PTY.
+  const other = (await server.executeCommand({ type: "project.import", repoPath: ctx.notes })).mainWorktree;
+  const { terminal: third } = await server.executeCommand({
+    type: "terminal.create", worktreeId: other.id, title: second.title,
+  });
+  assert.equal(third.title, second.title);
+  await until(() => server.ptys.getScrollback(third.id).includes("READY"), "Third PTY not ready");
+  for (const target of [third, second]) {
+    await button("本地运行时与终端").click();
+    await page.getByRole("menuitem", { name: new RegExp("#" + target.id.slice(0, 8)) }).click();
+    await page.waitForFunction(({ worktreeId, id }) => {
+      const layout = JSON.parse(localStorage.getItem("flow.workbench.v1"))?.state.layouts[worktreeId];
+      return localStorage.getItem("flow.selected") === worktreeId && layout?.groups[layout.focused].active === id;
+    }, { worktreeId: target.worktreeId, id: target.id });
+    await page.getByRole("tab", { name: target.title, selected: true, exact: true }).waitFor();
+    assert.equal(terminals().length, 3);
+    assert.deepEqual(writes, [[second.id, "npm test"]]);
+  }
+  console.log("100 paths, diff navigation, isolated review, new terminal and cross-project PTY jumps passed");
 }
 
 async function checkCleanup(ctx) {

@@ -175,8 +175,20 @@ try {
   await page.getByTitle("查看更改", { exact: true }).click();
   await button("未提交改动").and(panel.locator('[aria-pressed="true"]')).waitFor();
   await button("暂存与提交").click();
-  await page.getByText("部分暂存", { exact: true }).waitFor();
-  await page.locator(".index-diff").filter({ hasText: "+仅暂存" }).waitFor();
+  const commitDialog = page.getByRole("dialog", { name: "暂存与提交" });
+  // A partially staged file appears in both lists. Neither whole-file action is safe.
+  for (const action of ["取消暂存", "暂存"]) {
+    const toggle = page.getByRole("button", { name: action + " 说明 文档.md", exact: true });
+    const row = commitDialog.locator(".index-row").filter({ has: toggle });
+    await row.getByText("部分暂存", { exact: true }).waitFor();
+    assert.ok(await row.getByRole("button").isDisabled());
+  }
+  const staged = commitDialog.locator(".index-diff").filter({ hasText: "将要提交的变更" });
+  const unstaged = commitDialog.locator(".index-diff").filter({ hasText: "未暂存的变更" });
+  await staged.getByText("+仅暂存", { exact: true }).waitFor();
+  assert.doesNotMatch(await staged.innerText(), /工作区后续编辑/);
+  await unstaged.getByText("-仅暂存", { exact: true }).waitFor();
+  await unstaged.getByText("+工作区后续编辑", { exact: true }).waitFor();
   assert.deepEqual(index(), before);
   assert.deepEqual(mutations, []);
   assert.equal(git("branch", "--show-current"), "feature");
