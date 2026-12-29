@@ -97,16 +97,22 @@ describe("TicketBoard batch claim", () => {
       temps: [],
     }));
 
-    expect((screen.getByLabelText("选择认领 E-05-T3") as HTMLInputElement).disabled).toBe(true);
+    // Arbitrary selection is unlocked: blocked (T3) and done (T4) tickets can also be checked.
+    expect((screen.getByLabelText("选择单子 E-05-T3") as HTMLInputElement).disabled).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: /已隐藏 1 张已完成子单 · 展开/ }));
-    expect((screen.getByLabelText("选择认领 E-05-T4") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getByLabelText("选择单子 E-05-T4") as HTMLInputElement).disabled).toBe(false);
 
-    fireEvent.click(screen.getByLabelText("选择认领 E-05-T1"));
-    fireEvent.click(screen.getByLabelText("选择认领 E-05-T2"));
+    fireEvent.click(screen.getByLabelText("选择单子 E-05-T1"));
+    fireEvent.click(screen.getByLabelText("选择单子 E-05-T2"));
+    fireEvent.click(screen.getByLabelText("选择单子 E-05-T3"));
+    fireEvent.click(screen.getByLabelText("选择单子 E-05-T4"));
 
     // Clicking checkboxes must not open the side details drawer.
     expect(screen.queryByRole("complementary", { name: /单子详情/ })).toBeNull();
 
+    // Floating bar shows 4 selected total, while batch claim targets only the 2 claimable tickets.
+    const batchBar = screen.getByRole("region", { name: "批量操作浮动工具栏" });
+    expect(batchBar.textContent).toContain("已选 4 项");
     const batchBtn = screen.getByRole("button", { name: /批量认领开工 \(2\)/ });
     fireEvent.click(batchBtn);
 
@@ -179,7 +185,7 @@ describe("TicketBoard batch claim", () => {
     }));
 
     fireEvent.click(screen.getByRole("button", { name: "看板" }));
-    fireEvent.click(screen.getByLabelText("全选待认领列可认领单子"));
+    fireEvent.click(screen.getByLabelText("全选待认领列单子"));
 
     fireEvent.click(screen.getByRole("button", { name: /批量认领开工 \(2\)/ }));
 
