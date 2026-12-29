@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
-  CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, GitMerge, House, Layers,
+  ArrowLeft, ArrowRight, Bell, BellOff, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp, Flag,
+  CircleDot, CodeXml, Copy, Crosshair, Ellipsis, EyeOff, FolderClosed, FolderOpen, FolderPlus, GitBranch, GitMerge, House, Layers,
   Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Play, Plus, RefreshCw, RotateCcw,
   Search, Settings, Sparkles, SquareTerminal, TestTubeDiagonal, Trash2, Users, X,
 } from "lucide-react";
@@ -12,6 +12,7 @@ import { useDesk } from "./desk";
 import { shortcutLabel, shortcutTitle } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { useActivity } from "./activity";
+import { useMuteLabel, WorkspaceReminders } from "./WorkspaceReminders";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
   addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openIntegration, openRoom, removeWorktree, report, show, toggleWorkspacePin,
@@ -20,8 +21,8 @@ import {
   findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview, startMainPreview, stopMainPreview,
 } from "./mainPreview";
 import { worktreeName, type DraftTab } from "./tabs";
-import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
-import { FilterSummary, WorkspaceControls } from "./WorkspaceControls";
+import { formatRunningSummary, revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
+import { FilterSummary, HiddenProjects, setProjectHidden, WorkspaceControls } from "./WorkspaceControls";
 import { StageMenu } from "./StageMenu";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
 
@@ -43,6 +44,7 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
       <hr/>
     </>}
     <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加项目</Action>
+    {window.flowDesktop?.setupProject && <Action icon={<FolderPlus/>} onClick={() => show({ type: "projectSetup" })}>新建或克隆项目</Action>}
     {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
     <Action icon={<GitBranch/>} shortcut="newWorkspace" onClick={() => createWorktree()}>新建工作区</Action>
     <Action icon={<Kanban/>} shortcut="workspaceBoard" onClick={() => show({ type: "workspaceBoard" })}>工作区看板</Action>
@@ -92,6 +94,11 @@ function navigateTo(key: NavSection) {
 }
 
 export function revealWorktree(wt: WorktreeRecord | undefined, focus = false, clear = false) {
+  if (wt && desk().prefs.hiddenProjectIds.includes(wt.projectId) && !clear) {
+    desk().configure({ leftOpen: true });
+    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".hidden-projects")?.focus());
+    return;
+  }
   desk().configure(revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, wt?.id ?? null, clear));
   if (wt) scrollToWorktree(wt, focus);
 }
@@ -213,6 +220,7 @@ function BotRow({ bot }: { bot: RoleBotRecord }) {
 
 function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: boolean }) {
   const { wt, sessions, terminals, pinned } = row;
+  const mute = useMuteLabel(wt.id);
   const selected = useFlowStore(s => s.selectedWorktreeId === wt.id);
   const layout = useDesk(s => s.layouts[wt.id]);
   const drafts = layout?.groups.flatMap(g => g.tabs).filter((t): t is DraftTab => t.kind === "draft") ?? [];
@@ -225,6 +233,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
   const isPreviewSource = !wt.isMainCheckout && activePreview?.sourceWorktreeId === wt.id;
   const isSwitchingPreview = !wt.isMainCheckout && Boolean(activePreview && activePreview.sourceWorktreeId !== wt.id);
   const name = worktreeName(wt);
+  const runningLabel = formatRunningSummary(row.runningCount, row.runningBreakdown);
   const browse = () => show({ type: "sessionCenter", worktreeId: wt.id });
   const ref = useRef<HTMLDivElement>(null);
   const selectRow = () => {
@@ -256,6 +265,14 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
       }}
       onClick={() => { selectRow(); }}>
       <span className="truncate">{name}</span>
+      {row.running && <span className="workspace-running" role="img" title={runningLabel} aria-label={runningLabel}
+        data-count={row.runningCount}>
+        <span className="ai-spinner" aria-hidden="true"/>
+        {row.runningCount > 1 && <span className="workspace-running-count" aria-hidden="true">{row.runningCount}</span>}
+      </span>}
+      {!row.running && !row.pending && row.failed && (
+        <span className="workspace-failed" role="img" title="有 AI 任务执行失败" aria-label="有 AI 任务执行失败"/>
+      )}
       {wt.isMainCheckout && <House/>}
       {isMainPreviewing && previewSource && (
         <span className="main-preview-badge" title={`正在试玩 ${previewSource.label} (${previewSource.shortSha})`}>
@@ -268,6 +285,8 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         </span>
       )}
       {pinned && <Pin/>}
+      {row.followUp && <Flag className="workspace-pending" aria-label="稍后跟进"/>}
+      {mute && <BellOff aria-label={mute}><title>{mute}</title></BellOff>}
       {row.pending && <Bell className="workspace-pending" aria-label="待审批"/>}
       {row.unread && <span className="message-dot" title="有未读消息"/>}
       <time>{relativeTime(row.activity ? new Date(row.activity).toISOString() : undefined)}</time>
@@ -324,7 +343,14 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <hr/>
         <Action icon={<Pencil/>} onClick={() => show({ type: "editWorktree", wt })}>编辑名称和备注</Action>
         <Action icon={<Pin/>} onClick={() => toggleWorkspacePin(wt.id)}>{pinned ? "取消置顶" : "置顶工作区"}</Action>
+        <WorkspaceReminders id={wt.id} followUp={row.followUp} mute={mute}/>
+        {showProject && <Action icon={<EyeOff/>} onClick={() => setProjectHidden(project.id, true)}>
+          在侧栏隐藏项目 {project.name}
+        </Action>}
         <Action icon={<Copy/>} onClick={() => copyText(wt.path)}>复制路径</Action>
+        {window.flowDesktop?.openEditor && <Action icon={<CodeXml/>} onClick={() => show({
+          type: "externalEditor", target: { projectId: wt.projectId, worktreeId: wt.id, path: wt.path },
+        })}>用外部编辑器打开</Action>}
         {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(wt.path))}>在资源管理器中显示</Action>}
         {!wt.isMainCheckout && <><hr/><Action danger icon={<Trash2/>} shortcut="removeWorkspace"
           onClick={() => removeWorktree(wt)}>移除工作区</Action></>}
@@ -354,6 +380,10 @@ function ProjectHeading({ project, expanded }: { project: ProjectRecord; expande
             项目共享记忆{project.memoryRules?.length ? ` (${project.memoryRules.length})` : ""}
           </Action>
           <Action icon={<Copy/>} onClick={() => copyText(project.repoPath)}>复制路径</Action>
+          <Action icon={<EyeOff/>} onClick={() => setProjectHidden(project.id, true)}>在侧栏隐藏项目</Action>
+          {window.flowDesktop?.openEditor && <Action icon={<CodeXml/>} onClick={() => show({
+            type: "externalEditor", target: { projectId: project.id, path: project.repoPath },
+          })}>用外部编辑器打开</Action>}
           {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(project.repoPath))}>打开项目文件夹</Action>}
           <Action icon={<Trash2/>} danger onClick={() => show({
             type: "confirm", title: "移除项目？", accept: "移除项目",
@@ -396,10 +426,11 @@ export function Sidebar() {
   const wtId = useFlowStore(s => s.selectedWorktreeId);
   const layout = useDesk(s => s.layouts[wtId ?? ""]);
   const active = layout?.groups[layout.focused]?.active;
-  const { collapsed, botsHeight, pinned, workspaceView, shortcuts } = useDesk(s => s.prefs);
+  const { collapsed, botsHeight, pinned, workspaceView, shortcuts, followUp, hiddenProjectIds } = useDesk(s => s.prefs);
   const searchKeys = shortcutLabel("search", shortcuts, true);
-  const groups = useMemo(() => workspaceGroups(snap, { collapsed, pinned, workspaceView }, unread),
-    [snap, collapsed, pinned, workspaceView, unread]);
+  const visibleProjects = snap.projects.filter(p => !hiddenProjectIds.includes(p.id));
+  const groups = useMemo(() => workspaceGroups(snap, { collapsed, pinned, workspaceView, followUp, hiddenProjectIds }, unread),
+    [snap, collapsed, pinned, workspaceView, followUp, hiddenProjectIds, unread]);
   const clear = () => revealWorktree(snap.worktrees.find(w => w.id === wtId), true, true);
   const [query, setQuery] = useState<string | null>(null);
   const botsRef = useRef<HTMLElement>(null);
@@ -476,20 +507,24 @@ export function Sidebar() {
             label={workspaceView.groupBy === "project" ? "折叠或展开所有项目" : "折叠或展开所有分组"} shortcut="toggleProjects" onClick={toggleProjects}>
             <ChevronsDownUp/>
           </IconButton>}
-          {snap.projects.length > 0 && <WorkspaceControls projects={snap.projects} view={workspaceView} clear={clear}/>}
+          {snap.projects.length > 0 && <WorkspaceControls projects={visibleProjects} view={workspaceView} clear={clear}/>}
           <Popup label="添加项目或工作区" trigger={<Plus/>} align="end">
             <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加本地项目</Action>
             <Action icon={<Pencil/>} onClick={() => show({ type: "import" })}>输入文件夹路径</Action>
+            {window.flowDesktop?.setupProject && <Action icon={<FolderPlus/>} onClick={() => show({ type: "projectSetup" })}>新建或克隆项目</Action>}
             {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
             {snap.projects.length > 0 && <><hr/>{snap.projects.filter(p => p.isGitRepo).map(p =>
               <Action key={p.id} icon={<GitBranch/>} onClick={() => createWorktree(p)}>为 {p.name} 新建工作区</Action>)}</>}
           </Popup>
         </div>
-        {projectsOpen && snap.projects.length > 0 && <FilterSummary projects={snap.projects} view={workspaceView} clear={clear}
+        {!!hiddenProjectIds.length && <HiddenProjects snapshot={snap} ids={hiddenProjectIds}/>}
+        {projectsOpen && snap.projects.length > 0 && <FilterSummary projects={visibleProjects} view={workspaceView} clear={clear}
           hidden={!!wtId && !groups.some(group => group.rows.some(row => row.wt.id === wtId))}/>}
         {projectsOpen && <div className="side-scroll project-list">
           {groups.map(group => <WorkspaceSection key={group.id} group={group}/>)}
-          {!!snap.projects.length && !groups.length && <p className="empty-note" role="status">没有匹配的工作区</p>}
+          {!!snap.projects.length && !groups.length && <p className="empty-note" role="status">
+            {visibleProjects.length ? "没有匹配的工作区" : "项目均已隐藏，可在上方恢复"}
+          </p>}
           {!snap.projects.length && <button className="import-link" onClick={() => report(addProject())}><Plus size={14}/>添加项目</button>}
         </div>}
       </section>

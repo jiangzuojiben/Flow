@@ -1,4 +1,6 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, powerSaveBlocker, shell } from "electron";
+import { registerProjectTools } from "./projectTools.js";
+import { registerReviewWindow } from "./reviewWindow.js";
 import { hostname } from "node:os";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
@@ -334,6 +336,8 @@ function deliverOpenProjectPath(dirPath: string): void {
 
 function registerIpcHandlers(): void {
   if (ipcRegistered) return;
+  registerReviewWindow(() => mainWindow);
+  registerProjectTools(() => mainWindow, () => serverUrl);
   ipcRegistered = true;
 
   ipcMain.handle("flow:get-server-url", () => serverUrl);

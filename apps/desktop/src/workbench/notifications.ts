@@ -8,6 +8,7 @@ import { desk, flow, notice, openChat, openRoom, selected, show, useOverlay } fr
 import { useBuffers } from "./desk";
 import { isLiveNotice, noticeCollector } from "./notificationEvents";
 import { retainPendingDrafts } from "./pendingDrafts";
+import { collectSessionActivity, type SessionActivity } from "./sessionActivity";
 
 type Editor = { title: string; busy: boolean; discard?: () => void; retainedIn?: string };
 // Local drafts are navigation targets only, never system notifications.
@@ -15,6 +16,7 @@ type DraftTarget = { kind: "draft"; id: string; worktreeId: string };
 type Destination = ConversationNotice | DraftTarget;
 type Confirmation = { target: Destination; registered: Editor[]; editors: Editor[]; expired?: boolean; fromList: boolean };
 export const useNoticeTarget = create<{
+  activity?: SessionActivity;
   target?: ConversationNotice;
   editors: Editor[];
   confirmation?: Confirmation;
@@ -134,6 +136,7 @@ export function useDesktopNotifications() {
       const { socketSnapshot: snapshot } = flow();
       if (!snapshot) return;
       retainPendingDrafts(snapshot);
+      useNoticeTarget.setState(s => ({ activity: collectSessionActivity(s.activity, snapshot) }));
       if (bridge?.notify) {
         const { prefs } = desk();
         for (const item of collect(snapshot, prefs)) {

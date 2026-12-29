@@ -1,5 +1,5 @@
-import { isValidElement, useState, type ReactNode } from "react";
-import Markdown, { defaultUrlTransform } from "react-markdown";
+import { Children, isValidElement, useMemo, useState, type ReactNode } from "react";
+import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { isAgentId } from "@flow/shared";
 import type {
   AgentProviderId, TicketAgentSpec, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
@@ -10,8 +10,11 @@ import { ArrowRight, Check, Copy, LoaderCircle, MessageSquareCode, SlidersHorizo
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { IconButton } from "./ui";
-import { copyText, flow, notice, openChat, openFile, show } from "./actions";
+import { copyText, flow, notice, openChat, openFileAt, show } from "./actions";
+import { fileLocation } from "./fileSearch";
 import { fileLink } from "./fileLink";
+import { resolveMedia } from "./media";
+import { ChatMedia } from "./ChatMedia";
 import { openDispatchDraft } from "../components/teamwork/dispatchDesk";
 import { splitDispatch } from "../components/teamwork/dispatchPlan";
 
@@ -478,17 +481,39 @@ export default function Reply({
   sessionId?: string;
   streaming?: boolean;
 }) {
-  return <Markdown
-    remarkPlugins={[remarkGfm]}
-    urlTransform={(url, key) => key === "href" && wt && fileLink(url, wt.path, path) ? url : defaultUrlTransform(url)}
-    components={{
-      a: ({ href, children }) => {
+  const server = useFlowStore(s => s.serverUrl);
+  // Stable component identities avoid restarting media on every text delta.
+  const components = useMemo<Components>(() => ({
+      p: ({ node, children }) => {
+        // A row of screenshot links often has " · " separators. Keep prose
+        // intact, but let a pure media row wrap without orphaned separators.
+        let count = 0;
+        const gallery = node?.children.every(child => {
+          if (child.type === "text") return /^[\s·•|、]*$/.test(child.value);
+          if (child.type !== "element" || !["a", "img"].includes(child.tagName)) return false;
+          const url = child.properties.href ?? child.properties.src;
+          if (typeof url !== "string" || !resolveMedia(url, server, wt, path, child.tagName === "img")) return false;
+          count++;
+          return true;
+        });
+        return gallery && count > 1
+          ? <p className="chat-gallery">{Children.toArray(children).filter(isValidElement)}</p>
+          : <p>{children}</p>;
+      },
+      a: ({ href, children, node }) => {
+        if (node?.children.some(child => child.type === "element" && child.tagName === "img")) return <>{children}</>;
+        const media = href && resolveMedia(href, server, wt, path);
+        if (media) return <ChatMedia key={media.src} item={media} caption={extractText(children)}/>;
         if (href && /^https?:\/\//i.test(href)) return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
         const file = wt && href && fileLink(href, wt.path, path);
-        return wt && file ? <button className="file-link" type="button" title={file.path + (file.line ? ":" + file.line : "")}
-          onClick={() => openFile(wt.id, file.path, file.line)}>{children}</button> : <span>{children}</span>;
+        return wt && file ? <button className="file-link" type="button" title={fileLocation(file.path, file.line, file.column)}
+          onClick={() => openFileAt(wt.id, file.path, file.line, file.column)}>{children}</button> : <span>{children}</span>;
       },
-      img: ({ alt }) => <span>{alt}</span>,
+      img: ({ src, alt }) => {
+        const media = typeof src === "string" && resolveMedia(src, server, wt, path, true);
+        if (!media) return <span title="仅能预览工作区内的媒体文件或有效的图片链接">{alt || "图片不可用"}</span>;
+        return <ChatMedia key={media.src} item={alt ? { ...media, name: alt } : media}/>;
+      },
       pre: ({ children }) => {
         if (isValidElement<{ className?: string; children?: ReactNode }>(children)) {
           const cls = children.props.className ?? "";
@@ -514,6 +539,11 @@ export default function Reply({
           <pre>{children}</pre>
         </div>;
       },
-    }}
+    }), [wt?.id, wt?.path, path, sessionId, streaming, server]);
+  return <Markdown
+    remarkPlugins={[remarkGfm]}
+    urlTransform={(url, key) => (key === "src" || key === "href") &&
+      (wt && fileLink(url, wt.path, path) || resolveMedia(url, server, wt, path, key === "src")) ? url : defaultUrlTransform(url)}
+    components={components}
   >{content}</Markdown>;
 }

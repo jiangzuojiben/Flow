@@ -25,13 +25,17 @@ function pendingDrafts<T>() {
 }
 
 const questions = pendingDrafts<Reply[]>();
+const questionSteps = pendingDrafts<number>();
 const decisions = pendingDrafts<string>();
 
 export function useQuestionDraft(request: AgentApproval) {
-  const [saved, setDraft] = questions.useDraft(questionKey(request));
+  const key = questionKey(request);
+  const [saved, setDraft] = questions.useDraft(key);
+  // A delayed auto-advance changes only the page, never a stale answer.
+  const [step = 0, setStep] = questionSteps.useDraft(key);
   const draft = saved ?? request.questions?.map(() => ({ selected: [] as string[], other: "" })) ?? [];
   const update = (index: number, next: Reply) => setDraft(draft.map((r, i) => i === index ? next : r));
-  return { draft, update };
+  return { draft, update, step, setStep };
 }
 
 export function useDecisionDraft(gate: DecisionGateRecord) {
@@ -40,6 +44,8 @@ export function useDecisionDraft(gate: DecisionGateRecord) {
 }
 
 export function retainPendingDrafts(snapshot: AppStateSnapshot) {
-  questions.retain(() => (snapshot.agentApprovals ?? []).filter(r => r.questions).map(questionKey));
+  const openQuestions = () => (snapshot.agentApprovals ?? []).filter(r => r.questions).map(questionKey);
+  questions.retain(openQuestions);
+  questionSteps.retain(openQuestions);
   decisions.retain(() => snapshot.decisionGates.filter(g => g.status === "needs_you").map(gateKey));
 }

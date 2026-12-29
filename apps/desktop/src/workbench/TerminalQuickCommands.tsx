@@ -1,6 +1,8 @@
-import { useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { CornerDownLeft, Pencil, Plus, SquareTerminal, Terminal, Trash2 } from "lucide-react";
-import { sendWsFrame } from "../store/useFlowStore";
+import { sendWsFrame, useFlowStore } from "../store/useFlowStore";
+import { useDesk } from "./desk";
+import { commandWorkspace, fillNewTerminal, stillSelected, type CommandWorkspace } from "./newTerminalCommand";
 import { desk, fail, flow } from "./actions";
 import { IconButton, Modal } from "./ui";
 import {
@@ -15,20 +17,34 @@ function currentTarget(id: string, floating: boolean) {
   return quickCommandTarget(state, layout, id, floating);
 }
 
+export function QuickCommandLauncher({ worktreeId, index }: { worktreeId: string; index: number }) {
+  const [origin, setOrigin] = useState<CommandWorkspace>();
+  const connected = useFlowStore(s => s.connected);
+  return <>
+    <IconButton label="新终端快捷命令" aria-haspopup="dialog" disabled={!connected} onClick={() => {
+      const next = commandWorkspace(worktreeId, index);
+      if (next) setOrigin(next);
+      else fail("工作区已变更，请重新选择。");
+    }}><Terminal/></IconButton>
+    {origin && <CommandDialog origin={origin} close={() => setOrigin(undefined)}/>}
+  </>;
+}
+
 export function TerminalQuickCommands({ id, floating, focus }: {
   id: string; floating: boolean; focus: () => void;
 }) {
-  const [target, setTarget] = useState<CommandTarget>();
+  const [target, setTarget] = useState<{ current: CommandTarget; origin: CommandWorkspace }>();
   const open = () => {
     const next = currentTarget(id, floating);
-    if (next) setTarget(next);
+    const origin = next && commandWorkspace(next.worktreeId, desk().layouts[next.worktreeId].focused);
+    if (next && origin) setTarget({ current: next, origin });
     else fail("目标终端不可用，请重新选择终端。");
   };
   return <>
     <IconButton label="终端快捷命令" className="quick-command-trigger" aria-haspopup="dialog" onClick={open}>
       <Terminal/><span>快捷命令</span>
     </IconButton>
-    {target && <CommandDialog target={target} close={() => setTarget(undefined)} focus={focus}/>}
+    {target && <CommandDialog target={target.current} origin={target.origin} close={() => setTarget(undefined)} focus={focus}/>}
   </>;
 }
 
@@ -41,13 +57,29 @@ function loadCommands() {
   }
 }
 
-function CommandDialog({ target, close, focus }: { target: CommandTarget; close: () => void; focus: () => void }) {
+function CommandDialog({ target, origin, close, focus }: {
+  target?: CommandTarget; origin: CommandWorkspace; close: () => void; focus?: () => void;
+}) {
   const [library, setLibrary] = useState(loadCommands);
   const [draft, setDraft] = useState<QuickCommand>();
   const [removing, setRemoving] = useState<QuickCommand>();
   const [error, setError] = useState("");
   const sent = useRef(false);
-  const commands = library?.commands.filter(c => visibleInProject(c, target.projectId)) ?? [];
+  const [busy, setBusy] = useState(false);
+  const active = useRef<AbortController | undefined>(undefined);
+  useLayoutEffect(() => {
+    const controller = active.current = new AbortController();
+    const invalidate = () => {
+      if (!stillSelected(origin) || target && !currentTarget(target.id, target.floating)) {
+        controller.abort();
+        close();
+      }
+    };
+    const stopFlow = useFlowStore.subscribe(invalidate);
+    const stopDesk = useDesk.subscribe(invalidate);
+    return () => { controller.abort(); stopFlow(); stopDesk(); };
+  }, [origin, target]);
+  const commands = library?.commands.filter(c => visibleInProject(c, origin.projectId)) ?? [];
   const edit = (command?: QuickCommand) => {
     setError("");
     setRemoving(undefined);
@@ -73,8 +105,24 @@ function CommandDialog({ target, close, focus }: { target: CommandTarget; close:
       setError("无法写入本地存储，请检查可用空间后重试。");
     }
   };
+  const sendNew = async (command: QuickCommand) => {
+    const signal = active.current?.signal;
+    if (sent.current || !signal || signal.aborted || !unchanged()) return;
+    sent.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await fillNewTerminal(origin, command, signal, unchanged);
+      close();
+    } catch (cause) {
+      if (signal.aborted) return;
+      setError(cause instanceof Error && cause.name !== "TimeoutError" ? cause.message : "未确认填入结果，请先检查新终端。");
+      sent.current = false;
+      setBusy(false);
+    }
+  };
   const send = (command: QuickCommand) => {
-    if (sent.current || !unchanged()) return;
+    if (!target || sent.current || active.current?.signal.aborted || !unchanged()) return;
     const frame = quickCommandInput(command, target, currentTarget(target.id, target.floating));
     if (!frame || !sendWsFrame(frame)) {
       setError("目标终端已不可用，未发送命令。请重新选择终端。");
@@ -83,17 +131,19 @@ function CommandDialog({ target, close, focus }: { target: CommandTarget; close:
     sent.current = true;
     close();
     requestAnimationFrame(() => {
-      if (currentTarget(target.id, target.floating)) focus();
+      if (currentTarget(target.id, target.floating)) focus?.();
     });
   };
   const title = !draft ? "终端快捷命令" : removing ? "删除快捷命令？" : draft.id ? "编辑快捷命令" : "新建快捷命令";
   const validation = draft && commandError(draft);
-  return <Modal key={title} title={title} width={510} close={close}>
+  return <Modal key={title} title={title} width={target && !draft ? 620 : 510} close={close}>
     <div className="form-body quick-commands">
       <div className="quick-target">
         <SquareTerminal size={15}/>
-        <div>目标终端 · {target.title} · {target.shell} <code title={target.id}>#{target.id.slice(0, 8)}</code>
-          <p>{target.projectName} / {target.workspace}</p>
+        <div>{target && <>目标终端 · {target.title} · {target.shell} <code title={target.id}>#{target.id.slice(0, 8)}</code></>}
+          <p>{origin.projectName} / {origin.workspace}</p>
+          <p>新终端目录 · <code dir="ltr">{origin.path}</code></p>
+          {!draft && <p>新终端仅填入，需手动按回车执行。</p>}
         </div>
       </div>
       {!library ? <p className="error-text" role="alert">无法读取本地快捷命令，原有数据未修改。</p>
@@ -104,20 +154,26 @@ function CommandDialog({ target, close, focus }: { target: CommandTarget; close:
                 <strong>{command.name}</strong><small>{command.projectId === null ? "全局" : "本项目"}</small>
                 <code dir="ltr">{command.text}</code>
               </div>
-              <IconButton label={"编辑 " + command.name} onClick={() => edit(command)}><Pencil/></IconButton>
+              <IconButton disabled={busy} label={"编辑 " + command.name} onClick={() => edit(command)}><Pencil/></IconButton>
               {/* Wait for keyup so holding Enter cannot submit an insertion after focus returns to xterm. */}
-              <button className={"secondary" + (command.appendEnter ? " quick-run" : "")}
+              {target && <button disabled={busy} className={"secondary" + (command.appendEnter ? " quick-run" : "")}
                 onKeyDown={e => { if (e.key === "Enter") e.preventDefault(); }}
                 onKeyUp={e => { if (e.key === "Enter") send(command); }}
                 onClick={() => send(command)}>
                 {command.appendEnter ? <><CornerDownLeft size={13}/>填入并回车</> : "仅填入"}
+              </button>}
+              <button disabled={busy} className="secondary quick-new"
+                onKeyDown={e => { if (e.key === "Enter") e.preventDefault(); }}
+                onKeyUp={e => { if (e.key === "Enter") void sendNew(command); }}
+                onClick={() => void sendNew(command)}>新终端中填入
               </button>
             </div>)}
             {!commands.length && <p className="empty-note">还没有快捷命令。保存常用的构建或测试命令，方便下次使用。</p>}
           </div>
           <footer>
-            <button className="primary" onClick={() => edit({
-              id: "", name: "", text: "", projectId: target.projectId, appendEnter: false,
+            {busy && <span role="status">等待新终端就绪…</span>}
+            <button className="primary" disabled={busy} onClick={() => edit({
+              id: "", name: "", text: "", projectId: origin.projectId, appendEnter: false,
             })}><Plus size={14}/>新建快捷命令</button>
           </footer>
         </> : removing ? <>
@@ -131,8 +187,8 @@ function CommandDialog({ target, close, focus }: { target: CommandTarget; close:
             <label>名称<input data-autofocus placeholder="例如，运行测试" maxLength={80} value={draft.name}
               onChange={e => setDraft({ ...draft, name: e.target.value })}/></label>
             <label>适用范围<select value={draft.projectId === null ? "global" : "project"}
-              onChange={e => setDraft({ ...draft, projectId: e.target.value === "global" ? null : target.projectId })}>
-              <option value="project">本项目 · {target.projectName}</option>
+              onChange={e => setDraft({ ...draft, projectId: e.target.value === "global" ? null : origin.projectId })}>
+              <option value="project">本项目 · {origin.projectName}</option>
               <option value="global">全局 · 所有项目</option>
             </select></label>
           </div>
@@ -142,7 +198,7 @@ function CommandDialog({ target, close, focus }: { target: CommandTarget; close:
           <label className="quick-enter">
             <input type="checkbox" aria-label="追加回车" checked={draft.appendEnter}
               onChange={e => setDraft({ ...draft, appendEnter: e.target.checked })}/>追加回车
-            <span>{draft.appendEnter ? "使用时立即执行当前行" : "仅填入，手动按回车执行"}</span>
+            <span>{draft.appendEnter ? "仅在原终端使用时立即执行" : "仅填入，手动按回车执行"}</span>
           </label>
           <p className="modal-sub">命令以明文保存在本机，请勿填写密钥或密码。</p>
           <footer>

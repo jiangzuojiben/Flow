@@ -3,8 +3,9 @@ import { linkSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { WorkspaceSearchOptions, WorktreeRecord } from "@flow/shared";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readOrSaveFile, searchFiles } from "./workspaceFiles.js";
+import { WorkspaceIndexes } from "./workspaceIndex.js";
 
 let root: string;
 let wt: WorktreeRecord;
@@ -140,5 +141,71 @@ describe("workspace content search", () => {
     const slow = expect(search("^(a+)+$", { useRegex: true })).rejects.toThrow(/匹配超时/);
     expect((await search("!")).matches[0].column).toBe(101);
     await slow;
+  });
+
+  it("resumes inside a line and returns all 325 distinct positions without replay", async () => {
+    for (let i = 0; i < 5; i++) file("src/" + i, "🍀" + "x ".repeat(65));
+    const first = await search("x");
+    expect(first).toMatchObject({ reason: "limit", truncated: true, nextCursor: expect.any(String) });
+    expect(first.matches).toHaveLength(200);
+    const second = await search("x", { cursor: first.nextCursor });
+    expect(second.truncated).toBe(false);
+    expect(second.matches).toHaveLength(125);
+    const hits = first.matches.concat(second.matches);
+    expect(hits.map(m => [m.path, m.line, m.column])).toEqual(Array.from({ length: 325 },
+      (_, i) => ["src/" + Math.floor(i / 65), 1, 3 + 2 * (i % 65)]));
+    await expect(search("y", { cursor: first.nextCursor })).rejects.toThrow(/刷新/);
+    await expect(search("x", { cursor: "invalid" })).rejects.toThrow(/刷新/);
+    await expect(searchFiles(wt, "x", { includePositions: true, cursor: first.nextCursor }, AbortSignal.abort()))
+      .rejects.toMatchObject({ name: "AbortError" });
+    file("src/3", "new");
+    await expect(search("x", { cursor: first.nextCursor })).rejects.toThrow(/刷新/);
+  });
+
+  it("resumes zero-width lookbehind on the original Unicode line", async () => {
+    file("a", "a\r\n" + "🍀".repeat(202));
+    const query = "(?<=🍀)";
+    const first = await search(query, { useRegex: true });
+    const second = await search(query, { useRegex: true, cursor: first.nextCursor });
+    expect(second.matches.map(m => [m.line, m.column, m.matchLength])).toEqual([[2, 403, 0], [2, 405, 0]]);
+  });
+
+  it("refreshes indexed paths and re-reads changed contents without a new listing", async () => {
+    const index = new WorkspaceIndexes(() => {});
+    const read = (refresh = false) => searchFiles(wt, "hit", { includePositions: true }, undefined,
+      () => index.indexedPaths(wt, undefined, refresh));
+    try {
+      file("src/a", "hit");
+      file("dist/ignored", "hit");
+      file("src/binary", "hit\0");
+      file("src/large", "hit" + "x".repeat(1_048_576));
+      writeFileSync(join(root, "outside"), "hit");
+      linkSync(join(root, "outside"), join(wt.path, "src/linked"));
+      expect((await read()).matches.map(m => m.path)).toEqual(["src/a"]);
+      file("src/a", "gone");
+      expect((await read()).matches).toHaveLength(0);
+      file("src/b", "hit");
+      expect((await read(true)).matches.map(m => m.path)).toEqual(["src/b"]);
+    } finally { index.close(); }
+  });
+
+  it("applies literal directory scope before the index limit and distinguishes timeout from listing", async () => {
+    const directory = "src, tests";
+    file(directory + "/a", "x".repeat(201));
+    file("tests/a", "x");
+    file("other/" + directory + "/a", "x");
+    const options = { includePositions: true, includeDirectory: directory, includePattern: directory + "/**" };
+    const all = async () => [directory + "/a", "tests/a", "other/" + directory + "/a",
+      ...Array.from({ length: 20000 }, (_, i) => "z" + i)];
+    const page = await searchFiles(wt, "x", options, undefined, all);
+    expect(page.listingTruncated).toBeUndefined();
+    const rest = await searchFiles(wt, "x", { ...options, cursor: page.nextCursor }, undefined, all);
+    expect(rest.matches.map(m => m.path)).toEqual([directory + "/a"]);
+    expect(await searchFiles(wt, "x", { includePositions: true }, undefined, all))
+      .toMatchObject({ listingTruncated: true, reason: "limit" });
+    const clock = vi.spyOn(Date, "now").mockReturnValueOnce(0).mockReturnValue(6001);
+    try {
+      expect(await searchFiles(wt, "x", options, undefined, all)).toMatchObject({ reason: "timeout", truncated: true });
+    } finally { clock.mockRestore(); }
   });
 });

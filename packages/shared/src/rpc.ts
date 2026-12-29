@@ -68,6 +68,10 @@ export interface WorkspaceSearchOptions {
   excludePattern?: string;
   /** Return each occurrence with editor coordinates. Older callers get one preview per line. */
   includePositions?: boolean;
+  /** Resume a positional search at the first unreturned occurrence. */
+  cursor?: string;
+  /** Literal directory selected in the explorer (may contain glob punctuation). */
+  includeDirectory?: string;
 }
 
 export interface SystemPreflightResult {
@@ -209,11 +213,27 @@ export type FlowCommand =
       type: "files.list";
       worktreeId: string;
       includeDirectories?: boolean;
+      indexed?: boolean;
+      refresh?: boolean;
+    }
+  | {
+      type: "files.symbols";
+      worktreeId: string;
+      query: string;
+    }
+  | {
+      type: "files.find";
+      worktreeId: string;
+      query: string;
+      recent?: string[];
+      markdown?: boolean;
+      mention?: boolean;
     }
   | ({
       type: "files.search";
       worktreeId: string;
       query: string;
+      refresh?: boolean;
     } & WorkspaceSearchOptions)
   | {
       type: "files.create";
@@ -235,6 +255,11 @@ export type FlowCommand =
     }
   | {
       type: "files.read";
+      worktreeId: string;
+      path: string;
+    }
+  | {
+      type: "files.checkOpen";
       worktreeId: string;
       path: string;
     }
@@ -291,6 +316,9 @@ export type FlowCommand =
       label?: string;
     }
   | { type: "terminal.shells" }
+  | { type: "terminal.prefill"; terminalId: string; worktreeId: string; projectId: string; createdAt: string; text: string }
+  | { type: "terminal.resources" }
+  | { type: "usage.history"; projectId?: string; from: string; to: string }
   | { type: "terminal.read"; terminalId: string; cursor?: number; limit?: number }
   | { type: "terminal.send"; terminalId: string; text: string; enter?: boolean }
   | { type: "terminal.rename"; terminalId: string; title: string }
@@ -317,6 +345,8 @@ export type FlowCommand =
   | {
       type: "terminal.create";
       worktreeId: string;
+      /** Workspace-relative directory for a new ordinary shell only. */
+      cwd?: string;
       title?: string;
       shell?: TerminalShellId;
       command?: string;
@@ -397,6 +427,9 @@ export type FlowCommand =
   | {
       type: "messages.search";
       query: string;
+      projectId?: string;
+      worktreeId?: string;
+      cursor?: MessageCursor;
     }
   | {
       type: "session.images";
@@ -745,6 +778,12 @@ export type FlowCommand =
       note?: string;
     };
 
+export interface MessageCursor {
+  createdAt: string;
+  messageId: string;
+  kind: "room" | "session";
+}
+
 export interface MessageMatch {
   kind: "room" | "session";
   conversationId: string;
@@ -814,8 +853,14 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "worktree.branches": { branches: string[]; current: string };
   "worktree.switchBranch": { worktree: WorktreeRecord };
   "files.list": { paths: string[]; directories?: string[]; truncated: boolean };
-  "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
+  "files.symbols": { matches: { name: string; kind: string; path: string; line: number; column: number }[]; truncated: boolean };
+  "files.find": { paths: string[]; truncated: boolean };
+  "files.search": {
+    matches: WorkspaceMatch[]; truncated: boolean;
+    nextCursor?: string; reason?: "limit" | "timeout" | "listing"; listingTruncated?: boolean;
+  };
   "files.read": { file: WorkspaceFile };
+  "files.checkOpen": { readable: true };
   "files.check": { file: WorkspaceFile | null };
   "files.create": { file: WorkspaceFile };
   "files.mkdir": { path: string };
@@ -833,6 +878,12 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "worktree.preview.refresh": MainPreviewRefreshResult;
   "worktree.preview.stop": MainPreviewStopResult;
   "terminal.shells": { shells: TerminalShellOption[] };
+  "terminal.prefill": { accepted: true };
+  "terminal.resources": { terminals: { id: string; createdAt: string; lastActivityAt?: number; rssBytes?: number }[] };
+  "usage.history": { rows: {
+    date: string; projectId: string; worktreeId: string; sessionId: string;
+    turns: number; characters: number; durationMs: number | null; timedTurns: number;
+  }[] };
   "terminal.read": {
     terminal: TerminalSessionRecord; data: string; oldestCursor: number; nextCursor: number;
     latestCursor: number; limited: boolean; lastOutputAt: number; lastInputAt?: number;
@@ -870,7 +921,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
     deliveryError?: string; duplicate?: boolean;
   };
   "session.images": { images: ChatImage[] };
-  "messages.search": { matches: MessageMatch[] };
+  "messages.search": { matches: MessageMatch[]; nextCursor?: MessageCursor };
   "session.abort": { aborted: boolean };
   "session.switchSurface": {
     session: AgentSessionRecord;
@@ -959,6 +1010,7 @@ export type WsServerMessage =
   | { kind: "desktop.request"; id: string; worktreeId: string; request: DesktopNavigation }
   | { kind: "pong" }
   | { kind: "state.snapshot"; snapshot: AppStateSnapshot }
+  | { kind: "files.changed"; worktreeId: string }
   | { kind: "domain.event"; event: DomainEventRecord; snapshot: AppStateSnapshot }
   | { kind: "pty.scrollback"; terminalId: string; data: string }
   | { kind: "pty.output"; terminalId: string; data: string }

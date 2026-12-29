@@ -15,6 +15,7 @@ export * from "./promptSuggestion.ts";
 export * from "./turnProgress.ts";
 export * from "./roomParticipants.ts";
 export * from "./workspaceSearch.ts";
+export * from "./fileMatching.ts";
 export * from "./taskDispatch.ts";
 export * from "./integration.ts";
 export * from "./delivery.ts";

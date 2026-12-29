@@ -12,13 +12,16 @@ import { providerNames, renameLocalTab, tabName, worktreeName } from "./tabs";
 import { Avatar, mascotCount, Modal } from "./ui";
 import { Search } from "./Search";
 import { SessionHistory } from "./SessionHistory";
+import { EditorDialog, ProjectSetupDialog } from "./ProjectTools";
 import { OrcaProjects } from "./OrcaProjects";
 import { GitCommit } from "./GitCommit";
 import { TicketSplitDialog } from "../components/teamwork/TicketSplitDialog";
 import { TeamHubDialog } from "../components/teamwork/TeamHubDialog";
 import { ProjectMemoryDialog } from "../components/teamwork/ProjectMemoryDialog";
 import { addNote, locationLabel, type CodeContext, type ReviewNote } from "./review";
-import { useDesk } from "./desk";
+import { useBuffers, useDesk } from "./desk";
+import { worktreeSource } from "./worktreeSource";
+import "./projectTools.css";
 import { scopeNames, shortcutIds, shortcutListLabel, shortcuts, shortcutScopes } from "./keybindings";
 import { useNoticeEditor } from "./notifications";
 
@@ -31,7 +34,7 @@ const Handoff = lazy(() => import("./HandoffDialog"));
 const OnboardingWizard = lazy(() => import("./onboarding/OnboardingWizard").then(m => ({ default: m.OnboardingWizard })));
 const close = () => show(null);
 function Form({ title, children, accept, submit, danger = false, disabled, width, dismiss = close, alternate }: {
-  title: string; children: ReactNode; accept: string; submit: () => void | Promise<void>;
+  title: string; children: ReactNode; accept: string; submit: () => void | Promise<void | false>;
   danger?: boolean; disabled?: boolean; width?: number; dismiss?: () => void;
   alternate?: { label: string; run: () => void };
 }) {
@@ -47,8 +50,9 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
       if (busy || disabled) return;
       setBusy(true);
       try {
-        await submit();
-        dismiss();
+        setError("");
+        if (await submit() !== false) dismiss();
+        else setEdited(false);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
         flow().clearError();
@@ -70,25 +74,47 @@ function Form({ title, children, accept, submit, danger = false, disabled, width
   </Modal>;
 }
 
-function WorktreeForm({ project, wt, initialBase, initialStage, parent, parentHead, dismiss, onSaved }: {
-  project: ProjectRecord; wt?: WorktreeRecord; initialBase?: string; initialStage?: WorkspaceStage; dismiss?: () => void;
+export function WorktreeForm({ project: original, global, wt, initialBase, initialStage, parent, parentHead, dismiss, onSaved }: {
+  project: ProjectRecord; global?: boolean; wt?: WorktreeRecord; initialBase?: string; initialStage?: WorkspaceStage; dismiss?: () => void;
   parent?: WorktreeRecord;
   parentHead?: string;
   onSaved?: (updated: WorktreeRecord, previousStage?: WorkspaceStage) => void;
 }) {
+  const snapshot = useFlowStore(s => s.snapshot);
+  const projects = snapshot.projects.filter(p => p.isGitRepo);
+  const [projectId, setProjectId] = useState(original.id);
+  const project = projects.find(p => p.id === projectId) ?? original;
+  const [pastedLink, setPastedLink] = useState("");
+  const [agent, setAgent] = useState<AgentProviderId | "">("");
+  const [task, setTask] = useState<string>();
+  const [source, setSource] = useState("");
+  const [again, setAgain] = useState(false);
+  const nameField = useRef<HTMLInputElement>(null);
   const [name, setName] = useState(wt ? worktreeName(wt) : "");
   const [comment, setComment] = useState(wt?.comment ?? "");
   const [stage, setStage] = useState(wt?.stage ?? initialStage ?? defaultWorkspaceStage);
   const [branches, setBranches] = useState<string[]>([]);
   const [baseRef, setBaseRef] = useState(initialBase || project.defaultBranch);
+  const [loading, setLoading] = useState(!wt);
+  const [creating, setCreating] = useState(false);
+  const [created, setCreated] = useState("");
+  const suggestion = !wt && !source && worktreeSource(pastedLink || name, projectId, snapshot, branches);
+  const agents = snapshot.installedAgents.filter(a => canLaunch(a, "chat"));
+  const parentMatches = parent?.projectId === projectId && parent.branch === baseRef;
   useEffect(() => {
     if (wt) return;
-    void flow().fetchBranches(project.id).then(list => {
+    let active = true;
+    void flow().fetchBranches(projectId).catch((): string[] => []).then(list => {
+      if (!active) return;
       setBranches(list);
       if (list.length) setBaseRef(base => list.includes(base) ? base : list[0]);
+      setLoading(false);
     });
-  }, [project, wt]);
-  return <Form title={wt ? "编辑工作区" : "新建工作区"} accept={wt ? "保存" : "创建工作区"} disabled={!name.trim()} dismiss={dismiss}
+    return () => { active = false; };
+  }, [projectId, wt]);
+  const unavailable = !wt && !projects.some(p => p.id === projectId);
+  return <Form title={wt ? "编辑工作区" : "新建工作区"} accept={wt ? "保存" : "创建工作区"}
+    disabled={!name.trim() || unavailable || loading || !!agent && !agents.some(a => a.providerId === agent)} dismiss={dismiss}
     submit={async () => {
       if (wt) {
         // Leave the automatic main checkout name and unrelated concurrent updates intact.
@@ -102,29 +128,112 @@ function WorktreeForm({ project, wt, initialBase, initialStage, parent, parentHe
         onSaved?.(worktree, changed ? previousStage : undefined);
         return;
       }
+      setCreating(true);
+      setCreated("");
       const { worktree } = await flow().dispatchCommand({
-        type: "worktree.create", projectId: project.id, name: name.trim(), comment: comment.trim(), baseRef, stage,
-        parentWorktreeId: parent?.branch === baseRef ? parent.id : undefined,
-        parentHead: parent?.branch === baseRef ? parentHead : undefined,
-      });
-      if (onSaved) return onSaved(worktree);
-      desk().configure(revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, worktree.id));
-      flow().selectWorktree(worktree.id);
+        type: "worktree.create", projectId, name: name.trim(), baseRef, stage,
+        comment: [comment.trim(), source.trim() && "来源 · " + source.trim()].filter(Boolean).join("\n"),
+        parentWorktreeId: parentMatches ? parent.id : undefined,
+        parentHead: parentMatches ? parentHead : undefined,
+      }).finally(() => setCreating(false));
+      if (agent) {
+        const tab = desk().createDraft(flow().snapshot, undefined, agent);
+        desk().open(worktree.id, tab);
+        useBuffers.getState().setPrompt(tab.id, { text: task ?? comment, attachments: [] });
+      }
+      if (onSaved) onSaved(worktree);
+      else {
+        desk().configure(revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, worktree.id));
+        flow().selectWorktree(worktree.id);
+      }
+      if (again) {
+        setCreated(worktree.name);
+        setName("");
+        setPastedLink("");
+        setComment("");
+        setSource("");
+        setTask(undefined);
+        setAgent("");
+        setStage(initialStage ?? defaultWorkspaceStage);
+        const initial = (project.id === original.id && initialBase) || project.defaultBranch;
+        setBaseRef(!branches.length || branches.includes(initial) ? initial : branches[0]);
+        requestAnimationFrame(() => nameField.current?.focus());
+        return false as const;
+      }
     }}>
-    <p className="modal-sub"><GitBranch size={14}/>{project.name} · {project.isGitRepo ? wt?.branch || "Git 工作树" : "本地文件夹"}</p>
-    <label>名称<input data-autofocus required maxLength={100} value={name} placeholder="工作区名称" onChange={e => setName(e.target.value)}/></label>
-    {!wt && <label>基于分支
-      {branches.length ? <select value={baseRef} onChange={e => setBaseRef(e.target.value)}>
-        {branches.map(b => <option key={b}>{b}</option>)}
-      </select> : <input value={baseRef} onChange={e => setBaseRef(e.target.value)}/>}
-    </label>}
-    {parentHead && parent?.branch === baseRef && <p className="modal-sub">
-      从 {baseRef} 的提交 {parentHead.slice(0, 8)} 创建独立分支。未提交的改动留在原工作树。
-    </p>}
-    <label>看板进度<select value={stage} onChange={e => setStage(e.target.value as WorkspaceStage)}>
-      {workspaceStages.map(id => <option key={id} value={id}>{stageLabels[id]}</option>)}
-    </select></label>
-    <label>备注<textarea rows={2} value={comment} placeholder="可选" onChange={e => setComment(e.target.value)}/></label>
+    <div className="creation-fields" inert={creating}>
+      {created && <p role="status" className="modal-sub">已创建 {created}，可继续新建。</p>}
+      {global ? <label>目标项目<select value={projectId} onChange={e => {
+        const next = projects.find(p => p.id === e.target.value);
+        if (!next) return;
+        setProjectId(next.id);
+        setPastedLink("");
+        setLoading(true);
+        setBranches([]);
+        setBaseRef(next.defaultBranch);
+        setSource("");
+        setTask(undefined);
+        setAgent("");
+        setCreated("");
+      }}>
+        {unavailable && <option value={projectId} disabled>项目已不可用</option>}
+        {projects.map(p => <option key={p.id} value={p.id}>{p.name} · {p.repoPath}</option>)}
+      </select></label> :
+        <p className="modal-sub"><GitBranch size={14}/>{project.name} · {project.isGitRepo ? wt?.branch || "Git 工作树" : "本地文件夹"}</p>}
+      {unavailable && <p role="alert" className="error-text">目标项目已不可用，请重新选择。</p>}
+      <label>名称<input ref={nameField} data-autofocus required maxLength={100} value={name} placeholder="工作区名称"
+        onChange={e => { setName(e.target.value); setPastedLink(""); }} onPaste={e => {
+          if (wt) return;
+          const value = e.clipboardData.getData("text").trim();
+          if (!/^https?:\/\//i.test(value)) return;
+          const link = worktreeSource(value, projectId, snapshot, branches);
+          if (!link?.remote) return;
+          e.preventDefault();
+          setName(link.title);
+          setSource("");
+          setPastedLink(link.source);
+        }}/></label>
+      {!wt && !source && <div className="creation-options">
+        {suggestion ? <>
+          <span className="modal-sub">{suggestion.remote ? "仅本地预览 · " : ""}{suggestion.source} · {suggestion.title}</span>
+          <button type="button" className="secondary" disabled={loading} onClick={() => {
+            setName(suggestion.title);
+            setPastedLink("");
+            setSource(suggestion.source);
+            if (suggestion.branch) setBaseRef(suggestion.branch);
+          }}>使用预填</button>
+        </> : <span className="modal-sub">也可输入本项目工单号、分支或链接。链接仅在本机解析。</span>}
+      </div>}
+      {source && <label>来源（附在备注后，清空可移除）<input value={source} onChange={e => setSource(e.target.value)}/></label>}
+      {!wt && <label>基于分支
+        {loading ? <span role="status">正在读取分支…</span> : branches.length ? <select value={baseRef} onChange={e => setBaseRef(e.target.value)}>
+          {branches.map(b => <option key={b}>{b}</option>)}
+        </select> : <input value={baseRef} onChange={e => setBaseRef(e.target.value)}/>}
+      </label>}
+      {parentHead && parentMatches && <p className="modal-sub">
+        从 {baseRef} 的提交 {parentHead.slice(0, 8)} 创建独立分支。未提交的改动留在原工作树。
+      </p>}
+      <label>看板进度<select value={stage} onChange={e => setStage(e.target.value as WorkspaceStage)}>
+        {workspaceStages.map(id => <option key={id} value={id}>{stageLabels[id]}</option>)}
+      </select></label>
+      <label>备注<textarea rows={2} value={comment} placeholder="可选" onChange={e => setComment(e.target.value)}/></label>
+      {!wt && <>
+        <label>首条任务<select value={agent} onChange={e => setAgent(e.target.value as AgentProviderId | "")}>
+          <option value="">只创建工作区</option>
+          {agents.map(a => <option key={a.providerId} value={a.providerId}>{providerNames[a.providerId]} · 聊天草稿</option>)}
+        </select></label>
+        {agent && <>
+          <label>任务草稿<textarea rows={3} placeholder="输入任务，创建后手动发送" value={task ?? comment}
+            onChange={e => setTask(e.target.value)}/></label>
+          <div className="creation-options">
+            <button className="secondary" type="button" onClick={() => setTask(undefined)}>复用备注</button>
+            <span className="modal-sub">仅存为草稿，需在聊天中手动发送。</span>
+          </div>
+        </>}
+        <div className="creation-options"><label><input type="checkbox" checked={again}
+          onChange={e => setAgain(e.target.checked)}/>创建后继续新建</label></div>
+      </>}
+    </div>
   </Form>;
 }
 
@@ -409,7 +518,7 @@ export function Dialogs() {
   const overlay = useOverlay(s => s.overlay);
   if (!overlay) return null;
   switch (overlay.type) {
-    case "search": return <Search scope={overlay.scope} initialQuery={overlay.query}/>;
+    case "search": return <Search {...overlay} initialQuery={overlay.query}/>;
     case "workspaceBoard": return <Suspense fallback={null}><WorkspaceBoard Editor={WorktreeForm}/></Suspense>;
     case "integration": return <Suspense fallback={null}>
       <IntegrationDesk key={overlay.worktreeId} entry={overlay} Editor={WorktreeForm}/>
@@ -425,6 +534,8 @@ export function Dialogs() {
     case "projectMemory": return <ProjectMemoryDialog projectId={overlay.projectId}/>;
     case "ticketSplit": return <TicketSplitDialog {...overlay}/>;
     case "teamHub": return <TeamHubDialog/>;
+    case "projectSetup": return <ProjectSetupDialog/>;
+    case "externalEditor": return <EditorDialog target={overlay.target}/>;
     case "import": return <ImportForm/>;
     case "orcaProjects": return <OrcaProjects/>;
     case "newFile":
@@ -436,7 +547,7 @@ export function Dialogs() {
       initialStep={overlay.step} replay={overlay.replay}/></Suspense>;
     case "settings": return <Suspense fallback={null}><SettingsPage key={overlay.agent ?? overlay.page}
       target={overlay.agent} initialPage={overlay.page}/></Suspense>;
-    case "newWorktree": return <WorktreeForm project={overlay.project} initialBase={overlay.baseRef}/>;
+    case "newWorktree": return <WorktreeForm key={overlay.project.id} global={overlay.global} project={overlay.project} initialBase={overlay.baseRef}/>;
     case "editWorktree": {
       const project = flow().snapshot.projects.find(p => p.id === overlay.wt.projectId);
       return project && <WorktreeForm project={project} wt={overlay.wt}/>;

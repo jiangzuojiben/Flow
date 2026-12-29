@@ -4,30 +4,37 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import { promisify } from "node:util";
-import type { WorkspaceFile, WorkspaceMatch, WorkspaceSearchOptions, WorktreeRecord } from "@flow/shared";
+import type { FlowCommandResultMap, WorkspaceFile, WorkspaceMatch, WorkspaceSearchOptions, WorktreeRecord } from "@flow/shared";
 import { workspacePath } from "./workspacePath.js";
 import { createWorkspaceSearch } from "./workspaceSearch.js";
 
 const exec = promisify(execFile);
 const FILE_LIMIT = 1_048_576;
-const LIST_LIMIT = 20_000;
+export const LIST_LIMIT = 20_000;
 const RESULT_LIMIT = 200;
 const pendingWrites = new Map<string, Promise<void>>();
-const excluded = new Set([".git", "node_modules", ".venv", ".next", ".turbo", "dist", "target", "__pycache__"]);
+export const excluded = new Set([".git", "node_modules", ".venv", ".next", ".turbo", "dist", "target", "__pycache__"]);
 
-export async function listFiles(wt: WorktreeRecord, includeDirectories = false) {
+export async function scanFiles(wt: WorktreeRecord, includeDirectories: boolean, limit: number) {
   const paths: string[] = [];
   const directories: string[] = [];
   const git = wt.baseCommit !== "NONE";
+  let tracked: Set<string> | undefined;
   const ignored = new Set<string>();
   if (git) {
     const ls = (...args: string[]) => exec("git", ["ls-files", "-z", "--others", "--exclude-standard", ...args], {
       cwd: wt.path, windowsHide: true, maxBuffer: 32 * 1024 * 1024,
     });
-    // --cached alone keeps the old names of renamed, unstaged files.
+    // The reusable index already intersects Git's names with a complete
+    // on-disk walk. Asking Git to stat every tracked path as well is expensive,
+    // especially on Windows. Bounded listings still need --deleted because
+    // their directory walk can stop early or be skipped altogether.
+    const verifyByWalk = includeDirectories && limit === Infinity;
     const [{ stdout }, excludedPaths] = await Promise.all([
-      ls("-t", "--cached", "--deleted"), includeDirectories ? ls("--ignored", "--directory") : undefined,
+      ls("-t", "--cached", ...(verifyByWalk ? [] : ["--deleted"])),
+      includeDirectories ? ls("--ignored", "--directory") : undefined,
     ]);
     const unique = new Set<string>();
     for (const entry of stdout.split("\0")) {
@@ -35,8 +42,11 @@ export async function listFiles(wt: WorktreeRecord, includeDirectories = false) 
       if (entry.startsWith("R ")) unique.delete(entry.slice(2));
       else unique.add(entry.slice(2));
     }
-    for (const path of unique) {
-      if (paths.length > LIST_LIMIT) break;
+    // Git also lists symlinks and submodules. For the reusable index,
+    // intersect with regular files from the explorer walk.
+    if (verifyByWalk) tracked = unique;
+    else for (const path of unique) {
+      if (paths.length > limit) break;
       paths.push(path);
     }
     if (excludedPaths) {
@@ -50,17 +60,22 @@ export async function listFiles(wt: WorktreeRecord, includeDirectories = false) 
     async function walk(dir: string) {
       const entries = await readdir(join(wt.path, dir), { withFileTypes: true });
       for (const entry of entries) {
-        if (directories.length > LIST_LIMIT || !git && paths.length > LIST_LIMIT) return;
-        if (entry.isSymbolicLink() || /^\.git$/i.test(entry.name) || !git && excluded.has(entry.name)) continue;
+        if (directories.length > limit || !git && paths.length > limit) return;
+        if (entry.isSymbolicLink() || /^\.git$/i.test(entry.name) || !git && excluded.has(entry.name.toLowerCase())) continue;
         const path = dir ? dir + "/" + entry.name : entry.name;
         if (entry.isDirectory() && !ignored.has(path)) {
           if (includeDirectories) directories.push(path);
           await walk(path).catch(() => {});
-        } else if (!git && entry.isFile()) paths.push(path);
+        } else if (entry.isFile() && (!git || tracked?.has(path))) paths.push(path);
       }
     }
     await walk("");
   }
+  return { paths, directories, ignored };
+}
+
+export async function listFiles(wt: WorktreeRecord, includeDirectories = false) {
+  const { paths, directories } = await scanFiles(wt, includeDirectories, LIST_LIMIT);
   const truncated = paths.length > LIST_LIMIT || directories.length > LIST_LIMIT;
   return { paths: paths.slice(0, LIST_LIMIT).sort(), truncated,
     ...(includeDirectories && { directories: directories.slice(0, LIST_LIMIT).sort() }) };
@@ -160,26 +175,67 @@ async function accessFile(full: string, path: string, maxSize: number, update?: 
   }
 }
 
-export async function searchFiles(wt: WorktreeRecord, query: string, options: WorkspaceSearchOptions = {}, signal?: AbortSignal) {
+function resumeSearch(cursor: string, scope: string, paths: string[]) {
+  const stale = new Error("搜索条件、文件清单或内容已变更，请刷新搜索。");
+  if (typeof cursor !== "string" || cursor.length > 512) throw stale;
+  let data: unknown;
+  try { data = JSON.parse(cursor); } catch { throw stale; }
+  if (!Array.isArray(data) || data.length !== 5) throw stale;
+  const [key, index, line, column, revision] = data;
+  if (key !== scope || !Number.isSafeInteger(index) || !paths[index] ||
+      ![line, column].every(n => Number.isSafeInteger(n) && n >= 1 && n <= FILE_LIMIT + 1) ||
+      typeof revision !== "string") throw stale;
+  return { index, path: paths[index], line, column, revision, stale };
+}
+
+export async function searchFiles(wt: WorktreeRecord, query: string, options: WorkspaceSearchOptions = {},
+  signal?: AbortSignal, indexedPaths?: () => Promise<readonly string[]>): Promise<FlowCommandResultMap["files.search"]> {
   const search = createWorkspaceSearch(query, options);
   const matches: WorkspaceMatch[] = [];
   if (!query.trim()) return { matches, truncated: false };
   signal?.throwIfAborted();
-  const { paths, truncated } = await listFiles(wt);
-  // Bound I/O on huge repos. Avoid following links, ignored files or binaries.
+  const listing = indexedPaths ? { paths: await indexedPaths(), truncated: false } : await listFiles(wt);
+  signal?.throwIfAborted();
+  const paths: string[] = [];
+  let truncated = listing.truncated;
+  // A narrowly scoped search may have to filter the entire shared index.
   const deadline = Date.now() + 6000;
+  for (let i = 0; i < listing.paths.length; i++) {
+    if (i && i % 2048 === 0) {
+      await setImmediate(undefined, { signal });
+      if (Date.now() > deadline) return { matches, truncated: true,
+        ...(options.includePositions && { reason: "timeout" as const }) };
+    }
+    const path = listing.paths[i];
+    if (!search.accepts(path)) continue;
+    if (paths.length === LIST_LIMIT) { truncated = true; break; }
+    paths.push(path);
+  }
+  const scope = () => version(JSON.stringify([wt.id, wt.path, wt.branch, wt.baseCommit, query, options.caseSensitive,
+    options.wholeWord, options.useRegex, options.includePattern, options.includeDirectory, options.excludePattern, paths]));
+  const resume = options.includePositions && options.cursor !== undefined
+    ? resumeSearch(options.cursor, scope(), paths) : undefined;
+  const partial = truncated && options.includePositions ? { listingTruncated: true } : {};
+  // Bound I/O on huge repos. Avoid following links, ignored files or binaries.
   try {
-    for (let i = 0; i < paths.length; i += 16) {
+    for (let i = resume?.index ?? 0; i < paths.length; i += 16) {
       signal?.throwIfAborted();
-      if (Date.now() > deadline) return { matches, truncated: true };
-      const candidates = paths.slice(i, i + 16).filter(search.accepts);
-      if (!candidates.length) continue;
+      if (Date.now() > deadline) return { matches, truncated: true,
+        ...(options.includePositions && { reason: "timeout" as const, ...partial }) };
+      const candidates = paths.slice(i, i + 16);
       const batch = await Promise.all(candidates.map(path => readOrSaveFile(wt.path, path).catch(() => null)));
       signal?.throwIfAborted();
-      matches.push(...await search.scan(batch, RESULT_LIMIT + 1 - matches.length, signal));
-      if (matches.length > RESULT_LIMIT) return { matches: matches.slice(0, RESULT_LIMIT), truncated: true };
+      if (resume && i === resume.index && batch[0]?.version !== resume.revision) throw resume.stale;
+      matches.push(...await search.scan(batch, RESULT_LIMIT + 1 - matches.length, signal, resume));
+      signal?.throwIfAborted();
+      if (matches.length > RESULT_LIMIT) {
+        const next = matches.pop()!;
+        if (!options.includePositions) return { matches, truncated: true };
+        const nextCursor = JSON.stringify([scope(), i + candidates.indexOf(next.path), next.line, next.column, next.fileVersion]);
+        return { matches, truncated: true, reason: "limit", nextCursor, ...partial };
+      }
     }
-    return { matches, truncated };
+    return { matches, truncated, ...(truncated && options.includePositions && { reason: "listing" as const, ...partial }) };
   } finally {
     await search.close();
   }

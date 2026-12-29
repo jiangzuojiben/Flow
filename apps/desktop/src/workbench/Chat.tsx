@@ -1,6 +1,6 @@
 import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
+  ArrowDown, ArrowLeft, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import { formatTurnDuration, isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
@@ -21,16 +21,15 @@ import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
 import { activityState, ToolActivity } from "./ToolActivity";
 import { Thinking, TurnStatus } from "./TurnStatus";
 import { checkLimits, imageSource } from "./attachments";
-import { openDispatch, useDismissOnNotice } from "./notifications";
+import { openDispatch } from "./notifications";
+import { ChatMedia, UserMedia } from "./ChatMedia";
 
 const Reply = lazy(() => import("./Reply"));
 
 function Images({ messageId, heights }: { messageId: string; heights: Map<string, number> }) {
   const element = useRef<HTMLDivElement>(null);
   const [images, setImages] = useState<ChatImage[]>([]);
-  const [open, setOpen] = useState<ChatImage>();
   const [failed, setFailed] = useState(false);
-  useDismissOnNotice(!!open, () => setOpen(undefined));
   useEffect(() => {
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
@@ -53,12 +52,8 @@ function Images({ messageId, heights }: { messageId: string; heights: Map<string
   return <div className="message-images" ref={element}
     style={{ minHeight: !failed && !images.length ? heights.get(messageId) : undefined }}>
     {failed && <span>图片加载失败</span>}
-    {images.map((image, i) => <button key={i} title={image.name} onClick={() => setOpen(image)}>
-      <img src={imageSource(image)} alt={image.name}/>
-    </button>)}
-    {open && <Modal title={open.name} width={970} close={() => setOpen(undefined)}>
-      <img className="image-preview" src={imageSource(open)} alt={open.name}/>
-    </Modal>}
+    {images.map((image, i) => <ChatMedia key={i}
+      item={{ name: image.name, kind: "image", src: imageSource(image) }}/>)}
   </div>;
 }
 
@@ -171,7 +166,8 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
     {message.content && <div className={"message-body " + message.status}>
-      {user ? message.content : <Suspense fallback={message.content}>
+      {user ? (wt && message.content.includes("工作区资源 @")
+        ? <UserMedia text={message.content} worktreeId={wt.id}/> : message.content) : <Suspense fallback={message.content}>
         <Reply content={message.content} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
       </Suspense>}
     </div>}
@@ -204,6 +200,8 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
   const lastUser = messages.findLast(m => m.role === "user")?.id;
   const previousUser = useRef(lastUser);
   const target = useMessageTarget(s => s.target);
+  const [back, setBack] = useState<NonNullable<typeof target>["back"]>();
+  const server = useFlowStore(s => s.serverUrl);
   const [search, setSearch] = useState({ query: "", index: 0 });
   const { query, index } = search;
   const matches = useMemo(() => {
@@ -217,6 +215,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
     useTimelineWindow(ref, messages, conversation, find, hit);
   const closeFind = () => {
     setFind(false);
+    setBack(undefined);
     const target = ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)") ??
       ref.current?.closest<HTMLElement>(".history-body");
     target?.focus({ preventScroll: true });
@@ -236,6 +235,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
     const at = messages.filter(m => m.content.toLowerCase().includes(target.query.toLowerCase()))
       .findIndex(m => m.id === target.messageId);
     if (at < 0) return;
+    setBack(target.back);
     setSearch({ query: target.query, index: at });
     setFind(true);
     field.current?.focus();
@@ -259,6 +259,11 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
           if (e.key === "Escape") { e.preventDefault(); closeFind(); }
           if (e.key === "Enter") next(e.shiftKey ? -1 : 1);
         }}/>
+      {back?.resume && back.resume.server === server && back.resume.conversationId === messages[0]?.sessionId &&
+        <button type="button" className="find-back" aria-label="返回搜索结果" title="返回搜索结果"
+          onClick={() => { closeFind(); show(back); }}>
+          <ArrowLeft size={13} aria-hidden/><span>返回搜索结果</span>
+        </button>}
       <small>{matches.length ? (index % matches.length + 1) + "/" : ""}{matches.length}</small>
       <IconButton label="上一个" onClick={() => next(-1)}><ArrowUp/></IconButton>
       <IconButton label="下一个" onClick={() => next(1)}><ArrowDown/></IconButton>

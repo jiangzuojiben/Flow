@@ -36,7 +36,9 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
   const worktrees = new Map(snap.worktrees.map(w => [w.id, w]));
   const terminals = new Map(snap.terminals.map(t => [t.id, t]));
   const approvals = new Map(snap.agentApprovals?.map(a => [a.sessionId, a]));
-  const gates = new Map(snap.decisionGates.filter(g => g.status === "needs_you").map(g => [g.sourceId, g]));
+  const gateKey = (project: string, type: string, id: string) => JSON.stringify([project, type, id]);
+  const gates = new Map(snap.decisionGates.filter(g => g.status === "needs_you")
+    .map(g => [gateKey(g.projectId, g.sourceType, g.sourceId), g]));
   const bots = new Map(snap.roleBots.map(bot => [bot.id, bot]));
   const sessions = new Map(snap.agentSessions.map(s => [s.id, s]));
   const parents = new Map<string, AgentSessionRecord>();
@@ -79,11 +81,10 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
       : [parent && "分叉自 " + parentName, bot?.name !== title && bot?.name, provider, item.model].filter(Boolean).join(" · ");
     const preview = room ? item.deliverableSummary || item.topic : session?.lastError || session?.lastMessage || "";
     const approval = session?.surface === "chat" && approvals.get(id);
-    const gate = !draft && gates.get(id);
+    const gate = !draft && gates.get(gateKey(project.id, room ? "teamwork" : "session", id));
     const decision: ConversationNotice | undefined = approval
       ? { kind: approval.questions ? "question" : "approval", id: approval.id, sessionId: id, worktreeId: wtId }
-      : gate && gate.projectId === project.id && gate.sourceType === (room ? "teamwork" : "session")
-        ? { kind: "gate", id: gate.id, worktreeId: wtId } : undefined;
+      : gate ? { kind: "gate", id: gate.id, worktreeId: wtId } : undefined;
     const terminal = session?.activeTerminalId && terminals.get(session.activeTerminalId);
     const online = terminal && terminal.worktreeId === wtId && terminal.linkedAgentSessionId === id && terminal.status === "running";
     const running = !draft && !decision && item.status === "running" && surface !== "cli";
@@ -121,7 +122,7 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
 }
 
 export const sessionFilters = {
-  all: "全部", attention: "待处理", running: "运行中", unread: "未读", hasDraft: "有草稿", closed: "未打开",
+  all: "全部", activity: "需要我", attention: "待处理", running: "运行中", unread: "未读", hasDraft: "有草稿", closed: "未打开",
 };
 export type SessionFilter = keyof typeof sessionFilters;
 

@@ -1,10 +1,50 @@
 import { useState, type ReactNode } from "react";
-import { Activity, ArrowDownWideNarrow, Bell, Check, Folder, GitBranch, Layers, ListFilter, Search } from "lucide-react";
-import type { ProjectRecord } from "@flow/shared";
-import { desk } from "./actions";
+import { Activity, ArrowDownWideNarrow, Bell, Check, Eye, EyeOff, Flag, Folder, GitBranch, Layers, ListFilter, Search } from "lucide-react";
+import type { AppStateSnapshot, ProjectRecord } from "@flow/shared";
+import { desk, flow } from "./actions";
 import { Action, Popup } from "./ui";
 import type { WorkspaceView } from "./workspaceList";
 import "./workspaceControls.css";
+
+export function setProjectHidden(id: string, hide: boolean) {
+  const { hiddenProjectIds, workspaceView, collapsed } = desk().prefs;
+  const other = hiddenProjectIds.filter(item => item !== id);
+  const ids = workspaceView.projectIds.filter(item => item !== id);
+  desk().configure({
+    hiddenProjectIds: hide ? [...other, id] : other,
+    workspaceView: { ...workspaceView, projectIds: !hide && ids.length ? [...ids, id] : ids },
+    collapsed: hide ? collapsed : collapsed.filter(item => item !== "projects" && item !== id),
+  });
+  requestAnimationFrame(() => {
+    const list = document.querySelector(".projects-section");
+    const tree = flow().snapshot.worktrees.find(w => w.projectId === id);
+    const target = hide ? list?.querySelector<HTMLButtonElement>(".hidden-projects") :
+      (tree && document.getElementById("wt-" + tree.id)?.querySelector<HTMLButtonElement>(".wt-top")) ??
+        list?.querySelector<HTMLButtonElement>(".collapse-heading");
+    target?.focus();
+  });
+}
+
+export function HiddenProjects({ snapshot, ids }: { snapshot: AppStateSnapshot; ids: string[] }) {
+  const hidden = new Set(ids);
+  const projects = snapshot.projects.filter(p => hidden.has(p.id));
+  const sessions = new Set(snapshot.agentSessions.filter(s => hidden.has(s.projectId)).map(s => s.id));
+  const pending = (snapshot.agentApprovals ?? []).filter(a => sessions.has(a.sessionId)).length +
+    snapshot.decisionGates.filter(g => g.status === "needs_you" && hidden.has(g.projectId)).length;
+  if (!projects.length) return null;
+  return <div className="workspace-filter-summary">
+    <Popup label="已隐藏项目" className="hidden-projects" trigger={<><EyeOff size={13}/>已隐藏项目 · {projects.length}</>}
+      width={264}>
+      <div className="menu-title">仅从侧栏隐藏 · 选择项目恢复</div>
+      {projects.map(p => <Action key={p.id} icon={<Eye/>} title={p.repoPath} onClick={() => setProjectHidden(p.id, false)}>
+        恢复 {p.name}<small className="workspace-path truncate">{p.repoPath}</small>
+      </Action>)}
+    </Popup>
+    {pending > 0 && <button type="button" onClick={() => flow().setActiveNav("inbox")}>
+      <Bell size={12}/>{pending} 项待处理
+    </button>}
+  </div>;
+}
 
 function configure(change: Partial<WorkspaceView>) {
   const { prefs } = desk();
@@ -47,6 +87,9 @@ function ProjectFilter({ projects, view, clear }: FilterProps) {
       </Choice>
       <Choice checked={view.status === "pending"} onClick={() => configure({ status: "pending" })}>
         <Bell/><span className="truncate">仅看待审批</span>
+      </Choice>
+      <Choice checked={view.status === "followUp"} onClick={() => configure({ status: "followUp" })}>
+        <Flag/><span className="truncate">仅看稍后跟进</span>
       </Choice>
       <Choice checked={view.status === "running"} onClick={() => configure({ status: "running" })}>
         <Activity/><span className="truncate">仅看运行中的会话</span>
@@ -122,6 +165,7 @@ export function FilterSummary({ projects, view, hidden, clear }: FilterProps & {
     view.hideDefaultBranch && "隐藏默认分支",
     view.status === "unread" && "未读",
     view.status === "pending" && "待审批",
+    view.status === "followUp" && "稍后跟进",
     view.status === "running" && "会话运行中",
   ].filter(Boolean).join(" · ");
   return <div className="workspace-filter-summary">

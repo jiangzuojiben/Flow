@@ -1,6 +1,6 @@
-import type { AgentQuota, QuotaBucket } from "@flow/shared";
+import { quotaProviders, type AgentQuota, type QuotaBucket } from "@flow/shared";
 
-export const quotaProviders = ["claude", "codex", "antigravity", "copilot", "dsh", "gemini", "kimi"] as const;
+export { quotaProviders };
 export type QuotaProvider = typeof quotaProviders[number];
 
 export function record(value: unknown): Record<string, unknown> {

@@ -116,8 +116,9 @@ export interface ChangedFileEntry {
 export interface GitIndexSnapshot {
   revision: string;
   branch: string;
-  files: { path: string; staged: boolean; unstaged: boolean; status: string }[];
+  files: { path: string; staged: boolean; unstaged: boolean; status: string; unstagedStatus?: string }[];
   stagedDiff: string;
+  unstagedDiff: string;
 }
 
 export interface WorktreeDiffSnapshot {

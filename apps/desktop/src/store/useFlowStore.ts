@@ -1,3 +1,4 @@
+import { invalidateFiles } from "../workbench/fileCache";
 import { create } from "zustand";
 import { applyTurnDelta, ForkReviewRequired, HistoryForkRequired, TerminalShellError } from "@flow/shared";
 import { queueRequest, reconcileRemoved, useBuffers, useDesk } from "../workbench/desk";
@@ -200,8 +201,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         if (ws !== activeSocket || ws.readyState !== WebSocket.OPEN) return;
         try {
           const msg = JSON.parse(String(ev.data)) as WsServerMessage;
-          if (msg.kind === "state.snapshot" || msg.kind === "domain.event") {
+          if (msg.kind === "files.changed") {
+            invalidateFiles(msg.worktreeId);
+          } else if (msg.kind === "state.snapshot" || msg.kind === "domain.event") {
             if (msg.kind === "domain.event" && !get().socketSnapshot) return;
+            if (msg.kind === "state.snapshot") invalidateFiles();
+            else if (["file.created", "file.saved", "directory.created", "file.renamed"].includes(msg.event.type))
+              invalidateFiles(msg.event.entityId);
             const snap = msg.snapshot;
             const previous = get().snapshot;
             if (snap.agentSettings && previous.agentSettings && snap.agentSettings.revision < previous.agentSettings.revision) {
@@ -351,7 +357,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> => {
     const { serverUrl } = get();
-    const timeout = cmd.type === "files.check" ? AbortSignal.timeout(10_000) : undefined;
+    const panelQuery = cmd.type === "terminal.resources" || cmd.type === "usage.history" || cmd.type === "messages.search";
+    const timeout = cmd.type === "files.check" || cmd.type === "files.checkOpen" || cmd.type === "files.symbols" || panelQuery
+      ? AbortSignal.timeout(10_000) : undefined;
     const localGitError = cmd.type.startsWith("worktree.history") || cmd.type.startsWith("delivery.") ||
       /^worktree\.(catalog|compare|mergePatch|localChanges|mergeState|stagedPatch|conflictFile|integrate)$/.test(cmd.type);
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
@@ -364,8 +372,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (cmd.type === "session.fork" && get().snapshot.agentSessions.some(s => s.id === cmd.sessionId && s.providerId === "codex"))
         throw new Error("未收到分叉结果。Codex 可能已创建副本，请先核对会话历史中的最后一轮回答。重新点击分叉会先检查上次请求。");
       const message = "无法连接本地运行时，请稍后重试。";
-      if (localGitError && !signal?.aborted) throw new Error(message);
-      if (cmd.type !== "files.search" && cmd.type !== "files.check" && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight" && !signal?.aborted) {
+      if ((localGitError || panelQuery) && !signal?.aborted) throw new Error(message);
+      const localFileError = ["files.list", "files.find", "files.read", "files.search", "files.check", "files.checkOpen", "files.symbols"].includes(cmd.type);
+      if (!localFileError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight" && !signal?.aborted) {
         set({ lastError: message, surfaceError: null });
       }
       throw error;
@@ -380,6 +389,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     if (!res.ok || !payload.ok || payload.result === undefined) {
       if (cmd.type === "session.fork" && payload.forkReview) throw new ForkReviewRequired(payload.forkReview);
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
+      if (panelQuery) throw new Error(errMsg);
       if (cmd.type === "session.fork" && payload.code === "history-fork") throw new HistoryForkRequired(errMsg);
       if (cmd.type === "session.rewind" || cmd.type === "session.rewind.preview") throw new Error(errMsg);
       if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);

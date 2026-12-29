@@ -10,6 +10,13 @@ export interface Comparison {
   resultTree?: string;
 }
 
+// Only use locally cached remote-tracking refs. Never contact a remote for a preview.
+export async function containingRemote(wt: WorktreeRecord, head: string) {
+  if (!validOid(head)) throw new Error(staleIntegration);
+  const refs = await localGit(wt, ["for-each-ref", "--contains=" + head, "--format=%(refname)%00%(symref)", "refs/remotes/"]);
+  return refs.split(/\r?\n/).find(row => row.endsWith("\0"))?.slice("refs/remotes/".length, -1);
+}
+
 export function sourceTree(trees: WorktreeRecord[], branch: string) {
   if (typeof branch !== "string" || !branch || branch === "flow-tickets" || branch.startsWith("-") || branch.includes("\0"))
     throw new Error("请从当前项目选择本地分支。");

@@ -18,9 +18,11 @@ import { cyclePane, expandPane } from "./paneLayout";
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" | "teamHub" | "workspaceBoard" }
   | { type: "onboarding"; step?: OnboardingStep; replay?: boolean }
-  | { type: "settings"; agent?: AgentProviderId; page?: "general" | "appearance" | "agents" | "terminal" | "shortcuts" | "checklist" }
-  | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace"; query?: string }
-  | { type: "sessionCenter"; provider?: AgentProviderId; worktreeId?: string }
+  | { type: "settings"; agent?: AgentProviderId; page?: import("./settings/pages").Page }
+  | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace"; query?: string;
+      range?: string; resume?: import("./useMessageMatches").SearchResume; center?: Extract<Overlay, { type: "sessionCenter" }> }
+  | { type: "sessionCenter"; provider?: AgentProviderId; worktreeId?: string;
+      saved?: { query: string; scope: string; agent: string; surface: string; filter: import("./sessionRows").SessionFilter } }
   | { type: "handoff"; source: HandoffSource }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string; initialPath?: string; origin?: TabOrigin }
   | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }
@@ -31,7 +33,9 @@ export type Overlay =
       afterMerge?: { source: string; head: string };
       batch?: { title: string; branches: Record<string, string> } }
   | { type: "review"; scope: CodeContext; edit?: ReviewNote }
-  | { type: "newWorktree"; project: ProjectRecord; baseRef?: string }
+  | { type: "projectSetup" }
+  | { type: "externalEditor"; target: import("../types/desktop").EditorTarget }
+  | { type: "newWorktree"; project: ProjectRecord; global?: boolean; baseRef?: string }
   | { type: "editWorktree"; wt: WorktreeRecord }
   | { type: "bot"; bot?: RoleBotRecord }
   | { type: "room"; wt: WorktreeRecord }
@@ -62,7 +66,7 @@ export type Overlay =
       alternate?: { label: string; run: () => void } };
 export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));
 export const useMessageTarget = create<{ target?: {
-  conversationId: string; messageId: string; query: string;
+  conversationId: string; messageId: string; query: string; back?: Extract<Overlay, { type: "search" }>;
 } }>(() => ({}));
 export const useDiffTarget = create<{ target?: { wtId: string; path: string } }>(() => ({}));
 export const show = (overlay: Overlay | null) => useOverlay.setState({ overlay });
@@ -98,10 +102,11 @@ export function keepFeatureNav() {
   return nav === "teamwork" || nav === "plans" || nav === "workflows";
 }
 
-export async function importProject(path: string, name?: string) {
+export async function importProject(path: string, name?: string, onImported?: (id: string) => void) {
   const { mainWorktree } = await flow().dispatchCommand({ type: "project.import", repoPath: path.trim(), name });
   const keep = keepFeatureNav();
   if (flow().activeNav === "teamwork") useTicketScope.getState().setScope("project");
+  onImported?.(mainWorktree.id);
   flow().selectWorktree(mainWorktree.id, false, keep);
   desk().configure({
     leftOpen: true, collapsed: desk().prefs.collapsed.filter(id => id !== "projects" && id !== mainWorktree.projectId),
@@ -115,10 +120,12 @@ export async function addProject() {
 }
 
 export function createWorktree(project?: ProjectRecord) {
-  const p = project ?? flow().snapshot.projects.find(p => p.id === flow().selectedProjectId);
+  const { snapshot, selectedProjectId } = flow();
+  const p = project ?? snapshot.projects.find(p => p.id === selectedProjectId && p.isGitRepo)
+    ?? snapshot.projects.find(p => p.isGitRepo) ?? snapshot.projects[0];
   if (!p) return report(addProject());
   if (!p.isGitRepo) return notice("文件夹共享同一目录，可通过新标签页并行工作。");
-  show({ type: "newWorktree", project: p });
+  show({ type: "newWorktree", project: p, global: !project });
 }
 
 export function toggleWorkspacePin(id: string) {
@@ -169,14 +176,18 @@ export function showChange(wtId: string, path: string) {
   desk().showPanel("diff", false);
 }
 
-export function openFileInPane(origin: TabOrigin, path: string, line?: number) {
+export function openFileAt(wtId: string, path: string, line?: number, column?: number) {
+  openFile(wtId, path, line, column ? { column, length: 0 } : undefined);
+}
+
+export function openFileInPane(origin: TabOrigin, path: string, line?: number, column?: number) {
   const { wt, layout } = selected();
   const pane = originPane(origin, wt, layout);
   if (pane < 0 || !layout) return false;
   // The source pane may have lost focus while a create request was in flight.
   // openFile still activates an existing tab in its original pane.
   if (layout.focused !== pane) desk().update(origin.wtId, l => ({ ...l, focused: pane }));
-  openFile(origin.wtId, path, line);
+  openFileAt(origin.wtId, path, line, column);
   return true;
 }
 
@@ -295,12 +306,14 @@ export function botChat(bot: RoleBotRecord) {
   desk().open(wt.id, pending);
 }
 
-function createOrdinaryTerminal(worktreeId: string, shell = desk().prefs.terminalShell, title?: string) {
+export function createOrdinaryTerminal(worktreeId: string, shell = desk().prefs.terminalShell, title?: string,
+  signal?: AbortSignal, cwd?: string) {
   if (flow().lastError instanceof TerminalShellError) flow().clearError();
   const windows = !window.flowDesktop || window.flowDesktop.platform === "win32";
   return flow().dispatchCommand({
     type: "terminal.create", worktreeId, shell: windows ? shell : undefined, title: title ?? (windows ? undefined : "终端"),
-  });
+    ...(cwd !== undefined && { cwd }),
+  }, signal);
 }
 
 export function split(direction: Direction) {

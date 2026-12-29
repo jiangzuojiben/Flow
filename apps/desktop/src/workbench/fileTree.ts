@@ -32,11 +32,13 @@ export function makeTree(paths: string[], directories: string[], filter: string)
 
 // A new or renamed item may fall beyond the current page. Show just that branch
 // in addition to the page, without mounting thousands of intervening rows.
-export function visibleEntries(sorted: TreeEntry[], limit: number, reveal?: string) {
+export function visibleEntries(sorted: TreeEntry[], limit: number, reveal?: string, expanded?: Set<string>) {
   const visible = sorted.slice(0, limit);
-  if (reveal && visible.length < sorted.length) {
-    const target = sorted.find(node => node.path === reveal || reveal.startsWith(node.path + "/"));
-    if (target && !visible.includes(target)) visible.push(target);
+  if ((reveal || expanded?.size) && visible.length < sorted.length) {
+    for (let i = limit; i < sorted.length; i++) {
+      const node = sorted[i];
+      if (node.path === reveal || reveal?.startsWith(node.path + "/") || expanded?.has(node.path)) visible.push(node);
+    }
   }
   return visible;
 }

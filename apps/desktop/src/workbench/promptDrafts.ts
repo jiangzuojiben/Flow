@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { mediaType } from "@flow/shared";
 import { checkLimits } from "./attachments";
 import type { Attachment, PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
@@ -85,6 +86,10 @@ async function restoreFile({ name, mime, length, digest }: Slot, value: unknown)
   const copy = value as Partial<Attachment> | undefined;
   if (copy?.name === name && typeof copy.text === "string" && !copy.text.includes("\0")) {
     const image = copy.image;
+    if (mime === "workspace-media" && copy.media === true && copy.text && mediaType(copy.text) &&
+        copy.text.length === length && digest && await fingerprint(copy.text) === digest) {
+      return { name, text: copy.text, media: true };
+    }
     if (image === undefined && mime === undefined && copy.text.length === length &&
         (!digest || await fingerprint(copy.text) === digest)) return { name, text: copy.text };
     if (image && image.name === name && name.length <= 255 && typeof image.base64 === "string" && image.mime === mime &&
@@ -224,12 +229,15 @@ export function saveDrafts(prompts: Prompts, ids: Set<string>, { prefs, layouts 
       // Keep already indexed files for absent owners, but do not recreate
       // revoked copies until their workspace and tab can be verified again.
       const held = status.isolated.has(id);
-      const attachments = held
-        ? prompt.attachments.filter(file => copyState.has(file) || status.failed.has(file)) : prompt.attachments;
+      // A File picked outside the checkout has a transient object URL only.
+      // Never turn a local preview into a broken attachment on restart.
+      const attachments = prompt.attachments.filter(file => held
+        ? copyState.has(file) || status.failed.has(file)
+        : !file.media || !!file.text || !!file.unavailable);
       if (!attachments.length) continue;
       index[id] = attachments.map(file => {
         const slot = slots.get(file) ?? {
-          key: crypto.randomUUID(), name: file.name, mime: file.image?.mime,
+          key: crypto.randomUUID(), name: file.name, mime: file.media ? "workspace-media" : file.image?.mime,
           length: file.image?.base64.length ?? file.text.length,
         };
         slots.set(file, slot);

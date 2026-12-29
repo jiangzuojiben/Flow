@@ -26,8 +26,10 @@ import { BrowserTab, usePreviews } from "./BrowserTab";
 import { NewTabMenu } from "./NewTabMenu";
 import { Room } from "./Room";
 import { TerminalShellMenu } from "./TerminalShells";
+import { QuickCommandLauncher } from "./TerminalQuickCommands";
 import { tabColor } from "./tabAppearance";
 import { TabOptions } from "./TabOptions";
+import { detachReview, reviewKey, useDetachedReviews } from "./detachedReview";
 import "./tabNavigation.css";
 
 const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m.TerminalView })));
@@ -83,6 +85,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
   const popup = useRef<HTMLDivElement>(null);
   const group = groups[index];
   const tab = activeTab(group);
+  const detached = useDetachedReviews(s => tab.kind === "diff" && s[reviewKey(wt.id, tab.path)]);
   const chat = getChat(tab, snap);
   useLayoutEffect(() => {
     strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -110,14 +113,20 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
         const title = previews[t.id]?.title || tabName(t, snap);
         const color = tabColor(t);
         const isCli = agent && "surface" in agent && agent.surface === "cli";
-        const running = agent && "status" in agent && agent.status === "running";
-        const pending = running && snap.agentApprovals?.some(a => a.sessionId === t.id);
+        const pending = t.kind === "session" && snap.agentApprovals?.some(a => a.sessionId === t.id);
+        const running = t.kind === "room" ? snap.teamRooms.some(r => r.id === t.id && r.status === "running")
+          : agent && "status" in agent && agent.status === "running";
+        const failed = !running && !pending && agent && "status" in agent && agent.status === "error";
+        const statusHint = pending ? "等待审批" : running ? "运行中" : failed ? "执行失败" : undefined;
+        const tabTitle = t.kind === "file" || t.kind === "diff" ? t.path
+          : statusHint ? `${title} · ${statusHint}` : title;
         const activate = () => desk().open(wt.id, t, index);
         return <div role="tab" aria-selected={active} aria-label={title} tabIndex={active ? 0 : -1}
-          aria-description={[t.pinned && "已置顶", color?.name].filter(Boolean).join("，") || undefined}
+          aria-description={[t.pinned && "已置顶", statusHint, color?.name].filter(Boolean).join("，") || undefined}
           data-pinned={t.pinned || undefined} data-color={color?.id}
+          data-running={running || undefined} data-pending={pending || undefined} data-failed={failed || undefined}
           style={color && { boxShadow: "inset 0 -2px " + color.value }}
-          key={t.id} className="tab" draggable title={t.kind === "file" || t.kind === "diff" ? t.path : title}
+          key={t.id} className="tab" draggable title={tabTitle}
           onDragStart={e => { e.dataTransfer.setData(tabDragType, t.id); e.dataTransfer.effectAllowed = "move"; setDrag(t.id); }}
           onDragEnd={() => setDrag()}
           onDrop={e => drop(e, t.id)}
@@ -142,7 +151,9 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
           }}>
           {t.pinned && <Pin size={12} aria-label="已置顶"/>}
           {pending ? <Hand size={13} color="var(--warning)" aria-label="等待审批"/> :
-            running ? <LoaderCircle size={13} className="animate-spin"/> :
+            running ? <span className="tab-running" role="img" title="AI 运行中" aria-label="运行中">
+              <span className="ai-spinner" aria-hidden="true"/>
+            </span> :
             t.kind === "file" ? <FileText size={13}/> :
             t.kind === "diff" ? <FileDiff size={13}/> :
             t.kind === "browser" ? <Globe size={13}/> :
@@ -150,7 +161,8 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
             isCli || t.kind === "terminal" ? <SquareTerminal size={13}/> :
             bot ? <Avatar bot={bot} size={14}/> : agent ? <AgentIcon id={agent.providerId} size={12}/> : <MessageSquare size={13}/>}
           <span className="truncate">{title}</span>
-          {unread.includes(t.id) && <span className="message-dot" title="有未读消息"/>}
+          {failed && <span className="tab-failed" role="img" title="执行失败" aria-label="执行失败"/>}
+          {!pending && !failed && unread.includes(t.id) && <span className="message-dot" title="有未读消息"/>}
           {dirty[wt.id + ":" + t.id] && <span className="modified" title="未保存"/>}
           <IconButton label={"关闭选项卡 " + title} className="tab-close"
             onClick={e => { e.stopPropagation(); closeTab(wt.id, t); }}><X/></IconButton>
@@ -158,6 +170,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
       })}
     </div>
     <NewTab index={index} wt={wt}/>
+    <QuickCommandLauncher key={wt.id} worktreeId={wt.id} index={index}/>
     <div className="spacer"/>
     {expanded && <IconButton label="还原窗格" shortcut="expandPane" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>
@@ -165,6 +178,10 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
         {chat && <SurfaceSwitch chat={chat} wtId={wt.id} menu/>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
         <TabOptions wtId={wt.id} tab={tab}/>
+        {tab.kind === "diff" && window.flowDesktop?.openReviewWindow &&
+          <Action icon={<FileDiff/>} disabled={detached} onClick={() => report(detachReview(wt.id, tab.path))}>
+            {detached ? "已在独立窗口评审" : "移至只读评审窗口"}
+          </Action>}
         <hr/>
         <Action icon={<Columns2/>} shortcut="splitRight" onClick={() => split("right")}>向右拆分</Action>
         <Action icon={<Rows2/>} shortcut="splitDown" onClick={() => split("down")}>向下拆分</Action>

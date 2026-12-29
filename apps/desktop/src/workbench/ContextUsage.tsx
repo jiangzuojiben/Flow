@@ -1,10 +1,76 @@
-import { useId } from "react";
-import { contextUsage, type AgentSessionRecord } from "@flow/shared";
+import { useEffect, useId, useState } from "react";
+import { Settings, Wallet } from "lucide-react";
+import { agentNames, contextUsage, type AgentQuota, type AgentSessionRecord } from "@flow/shared";
+import { accountSummary, countdown, formatRelativeFetched } from "./accountQuota";
+import { show } from "./actions";
+import { RefreshQuotas } from "./QuotaPanel";
+import { AgentIcon } from "./ui";
 import "./contextUsage.css";
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const tokens = new Intl.NumberFormat("zh-CN");
 const percent = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 1 });
+
+export function AccountWarning({ quota }: { quota: AgentQuota }) {
+  const details = useId();
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const summary = accountSummary(quota);
+  if (!summary?.warning) return null;
+
+  const provider = agentNames[quota.providerId];
+  const { bucket, warning, exhausted, value, remaining, level } = summary;
+  const label = provider + " 账户" + warning;
+  const resetCountdown = bucket?.resetAt ? countdown(bucket.resetAt, now) : "";
+  const fetchedRel = formatRelativeFetched(quota.fetchedAt, now);
+  return <>
+    <button type="button" className="account-warning" data-exhausted={exhausted}
+      popoverTarget={details} title={label} aria-label={label} onMouseDown={e => e.preventDefault()}>
+      <Wallet aria-hidden="true"/><span>{warning}</span>
+    </button>
+    <div popover="auto" id={details} className="usage-details account-details" role="group" aria-label="账户余额与额度详情">
+      <header>
+        <span className="account-title">
+          <AgentIcon id={quota.providerId} size={14}/>
+          <strong>{provider} 账户</strong>
+          {quota.planType && <span className="account-plan">{quota.planType}</span>}
+        </span>
+        <b>{exhausted ? warning : "额度不足"}</b>
+      </header>
+      <div className="account-metric">{[bucket?.label, value].filter(Boolean).join(" · ")}</div>
+      {remaining != null && (
+        <div className="account-meter" data-level={level} aria-hidden="true">
+          <div style={{ width: remaining + "%" }}/>
+        </div>
+      )}
+      {bucket?.resetAt && (
+        <div className="account-reset">
+          重置时间{" "}
+          <time dateTime={bucket.resetAt} title={new Date(bucket.resetAt).toLocaleString()}>
+            {Date.parse(bucket.resetAt) > now ? `${resetCountdown}后重置` : resetCountdown}
+          </time>
+        </div>
+      )}
+      <p>账户余额与额度由该账户的所有会话共享。</p>
+      <p>
+        上次查询{" "}
+        <time dateTime={quota.fetchedAt} title={new Date(quota.fetchedAt).toLocaleString()}>
+          {fetchedRel || new Date(quota.fetchedAt).toLocaleString()}
+        </time>
+      </p>
+      <div className="account-actions">
+        <RefreshQuotas label="刷新额度" keepFocus/>
+        <button type="button" className="quota-action" onMouseDown={e => e.preventDefault()}
+          onClick={() => show({ type: "settings", page: "providers" })}>
+          <Settings size={12} aria-hidden="true"/>账户设置
+        </button>
+      </div>
+    </div>
+  </>;
+}
 
 export function ContextUsage({ session }: { session: AgentSessionRecord }) {
   const details = useId();

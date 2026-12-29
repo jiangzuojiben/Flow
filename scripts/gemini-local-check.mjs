@@ -8,7 +8,7 @@ import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { createFlowServer } from "../apps/server/dist/server.js";
-import { checkCliHistory, checkNativeTerminal, importFixture, isolateCli } from "./fixtures/isolatedCli.mjs";
+import { checkCliHistory, checkNativeTerminal, fixtureRule, importFixture, isolateCli } from "./fixtures/isolatedCli.mjs";
 
 const parent = resolve("output");
 mkdirSync(parent, { recursive: true });
@@ -45,7 +45,7 @@ const endpoint = createServer(async (req, res) => {
   const request = JSON.parse(Buffer.concat(chunks));
   const last = JSON.stringify(request.contents?.at(-1));
   const prompt = /Flow fixture ([12345])/.exec(last);
-  if (prompt && last.includes("[Flow 单子驱动工作流（软约束）]")) instructions.add(prompt[1]);
+  if (prompt && last.includes(fixtureRule)) instructions.add(prompt[1]);
   const check = stream && !requestedWrite && prompt?.[1] === "3";
   if (check) {
     offeredWrite = JSON.stringify(request.tools || []).includes("write_file");
@@ -84,7 +84,7 @@ try {
   });
   runtime = await createFlowServer({ dataDir: join(root, "flow"), port: 0 });
   const cmd = runtime.executeCommand;
-  const mainWorktree = await importFixture(cmd, cwd);
+  const mainWorktree = await importFixture(cmd, cwd, [fixtureRule]);
   const open = async policy => (await cmd({
     type: "session.create", worktreeId: mainWorktree.id, providerId: "gemini", model, policy,
   })).session;

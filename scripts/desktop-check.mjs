@@ -5,6 +5,7 @@ import { checkPreviewTabSwitch, checkTabNavigation } from "./desktop-tabs-check.
 import { checkMixedTabInput } from "./desktop-tab-input.mjs";
 import { checkContentSearch } from "./content-search-check.mjs";
 import { withDesktopHarness } from "./desktop-check-harness.mjs";
+import { runChatExperienceSuite } from "./chat-experience-check.mjs";
 
 async function verifyShellGeometry(ctx, { captureScreenshots = true } = {}) {
   const { page, resize, shot, snapshot } = ctx;
@@ -393,6 +394,8 @@ async function runCoreSuite() {
     await composer.waitFor();
     await count(tabs, 1);
   });
+  // Exercise the same chat scenarios in the existing Windows core CI slice.
+  await runChatExperienceSuite("failure");
 }
 
 async function runEditorGitSuite() {
@@ -570,7 +573,7 @@ async function runEditorGitSuite() {
     await button("带入已有聊天", reviewList).click();
     await item("本地文件检查").click();
     assert.equal(await composer.inputValue(), reviewDraft);
-    await count(page.locator(".attachment-list button"), 2);
+    await count(page.locator(".attachment-list .attachment"), 2);
     await count(button("已带入", reviewList), 2);
 
     console.log("Checking selective staging and local commit in the temporary repository");
@@ -873,6 +876,7 @@ const suites = {
 };
 const allSuites = {
   smoke: runSmokeSuite,
+  chat: runChatExperienceSuite,
   ...suites,
 };
 

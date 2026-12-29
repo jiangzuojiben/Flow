@@ -53,9 +53,10 @@ function pathGlobs(value = "") {
   });
 }
 
-type Batch = { files: (WorkspaceFile | null)[]; limit: number; positions: boolean };
+type Start = { path: string; line: number; column: number };
+type Batch = { files: (WorkspaceFile | null)[]; limit: number; positions: boolean; start?: Start };
 
-function scan(pattern: RegExp, { files, limit, positions }: Batch, literal = false) {
+function scan(pattern: RegExp, { files, limit, positions, start }: Batch, literal = false) {
   const matches: WorkspaceMatch[] = [];
   for (const file of files) {
     if (!file) continue;
@@ -65,10 +66,15 @@ function scan(pattern: RegExp, { files, limit, positions }: Batch, literal = fal
       pattern.lastIndex = 0;
     }
     const lines = file.text.split(/\r\n?|\n/);
-    for (let i = 0; i < lines.length; i++) {
+    const resume = start?.path === file.path ? start : undefined;
+    for (let i = resume ? resume.line - 1 : 0; i < lines.length; i++) {
       const line = lines[i];
       // matchAll also advances zero-width expressions by a Unicode code point.
-      for (const hit of line.matchAll(pattern)) {
+      // Keep the whole line for anchors and lookbehind, including on the next page.
+      pattern.lastIndex = resume?.line === i + 1 ? resume.column - 1 : 0;
+      const hits = line.matchAll(pattern);
+      pattern.lastIndex = 0;
+      for (const hit of hits) {
         const at = hit.index;
         let start = Math.max(0, at - (positions ? 12 : 70));
         if (start && /[\uDC00-\uDFFF]/.test(line[start])) start--;
@@ -93,18 +99,24 @@ if (parentPort && workerData?.type === "flow.search") {
 
 export function createWorkspaceSearch(query: string, options: WorkspaceSearchOptions) {
   const pattern = workspaceSearchPattern(query, options);
-  const include = pathGlobs(options.includePattern);
+  const directory = options.includeDirectory;
+  if (directory !== undefined && (typeof directory !== "string" || !directory || directory.length > 2048 ||
+      options.includePattern !== directory + "/**" || directory.split("/").some(p => !p || p === "." || p === ".."))) {
+    throw new Error("搜索目录无效，请重新选择。");
+  }
+  const include = directory ? [] : pathGlobs(options.includePattern);
   const exclude = pathGlobs(options.excludePattern);
   let worker: Worker | undefined;
   return {
     accepts(path: string) {
+      if (directory && !path.startsWith(directory + "/")) return false;
       if (!include.length && !exclude.length) return true;
       const parts = normalizePath(path).split("/");
       const matches = (glob: string[]) => wildcardMatch(parts, glob, "**", matchName);
       return (!include.length || include.some(matches)) && !exclude.some(matches);
     },
-    async scan(files: Batch["files"], limit: number, cancel?: AbortSignal): Promise<WorkspaceMatch[]> {
-      const batch = { files, limit, positions: !!options.includePositions };
+    async scan(files: Batch["files"], limit: number, cancel?: AbortSignal, start?: Start): Promise<WorkspaceMatch[]> {
+      const batch = { files, limit, positions: !!options.includePositions, start };
       if (!options.useRegex) return scan(pattern, batch, true);
       worker ??= new Worker(new URL(import.meta.url), { workerData: { type: "flow.search", pattern } });
       const timeout = AbortSignal.timeout(1000);

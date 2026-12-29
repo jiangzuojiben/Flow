@@ -5,9 +5,9 @@ import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import type { GitWorktreeManager } from "./worktreeManager.js";
 import { readTreePatch } from "./history.js";
 import {
-  catalog, inspectTree, localGit, localGitEnv, obstacles, rootInfo, staleIntegration, validOid,
+  catalog, fingerprint, inspectTree, localGit, localGitEnv, obstacles, rootInfo, staleIntegration, validOid,
 } from "./integrationStatus.js";
-import { assertHeads, compareBranches, sourceTree, verifyCheckout, verifyCheckoutPaths, type Comparison } from "./mergePreview.js";
+import { assertHeads, compareBranches, containingRemote, sourceTree, verifyCheckout, verifyCheckoutPaths, type Comparison } from "./mergePreview.js";
 import { captureMerge, conflictContents, MergeJournal, stagedPatch, stageResolution, verifyRevision } from "./mergeConflicts.js";
 import { runGit } from "./runGit.js";
 
@@ -64,7 +64,25 @@ export class WorktreeIntegration {
 
     const { common } = await rootInfo(main);
     switch (cmd.type) {
-      case "worktree.catalog": return catalog(wt, trees, common, this.host.busy);
+      case "worktree.catalog": {
+        const list = await catalog(wt, trees, common, this.host.busy);
+        if (cmd.cleanup !== true) return list;
+        // Only examine already included branches. Don't run a merge simulation or
+        // populate/evict entries from the interactive comparison cache.
+        for (const status of list.trees) {
+          const origin = trees.find(w => w.id === status.worktreeId);
+          if (!origin || origin.isMainCheckout || status.ahead !== 0 || obstacles(status, "来源").length) continue;
+          try {
+            this.checkRetirement(project, origin);
+            await verifyCheckoutPaths(origin, "remove");
+            const remote = await containingRemote(wt, status.head);
+            status.cleanup = remote ? { remote } : { blocker: "未推送或本地远程跟踪引用无法确认推送状态" };
+          } catch (err) {
+            status.cleanup = { blocker: err instanceof Error ? err.message : staleIntegration };
+          }
+        }
+        return list;
+      }
       case "worktree.localChanges": {
         await rootInfo(wt, common);
         return this.manager.getDiffSnapshot(wt, "uncommitted");
@@ -79,6 +97,7 @@ export class WorktreeIntegration {
           const origin = trees.find(t => t.id === preview.sourceId);
           if (origin && !origin.isMainCheckout) {
             try {
+              await this.bindRetirement(wt, preview, origin);
               this.checkRetirement(project, origin);
               await verifyCheckoutPaths(origin, "remove");
             } catch (err) {
@@ -122,8 +141,11 @@ export class WorktreeIntegration {
     if (!["advance", "prepare", "retire", "mount"].includes(action)) throw new Error("未知合并操作。");
     // Never use the preview cache to authorize a write.
     const { preview } = await compareBranches(wt, trees, common, source, () => undefined);
-    if (preview.revision !== revision) throw new Error(staleIntegration);
     const origin = sourceTree(trees, source);
+    if (action === "retire" && origin && !origin.isMainCheckout && preview.relation === "included") {
+      await this.bindRetirement(wt, preview, origin);
+    }
+    if (preview.revision !== revision) throw new Error(staleIntegration);
     if (action === "mount") {
       if (origin) throw new Error("此分支已在工作树中检出。");
       const ref = await localGit(wt, ["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", source]);
@@ -207,6 +229,15 @@ export class WorktreeIntegration {
     }
     this.journal.forget(wt.id);
     return { action, head: info.head };
+  }
+
+  private async bindRetirement(target: WorktreeRecord, preview: MergePreview, origin: WorktreeRecord) {
+    // A confirmed removal also loses session history. Invalidate the confirmation
+    // when the set of sessions or their activity changed, even with identical HEADs.
+    preview.remoteContainingSource = await containingRemote(target, preview.sourceHead);
+    const sessions = this.store.db.prepare("SELECT id, status, updated_at FROM agent_sessions WHERE worktree_id = ? ORDER BY id")
+      .all(origin.id);
+    preview.revision = fingerprint(preview.revision, origin.path, sessions, preview.remoteContainingSource);
   }
 
   private checkRetirement(project: ProjectRecord, origin: WorktreeRecord) {

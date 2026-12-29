@@ -1,10 +1,12 @@
 import { describe, expect, test } from "vitest";
 import { boardColumns, filterBoard } from "./boardColumns";
 import type {
-  AgentSessionRecord, AppStateSnapshot, DecisionGateRecord, ProjectRecord, TeamRoomRecord, WorktreeRecord,
+  AgentSessionRecord, AppStateSnapshot, DecisionGateRecord, EpicAutoRunRecord, ProjectRecord,
+  TeamReviewPipelineRecord, TeamRoomRecord, WorktreeRecord,
 } from "@flow/shared";
 import {
-  defaultWorkspaceView, readWorkspaceView, revealWorkspace, workspaceGroups, workspaceShortcuts, type WorkspaceView,
+  defaultWorkspaceView, formatRunningSummary, readWorkspaceView, revealWorkspace, workspaceGroups, workspaceShortcuts,
+  type WorkspaceView,
 } from "./workspaceList";
 
 const time = (day: number) => new Date(Date.UTC(2026, 0, day)).toISOString();
@@ -25,6 +27,14 @@ const room: TeamRoomRecord = {
   memberBotIds: [], maxRounds: 1, currentRound: 0, deliverableKind: "report", status: "idle",
   createdAt: time(1), updatedAt: time(9),
 };
+const pipeline: TeamReviewPipelineRecord = {
+  id: "pipe", projectId: "a", worktreeId: "alpha", title: "", objective: "", verifyCommand: "",
+  coordinatorBotId: "a", writerBotId: "b", reviewerBotId: "c", maxReworkRounds: 1, currentRound: 0,
+  status: "running", rounds: [], createdAt: time(1), updatedAt: time(3),
+};
+const epic: EpicAutoRunRecord = {
+  epicId: "epic", projectId: "a", worktreeId: "alpha", status: "running", completedTicketIds: [], updatedAt: time(10),
+};
 const gate = (sourceType: DecisionGateRecord["sourceType"], sourceId: string, projectId = "a"): DecisionGateRecord => ({
   id: "gate-" + sourceId, projectId, sourceId, sourceType, title: "", question: "", options: [],
   status: "needs_you", createdAt: time(1),
@@ -44,11 +54,32 @@ const ids = (settings: ReturnType<typeof prefs>, unread: string[] = []) =>
   workspaceShortcuts(snapshot, settings, unread).map(w => w.id);
 
 describe("workspace list", () => {
+  test("manual follow-up survives reading, is filterable and doesn't increase unread counts", () => {
+    const settings = { ...prefs({ status: "followUp" }), followUp: ["main"] };
+    expect(readWorkspaceView(settings.workspaceView).status).toBe("followUp");
+    expect(workspaceShortcuts(snapshot, settings, ["current"]).map(w => w.id)).toEqual(["main"]);
+    expect(workspaceGroups(snapshot, settings)[0].rows[0]).toMatchObject({ followUp: true, unread: false });
+    expect(workspaceGroups(snapshot, { ...settings, followUp: [] }, ["current"])).toEqual([]);
+    const board = boardColumns(snapshot, [], [], settings.followUp);
+    expect(filterBoard(board, "", "", "followUp").flatMap(c => c.rows.map(r => r.wt.id))).toEqual(["main"]);
+  });
+
+  test.each(["project", "status", "stage", "none"] as const)("hidden projects are sidebar-only in %s grouping", groupBy => {
+    const initial = { ...snapshot, projects: snapshot.projects.slice(0, 2) };
+    const settings = { ...prefs({ groupBy }), hiddenProjectIds: ["a"] };
+    const visible = (snap: typeof initial) => new Set(workspaceShortcuts(snap, settings).map(w => w.projectId));
+    expect(visible(initial)).toEqual(new Set(["b"]));
+    expect(visible(snapshot)).toEqual(new Set(["b", "c"]));
+    expect(workspaceGroups(snapshot, { ...settings, hiddenProjectIds: [] }).flatMap(g => g.rows)
+      .find(r => r.wt.id === "alpha")?.pending).toBe(true);
+    expect(boardColumns(snapshot, [], []).flatMap(c => c.rows).find(r => r.wt.id === "alpha")?.decision?.id).toBe("request");
+  });
+
   test("progress grouping, collapsed rows and shortcuts stay independent from attention and running filters", () => {
     const snap = {
       ...snapshot,
       worktrees: snapshot.worktrees.map(w => w.id === "alpha" ? { ...w, stage: "completed" as const } : w),
-      agentSessions: [{ ...session("chat", "alpha", 10), status: "running" as const }],
+      agentSessions: ["chat", "other"].map(id => ({ ...session(id, "alpha", 10), status: "running" as const })),
       teamRooms: [{ ...room, status: "running" as const }],
     };
     const view = readWorkspaceView({ groupBy: "stage", status: "running" });
@@ -58,9 +89,54 @@ describe("workspace list", () => {
     expect(groups.map(g => g.label)).toEqual(["进行中", "已完成"]);
     expect(groups[0].rows[0].decision).toMatchObject({ kind: "gate", id: "gate-room", worktreeId: "topic" });
     expect(groups[1].rows[0]).toMatchObject({
-      unread: true, pending: true, running: true, decision: { kind: "approval", sessionId: "chat", worktreeId: "alpha" },
+      unread: true, pending: true, running: true, runningCount: 1,
+      decision: { kind: "approval", sessionId: "chat", worktreeId: "alpha" },
     });
     expect(revealWorkspace(snap, settings, [], "alpha")).toMatchObject({ collapsed: [], workspaceView: view });
+  });
+
+  test("counts concurrent AI tasks only in their own project and workspace, then drops finished tasks", () => {
+    const live = { ...session("live", "alpha", 4), status: "running" as const };
+    const discussion = { ...room, projectId: "a", worktreeId: "alpha", status: "running" as const };
+    const snap = {
+      ...snapshot, agentSessions: [live], teamRooms: [discussion], teamPipelines: [pipeline],
+      epicAutoRuns: [epic, { ...epic, projectId: "b" }, { ...epic, epicId: "unassigned", worktreeId: undefined }],
+    };
+    const running = prefs({ status: "running" });
+    const rows = workspaceGroups(snap, running).flatMap(g => g.rows);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      wt: { id: "alpha" }, running: true, runningCount: 4, failed: false,
+      runningBreakdown: { sessions: 1, rooms: 1, pipelines: 1, epics: 1 },
+    });
+    expect(formatRunningSummary(rows[0].runningCount, rows[0].runningBreakdown))
+      .toBe("4 个 AI 任务运行中（1 个会话 · 1 个群聊 · 1 条流水线 · 1 个母单连跑）");
+    const settling = {
+      ...snap, agentSessions: [{ ...live, status: "idle", lastMessageStatus: "aborted" }],
+      teamRooms: [{ ...discussion, status: "converged" }], teamPipelines: [{ ...pipeline, status: "canceled" }],
+    } satisfies Partial<AppStateSnapshot>;
+    expect(workspaceGroups(settling, running)[0].rows[0].runningCount).toBe(1);
+    const done = { ...settling, epicAutoRuns: [{ ...epic, status: "completed" as const }] };
+    expect(workspaceGroups(done, running)).toEqual([]);
+    expect(workspaceGroups(done, prefs())[0].rows.find(r => r.wt.id === "alpha"))
+      .toMatchObject({ running: false, runningCount: 0, failed: false });
+    const errored = { ...done, agentSessions: [{ ...live, status: "error" as const }] };
+    expect(workspaceGroups(errored, prefs())[0].rows.find(r => r.wt.id === "alpha"))
+      .toMatchObject({ running: false, runningCount: 0, failed: true });
+  });
+
+  test("a turn waiting for approval stays pending without keeping its workspace or parent run busy", () => {
+    const snap = { ...snapshot, agentSessions: [{ ...session("chat", "alpha", 2), status: "running" as const }] };
+    const running = prefs({ status: "running" });
+    expect(workspaceGroups(snap, running)).toEqual([]);
+    expect(workspaceGroups(snap, prefs({ status: "pending" }))[0].rows[0])
+      .toMatchObject({ pending: true, running: false, runningCount: 0, decision: { id: "request" } });
+    const linked = { ...snap, epicAutoRuns: [{ ...epic, activeSessionId: "chat" }] };
+    expect(workspaceGroups(linked, running)).toEqual([]);
+    const resumed = { ...linked, agentApprovals: [] };
+    expect(workspaceGroups(resumed, running)[0].rows[0]).toMatchObject({ pending: false, runningCount: 1 });
+    expect(workspaceGroups({ ...resumed, agentSessions: [{ ...snap.agentSessions[0], status: "waiting_gate" }] }, running))
+      .toEqual([]);
   });
 
   test("board searches across fields, preserves empty drop targets, lane totals, pin order and project identity", () => {
@@ -158,9 +234,7 @@ describe("workspace list", () => {
         status: "reviewing", createdAt: time(1), updatedAt: time(1) }],
       workflowRuns: [{ id: "run", projectId: "b", worktreeId: "topic", workflowId: "workflow", workflowName: "",
         workflowKind: "json_dag", title: "", status: "paused", input: {}, nodes: [], createdAt: time(1), updatedAt: time(2) }],
-      teamPipelines: [{ id: "pipe", projectId: "b", worktreeId: "trunk", title: "", objective: "", verifyCommand: "",
-        coordinatorBotId: "a", writerBotId: "b", reviewerBotId: "c", maxReworkRounds: 1, currentRound: 0,
-        status: "escalated_gate", rounds: [], createdAt: time(1), updatedAt: time(3) }],
+      teamPipelines: [{ ...pipeline, projectId: "b", worktreeId: "trunk", status: "escalated_gate" }],
       decisionGates: [gate("plan", "race"), gate("workflow", "run", "b"), gate("teamwork", "pipe", "b"),
         gate("session", "chat", "b"), gate("workflow", "current"),
         { ...gate("session", "chat"), status: "resolved" }, { ...gate("session", "current"), status: "canceled" }],

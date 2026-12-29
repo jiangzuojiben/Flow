@@ -13,7 +13,7 @@ export const stageGroups = workspaceStages.map(stage => ({ id: "stage:" + stage,
 export type WorkspaceView = {
   projectIds: string[];
   hideDefaultBranch: boolean;
-  status: "all" | "unread" | "pending" | "running";
+  status: "all" | "unread" | "pending" | "running" | "followUp";
   groupBy: "project" | "status" | "stage" | "none";
   sortBy: "default" | "recent";
 };
@@ -26,7 +26,8 @@ export function readWorkspaceView(saved?: Partial<WorkspaceView>): WorkspaceView
   return {
     projectIds: Array.isArray(saved?.projectIds) ? [...new Set(saved.projectIds.filter(id => typeof id === "string"))] : [],
     hideDefaultBranch: saved?.hideDefaultBranch === true,
-    status: saved?.status === "unread" || saved?.status === "pending" || saved?.status === "running" ? saved.status : "all",
+    status: saved?.status === "unread" || saved?.status === "pending" || saved?.status === "running" ||
+      saved?.status === "followUp" ? saved.status : "all",
     groupBy: saved?.groupBy === "status" || saved?.groupBy === "stage" || saved?.groupBy === "none" ? saved.groupBy : "project",
     sortBy: saved?.sortBy === "recent" ? "recent" : "default",
   };
@@ -38,19 +39,41 @@ export const statusGroups = [
   { id: "status:other", label: "其他" },
 ];
 
+export type RunningBreakdown = {
+  sessions: number;
+  rooms: number;
+  pipelines: number;
+  epics: number;
+};
+
 export type WorkspaceItem = {
   wt: WorktreeRecord;
   project: ProjectRecord;
   sessions: AgentSessionRecord[];
   rooms: TeamRoomRecord[];
   terminals: TerminalSessionRecord[];
-  running: boolean;
+  readonly running: boolean;
+  runningCount: number;
+  runningBreakdown: RunningBreakdown;
+  failed: boolean;
   decision?: ConversationNotice;
   unread: boolean;
   pending: boolean;
   pinned: boolean;
+  followUp: boolean;
   activity: number;
 };
+
+export function formatRunningSummary(count: number, breakdown: RunningBreakdown) {
+  const parts = [
+    breakdown.sessions && `${breakdown.sessions} 个会话`,
+    breakdown.rooms && `${breakdown.rooms} 个群聊`,
+    breakdown.pipelines && `${breakdown.pipelines} 条流水线`,
+    breakdown.epics && `${breakdown.epics} 个母单连跑`,
+  ].filter(Boolean);
+  const head = `${count} 个 AI 任务运行中`;
+  return parts.length ? `${head}（${parts.join(" · ")}）` : head;
+}
 
 export type WorkspaceGroup = {
   id: string;
@@ -61,7 +84,8 @@ export type WorkspaceGroup = {
 };
 
 type ListSnapshot = Pick<AppStateSnapshot, "projects" | "worktrees"> & Partial<AppStateSnapshot>;
-type ListPrefs = { pinned: string[]; collapsed: string[]; workspaceView?: WorkspaceView };
+type ListPrefs = { pinned: string[]; collapsed: string[]; workspaceView?: WorkspaceView;
+  hiddenProjectIds?: string[]; followUp?: string[] };
 
 function timestamp(value?: string) {
   const ms = value ? Date.parse(value) : NaN;
@@ -81,7 +105,11 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     const project = projects.get(wt.projectId);
     if (!project) continue;
     items.set(wt.id, {
-      wt, project, sessions: [], rooms: [], terminals: [], pinned: pins.has(wt.id), unread: false, pending: false, running: false,
+      wt, project, sessions: [], rooms: [], terminals: [], pinned: pins.has(wt.id), unread: false, pending: false,
+      runningCount: 0, followUp: false,
+      runningBreakdown: { sessions: 0, rooms: 0, pipelines: 0, epics: 0 },
+      failed: false,
+      get running() { return this.runningCount > 0; },
       activity: timestamp(wt.updatedAt) || timestamp(wt.createdAt),
     });
   }
@@ -102,23 +130,48 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     const row = addActivity("session", session);
     if (!row) continue;
     row.sessions.push(session);
-    row.running ||= session.status === "running";
     row.unread ||= messages.has(session.id);
     const approval = approvals.get(session.id);
     if (approval) {
       row.pending = true;
       row.decision = { kind: approval.questions ? "question" : "approval", id: approval.id,
         sessionId: session.id, worktreeId: row.wt.id };
+    } else if (session.status === "running") {
+      row.runningCount++;
+      row.runningBreakdown.sessions++;
+    } else if (session.status === "error") {
+      row.failed = true;
     }
   }
   for (const room of snap.teamRooms ?? []) {
     const row = addActivity("teamwork", room);
     if (!row) continue;
     row.rooms.push(room);
-    row.running ||= room.status === "running";
+    if (room.status === "running") {
+      row.runningCount++;
+      row.runningBreakdown.rooms++;
+    }
     row.unread ||= messages.has(room.id);
   }
-  for (const pipeline of snap.teamPipelines ?? []) addActivity("teamwork", pipeline);
+  for (const pipeline of snap.teamPipelines ?? []) {
+    const row = addActivity("teamwork", pipeline);
+    if (row && pipeline.status === "running") {
+      row.runningCount++;
+      row.runningBreakdown.pipelines++;
+    }
+  }
+  for (const run of snap.epicAutoRuns ?? []) {
+    const row = run.worktreeId && items.get(run.worktreeId);
+    if (!row || run.projectId !== row.project.id) continue;
+    row.activity = Math.max(row.activity, timestamp(run.updatedAt));
+    if (run.status === "failed") row.failed = true;
+    if (run.status !== "running") continue;
+    // While the runner waits for a turn, the session already accounts for its activity or approval.
+    const active = run.activeSessionId && row.sessions.find(s => s.id === run.activeSessionId);
+    if (active && (active.status === "running" || active.status === "waiting_gate" || approvals.has(active.id))) continue;
+    row.runningCount++;
+    row.runningBreakdown.epics++;
+  }
   for (const plan of snap.plans ?? []) addActivity("plan", plan, plan.arenaGroupId);
   for (const run of snap.workflowRuns ?? []) addActivity("workflow", run);
   for (const terminal of snap.terminals ?? []) {
@@ -134,7 +187,9 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
 export function workspaceGroups(snap: ListSnapshot, prefs: ListPrefs, unread: string[] = []): WorkspaceGroup[] {
   const view = prefs.workspaceView ?? defaultWorkspaceView;
   const projectIds = new Set(view.projectIds);
-  const restrictProjects = snap.projects.some(p => projectIds.has(p.id));
+  const hidden = new Set(prefs.hiddenProjectIds);
+  const followUp = new Set(prefs.followUp);
+  const restrictProjects = snap.projects.some(p => !hidden.has(p.id) && projectIds.has(p.id));
   const collapsed = new Set(prefs.collapsed);
   const groups = new Map<string, WorkspaceGroup>();
   function group(id: string, label: string, project?: ProjectRecord) {
@@ -148,6 +203,8 @@ export function workspaceGroups(snap: ListSnapshot, prefs: ListPrefs, unread: st
 
   for (const row of workspaceItems(snap, prefs.pinned, unread).values()) {
     const { wt, project } = row;
+    if (hidden.has(project.id)) continue;
+    row.followUp = followUp.has(wt.id);
     if (restrictProjects && !projectIds.has(project.id)) continue;
     if (view.hideDefaultBranch && project.isGitRepo && project.defaultBranch && wt.branch === project.defaultBranch) continue;
     if (view.status !== "all" && !row[view.status]) continue;

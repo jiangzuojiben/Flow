@@ -1,0 +1,236 @@
+// @vitest-environment happy-dom
+import { createElement } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import {
+  promptSuggestion, type AgentApproval, type AgentSessionRecord, type SessionMessageRecord, type WorktreeRecord,
+} from "@flow/shared";
+import { useFlowStore, type FlowUiState } from "../store/useFlowStore";
+import { useTicketFiles } from "../components/teamwork/TicketAttachments";
+import { AgentPrompt } from "./AgentPrompt";
+import { Composer } from "./Composer";
+import Reply from "./Reply";
+import { blankPrompt, updatePrompt, useBuffers, useDesk } from "./desk";
+import { nextPrompt } from "./nextPrompt";
+import { retainPendingDrafts } from "./pendingDrafts";
+import { resolveMedia } from "./media";
+
+const serverUrl = "http://127.0.0.1:44200";
+const wt = { id: "tree", path: "D:\\Work\\Flow", name: "Flow" } as WorktreeRecord;
+const question: SessionMessageRecord = {
+  id: "q", sessionId: "chat", role: "user", status: "completed", content: "请修复显示问题",
+  source: "chat", createdAt: new Date().toISOString(), toolEvents: [],
+};
+const answer: SessionMessageRecord = {
+  ...question, id: "a", role: "assistant", content: "修复完成。下一步可以补充几个边界用例。",
+};
+const chat: AgentSessionRecord = {
+  id: "chat", worktreeId: wt.id, projectId: "project", providerId: "codex", title: "会话",
+  surface: "chat", status: "idle", policy: "ask", createdAt: question.createdAt, updatedAt: question.createdAt,
+};
+
+afterEach(() => {
+  cleanup();
+  useFlowStore.setState(useFlowStore.getInitialState(), true);
+  useDesk.setState(useDesk.getInitialState(), true);
+  useBuffers.setState(useBuffers.getInitialState(), true);
+  retainPendingDrafts(useFlowStore.getState().snapshot);
+});
+
+function setup() {
+  const dispatch = vi.fn(async () => ({}));
+  useFlowStore.setState({ serverUrl, connected: true, messagesBySession: { chat: [question, answer] },
+    dispatchCommand: dispatch as FlowUiState["dispatchCommand"] });
+  return dispatch;
+}
+
+it("renders both ordinary screenshot links and embedded media, retaining source links and code", () => {
+  setup();
+  const { container } = render(createElement(Reply, { wt, content: [
+    "[正常](D:/Work/Flow/screens/a%20b.png) · [剩余 10%](file:///D:/Work/Flow/screens/10.png)",
+    "![耗尽](screens/error.png) [录屏](screens/check.webm) [代码](src/app.ts#L2)",
+    "[![缩略图](screens/thumb.jpg)](screens/large.jpg)", "\u0060![code](hidden.png)\u0060",
+  ].join("\n\n") }));
+  const images = [...container.querySelectorAll("img")];
+  expect(images.map(el => new URL(el.src).searchParams.get("path"))).toEqual([
+    "screens/a b.png", "screens/10.png", "screens/error.png", "screens/thumb.jpg",
+  ]);
+  expect(images.every(el => el.crossOrigin === "anonymous" && el.src.startsWith(serverUrl + "/api/media?"))).toBe(true);
+  expect(container.querySelectorAll(".chat-gallery .chat-media")).toHaveLength(2);
+  expect(container.querySelector(".chat-gallery")?.textContent).not.toContain("·");
+  expect(container.querySelector("button button")).toBeNull();
+  expect(container.querySelector("video")?.src).toContain("check.webm");
+  expect(screen.getByTitle("src/app.ts:2")).toBeTruthy();
+  expect(container.querySelector("code")?.textContent).toContain("hidden.png");
+});
+
+it("keeps media inside the checkout, defers remote loads and rejects active or malformed URLs", () => {
+  setup();
+  const { container } = render(createElement(Reply, { wt, content: [
+    "![](https://example.org/pixel.png)", "![外部](file:///D:/Other/b.png)",
+    "![越界](../secret.png)", "![隐私](.git/private.png)", "[官网](https://example.org)",
+    "![无效](javascript:bad)", "![内嵌](data:image/svg+xml;base64,YQ==)",
+  ].join(" ") }));
+  expect(container.querySelectorAll("img,video,audio")).toHaveLength(0);
+  expect(screen.getByText("点击加载 · example.org")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "官网" })).toBeTruthy();
+  for (const uri of ["//remote/a.png", "file://remote/a.png", "https://user:a@a.test/a.png",
+    serverUrl + "/test.png", "%00.png", "%FF.gif", "blob:http://localhost/x", "D:/Work/Flow/../other/x.png"]) {
+    expect(resolveMedia(uri, serverUrl, wt)).toBeUndefined();
+  }
+  expect(resolveMedia("../out/test.webp", serverUrl, wt, "docs/guide.md")?.src).toContain("out%2Ftest.webp");
+  expect(resolveMedia("data:image/png;base64,AAAA", serverUrl, wt)?.kind).toBe("image");
+});
+
+it("previews ticket attachments without removing them and deletes only the requested file", async () => {
+  function TicketPicker() { return useTicketFiles().picker; }
+  render(createElement(TicketPicker));
+  fireEvent.change(screen.getByLabelText("选择单子附件"), { target: { files: [
+    new File(["识别错误"], "问题.txt", { type: "text/plain" }),
+    new File(["sample"], "截图.png", { type: "image/png" }),
+  ] } });
+  fireEvent.click(await screen.findByTitle("预览 问题.txt"));
+  expect(screen.getByRole("dialog", { name: "问题.txt" }).textContent).toContain("识别错误");
+  fireEvent.click(screen.getByLabelText("下一个资源"));
+  expect(screen.getByRole("dialog", { name: "截图.png" }).querySelector("img")?.src).toMatch(/^data:image\/png;base64,/);
+  fireEvent.click(screen.getByLabelText("关闭"));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getAllByTitle(/^预览 /)).toHaveLength(2);
+  fireEvent.click(screen.getByTitle("移除 问题.txt"));
+  expect(screen.queryByTitle("预览 问题.txt")).toBeNull();
+  expect(screen.getByTitle("预览 截图.png")).toBeTruthy();
+});
+
+it("uses the latest completed reply, respects native suggestions and filters invalid candidates", () => {
+  expect(nextPrompt([question, answer])).toBe("请补充几个边界用例");
+  expect(nextPrompt([question, { ...answer, promptSuggestion: " 请检查窄窗口 " }])).toBe("请检查窄窗口");
+  expect(nextPrompt([question, { ...answer, content: "测试失败" }])).toContain("定位失败");
+  expect(nextPrompt([question, { ...answer, content: "", imageCount: 1 }])).toContain("画面");
+  expect(nextPrompt([question, { ...answer, status: "streaming" }])).toBeUndefined();
+  expect(nextPrompt([{ ...question, content: "谢谢！" }, answer])).toBeUndefined();
+  expect(nextPrompt([{ ...question, sessionId: "elsewhere" }, answer])).toBeUndefined();
+  expect(nextPrompt([question, answer, question])).toBeUndefined();
+  for (const candidate of ["", "NO_PREDICTION", "/help", "@file", '{"x":1}', "x\nx", "x\u202ex", "a".repeat(241)]) {
+    expect(promptSuggestion(candidate)).toBeUndefined();
+  }
+});
+
+const field = () => screen.getByLabelText("聊天输入框") as HTMLTextAreaElement;
+const ghost = () => screen.queryByRole("button", { name: /^接受预测消息/ });
+it("keeps a prediction outside the input until plain Tab, then places the caret without sending", () => {
+  const dispatch = setup();
+  render(createElement(Composer, { wt, chat, focused: true }));
+  const input = field();
+  expect(input.value).toBe("");
+  expect(ghost()).toBeTruthy();
+  expect(useBuffers.getState().prompts.chat).toBeUndefined();
+  fireEvent.keyDown(input, { key: "Tab", shiftKey: true });
+  fireEvent.keyDown(input, { key: "Tab", ctrlKey: true });
+  fireEvent.keyDown(input, { key: "Tab", repeat: true });
+  expect(input.value).toBe("");
+  fireEvent.compositionStart(input);
+  expect(ghost()).toBeNull();
+  fireEvent.keyDown(input, { key: "Tab" });
+  expect(input.value).toBe("");
+  fireEvent.compositionEnd(input);
+  expect(ghost()).toBeTruthy();
+  fireEvent.keyDown(input, { key: "Tab" });
+  expect(input.value).toBe("请补充几个边界用例");
+  expect(input.selectionStart).toBe(input.value.length);
+  expect(ghost()).toBeNull();
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+it("never overwrites a draft or reopens a dismissed suggestion for the same reply", () => {
+  setup();
+  const view = render(createElement(Composer, { wt, chat, focused: false }));
+  expect(ghost()).toBeNull();
+  view.rerender(createElement(Composer, { wt, chat, focused: true }));
+  expect(ghost()).toBeTruthy();
+  act(() => updatePrompt(chat.id, { text: "保留草稿" }));
+  expect(ghost()).toBeNull();
+  const next = { ...answer, promptSuggestion: "更晚返回的消息" };
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [question, next] } }));
+  expect(field().value).toBe("保留草稿");
+  act(() => updatePrompt(chat.id, { text: "", attachments: [{ name: "test.txt", text: "one" }] }));
+  expect(ghost()).toBeNull();
+  act(() => updatePrompt(chat.id, blankPrompt));
+  expect(ghost()).toBeTruthy();
+  fireEvent.keyDown(field(), { key: "Escape" });
+  expect(ghost()).toBeNull();
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [question, answer] } }));
+  expect(ghost()).toBeNull();
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [question, { ...next, id: "a2" }] } }));
+  expect(ghost()).toBeTruthy();
+  fireEvent.click(ghost()!);
+  expect(field().value).toBe("更晚返回的消息");
+});
+
+const request: AgentApproval = {
+  id: "ask", sessionId: "chat", title: "等待回答", options: [],
+  questions: [
+    { header: "选择范围", question: "需要哪些检查？", multiple: true, options: [
+      { label: "测试 (Recommended)", description: "覆盖边界情况", preview: "npm test" },
+      { label: "类型", description: "静态检查" },
+    ] },
+    { header: "提交", question: "提交变更吗？", multiple: false, allowOther: false, options: [
+      { label: "仅检查", description: "" }, { label: "提交", description: "" },
+    ] },
+  ],
+};
+
+it("separates provider-branded choices from permissions and sends the original option values in order", async () => {
+  const dispatch = setup();
+  render(createElement(AgentPrompt, { provider: "claude", request }));
+  const form = screen.getByRole("form", { name: "智能体提问" });
+  expect(form.dataset.provider).toBe("claude");
+  expect(screen.getByText("推荐")).toBeTruthy();
+  expect(screen.queryByText("npm test")).toBeNull();
+  fireEvent.keyDown(form, { key: "2" });
+  fireEvent.keyDown(form, { key: "1" });
+  expect(screen.getByText("npm test")).toBeTruthy();
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "  只读  " } });
+  fireEvent.click(screen.getByRole("button", { name: /下一题/ }));
+  expect(screen.queryByRole("textbox")).toBeNull();
+  fireEvent.click(screen.getByRole("radio", { name: "仅检查" }));
+  fireEvent.click(screen.getByRole("button", { name: /上一题/ }));
+  expect(screen.getAllByRole("checkbox", { checked: true })).toHaveLength(2);
+  fireEvent.click(screen.getByRole("button", { name: /下一题/ }));
+  expect(dispatch).not.toHaveBeenCalled();
+  fireEvent.submit(form);
+  await waitFor(() => expect(dispatch).toHaveBeenCalledWith({
+    type: "agents.answer", id: "ask", answers: [["测试 (Recommended)", "类型", "只读"], ["仅检查"]],
+  }));
+});
+
+it("auto-advances single choices, allows corrections and never submits the last answer implicitly", async () => {
+  const dispatch = setup();
+  const [multi, single] = request.questions!;
+  render(createElement(AgentPrompt, { provider: "codex", request: { ...request, questions: [single, multi] } }));
+  const form = screen.getByRole("form");
+  expect(form.dataset.provider).toBe("codex");
+  fireEvent.click(screen.getByRole("radio", { name: "仅检查" }));
+  await screen.findByText(multi.question);
+  fireEvent.keyDown(form, { key: "1" });
+  expect(dispatch).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "跳过问题" }));
+  await waitFor(() => expect(dispatch).toHaveBeenCalledWith({ type: "agents.respond", id: "ask", optionId: null }));
+});
+
+it("keeps the current question and answers only for the lifetime of a pending prompt", () => {
+  setup();
+  const fixture = () => render(createElement(AgentPrompt, { provider: "claude", request }));
+  const first = fixture();
+  fireEvent.click(screen.getByRole("checkbox", { name: /测试/ }));
+  fireEvent.click(screen.getByRole("button", { name: /下一题/ }));
+  fireEvent.click(screen.getByRole("radio", { name: "仅检查" }));
+  first.unmount();
+  retainPendingDrafts({ ...useFlowStore.getState().snapshot, agentApprovals: [request] });
+  const second = fixture();
+  expect(screen.getByRole("radio", { checked: true }).closest("label")?.textContent).toContain("仅检查");
+  second.unmount();
+  retainPendingDrafts(useFlowStore.getState().snapshot);
+  fixture();
+  expect(screen.getByText(request.questions![0].question)).toBeTruthy();
+  expect(screen.queryByRole("checkbox", { checked: true })).toBeNull();
+});

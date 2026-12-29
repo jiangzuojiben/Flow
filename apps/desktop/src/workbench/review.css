@@ -1,4 +1,10 @@
 .change-actions { display: flex; flex-wrap: wrap; padding: 1px 6px 5px; gap: 2px; }
+.change-filter { display: flex; align-items: center; gap: 6px; margin: 6px 8px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--border); background: var(--field); color: var(--muted); font-size: 11px; }
+.change-filter:focus-within { border-color: var(--focus); }
+.change-filter input { flex: 1; min-width: 0; height: 25px; background: transparent; outline: none; font-size: 12px; color: var(--text); }
+.change-filter span, .patch-count { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.patch-count { color: var(--muted); font-size: 12px; }
+.patch-header[aria-current] { box-shadow: inset 3px 0 var(--accent); }
 .change-actions .file-row { width: auto; padding: 4px 7px; }
 .commit-trigger { flex: none; display: flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 6px; background: var(--hover); color: var(--body); font: 12px/1.4 var(--font-sans); }
 .commit-trigger:hover { background: var(--pressed); }
@@ -8,7 +14,15 @@
 .merge-trigger span { margin-left: auto; color: var(--muted); font-size: 11px; }
 .commit-body { padding-top: 10px; gap: 11px; }
 .commit-body .modal-sub strong { max-width: 38%; flex: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.index-view { background: var(--surface); display: grid; grid-template-columns: 34% 1fr; height: min(405px, 42vh); border-radius: 8px; border: 1px solid var(--line); overflow: hidden; }
+.index-view { background: var(--surface); display: grid; grid-template-columns: 26% 1fr 1fr; height: min(470px, 46vh); border-radius: 8px; border: 1px solid var(--line); overflow: hidden; }
+.index-diff + .index-diff { border-left: 1px solid var(--line); }
+.index-diff small { padding: 6px 12px; color: var(--muted); }
+.commit-body footer { flex-wrap: wrap; }
+@media (width < 860px) {
+  .index-view { grid-template-columns: minmax(170px, 33%) 1fr; grid-template-rows: 1fr 1fr; }
+  .index-files { grid-row: span 2; }
+  .index-diff + .index-diff { border-top: 1px solid var(--line); }
+}
 .index-files, .index-diff { min-width: 0; min-height: 0; font-size: 12px; }
 .index-files { overflow-y: auto; border-right: 1px solid var(--line); padding: 0 5px 6px; }
 .index-view h3 { padding: 10px 8px 6px; font-size: 11.5px; color: var(--muted); font-weight: 560; }
@@ -35,7 +49,9 @@
   flex: 1; height: 100%; min-width: 0; display: flex; flex-direction: column;
   background: var(--canvas); container-type: inline-size;
 }
-.patch-view .editor-header { padding: 0 8px; }
+.patch-view[inert] { visibility: hidden; position: absolute; inset: 0; }
+.patch-view .editor-header { padding: 0 8px; overflow-x: auto; flex-shrink: 0; }
+.patch-view .editor-header .patch-path { min-width: 56px; }
 .patch-path { min-width: 0; display: flex; align-items: center; gap: 4px; padding: 3px 6px; border-radius: 5px; }
 .patch-path:hover { background: var(--hover); }
 .patch-view .editor-header small { font: 11px var(--font-mono); white-space: nowrap; }

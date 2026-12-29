@@ -39,18 +39,25 @@ export function isLiveNotice(snap: AppStateSnapshot, target: ConversationNotice)
 export function noticeCollector() {
   let lastSeq: number | undefined;
   let seen = new Set<string>();
-  return (snap: AppStateSnapshot, prefs: { notifyCompletion: boolean; notifyInput: boolean }) => {
+  return (snap: AppStateSnapshot, prefs: {
+    notifyCompletion: boolean; notifyInput: boolean; mutedUntil?: Record<string, number>;
+  }, now = Date.now()) => {
     const notices: ConversationNotice[] = [];
     const latest = snap.recentEvents[0]?.seq ?? 0;
     if (lastSeq !== undefined && latest < lastSeq) return notices;
     if (lastSeq !== undefined && latest > lastSeq && prefs.notifyCompletion) {
       for (const event of [...snap.recentEvents].reverse()) {
         if (event.seq <= lastSeq) continue;
+        // A reconnect can deliver events that occurred during a mute after it ended.
+        const muted = (id: string) => {
+          const until = prefs.mutedUntil?.[id];
+          return typeof until === "number" && (now < until || Date.parse(event.createdAt) < until);
+        };
         if (event.type === "dispatch.settled" || event.type === "dispatch.stop") {
           // Many attempts can settle in the same snapshot. Only notify for the
           // final revision and skip stale completions after a user retry.
           const run = snap.dispatches?.find(r => r.id === event.entityId);
-          if (run && run.revision === event.payload.revision && (run.state === "completed" || run.state === "failed"))
+          if (run && !muted(run.worktreeId) && run.revision === event.payload.revision && (run.state === "completed" || run.state === "failed"))
             notices.push({ kind: "dispatch", id: run.id, worktreeId: run.worktreeId, failed: run.state === "failed" });
           continue;
         }
@@ -59,7 +66,7 @@ export function noticeCollector() {
         const id = event.entityId;
         const list = kind === "room" ? snap.teamRooms : snap.agentSessions;
         const worktreeId = list.find(s => s.id === id)?.worktreeId;
-        if (worktreeId) notices.push({ kind, id, worktreeId, failed: event.type.endsWith(".failed") });
+        if (worktreeId && !muted(worktreeId)) notices.push({ kind, id, worktreeId, failed: event.type.endsWith(".failed") });
       }
     }
     // Seed on first load and consume muted events too. Keep active requests

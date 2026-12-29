@@ -1,0 +1,7 @@
+.terminal-resources { overflow-y: auto; max-height: min(58vh, 520px); }
+.terminal-resources header { padding: 8px 10px; font-weight: 550; overflow-wrap: anywhere; border-top: 1px solid var(--line); }
+.terminal-resources button { width: 100%; padding: 7px 12px; text-align: left; border-radius: 6px; }
+.terminal-resources button:is(:hover, :focus-visible):enabled { background: var(--hover); }
+.terminal-resources button span { display: flex; gap: 6px; align-items: center; }
+.terminal-resources strong { flex: 1; font-weight: 500; }
+.terminal-resources small { display: block; font-size: 12px; color: var(--muted); font-weight: 400; margin-top: 2px; }

@@ -18,3 +18,8 @@
 .search-file .match-row code { color: var(--secondary); font: 12px/1.5 var(--font-mono); white-space: pre; tab-size: 2; }
 .search-file mark { color: var(--warning); background: var(--match-bg); border-radius: 2px; }
 .search-file mark:empty { border-left: 2px solid var(--warning); }
+.cm-editor:not(.cm-focused) .cm-keyboard-hit { background: var(--selection); color: var(--selection-text); }
+.search-file .match-row[aria-selected=true] {
+  background: var(--hover);
+  box-shadow: inset 3px 0 var(--link);
+}

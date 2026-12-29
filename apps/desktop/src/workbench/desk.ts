@@ -4,6 +4,7 @@ import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, Permis
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { defaultWorkspaceView, stageGroups, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
+import { liveBoardSelection, type BoardSelection } from "./boardFilters";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import { restoreAppearance, type Appearance } from "./appearance";
 import type { ShortcutOverrides } from "./keybindings";
@@ -22,6 +23,10 @@ export type Preferences = Appearance & {
   botsHeight?: number;
   collapsed: string[];
   pinned: string[];
+  followUp: string[];
+  hiddenProjectIds: string[];
+  mutedUntil: Record<string, number>;
+  savedBoard?: BoardSelection;
   workspaceView: WorkspaceView;
   roomModes: Record<string, "all" | "single" | "message">;
   avatars: Record<string, number>;
@@ -32,12 +37,16 @@ export type Preferences = Appearance & {
   wrapLines: boolean;
   floatingHeight: number;
   sendWithMod: boolean;
+  showPromptSuggestions: boolean;
+  sampleCodexSuggestions: boolean;
   shortcuts: ShortcutOverrides;
   sideQuestion?: { providerId: AgentProviderId; model?: string };
   rail: boolean;
   rememberDrafts: boolean;
   rememberDraftAttachments: boolean;
   agentTitles: boolean;
+  autoRefreshQuotas: boolean;
+  quotaDisplay: "used" | "remaining";
   preventAgentSleep: boolean;
   keepScreenOn: boolean;
   notifyCompletion: boolean;
@@ -51,10 +60,11 @@ export type Preferences = Appearance & {
 export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, roomModes: {}, avatars: {}, preferred: "codex", policy: "worktree_write",
+  followUp: [], hiddenProjectIds: [], mutedUntil: {},
   ...restoreAppearance(),
-  zoom: 1, sendWithMod: false, rail: true, rememberDrafts: true,
+  zoom: 1, sendWithMod: false, showPromptSuggestions: true, sampleCodexSuggestions: false, rail: true, rememberDrafts: true,
   rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350, shortcuts: {},
-  agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
+  agentTitles: false, autoRefreshQuotas: true, quotaDisplay: "used", preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
   notifyCompletion: false, notifyInput: false, muteFocused: true, onboardingDone: false,
 };
 
@@ -115,7 +125,12 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 }
 
 // Keep file contents and attachment data out of persistent preferences.
-export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
+export type Attachment = {
+  name: string; text: string; image?: ChatImage;
+  /** Media references carry a relative workspace path in text. File-only previews stay in memory. */
+  media?: boolean;
+  unavailable?: "loading" | "missing";
+};
 export type PromptDraft = PasteDraft & { attachments: Attachment[]; reviewRefs?: ReviewRef[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 // An in-flight submit may outlive the pane. A handoff or a surface change
@@ -211,6 +226,9 @@ export function reconcileRemoved(snapshot: AppStateSnapshot, cleanup = true,
   const collapsible = new Set(["projects", "bots", ...bots, ...projects, ...[...statusGroups, ...stageGroups].map(g => g.id)]);
   const next = Object.fromEntries(Object.entries(verified.layouts).filter(([id]) => worktrees.has(id)));
   const pinned = prefs.pinned.filter(id => worktrees.has(id));
+  const followUp = prefs.followUp.filter(id => worktrees.has(id));
+  const hiddenProjectIds = prefs.hiddenProjectIds.filter(id => projects.has(id));
+  const mutedUntil = Object.fromEntries(Object.entries(prefs.mutedUntil).filter(([id]) => worktrees.has(id)));
   const collapsed = prefs.collapsed.filter(id => collapsible.has(id));
   const avatars = Object.fromEntries(Object.entries(prefs.avatars).filter(([id]) => bots.has(id)));
   const rooms = new Set(snapshot.teamRooms.map(room => room.id));
@@ -224,7 +242,8 @@ export function reconcileRemoved(snapshot: AppStateSnapshot, cleanup = true,
     held = verified.held;
     useDraftStatus.setState({ isolated: new Set(held.keys()) });
     useBuffers.setState({ prompts: verified.prompts });
-    useDesk.setState({ layouts: next, prefs: { ...prefs, pinned, collapsed, avatars, workspaceView, roomModes } });
+    useDesk.setState({ layouts: next, prefs: { ...prefs, pinned, collapsed, avatars, workspaceView, roomModes,
+      followUp, hiddenProjectIds, mutedUntil, savedBoard: prefs.savedBoard && liveBoardSelection(prefs.savedBoard, snapshot.projects) } });
     for (const id of Object.keys(next)) useDesk.getState().sync(id, snapshot);
   } finally { checkingOwners = false; }
   restoreAttachments(verified.prompts);

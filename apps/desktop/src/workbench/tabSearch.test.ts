@@ -54,6 +54,17 @@ describe("new tab search", () => {
     expect(find("app/").rows).toMatchObject([{ kind: "file", path: "app/入口.ts" }]);
   });
 
+  test("routes diagnostic positions to the exact editor before fuzzy tabs and never offers creation", () => {
+    for (const query of ["src/入口.ts:4:9:", "src/入口.ts#L4C9", "X:/fixture/src/入口.ts(4, 9)"]) {
+      expect(find(query).rows).toMatchObject([{ kind: "tab", id: left.active, line: 4, column: 9 }]);
+    }
+    const groups = [group(file("copy/src/入口.ts"), { kind: "diff", id: "diff:src/入口.ts", path: "src/入口.ts" })];
+    expect(find("src/入口.ts:4:9", { groups }).rows[0]).toMatchObject({
+      kind: "file", path: "src/入口.ts", line: 4, column: 9, detail: "src/入口.ts:4:9",
+    });
+    expect(find("missing.ts(1,2)").rows).toEqual([]);
+  });
+
   test("uses the worktree path when comparing open files, without collapsing distinct case-sensitive paths", () => {
     const groups = [group(file("Lib/Item.ts"))];
     const paths = ["lib/item.ts"];

@@ -2,12 +2,13 @@ import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ArrowRightLeft, FilePlus, FileText, Globe, Plus, Search } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, fail, newBrowser, newFile, openFile, openFileInPane, selected } from "./actions";
+import { desk, fail, newBrowser, newFile, openFileAt, openFileInPane, selected } from "./actions";
 import { usePreviews } from "./previews";
 import { useDesk } from "./desk";
 import { originPane, searchTabEntries, tabOrigin, type TabSearchRow } from "./tabSearch";
 import { Popup } from "./ui";
-import { useFiles } from "./useFiles";
+import { useFileMatches } from "./useFiles";
+import { useFileOpen } from "./useFileOpen";
 import "./newTabMenu.css";
 
 type Props = { wt: WorktreeRecord; index: number; children: ReactNode };
@@ -29,11 +30,12 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
   const [selection, setSelection] = useState<string>();
   const list = useRef<HTMLDivElement>(null);
   const listId = useId();
-  const { paths, loading, error, truncated } = useFiles(wt.id);
+  const { paths, loading, error, truncated, refresh, recent } = useFileMatches(query.trim() ? wt.id : undefined, query);
+  const checking = useFileOpen(wt.id, query);
   const { rows, message } = useMemo(() => searchTabEntries(query, {
-    groups: layout.groups, index: pane, snapshot, previews, root: wt.path, paths, loading, error, truncated,
+    groups: layout.groups, index: pane, snapshot, previews, root: wt.path, paths, recent, loading, error, truncated,
     serverUrl, rendererUrl: location.href, canPreview: Boolean(window.flowDesktop?.onPreviewShortcut),
-  }), [query, layout.groups, pane, snapshot, previews, wt.path, paths, loading, error, truncated, serverUrl]);
+  }), [query, layout.groups, pane, snapshot, previews, wt.path, paths, recent, loading, error, truncated, serverUrl]);
   const active = selection ? rows.findIndex(row => row.key === selection) : rows.length ? 0 : -1;
   useLayoutEffect(() => {
     if (pane < 0) close();
@@ -48,15 +50,19 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
 
   const choose = (row: TabSearchRow) => {
     if (row.kind === "file") {
-      openFileInPane(origin, row.path, row.line);
-      return close();
+      setSelection(row.key);
+      return void checking.open(row.path, () => {
+        openFileInPane(origin, row.path, row.line, row.column);
+        close();
+      });
     }
+    checking.reset();
     const current = selected();
     const target = originPane(origin, current.wt, current.layout);
     if (target < 0 || !current.layout) return close();
     if (row.kind === "tab") {
       const tab = current.layout.groups.flatMap(g => g.tabs).find(t => t.id === row.id);
-      if (tab?.kind === "file" && row.line) openFile(wt.id, tab.path, row.line);
+      if (tab?.kind === "file" && row.line) openFileAt(wt.id, tab.path, row.line, row.column);
       else if (tab) desk().open(wt.id, tab);
     } else if (row.kind === "create") newFile(false, target, row.path);
     else {
@@ -86,6 +92,7 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
               if (buttons?.length) buttons[down ? 0 : buttons.length - 1].focus();
             } else if (rows.length) {
               const next = active < 0 ? (down ? 0 : rows.length - 1) : (active + (down ? 1 : -1) + rows.length) % rows.length;
+              checking.reset();
               setSelection(rows[next].key);
             }
           }
@@ -110,6 +117,11 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
             </button>;
           })}
         </div>}
+        {checking.status && <p className="menu-note" role="status">
+          {checking.status.error ? <>{checking.status.error}　<button className="underline" onClick={checking.status.retry}>重试</button>　<button className="underline" onClick={() => {
+            checking.reset(); setSelection(undefined); refresh();
+          }}>刷新文件清单</button></> : "正在打开文件…"}
+        </p>}
         {message && <p className="menu-note" role="status">{message}</p>}
         {!!rows.length && active < 0 && <p className="menu-note" role="status">结果已更新，请重新选择</p>}
       </>}

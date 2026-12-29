@@ -7,7 +7,9 @@ import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, synt
 import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
-import type { WorktreeRecord } from "@flow/shared";
+import { mediaType, type WorktreeRecord } from "@flow/shared";
+import { workspaceMedia } from "./media";
+import { ChatMedia } from "./ChatMedia";
 import { copyText, flow, notice, overlayOpen, report, selected, show } from "./actions";
 import { matchShortcut } from "./keybindings";
 import { shortcutBlocked } from "./shortcuts";
@@ -23,6 +25,7 @@ import { searchPosition, trackEdits, verifyLine } from "./searchPosition";
 import { EditorFile, editorFile, readError, type DiskStatus } from "./editorFile";
 import { diskReplacement, fileHistory, historyFields } from "./editorHistory";
 import { ExternalFileChange } from "./ExternalFileChange";
+import { keyboardHit, showKeyboardHit } from "./keyboardHit";
 
 const wrapping = new Compartment();
 const highlighting = new Compartment();
@@ -97,9 +100,29 @@ useDesk.subscribe(() => {
   for (const key of recent.keys()) if (!isOpen(key)) recent.delete(key);
 });
 
-export function Editor({ wt, tab, focused }: {
+type EditorProps = {
   wt: WorktreeRecord; tab: Extract<Tab, { kind: "file" }>; focused: boolean;
-}) {
+};
+
+export function Editor(props: EditorProps) {
+  const { wt, tab } = props;
+  const [revision, reload] = useState(0);
+  const mime = mediaType(tab.path);
+  // SVG source remains editable as text.
+  const item = mime && mime !== "image/svg+xml" && workspaceMedia(flow().serverUrl, wt.id, tab.path);
+  if (!item) return <TextEditor {...props}/>;
+  return <div className="editor-pane">
+    <div className="editor-header">
+      <span className="truncate">{tab.path}</span>
+      <div className="spacer"/>
+      <IconButton label="复制相对路径" onClick={() => copyText(tab.path)}><Copy/></IconButton>
+      <IconButton label="重新加载文件" onClick={() => reload(i => i + 1)}><RefreshCw/></IconButton>
+    </div>
+    <div className="media-file"><ChatMedia key={item.src + revision} item={item}/></div>
+  </div>;
+}
+
+function TextEditor({ wt, tab, focused }: EditorProps) {
   const key = wt.id + ":" + tab.id;
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
@@ -153,15 +176,18 @@ export function Editor({ wt, tab, focused }: {
         return { disk: undefined, error: readError(error) };
       }
     };
-    Promise.all([read(), language(tab.path)]).then(([{ disk, error }, syntax]) => {
+    // A missing optional language bundle must not hide a readable document,
+    // including unsaved edits restored from a different tab.
+    Promise.all([read(), language(tab.path).catch(() => null)]).then(([{ disk, error }, syntax]) => {
       if (stale || !host.current) return;
       const doc = draft()?.text ?? disk?.text;
       if (doc === undefined) return setError(error!);
+      if (syntax === null) notice("语法高亮不可用，已按纯文本打开 " + tab.path);
       const cached = recent.get(key);
       recent.delete(key);
       const extensions: Extension[] = [
-          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), fileHistory,
-          indentOnInput(), bracketMatching(), foldGutter(), syntax, theme, highlighting.of(highlights[scheme]),
+          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), fileHistory, keyboardHit,
+          indentOnInput(), bracketMatching(), foldGutter(), syntax ?? [], theme, highlighting.of(highlights[scheme]),
           wrapping.of(useDesk.getState().prefs.wrapLines ? EditorView.lineWrapping : []),
           keymap.of([
             ...defaultKeymap, ...historyKeymap, ...searchKeymap.filter(binding => binding.run !== openSearchPanel), indentWithTab,
@@ -258,9 +284,10 @@ export function Editor({ wt, tab, focused }: {
       return;
     }
     if (preview) { setPreview(false); return; }
-    const apply = (anchor: number, head: number) => {
-      editor.dispatch({ selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
-      if (focused) editor.focus();
+    const apply = (anchor: number, head: number, keepFocus = false) => {
+      const scroll = EditorView.scrollIntoView(anchor, { y: "center" });
+      editor.dispatch({ selection: { anchor, head }, effects: keepFocus ? [scroll, showKeyboardHit.of(true)] : scroll });
+      if (focused && !keepFocus) editor.focus();
     };
     if (tab.selection?.search) {
       const request = searchRequests.get(tab.selection);
@@ -281,7 +308,7 @@ export function Editor({ wt, tab, focused }: {
         const valid = position && await verifyLine(request.fields, position, signal);
         if (!current()) return;
         if (!position || !valid || session.current?.version !== file.version || editor.state.doc !== doc) return request.fail();
-        apply(position.anchor, position.head);
+        apply(position.anchor, position.head, request.keepFocus);
       };
       void locate().catch(() => { if (current()) request.fail(); })
         .finally(() => { if (!pending.signal.aborted) clear(); });

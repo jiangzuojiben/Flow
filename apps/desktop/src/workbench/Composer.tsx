@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
@@ -9,8 +9,8 @@ import { useBuffers, useDesk, blankPrompt, markReading, markSending, queueReques
 import { inputMethodActive } from "./inputMethod";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
-import { DraftAttachment } from "./DraftAttachment";
-import { checkLimits, readAttachments } from "./attachments";
+import { DraftAttachments } from "./DraftAttachment";
+import { attachmentText, checkLimits, readAttachments } from "./attachments";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
   notice, report, show, splitFromChat,
@@ -20,7 +20,8 @@ import { SurfaceSwitch } from "./SurfaceSwitch";
 import { Action, IconButton, Popup } from "./ui";
 import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
-import { ContextUsage } from "./ContextUsage";
+import { AccountWarning, ContextUsage } from "./ContextUsage";
+import { quotaFor } from "./accountQuota";
 import { AgentPrompt } from "./AgentPrompt";
 import { useNoticeTarget } from "./notifications";
 import { PromptQueue } from "./PromptQueue";
@@ -30,9 +31,11 @@ import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
-import { agentDeclares, choiceGroup, completionToken, slashChoices, type ComposerChoice } from "./composerChoices";
+import { nextPrompt } from "./nextPrompt";
+import { agentDeclares, choiceGroup, completionToken, mentionQuery, mentionText, slashChoices, type ComposerChoice } from "./composerChoices";
 import { useComposerCatalog } from "./useComposerCatalog";
-import { matchingFiles, useFiles } from "./useFiles";
+import { useFileMatches } from "./useFiles";
+import { fileLocation } from "./fileSearch";
 
 type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean };
 const retryHint = "未收到发送结果，草稿已保留。直接重试会核对同一条消息。";
@@ -42,6 +45,9 @@ export function Composer({ wt, chat, focused }: Props) {
   const connected = useFlowStore(s => s.connected);
   const prompt = useBuffers(s => s.prompts[chat.id] ?? blankPrompt);
   const sendWithMod = useDesk(s => s.prefs.sendWithMod);
+  const showPredictions = useDesk(s => s.prefs.showPromptSuggestions);
+  const messages = useFlowStore(s => s.messagesBySession[chat.id]);
+  const [dismissed, setDismissed] = useState<string>();
   const switching = useFlowStore(s => s.switchingSessionId === chat.id);
   const sending = useSending(s => s.ids.has(chat.id)) || switching;
   const submitting = useRef(false);
@@ -50,6 +56,11 @@ export function Composer({ wt, chat, focused }: Props) {
   const [dragging, setDragging] = useState(false);
   const [host, setHost] = useState("本机");
   const upload = useRef<HTMLInputElement>(null);
+  const pickFiles = (accept = "") => {
+    if (!upload.current) return;
+    upload.current.accept = accept;
+    upload.current.click();
+  };
   const suggestions = useRef<HTMLDivElement>(null);
   const draft = "kind" in chat;
   const recoveryOnly = draft && chat.recoveryOnly;
@@ -58,6 +69,8 @@ export function Composer({ wt, chat, focused }: Props) {
   const queued = running || !draft && !!chat.queue?.items.length;
   const hasContent = !!prompt.text.trim() || !!prompt.attachments.length;
   const agent = snapshot.installedAgents.find(a => a.providerId === chat.providerId);
+  const autoRefreshQuotas = useDesk(s => s.prefs.autoRefreshQuotas);
+  const quota = connected && autoRefreshQuotas ? quotaFor(agent, snapshot.agentQuotas) : undefined;
   const unavailable = agent && !canLaunch(agent, "chat");
   const allowImages = recoveryOnly || supportsImages(chat.providerId, agent);
   const permissions = agentPermissions(chat.providerId, "chat");
@@ -66,9 +79,10 @@ export function Composer({ wt, chat, focused }: Props) {
   const approval = (target && snapshot.agentApprovals?.find(item => item.sessionId === chat.id && item.id === target.id))
     ?? snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
+  const previewOnly = prompt.attachments.some(a => a.media && !a.text);
   const incomplete = prompt.attachments.some(a => a.unavailable);
   const isolated = useDraftStatus(s => s.readError) || recoveryOnly;
-  const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete || prompt.pasteMissing;
+  const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete || previewOnly || prompt.pasteMissing;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
   const update = (next: Partial<typeof prompt>) => updatePrompt(chat.id, next);
@@ -78,15 +92,28 @@ export function Composer({ wt, chat, focused }: Props) {
     (text, pastes) => update({ text, pastes }), prompt.pastes);
   const token = completionToken(prefix);
   const mention = !recoveryOnly && token.startsWith("@");
-  const files = useFiles(mention ? wt.id : undefined);
+  const files = useFileMatches(mention ? wt.id : undefined, mentionQuery(token), "mention");
+  const location = files.target;
+  const tentative = mention && !token.startsWith('@"') && token.includes(" ");
   const split = /^\/split(?:\s|$)/i.test(text.trimStart());
   const catalog = useComposerCatalog(!recoveryOnly && (token.startsWith("/") || split) && connected && !unavailable, wt,
     chat.providerId, draft ? undefined : chat.id, snapshot.agentSettings?.revision);
   const choices: ComposerChoice[] = mention
-    ? matchingFiles(files.paths, token.slice(1), 10).map(token => ({ kind: "file", token, source: "" }))
+    ? files.paths.map(path => ({ kind: "file", token: path, source: fileLocation(path, location?.line, location?.column) }))
     : slashChoices(token, permissions, catalog.entries);
-  const showHints = Boolean(token);
+  const showHints = Boolean(token) && (!tentative || !!choices.length || files.loading);
   const selected = choices[index] ? index : 0;
+  const source = messages?.at(-1)?.id;
+  const eligible = showPredictions && focused && connected && !draft && chat.status === "idle" &&
+    !queued && !approval && !sending && !reading && !isolated && !unavailable && !unsupportedPolicy &&
+    !text && !prompt.attachments.length && !prompt.quotes?.length && !prompt.pasteMissing &&
+    !composing && !showHints && !!source && source !== dismissed;
+  const prediction = useMemo(() => eligible ? nextPrompt(messages) : undefined, [eligible, messages]);
+  const acceptPrediction = () => {
+    if (!prediction || (useBuffers.getState().prompts[chat.id] ?? blankPrompt) !== prompt) return;
+    insert(prediction);
+    setDismissed(source);
+  };
 
   useEffect(() => {
     if (window.flowDesktop?.getHostname) void window.flowDesktop.getHostname().then(setHost).catch(() => {});
@@ -111,7 +138,7 @@ export function Composer({ wt, chat, focused }: Props) {
     if (useFlowStore.getState().switchingSessionId === chat.id) return;
     markReading(chat.id, true);
     try {
-      const next = await readAttachments([...list], allowImages);
+      const next = await readAttachments([...list], allowImages, wt.path);
       const current = useBuffers.getState().prompts[chat.id]?.attachments ?? [];
       if (replace && !current.includes(replace)) return;
       const attachments = replace ? current.map(file => file === replace ? next[0] : file) : [...current, ...next];
@@ -123,7 +150,8 @@ export function Composer({ wt, chat, focused }: Props) {
 
   const choose = (choice: ComposerChoice) => {
     if (choice.kind === "file") {
-      insert((/\s/.test(choice.token) ? '@"' + choice.token + '"' : "@" + choice.token) + " ", token);
+      insert(mentionText(choice.token, location?.line, location?.column), token);
+      if (!choice.token.endsWith("/")) hide();
       return;
     }
     if (choice.kind !== "builtin") {
@@ -161,7 +189,7 @@ export function Composer({ wt, chat, focused }: Props) {
       const reviewRefs = reviewsForSend(prompt, useReviews.getState().notes);
       const body = prompt.pastes?.length ? text : text.trim();
       const content = [formatReply(body, prompt.quotes), ...prompt.attachments.filter(a => !a.image)
-        .map(a => "附件 " + a.name + "\n" + a.text)].filter(Boolean).join("\n\n");
+        .map(attachmentText)].filter(Boolean).join("\n\n");
       if (draft) {
         id = await materialize(wt.id, chat, "chat");
         markSending(id, true);
@@ -183,7 +211,11 @@ export function Composer({ wt, chat, focused }: Props) {
         if (previous && flow().lastError === retryHint) flow().clearError();
         if (result.deliveryError) fail(result.deliveryError);
         if (result.duplicate) notice("这条消息已提交，请查看聊天记录或待发队列。");
-      } else await flow().dispatchCommand({ type: "session.send", sessionId: id, prompt: content, images, reviewRefs });
+      } else await flow().dispatchCommand({
+        type: "session.send", sessionId: id, prompt: content, images, reviewRefs,
+        ...(chat.providerId === "codex" && { nativeQuestions: true }),
+        ...(showPredictions && desk().prefs.sampleCodexSuggestions && chat.providerId === "codex" && { sampleSuggestion: true }),
+      });
       if (useBuffers.getState().prompts[id] === prompt) {
         useBuffers.getState().setPrompt(id, blankPrompt);
         setCursor(0);
@@ -207,8 +239,8 @@ export function Composer({ wt, chat, focused }: Props) {
     if (composing || inputMethodActive(e.nativeEvent)) return;
     if (useFlowStore.getState().switchingSessionId === chat.id) return;
     if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
-    if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
-    if (catalog.loading && !mention && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
+    if (showHints && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); hide(); return; }
+    if ((mention ? files.loading : catalog.loading) && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -217,9 +249,22 @@ export function Composer({ wt, chat, focused }: Props) {
       }
       if ((e.key === "Enter" || e.key === "Tab") && choices[selected]) {
         e.preventDefault();
-        choose(choices[selected]);
+        if (!e.repeat) choose(choices[selected]);
         return;
       }
+    }
+    if (mention && !e.shiftKey && e.key === "Enter" && (files.error || token.endsWith("/"))) {
+      e.preventDefault();
+      return;
+    }
+    if (prediction && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
+        (e.key === "Tab" || e.key === "ArrowRight" || e.key === "Escape")) {
+      e.preventDefault();
+      if (!e.repeat) {
+        if (e.key === "Escape") setDismissed(source);
+        else acceptPrediction();
+      }
+      return;
     }
     if (e.key === "Enter" && !e.shiftKey && !e.altKey && (!sendWithMod || e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -233,9 +278,9 @@ export function Composer({ wt, chat, focused }: Props) {
     if (e.key === "Escape" && !e.repeat) stop();
   };
 
-  const attachments = prompt.attachments.length > 0 && <div className="attachment-list">{prompt.attachments.map((file, i) =>
-    <DraftAttachment key={i} file={file} replace={files => report(attach(files, file))}
-      remove={() => update({ attachments: prompt.attachments.filter((_, n) => n !== i) })}/>)}</div>;
+  const attachments = prompt.attachments.length > 0 && <DraftAttachments files={prompt.attachments} worktreeId={wt.id}
+    replace={(files, file) => report(attach(files, file))}
+    remove={i => update({ attachments: prompt.attachments.filter((_, n) => n !== i) })}/>;
   if (recoveryOnly) return <div className="composer-wrap">
     <DraftWarning id={chat.id}/>
     <div className="composer">
@@ -247,9 +292,13 @@ export function Composer({ wt, chat, focused }: Props) {
     </div>
   </div>;
   return <div className="composer-wrap">
-    {approval && <AgentPrompt key={approval.id} request={approval}/>}
+    {approval && <AgentPrompt key={approval.id} request={approval} provider={chat.providerId}
+      onResolved={() => {
+        if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
+      }}/>}
     {!draft && <PromptQueue session={chat} connected={connected} canSend={!unavailable && !unsupportedPolicy} allowImages={allowImages}/>}
     <DraftWarning id={chat.id}/>
+    {previewOnly && <div className="composer-alert" role="status">工作区外的媒体仅供本次预览。请移除后发送，或选择工作区内的文件以发送路径。</div>}
     {incomplete && <div className="composer-alert" role="status">
       {prompt.attachments.some(a => a.unavailable === "missing") ? "草稿附件缺失，请补回或移除后再发送。" : "正在恢复草稿附件…"}
     </div>}
@@ -267,6 +316,7 @@ export function Composer({ wt, chat, focused }: Props) {
         className={"completion-list" + (mention ? "" : " slash-list")} ref={suggestions}>
         <div className="menu-title">{mention ? "引用工作区文件" : "快捷命令"}
           {!mention && <span role="status">{catalog.note}</span>}
+          {mention && files.truncated && <span role="status">　仅显示部分匹配，请细化文件路径</span>}
         </div>
         {choices.map((choice, i) => {
           const origin = choice.kind === "builtin" ? "Flow 内置" :
@@ -275,30 +325,39 @@ export function Composer({ wt, chat, focused }: Props) {
           return <Fragment key={choice.kind + ":" + choice.token}>
             {group && (!i || choiceGroup(choices[i - 1]) !== group) && <div className="menu-title">{group}</div>}
             <button role="option" className="menu-row"
-              title={mention ? choice.token : [choice.token, origin, choice.description, choice.source].filter(Boolean).join(" · ")}
+              title={mention ? choice.source : [choice.token, origin, choice.description, choice.source].filter(Boolean).join(" · ")}
               aria-selected={i === selected} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
-              {mention ? <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
-              <span className="truncate">{choice.token}</span>
+              {mention ? choice.token.endsWith("/") ? <Folder/> : <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
+              <span className="truncate">{mention ? choice.source : choice.token}</span>
+              {mention && choice.token.endsWith("/") && <small>进入目录</small>}
               {!mention && <><small className="truncate">{choice.description || choice.source}</small><small className="choice-origin">{origin}</small></>}
             </button>
           </Fragment>;
         })}
-        {!choices.length && !catalog.loading && <div className="empty-note">{mention
+        {!choices.length && (mention || !catalog.loading) && <div className="empty-note" role="status">{mention
           ? files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件" : "未找到匹配的命令或技能"}</div>}
       </div>}
       <QuotePreview id={chat.id} quotes={prompt.quotes} input={input}/>
       {attachments}
-      <ComposerInput aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder="有问题尽管问，@ 或 /"
-        clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
-        onFiles={files => report(attach(files))}
-        onKeyDown={keyDown}/>
+      <div className="composer-field">
+        <ComposerInput aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder={prediction ? "" : "有问题尽管问，@ 或 /"}
+          clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
+          onFiles={files => report(attach(files))}
+          onKeyDown={keyDown}/>
+        {prediction && <div className="prompt-suggestion" style={fieldProps.style}>
+          <span className="truncate" role="status">{prediction}</span>
+          <button type="button" title={prediction + " · Tab 接受"} aria-label={"接受预测消息 " + prediction}
+            onMouseDown={e => e.preventDefault()} onClick={acceptPrediction}>Tab</button>
+        </div>}
+      </div>
       <div className="composer-tools">
         <input hidden multiple type="file" ref={upload} aria-label="选择附件" onChange={e => {
           if (e.target.files?.length) report(attach(e.target.files));
           e.target.value = "";
         }}/>
         <Popup label="附加文件" trigger={<Plus/>} above>
-          <Action icon={<FilePlus/>} onClick={() => upload.current?.click()}>{allowImages ? "添加图片或文本文件" : "添加文本或代码文件"}</Action>
+          <Action icon={<FilePlus/>} onClick={() => pickFiles()}>{allowImages ? "添加图片或文本文件" : "添加文本或代码文件"}</Action>
+          <Action icon={<File/>} onClick={() => pickFiles(".mp4,.webm,.mov,.m4v,.ogv,.mp3,.wav,.m4a,.flac,.ogg")}>引用工作区音视频</Action>
           <Action icon={<AtSign/>} hint="@" onClick={() => insert("@")}>引用工作区文件</Action>
           <Action icon={<Slash/>} hint="/" onClick={() => insert("/")}>快捷命令</Action>
         </Popup>
@@ -326,6 +385,7 @@ export function Composer({ wt, chat, focused }: Props) {
       {project?.isGitRepo && <BranchPicker wt={wt}/>}
       <div className="spacer"/>
       {connected && !draft && <ContextUsage session={chat}/>}
+      {quota && <AccountWarning key={chat.providerId} quota={quota}/>}
       <Popup label="当前智能体" align="end" above className="context-provider"
         trigger={<><SquareTerminal/><span>{providerNames[chat.providerId]} Chat</span><ChevronDown/></>}>
         <div className="menu-title">本机 · {permissionLabels[chat.policy]}</div>

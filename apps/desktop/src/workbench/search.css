@@ -1,0 +1,16 @@
+.palette .scope-tabs { flex-wrap: wrap; }
+.palette .search-range { margin-left: auto; max-width: min(215px, 100%); }
+.palette .search-range-button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  background: var(--field);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+.palette .search-range-button:focus-visible { outline: 1px solid var(--focus); }
+.palette .menu-row[aria-disabled=true] { color: var(--muted); cursor: default; }
+.palette .menu-row[aria-disabled=true] small { color: var(--warning); }
+.palette .menu-row .search-tree { max-width: 24%; }
+.palette .search-foot button { color: var(--link); }

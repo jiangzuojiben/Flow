@@ -15,6 +15,7 @@ export interface TreeStatus {
   behind?: number;
   operation?: IntegrationOperation;
   busy?: string;
+  cleanup?: { blocker?: string; remote?: string };
   error?: string;
 }
 
@@ -44,6 +45,7 @@ export interface MergePreview {
   conflicts: string[];
   blockers: string[];
   retirementBlocker?: string;
+  remoteContainingSource?: string;
   warning?: string;
 }
 
@@ -88,7 +90,7 @@ export type MergeAction =
   | { action: "abort"; revision: string };
 
 export type IntegrationCommand = { worktreeId: string } & (
-  | { type: "worktree.catalog" }
+  | { type: "worktree.catalog"; cleanup?: boolean }
   | { type: "worktree.compare"; source: string }
   | { type: "worktree.mergePatch"; source: string; revision: string; path: string; range: "incoming" | "result" }
   | { type: "worktree.localChanges" }

@@ -6,11 +6,16 @@ import {
 } from "./onboarding";
 
 describe("onboarding flow decisions", () => {
+  it("reaches project selection directly on first launch", () => {
+    expect(onboardingSteps("win32")).toEqual(["welcome", "project"]);
+    expect(onboardingSteps("linux")).toEqual(["welcome", "project"]);
+  });
+
   it("includes terminal shell step only on Windows or unknown platform", () => {
-    expect(onboardingSteps("win32")).toEqual(["welcome", "appearance", "agents", "terminal", "project", "ready"]);
-    expect(onboardingSteps(undefined)).toEqual(["welcome", "appearance", "agents", "terminal", "project", "ready"]);
-    expect(onboardingSteps("darwin")).toEqual(["welcome", "appearance", "agents", "project", "ready"]);
-    expect(onboardingSteps("linux")).toEqual(["welcome", "appearance", "agents", "project", "ready"]);
+    expect(onboardingSteps("win32", true)).toEqual(["welcome", "appearance", "agents", "terminal", "project", "ready"]);
+    expect(onboardingSteps(undefined, true)).toEqual(["welcome", "appearance", "agents", "terminal", "project", "ready"]);
+    expect(onboardingSteps("darwin", true)).toEqual(["welcome", "appearance", "agents", "project", "ready"]);
+    expect(onboardingSteps("linux", true)).toEqual(["welcome", "appearance", "agents", "project", "ready"]);
   });
 
   it("auto-shows onboarding only for truly fresh local profiles", () => {

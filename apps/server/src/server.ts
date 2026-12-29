@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
-import { defaultWorkspaceStage, ForkReviewRequired, HistoryForkRequired, isWorkspaceStage, TerminalShellError, terminalShellNames } from "@flow/shared";
+import { defaultWorkspaceStage, ForkReviewRequired, HistoryForkRequired, isWorkspaceStage, mediaType, TerminalShellError, terminalShellNames } from "@flow/shared";
 import type {
   EpicAutoRunRecord,
   FlowCommand,
@@ -14,6 +14,7 @@ import type {
   WsServerMessage,
 } from "@flow/shared";
 import { FlowSqliteStore } from "./db/sqliteStore.js";
+import { usageHistory } from "./db/usageHistory.js";
 import { renameReviewNotes, reviewNotes } from "./db/reviewNotes.js";
 import { formatMainPreviewGuardMessage, GitWorktreeManager } from "./git/worktreeManager.js";
 import { WorktreeIntegration } from "./git/integration.js";
@@ -22,9 +23,13 @@ import type { GithubApi } from "./delivery/githubApi.js";
 import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
+import { searchSymbols } from "./git/workspaceSymbols.js";
+import { WorkspaceIndexes } from "./git/workspaceIndex.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
+import { checkWorkspaceMedia, serveWorkspaceMedia } from "./git/workspaceMedia.js";
 import { createDirectory, renameEntry } from "./git/workspaceTree.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
+import { terminalDirectory } from "./pty/terminalDirectory.js";
 import { detectTerminalShells, resolveTerminalShell } from "./pty/terminalShells.js";
 import { CliWriters } from "./pty/cliWriters.js";
 import { createServiceScanner } from "./services/localServices.js";
@@ -145,6 +150,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       }
     }
   };
+  const indexes = new WorkspaceIndexes(worktreeId => broadcastWs({ kind: "files.changed", worktreeId }));
   const desktop = new DesktopBridge(sendWs);
 
   // Serialize background refreshes per checkout. A late result from a
@@ -591,20 +597,28 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return { worktree } as FlowCommandResultMap[C["type"]];
       }
 
+      case "files.symbols":
+      case "files.find":
       case "files.list":
       case "files.create":
       case "files.mkdir":
       case "files.rename":
       case "files.search":
       case "files.read":
+      case "files.checkOpen":
       case "files.check":
       case "files.save": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
+        if (cmd.type === "files.symbols") return await searchSymbols(indexes, wt, cmd.query, signal) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.find") return await indexes.find(wt, cmd, signal) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.list" && cmd.indexed) return await indexes.list(wt, cmd.refresh === true) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.list") return await listFiles(wt, cmd.includeDirectories === true) as FlowCommandResultMap[C["type"]];
-        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal,
+          cmd.includePositions ? () => indexes.indexedPaths(wt, signal, cmd.refresh === true) : undefined) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.mkdir") {
           const result = await createDirectory(wt.path, cmd.path);
+          indexes.invalidate(wt.id);
           store.appendEvent("directory.created", wt.id, result);
           refreshWorktree(wt.id);
           return result as FlowCommandResultMap[C["type"]];
@@ -612,9 +626,18 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         if (cmd.type === "files.rename") {
           const result = await renameEntry(wt.path, cmd.path, cmd.name, cmd.directory);
           renameReviewNotes(store, wt.id, wt.path, result);
+          indexes.invalidate(wt.id);
           store.appendEvent("file.renamed", wt.id, result);
           refreshWorktree(wt.id);
           return result as FlowCommandResultMap[C["type"]];
+        }
+        if (cmd.type === "files.checkOpen") {
+          // Match Editor: SVG opens as editable source. Only the eventual
+          // editor or viewer should receive the file contents.
+          const mime = mediaType(cmd.path);
+          if (mime && mime !== "image/svg+xml") await checkWorkspaceMedia(wt.path, cmd.path);
+          else await readOrSaveFile(wt.path, cmd.path);
+          return { readable: true } as FlowCommandResultMap[C["type"]];
         }
         if (cmd.type === "files.check") {
           // Use the same path and content checks as a full read, but don't send
@@ -626,6 +649,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           cmd.type === "files.read" ? await readOrSaveFile(wt.path, cmd.path) :
           await readOrSaveFile(wt.path, cmd.file.path, cmd.file);
         if (cmd.type !== "files.read") {
+          indexes.invalidate(wt.id);
           store.appendEvent(cmd.type === "files.create" ? "file.created" : "file.saved", wt.id, { path: file.path });
           refreshWorktree(wt.id);
         }
@@ -913,11 +937,18 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         if (!wt) {
           throw new Error(`Worktree not found: ${cmd.worktreeId}`);
         }
+        const cwd = cmd.cwd === undefined ? wt.path : await terminalDirectory(wt.path, cmd);
+        if (cmd.cwd !== undefined) {
+          ensureGitIdle(wt.id);
+          const current = store.getWorktree(wt.id);
+          if (closing || current?.path !== wt.path || current.projectId !== wt.projectId || current.branch !== wt.branch)
+            throw new Error("工作区已变更，请重新选择目录。");
+        }
         try {
           const terminal = ptys.createSession({
             worktreeId: wt.id,
-            cwd: wt.path,
-            title: cmd.title ?? (shell && "终端 · " + terminalShellNames[shell.id]),
+            cwd, worktreePath: wt.path,
+            title: cmd.cwd !== undefined ? "终端 · " + cmd.cwd : cmd.title ?? (shell && "终端 · " + terminalShellNames[shell.id]),
             terminalShell: shell,
             command: cmd.command,
             cols: cmd.cols,
@@ -933,6 +964,18 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
       case "terminal.read":
         return ptys.read(cmd.terminalId, cmd.cursor, cmd.limit) as FlowCommandResultMap[C["type"]];
+      case "terminal.resources":
+        return { terminals: ptys.resources() } as FlowCommandResultMap[C["type"]];
+      case "usage.history":
+        return usageHistory(store.db, cmd) as FlowCommandResultMap[C["type"]];
+      case "terminal.prefill": {
+        const wt = store.getWorktree(cmd.worktreeId);
+        if (!wt || wt.projectId !== cmd.projectId ||
+            store.db.prepare("SELECT 1 FROM agent_sessions WHERE active_terminal_id = ?").get(cmd.terminalId))
+          throw new Error("快捷命令的目标已变更。");
+        ptys.prefill(cmd, wt.path);
+        return { accepted: true } as FlowCommandResultMap[C["type"]];
+      }
       case "terminal.send": {
         const { terminal, latestCursor } = ptys.read(cmd.terminalId, undefined, 2);
         if (terminal.status !== "running") throw new Error("终端已结束。");
@@ -996,7 +1039,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return (await sessions.manageQueue(cmd.sessionId, cmd.operation)) as FlowCommandResultMap[C["type"]];
       }
       case "messages.search": {
-        return { matches: store.searchMessages(cmd.query) } as FlowCommandResultMap[C["type"]];
+        return store.searchMessagePage(cmd) as FlowCommandResultMap[C["type"]];
       }
       case "session.images": {
         return { images: store.getMessageImages(cmd.messageId) } as FlowCommandResultMap[C["type"]];
@@ -1233,6 +1276,27 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
       const url = new URL(req.url || "/", "http://127.0.0.1");
 
+      if (req.method === "GET" && url.pathname === "/api/media") {
+        // Electron's file:// renderer omits Origin on CORS media loads.
+        // A plain third-party embed uses no-cors. Cross-origin CORS requests
+        // from web pages carry an Origin and are checked by localOrigin above.
+        const destination = req.headers["sec-fetch-dest"];
+        if (!req.headers.origin && (req.headers["sec-fetch-mode"] !== "cors" ||
+            (destination !== "image" && destination !== "video" && destination !== "audio"))) {
+          return sendJson(res, 403, { ok: false });
+        }
+        const wt = store.getWorktree(url.searchParams.get("worktreeId") ?? "");
+        if (!wt) return sendJson(res, 404, { ok: false });
+        setCors(res);
+        try {
+          await serveWorkspaceMedia(wt.path, url.searchParams.get("path") ?? "", res);
+        } catch {
+          if (!res.headersSent && !res.destroyed) sendJson(res, 404, { ok: false });
+          else if (!res.destroyed) res.destroy();
+        }
+        return;
+      }
+
       if (req.method === "GET" && url.pathname === "/api/health") {
         sendJson(res, 200, {
           ok: true,
@@ -1304,7 +1368,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
-        const controller = cmd.type === "files.search" || cmd.type === "session.sideQuestion" ? new AbortController() : undefined;
+        const controller = cmd.type === "files.symbols" || cmd.type === "files.find" || cmd.type === "files.search" || cmd.type === "session.sideQuestion" ? new AbortController() : undefined;
         if (controller) res.once("close", () => controller.abort());
         // Side answers belong only to this request, never the shared WS feed.
         if (cmd.type === "session.sideQuestion" && req.headers.accept === "application/x-ndjson") {
@@ -1466,6 +1530,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     executeCommand,
     close: async () => {
       closing = true;
+      indexes.close();
       await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);
       await Promise.all([epicRunner.close(), dispatcher.close()]);

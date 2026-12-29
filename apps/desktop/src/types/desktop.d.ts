@@ -54,11 +54,34 @@ export type PreviewElement = {
   size: string; detail?: { selector: string; html: string; styles: string; origin: string };
 };
 
+export interface ReviewSnapshot {
+  worktreeId: string;
+  branch: string;
+  path: string;
+  head: string;
+  capturedAt: string;
+  patch: string;
+  dark: boolean;
+  truncated: boolean;
+}
+
+export type ProjectSetup = {
+  id: string; kind: "folder" | "git" | "clone"; parent: string; name: string; source?: string;
+};
+export type EditorTarget = { projectId: string; worktreeId?: string; path: string };
+export type EditorId = "code" | "cursor" | "zed";
+
 export interface FlowDesktopBridge {
+  setupProject?: (request: ProjectSetup) => Promise<string | null>;
+  onSetupProgress?: (callback: (id: string, status: string) => void) => () => void;
+  cancelSetup?: (id: string) => Promise<void>;
+  openEditor?: (target: EditorTarget, editor: EditorId) => Promise<void>;
+  openReviewWindow?: (snapshot: ReviewSnapshot) => Promise<void>;
   readonly isElectron: true;
   readonly platform: string;
   readonly electronVersion: string;
   getHostname: () => Promise<string>;
+  getFilePath: (file: File) => string;
   keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
   notify: (target: ConversationNotice, muteFocused: boolean) => Promise<boolean>;
   onNotificationClick: (callback: (target: ConversationNotice) => void) => () => void;

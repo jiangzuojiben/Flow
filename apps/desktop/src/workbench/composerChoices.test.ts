@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { agentPermissions, type ComposerEntry } from "@flow/shared";
-import { agentDeclares, choiceGroup, completionToken, slashChoices } from "./composerChoices";
+import { agentDeclares, choiceGroup, completionToken, mentionQuery, mentionText, slashChoices } from "./composerChoices";
 
 describe("composer completion tokens", () => {
   it("recognizes the part before the caret without matching paths, prose or a completed token", () => {
@@ -8,6 +8,18 @@ describe("composer completion tokens", () => {
     expect(completionToken("调用 /skill:lint")).toBe("/skill:lint");
     expect(completionToken("引用 @src/util.ts")).toBe("@src/util.ts");
     for (const text of ["", "a/b", "https://example", "/write ", "a /dir/file", "斜杠/命令"]) {
+      expect(completionToken(text)).toBe("");
+    }
+  });
+
+  it("completes quoted and pasted file references up to the caret", () => {
+    for (const input of ['看 @"src/a b.ts":4:9', '看 @"src/a b.ts:4:9"', "看 @src/a b.ts:4:9"]) {
+      expect(mentionQuery(completionToken(input))).toBe("src/a b.ts:4:9");
+    }
+    expect(completionToken('看 @"src/a ')).toBe('@"src/a ');
+    expect(mentionText("src/a b.ts", 4, 9)).toBe('@"src/a b.ts":4:9 ');
+    expect(mentionText("src/a b/")).toBe('@"src/a b/');
+    for (const text of ["email@example.com", "请 @ 其他人", '看 @"src/a b.ts" 好吗', "用@表示"]) {
       expect(completionToken(text)).toBe("");
     }
   });

@@ -1,3 +1,4 @@
+import { fileLocation } from "./fileSearch";
 import type { AgentPermission, ComposerEntry } from "@flow/shared";
 
 const actions = [
@@ -23,7 +24,26 @@ export function agentDeclares(text: string, entries: ComposerEntry[]) {
 }
 
 export function completionToken(prefix: string) {
-  return prefix.match(/(?:^|\s)(@[^@\n\s]*|\/[\p{L}\p{N}_.:-]*)$/u)?.[1] ?? "";
+  const simple = prefix.match(/(?:^|\s)(\/[\p{L}\p{N}_.:-]*)$/u)?.[1];
+  if (simple) return simple;
+  const at = prefix.lastIndexOf("@");
+  if (at < 0 || at && !/\s/.test(prefix[at - 1])) return "";
+  const value = prefix.slice(at + 1);
+  if (/[\r\n\t]/.test(value) || value.length > 2048 || /^\s/.test(value)) return "";
+  if (value.startsWith('"')) {
+    if (!/^"[^"]*(?:"(?::\d{1,8}(?::\d{1,8})?|#L?\d{1,8}(?:C\d{1,8})?)?)?$/i.test(value)) return "";
+  } else if (value.includes('"')) return "";
+  return prefix.slice(at);
+}
+
+export function mentionQuery(token: string) {
+  return token.slice(1).replace(/^"([^"]*)"?/, "$1");
+}
+
+export function mentionText(path: string, line?: number, column?: number) {
+  const folder = path.endsWith("/");
+  const name = /\s/.test(path) ? '"' + path + (folder ? "" : '"') : path;
+  return "@" + (folder ? name : fileLocation(name, line, column) + " ");
 }
 
 export function slashChoices(token: string, permissions: AgentPermission[], entries: ComposerEntry[]): ComposerChoice[] {

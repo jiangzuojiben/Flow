@@ -10,8 +10,8 @@ import {
 } from "@flow/shared";
 import type { OrcaProject } from "../../types/desktop";
 import { useFlowStore } from "../../store/useFlowStore";
-import { addProject, desk, flow, importProject, notice, persistAgentSettings, show } from "../actions";
-import { agentPreferences, useDesk } from "../desk";
+import { desk, flow, importProject, notice, persistAgentSettings, show } from "../actions";
+import { agentPreferences, useBuffers, useDesk } from "../desk";
 import { inputMethodActive } from "../inputMethod";
 import { onboardingStepMeta, onboardingSteps, type OnboardingStep } from "../onboarding";
 import { useTerminalShells } from "../TerminalShells";
@@ -41,7 +41,10 @@ function pathKey(path: string) {
 
 export function OnboardingWizard({ initialStep, replay = false }: { initialStep?: OnboardingStep; replay?: boolean }) {
   const platform = window.flowDesktop?.platform;
-  const steps = useMemo(() => onboardingSteps(platform), [platform]);
+  const [full, setFull] = useState(replay || !!initialStep);
+  const [offline, setOffline] = useState(false);
+  const [example, setExample] = useState("请列出工作区顶层文件，不修改任何内容。");
+  const steps = useMemo(() => onboardingSteps(platform, full), [platform, full]);
   const [step, setStep] = useState<OnboardingStep>(() =>
     initialStep && steps.includes(initialStep) ? initialStep : steps[0]
   );
@@ -70,7 +73,7 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
   const [orcaBusy, setOrcaBusy] = useState(false);
   const [orcaError, setOrcaError] = useState("");
 
-  const shellsState = useTerminalShells();
+  const shellsState = useTerminalShells(full);
 
   const loadPreflight = useCallback(async () => {
     if (!flow().connected) return;
@@ -87,8 +90,8 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
   }, []);
 
   useEffect(() => {
-    if (connected) void loadPreflight();
-  }, [connected, loadPreflight]);
+    if (connected && full) void loadPreflight();
+  }, [connected, full, loadPreflight]);
 
   useLayoutEffect(() => {
     rootRef.current?.focus({ preventScroll: true });
@@ -138,6 +141,7 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
     setAgentError("");
     try {
       await persistAgentSettings({ kind: "defaults", patch });
+      return true;
     } catch (err) {
       setAgentError(err instanceof Error ? err.message : String(err));
       flow().clearError();
@@ -160,24 +164,34 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
     }
   };
 
-  const handlePickDirectory = async () => {
-    setProjectError("");
-    try {
-      await addProject();
-    } catch (err) {
-      setProjectError(err instanceof Error ? err.message : String(err));
-      flow().clearError();
+  const chooseStart = async (mode: SessionSurfaceMode | "mock") => {
+    if (savingAgents) return;
+    const preferred = replay && agentSettings.preferred !== "blank" ? agentSettings.preferred : "auto";
+    const saved = await updateAgentDefaults(mode === "mock"
+      ? { preferred: "mock", surface: "chat" } : { surface: mode, preferred });
+    if (saved && rootRef.current) {
+      setOffline(mode === "mock");
+      setStep("project");
     }
   };
 
-  const handleAddPath = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!pathInput.trim() || addingPath) return;
+  const prepareExample = (id: string) => {
+    if (!offline || !rootRef.current) return;
+    const tab = desk().createDraft(flow().snapshot, undefined, "mock");
+    desk().open(id, { ...tab, policy: "plan_readonly" });
+    useBuffers.getState().setPrompt(tab.id, { text: example, attachments: [] });
+  };
+
+  const openProject = async (input?: string) => {
+    if (addingPath) return;
     setAddingPath(true);
     setProjectError("");
     try {
-      await importProject(pathInput.trim());
+      const path = input ?? await window.flowDesktop?.pickDirectory();
+      if (!path || !rootRef.current) return;
+      await importProject(path, undefined, prepareExample);
       setPathInput("");
+      if (!full && rootRef.current) finish();
     } catch (err) {
       setProjectError(err instanceof Error ? err.message : String(err));
       flow().clearError();
@@ -212,13 +226,14 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
 
   const importSelectedOrca = async () => {
     const picked = selectableOrca.filter(item => orcaChecked.includes(item.path));
-    if (!picked.length || orcaBusy) return;
+    if (!picked.length || orcaBusy || addingPath) return;
     setOrcaBusy(true);
     setOrcaError("");
     const failed: string[] = [];
     for (const item of picked) {
+      if (!rootRef.current) return;
       try {
-        await importProject(item.path, item.name);
+        await importProject(item.path, item.name, picked.length === 1 ? prepareExample : undefined);
         setOrcaChecked(paths => paths.filter(p => p !== item.path));
       } catch (err) {
         flow().clearError();
@@ -265,6 +280,7 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
                 className="onboarding-step-pill"
                 aria-current={active ? "step" : undefined}
                 data-passed={passed || undefined}
+                disabled={savingAgents || addingPath || orcaBusy}
                 onClick={() => setStep(id)}
               >
                 <span className="step-index">{passed ? <Check size={11} strokeWidth={3}/> : idx + 1}</span>
@@ -289,12 +305,35 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
                   </svg>
                 </div>
                 <h1>欢迎使用 Flow</h1>
-                <p>本地多智能体开发工作台：支持聊天与 CLI 切换、独立 Git 工作树、代码评审、多方案对比与自动化工作流。</p>
+                <p>选择新建智能体时的默认打开方式。之后可在设置中调整外观、智能体和终端。</p>
               </div>
 
-              <div className="onboarding-panel">
+              {!full ? <>
+                <div className="surface-choice-grid" aria-label="选择默认打开方式">
+                  <button className="choice-card" disabled={savingAgents} onClick={() => void chooseStart("chat")}>
+                    <span className="choice-card-head"><MessageSquare size={16}/>聊天</span>
+                    <p>用自然语言提问，附上文件或图片，在对话中查看修改。</p>
+                  </button>
+                  <button className="choice-card" disabled={savingAgents} onClick={() => void chooseStart("cli")}>
+                    <span className="choice-card-head"><SquareTerminal size={16}/>终端</span>
+                    <p>在原生 CLI 中使用键盘交互，直接查看命令与输出。</p>
+                  </button>
+                </div>
+                <div className="onboarding-panel">
+                  <h2>离线体验 · Flow Mock</h2>
+                  <p>无需账号或真实智能体。选择项目后会打开只读聊天草稿，手动发送后由本机 Mock 列出目录内容。</p>
+                  <div className="path-input-row">
+                    <input aria-label="离线示例任务" value={example} onChange={e => setExample(e.target.value)}/>
+                    <button className="primary" disabled={savingAgents || !example.trim()} onClick={() => void chooseStart("mock")}>
+                      试用 Flow Mock
+                    </button>
+                  </div>
+                </div>
+                {agentError && <p className="error-text" role="alert">{agentError}</p>}
+              </> : <div className="onboarding-panel">
                 <div className="onboarding-panel-head">
                   <h2>本机运行环境检查</h2>
+                  <button type="button" className="secondary" onClick={() => setFull(false)}>快速开始</button>
                   <button type="button" className="secondary" disabled={preflightBusy || !connected} onClick={() => void loadPreflight()}>
                     <RefreshCw size={13} className={preflightBusy ? "animate-spin" : ""}/>重新检测
                   </button>
@@ -351,7 +390,7 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
                     </div>
                   )}
                 </div>
-              </div>
+              </div>}
             </section>
           )}
 
@@ -606,20 +645,21 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
                 <p>打开本地 Git 仓库或任意普通文件夹作为工作区，也可以从本机运行中的 Orca 导入现有本地目录。</p>
               </header>
 
+              {offline && <p>已选 Flow Mock。添加一个项目后打开示例草稿，多选项目时仅导入目录。</p>}
               <div className="project-actions-row">
                 {window.flowDesktop && (
-                  <button type="button" className="primary" onClick={() => void handlePickDirectory()}>
+                  <button type="button" className="primary" disabled={addingPath || orcaBusy} onClick={() => void openProject()}>
                     <FolderOpen size={15}/>选择本地文件夹
                   </button>
                 )}
                 {window.flowDesktop?.listOrcaProjects && (
-                  <button type="button" className="secondary" disabled={orcaLoading} onClick={() => void loadOrcaProjects()}>
+                  <button type="button" className="secondary" disabled={orcaLoading || orcaBusy || addingPath} onClick={() => void loadOrcaProjects()}>
                     <FolderPlus size={15}/>{orcaLoading ? "正在读取 Orca…" : "从本机 Orca 导入项目"}
                   </button>
                 )}
               </div>
 
-              <form className="onboarding-panel path-import-form" onSubmit={handleAddPath}>
+              <form className="onboarding-panel path-import-form" onSubmit={e => { e.preventDefault(); if (pathInput.trim() && !orcaBusy) void openProject(pathInput.trim()); }}>
                 <label htmlFor="onboarding-project-path">或直接输入本地目录路径</label>
                 <div className="path-input-row">
                   <input
@@ -629,7 +669,7 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
                     placeholder="输入 Git 仓库或文件夹的绝对路径"
                     onChange={e => setPathInput(e.target.value)}
                   />
-                  <button type="submit" className="secondary" disabled={addingPath || !pathInput.trim()}>
+                  <button type="submit" className="secondary" disabled={addingPath || orcaBusy || !pathInput.trim()}>
                     {addingPath ? "添加中…" : "添加路径"}
                   </button>
                 </div>
@@ -773,19 +813,23 @@ export function OnboardingWizard({ initialStep, replay = false }: { initialStep?
       <footer className="onboarding-footer">
         <div className="onboarding-footer-inner">
           {canBack ? (
-            <button type="button" className="secondary" onClick={goBack}>
+            <button type="button" className="secondary" disabled={addingPath || orcaBusy} onClick={goBack}>
               <ArrowLeft size={14}/>上一步
             </button>
           ) : <span/>}
           <div className="onboarding-footer-right">
-            {step === "project" && snap.projects.length === 0 && (
+            {full && step === "project" && snap.projects.length === 0 && (
               <button type="button" className="secondary" onClick={goNext}>稍后再说</button>
             )}
-            <button type="button" className="primary" onClick={goNext}>
+            {!full && step === "welcome" ?
+              <button type="button" className="secondary" disabled={savingAgents} onClick={() => {
+                setOffline(false); setFull(true);
+              }}>完整设置</button> :
+            <button type="button" className="primary" disabled={addingPath || orcaBusy || savingAgents} onClick={goNext}>
               {step === "welcome" ? <>开始配置<ArrowRight size={14}/></> :
                 isLast ? <>进入 Flow 工作台<ArrowRight size={14}/></> :
                 <>下一步<ArrowRight size={14}/></>}
-            </button>
+            </button>}
           </div>
         </div>
       </footer>

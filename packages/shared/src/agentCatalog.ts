@@ -202,6 +202,7 @@ const catalog = {
 } as const satisfies Record<string, AgentSpec>;
 
 export type AgentProviderId = keyof typeof catalog;
+export const quotaProviders = ["claude", "codex", "antigravity", "copilot", "dsh", "gemini", "kimi"] as const satisfies readonly AgentProviderId[];
 export const AGENT_CATALOG: Readonly<Record<AgentProviderId, AgentSpec>> = catalog;
 export const AGENT_IDS = Object.keys(catalog) as AgentProviderId[];
 export function isAgentId(value: unknown): value is AgentProviderId {

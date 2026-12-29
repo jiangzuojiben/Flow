@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import { defaultWorkspaceStage, workspaceStages, type ProjectRecord, type WorkspaceStage, type WorktreeRecord } from "@flow/shared";
 import {
-  Bell, Ellipsis, Folder, FolderOpen, GitBranch, GitMerge, House, MessageSquarePlus, Pencil, Pin, Plus, Search, TestTubeDiagonal, Undo2, Users, X,
+  Bell, Ellipsis, Flag, FlagOff, Folder, FolderOpen, GitBranch, GitMerge, House, MessageSquarePlus, Pencil, Pin, Plus, Search, TestTubeDiagonal, Undo2, Users, X,
 } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { addProject, flow, focusActiveSurface, newChat, openIntegration, report, show, toggleWorkspacePin } from "./actions";
-import { useActivity } from "./activity";
-import { boardColumns, filterBoard, type BoardFilter, type BoardRow } from "./boardColumns";
+import { toggleFollowUp, useActivity } from "./activity";
+import { boardColumns, filterBoard, type BoardRow } from "./boardColumns";
+import { allWorkspaces, boardFilters as filters, liveBoardSelection, type BoardSelection } from "./boardFilters";
 import { useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { matchShortcut } from "./keybindings";
@@ -17,7 +18,6 @@ import { Action, AgentIcon, IconButton, Modal, Popup, relativeTime } from "./ui"
 import { stageLabels, type WorkspaceItem } from "./workspaceList";
 import "./workspaceBoard.css";
 
-const filters = [["all", "全部"], ["running", "会话运行中"], ["pending", "待审批"], ["unread", "未读"], ["pinned", "置顶"]] as const;
 const close = () => show(null);
 const dragType = "application/x-flow-workspace";
 type Move = { wt: WorktreeRecord; to: WorkspaceStage };
@@ -69,11 +69,15 @@ function BoardCard({ row, current, busy, move, drag, navigate, edit }: {
       <span className="truncate" title={project.repoPath}>{!project.isGitRepo && project.name === name ? "本地文件夹" : project.name}</span>
       {wt.isMainCheckout && project.isGitRepo && <House size={12} aria-label="主工作区"/>}
       <span className="spacer"/>
+      {row.followUp && <Flag size={13} aria-label="稍后跟进"/>}
       <IconButton className="wb-pin" aria-pressed={pinned} label={pinned ? "取消置顶" : "置顶工作区"}
         onClick={() => toggleWorkspacePin(wt.id)}><Pin/></IconButton>
       <Popup label={name + " 的看板操作"} trigger={<Ellipsis/>} align="end" width={240}>
         {() => <>
           <Action icon={<Pencil/>} hint="F2" onClick={() => edit(row)}>编辑工作区</Action>
+          <Action icon={row.followUp ? <FlagOff/> : <Flag/>} onClick={() => toggleFollowUp(wt.id)}>
+            {row.followUp ? "取消稍后跟进" : "稍后跟进"}
+          </Action>
           {project.isGitRepo && <Action icon={<GitMerge/>} onClick={() => openIntegration(wt)}>工作树与合并</Action>}
           {project.isGitRepo && <Action icon={<TestTubeDiagonal/>} onClick={() => show({ type: "delivery", worktreeId: wt.id })}>测试与 PR</Action>}
           <Action icon={<MessageSquarePlus/>} onClick={() => { close(); flow().selectWorktree(wt.id); newChat(); }}>新建聊天</Action>
@@ -121,16 +125,25 @@ export default function WorkspaceBoard({ Editor }: {
   const shortcuts = useDesk(s => s.prefs.shortcuts);
   const unread = useActivity(s => s.unread);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<BoardFilter>("all");
-  const [project, setProject] = useState("");
-  const projectId = snap.projects.some(p => p.id === project) ? project : "";
+  const followUp = useDesk(s => s.prefs.followUp);
+  const savedBoard = useDesk(s => s.prefs.savedBoard);
+  const [temporary, setTemporary] = useState(allWorkspaces);
+  const selection = liveBoardSelection(savedBoard ?? temporary, snap.projects);
+  const { project: projectId, filter } = selection;
+  const configure = useDesk(s => s.configure);
+  const select = (change: Partial<BoardSelection>) => {
+    const next = { ...selection, ...change };
+    if (savedBoard) configure({ savedBoard: next });
+    else setTemporary(next);
+  };
+  const projectName = snap.projects.find(p => p.id === projectId)?.name;
   const projects = snap.projects.filter(p => p.isGitRepo && (!projectId || projectId === p.id));
   const nameCounts = useMemo(() => {
     const counts = new Map<string, number>();
     for (const p of snap.projects) counts.set(p.name, (counts.get(p.name) ?? 0) + 1);
     return counts;
   }, [snap.projects]);
-  const columns = useMemo(() => boardColumns(snap, pinned, unread), [snap, pinned, unread]);
+  const columns = useMemo(() => boardColumns(snap, pinned, unread, followUp), [snap, pinned, unread, followUp]);
   const visible = useMemo(() => filterBoard(columns, query, projectId, filter), [columns, query, projectId, filter]);
   const matches = visible.reduce((n, col) => n + col.rows.length, 0);
   const filtering = !!(query.trim() || projectId || filter !== "all");
@@ -166,7 +179,7 @@ export default function WorkspaceBoard({ Editor }: {
     if (!editor?.wt) {
       // Newly created cards have no sessions or pins and might be hidden by the old query.
       setQuery("");
-      setFilter("all");
+      select({ filter: "all" });
     } else if (previousStage && wt.stage) {
       setLast({ wt: { ...wt, stage: previousStage }, to: wt.stage });
     }
@@ -189,7 +202,7 @@ export default function WorkspaceBoard({ Editor }: {
     } finally { setBusy(false); }
   }
   const drag = (wt?: WorktreeRecord) => { setDragging(wt); setOver(undefined); };
-  const reset = () => { setFilter("all"); setQuery(""); setProject(""); search.current?.focus(); };
+  const reset = () => { select(allWorkspaces); setQuery(""); search.current?.focus(); };
   const navigate = (e: KeyboardEvent<HTMLButtonElement>, row: BoardRow) => {
     if (inputMethodActive(e.nativeEvent) || e.ctrlKey || e.metaKey || e.shiftKey) return;
     if (e.key === "F2" && !e.altKey) { e.preventDefault(); edit(row); return; }
@@ -242,7 +255,7 @@ export default function WorkspaceBoard({ Editor }: {
             }}/>
           {query && <IconButton label="清空搜索" onClick={() => { setQuery(""); search.current?.focus(); }}><X/></IconButton>}
         </div>
-        <select aria-label="看板项目" value={projectId} onChange={e => setProject(e.target.value)}>
+        <select aria-label="看板项目" value={projectId} onChange={e => select({ project: e.target.value })}>
           <option value="">全部项目</option>
           {snap.projects.map(p => <option value={p.id} key={p.id}>{p.name}
             {nameCounts.get(p.name)! > 1 ? " · " + p.repoPath : ""}
@@ -250,9 +263,20 @@ export default function WorkspaceBoard({ Editor }: {
         </select>
         <div className="wb-filters" role="group" aria-label="看板筛选">
           {filters.map(([id, label]) => <button key={id} type="button" aria-pressed={id === filter}
-            onClick={() => setFilter(id)}>{label}</button>)}
+            onClick={() => select({ filter: id })}>{label}</button>)}
         </div>
         <span className="wb-count" role="status">{filtering ? matches + " / " : ""}{snap.worktrees.length} 个工作区</span>
+      </div>
+      <div className="wb-selection">
+        <label title="仅恢复项目和状态，搜索词不会保存">
+          <input type="checkbox" checked={!!savedBoard} onChange={e => {
+            setTemporary(selection);
+            configure({ savedBoard: e.target.checked ? selection : undefined });
+          }}/>恢复上次筛选
+        </label>
+        {projectName && <span className="truncate" title={projectName}>项目 · {projectName}</span>}
+        {filter !== "all" && <span>状态 · {filters.find(([id]) => id === filter)?.[1]}</span>}
+        {query.trim() && <span>临时搜索</span>}
       </div>
       {!snap.worktrees.length ? <div className="wb-empty">
         <FolderOpen size={30}/><p>添加项目后，可在这里管理各工作区的进度。</p>
@@ -295,7 +319,7 @@ export default function WorkspaceBoard({ Editor }: {
             }, true)}><Undo2 size={13}/>撤销</button></> :
             <span className="truncate">拖动卡片或点进度图标更改进度 · 方向键选择，Alt + ← / → 移动，Enter 打开</span>}
         <span className="spacer"/>
-        {filtering && matches > 0 && <button onClick={reset}>清除筛选</button>}
+        {filtering && (matches > 0 || !snap.worktrees.length) && <button onClick={reset}>清除筛选</button>}
       </footer>
     </div>
   </Modal>

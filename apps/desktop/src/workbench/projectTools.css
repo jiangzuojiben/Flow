@@ -1,0 +1,9 @@
+.creation-fields { display: flex; flex-direction: column; gap: 12px; }
+.form-body .creation-options { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.form-body .creation-options label { flex-direction: row; align-items: center; cursor: pointer; }
+.creation-options input[type=checkbox] { accent-color: var(--accent); }
+.creation-options .modal-sub { flex: 1; min-width: 150px; overflow-wrap: anywhere; }
+.form-body .creation-path { overflow-wrap: anywhere; user-select: text; color: var(--secondary); }
+.creation-options button:focus-visible, .form-body input[type=checkbox]:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 2px;
+}

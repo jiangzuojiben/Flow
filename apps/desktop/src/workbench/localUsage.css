@@ -1,0 +1,18 @@
+.local-usage { gap: 9px; font-variant-numeric: tabular-nums; }
+.usage-filters { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.usage-filters label:first-child { flex: 1 1 140px; min-width: 0; }
+.usage-filters .icon-btn { height: 35px; }
+.usage-switch { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
+.usage-switch [aria-pressed=true] { background: var(--active-strong); color: var(--accent); }
+.usage-days { overflow: auto; max-height: 48vh; }
+.usage-days h3 { background: var(--surface); padding: 8px; font-weight: 550; position: sticky; top: 0; }
+.usage-days time { margin-right: 14px; }
+.usage-days button { width: 100%; text-align: left; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 3px 12px; padding: 9px; border-bottom: 1px solid var(--line); }
+.usage-days button:hover { background: var(--hover); }
+.usage-days button > :nth-child(2) { grid-column: 1; grid-row: 2; }
+.usage-days button > * { overflow-wrap: anywhere; }
+.usage-days small { color: var(--muted); font-size: 12px; }
+.usage-days svg { display: inline; }
+@media (max-width: 630px) {
+  .usage-days button { grid-template-columns: 1fr; }
+}
