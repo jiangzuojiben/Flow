@@ -31,7 +31,7 @@ export type TabSearchRow = { key: string; title: string; detail: string } & (
 
 type SearchInput = {
   groups: Group[]; index: number; snapshot: AppStateSnapshot; previews: Record<string, Preview>;
-  root: string; paths: string[]; loading: boolean; error: string; truncated: boolean;
+  root: string; paths: string[]; recent?: string[]; loading: boolean; error: string; truncated: boolean;
   serverUrl: string; rendererUrl: string; canPreview: boolean;
 };
 
@@ -108,7 +108,7 @@ export function searchTabEntries(query: string, context: SearchInput): { rows: T
   matches.sort((a, b) => a.rank - b.rank || Number(b.local) - Number(a.local));
   const rows: TabSearchRow[] = [];
   for (const match of matches) if (!file?.line || match.rank <= 1) rows.push(match.row);
-  const candidates = file ? matchingTargets(paths, file, 8 + openPaths.size) : [];
+  const candidates = file ? matchingTargets(paths, file, 8 + openPaths.size, context.recent) : [];
   const files = candidates.filter(path => !openPaths.has(pathKey(path))).slice(0, 8);
   const exact = (path: string) => path.toLowerCase() === name || basename(path).toLowerCase() === name;
   const addFile = (path: string) => rows.push({

@@ -5,6 +5,7 @@ import { desk, flow, newTerminal, report, show } from "../actions";
 import { useBuffers, useSending } from "../desk";
 import { useDispatchDesk } from "../../components/teamwork/dispatchDesk";
 import { useDraftStatus } from "../promptDrafts";
+import { draftKey, readCommitDraft } from "../commitDraft";
 
 export interface ChangeRequest {
   change: MergeAction;
@@ -51,6 +52,9 @@ export function openTree(wt: WorktreeRecord, terminal = false) {
 
 export function checkLocalDrafts(id: string) {
   const snapshot = flow().snapshot;
+  const tree = snapshot.worktrees.find(w => w.id === id);
+  if (!tree) throw new Error("来源工作树状态未知，请刷新。");
+  if (readCommitDraft(draftKey(tree))) throw new Error("来源工作树还有提交说明草稿，请先提交或丢弃草稿。");
   const layout = desk().layouts[id];
   const sessions = snapshot.agentSessions.filter(s => s.worktreeId === id).map(s => s.id);
   const ids = [...sessions, ...(layout ? [...layout.groups.flatMap(g => g.tabs), ...layout.closed].map(t => t.id) : [])];

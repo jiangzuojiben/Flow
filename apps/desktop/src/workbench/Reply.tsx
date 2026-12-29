@@ -10,7 +10,8 @@ import { ArrowRight, Check, Copy, LoaderCircle, MessageSquareCode, SlidersHorizo
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { IconButton } from "./ui";
-import { copyText, flow, notice, openChat, openFile, show } from "./actions";
+import { copyText, flow, notice, openChat, openFileAt, show } from "./actions";
+import { fileLocation } from "./fileSearch";
 import { fileLink } from "./fileLink";
 import { resolveMedia } from "./media";
 import { ChatMedia } from "./ChatMedia";
@@ -505,8 +506,8 @@ export default function Reply({
         if (media) return <ChatMedia key={media.src} item={media} caption={extractText(children)}/>;
         if (href && /^https?:\/\//i.test(href)) return <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>;
         const file = wt && href && fileLink(href, wt.path, path);
-        return wt && file ? <button className="file-link" type="button" title={file.path + (file.line ? ":" + file.line : "")}
-          onClick={() => openFile(wt.id, file.path, file.line)}>{children}</button> : <span>{children}</span>;
+        return wt && file ? <button className="file-link" type="button" title={fileLocation(file.path, file.line, file.column)}
+          onClick={() => openFileAt(wt.id, file.path, file.line, file.column)}>{children}</button> : <span>{children}</span>;
       },
       img: ({ src, alt }) => {
         const media = typeof src === "string" && resolveMedia(src, server, wt, path, true);

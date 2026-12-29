@@ -5,6 +5,7 @@ import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, openChat, persistAgentSettings, report, show } from "./actions";
 import { agentPreferences, useDesk } from "./desk";
 import { Action, AgentIcon, IconButton } from "./ui";
+import { UsageAction } from "./LocalUsage";
 import {
   countdown, displayedPercent, formatBalance, formatRelativeFetched, quotaFor, quotaLevel, supportsQuota,
   type QuotaDisplay,
@@ -92,7 +93,9 @@ export function QuotaDisplayToggle({ compact }: { compact?: boolean }) {
   </button>;
 }
 
-export function QuotaPanel({ selected, rows }: { selected: AgentProviderId; rows: ReturnType<typeof quotaRows> }) {
+export function QuotaPanel({ selected, rows, openUsage }: {
+  selected: AgentProviderId; rows: ReturnType<typeof quotaRows>; openUsage: () => void;
+}) {
   const connected = useFlowStore(s => s.connected);
   const auto = useDesk(s => s.prefs.autoRefreshQuotas);
   const display = useDesk(s => s.prefs.quotaDisplay);
@@ -149,6 +152,7 @@ export function QuotaPanel({ selected, rows }: { selected: AgentProviderId; rows
       })}
     </div>
     <div className="quota-footer">
+      <UsageAction open={openUsage}/>
       <Action icon={<UserRoundCog/>} onClick={() => show({ type: "settings", page: "providers" })}>管理 AI 提供商账户</Action>
     </div>
   </div>;

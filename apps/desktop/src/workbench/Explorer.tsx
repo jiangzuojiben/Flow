@@ -65,7 +65,7 @@ function Branch({ tree, controls, level = 0 }: { tree: FileTree; controls: Contr
 }
 
 export function Explorer({ wt, refresh }: { wt: WorktreeRecord; refresh: number }) {
-  const { paths, directories, loading, error, truncated, change } = useFiles(wt.id, refresh, true);
+  const { paths, directories, loading, error, truncated, change } = useFiles(wt.id, refresh);
   const [query, setQuery] = useState("");
   const [expanded, setExpanded] = useState(new Set<string>());
   const [menu, setMenu] = useState<Menu>();

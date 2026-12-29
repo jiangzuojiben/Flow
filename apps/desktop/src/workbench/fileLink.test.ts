@@ -8,10 +8,17 @@ describe("Markdown links to workspace files", () => {
     for (const link of ["D:\\Dev\\Flow\\src\\页面 A.ts:23:9", "d:/dev/FLOW/src/页面%20A.ts#L23-L31",
       "/D:/Dev/Flow/src/页面%20A.ts#L23C1", "file:///D:/Dev/Flow/src/%E9%A1%B5%E9%9D%A2%20A.ts:23",
       "./src/页面%20A.ts#23"]) {
-      expect(fileLink(link, windows)).toEqual(target);
+      expect(fileLink(link, windows)).toEqual({ ...target, column: link.endsWith(":9") ? 9 : link.endsWith("C1") ? 1 : undefined });
     }
     expect(fileLink("/home/me/project/lib/x.go:1", "/home/me/project/")).toEqual({ path: "lib/x.go", line: 1 });
     expect(fileLink("file:///home/me/project/LICENSE", "/home/me/project")?.path).toBe("LICENSE");
+  });
+  it("retains columns, ranges and literal hashes", () => {
+    for (const link of ["../src/a%23b.ts:4:9", "../src/a#b.ts#L4C9", "../src/a#b.ts:4:9", "../src/a%23b.ts#L4C9-L7C1"]) {
+      expect(fileLink(link, windows, "doc/index.md")).toEqual({ path: "src/a#b.ts", line: 4, column: 9 });
+    }
+    expect(fileLink("name%23L4C9", windows)).toEqual({ path: "name#L4C9" });
+    expect(fileLink("name:4", windows)).toEqual({ path: "name", line: 4 });
   });
   it("resolves documentation links relative to their source", () => {
     expect(fileLink("../src/index.ts#L2", windows, "docs/README.md")).toEqual({ path: "src/index.ts", line: 2 });

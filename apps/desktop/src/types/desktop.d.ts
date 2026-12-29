@@ -54,7 +54,19 @@ export type PreviewElement = {
   size: string; detail?: { selector: string; html: string; styles: string; origin: string };
 };
 
+export interface ReviewSnapshot {
+  worktreeId: string;
+  branch: string;
+  path: string;
+  head: string;
+  capturedAt: string;
+  patch: string;
+  dark: boolean;
+  truncated: boolean;
+}
+
 export interface FlowDesktopBridge {
+  openReviewWindow?: (snapshot: ReviewSnapshot) => Promise<void>;
   readonly isElectron: true;
   readonly platform: string;
   readonly electronVersion: string;

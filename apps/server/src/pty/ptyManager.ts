@@ -9,7 +9,7 @@ import { CliWorkTracker } from "./cliWork.js";
 import type { CliWriters } from "./cliWriters.js";
 import type { CliRuntime } from "../system/cliRuntime.js";
 import { createCmdJob } from "./cmdJob.js";
-import { pinTerminalProcesses, terminalStart, terminalTree, type TerminalProcess } from "./terminalProcesses.js";
+import { pinTerminalProcesses, terminalStart, terminalTree, trackRootMemory, type TerminalProcess } from "./terminalProcesses.js";
 
 const MAX_SCROLLBACK_CHARS = 200_000;
 const EXIT_NOTICE_TIMEOUT = 2_000;
@@ -27,6 +27,8 @@ interface ManagedPtyInstance extends CliJobObservation {
   lastOutputAt: number;
   lastInputAt?: number;
   inputRevision: number;
+  plainShell: boolean;
+  rootMemory?: () => number | undefined;
   onDisconnect?: () => void;
   cli?: CliWorkTracker;
   confirmation?: { token: string; source: string; expires: number };
@@ -167,6 +169,8 @@ export class PtySessionManager {
       cursor: 0,
       lastOutputAt: Date.now(),
       inputRevision: 0,
+      rootMemory: ptyProcess.pid ? trackRootMemory(ptyProcess.pid) : undefined,
+      plainShell: !native && !params.command && !params.agentProviderId && params.linkedAgentSessionId === undefined,
       job,
       cli: params.agentProviderId && new CliWorkTracker(ptyProcess.pid, params.agentProviderId, native?.file, id),
     };
@@ -339,6 +343,18 @@ export class PtySessionManager {
   // Never release a terminal's last handle inside a rollbackable operation.
   assertNoWriter(session: AgentSessionRecord) {
     if (this.writers.blocked(session)) throw new Error(WRITER_UNKNOWN);
+  }
+
+  // Check and write in one turn. Input from another client consumes this opportunity too.
+  prefill(cmd: { terminalId: string; worktreeId: string; createdAt: string; text: string }, cwd: string) {
+    const session = this.sessions.get(cmd.terminalId);
+    if (!session?.plainShell || session.inputRevision || !session.cursor || session.record.status !== "running" ||
+        session.record.createdAt !== cmd.createdAt || session.record.worktreeId !== cmd.worktreeId ||
+        session.record.cwd !== cwd || session.record.linkedAgentSessionId !== undefined ||
+        typeof cmd.text !== "string" || !cmd.text.trim() || cmd.text.length > 4096 ||
+        /[\p{Cc}\p{Zl}\p{Zp}\p{Bidi_Control}]/u.test(cmd.text))
+      throw new Error("新终端不可用、已有输入或命令不是单行，未填入。");
+    this.write(cmd.terminalId, cmd.text);
   }
 
   write(terminalId: string, data: string): void {
@@ -542,6 +558,14 @@ export class PtySessionManager {
         this.closeSession(id);
       }
     }
+  }
+
+  resources() {
+    return [...this.sessions.values()].filter(s => s.record.status === "running").map(s => ({
+      id: s.record.id, createdAt: s.record.createdAt, rssBytes: s.record.pid ? s.rootMemory?.() : undefined,
+      // lastOutputAt is initialized at creation, even before the first byte.
+      lastActivityAt: s.cursor ? Math.max(s.lastOutputAt, s.lastInputAt ?? 0) : s.lastInputAt,
+    }));
   }
 
   listSessions(): TerminalSessionRecord[] {

@@ -19,6 +19,11 @@
 .quick-description small { margin-left: 8px; font-size: 11px; }
 .quick-description code { display: block; white-space: pre-wrap; color: var(--secondary); font-size: 12px; user-select: text; }
 .quick-row .secondary { width: 102px; padding: 5px 8px; }
+.quick-row .quick-new { width: auto; white-space: nowrap; }
+@media (max-width: 560px) {
+  .quick-row { flex-wrap: wrap; }
+  .quick-description { flex-basis: calc(100% - 48px); }
+}
 .quick-run { color: var(--warning); }
 .quick-commands label.quick-enter, .quick-commands footer .danger { display: flex; flex-direction: row; align-items: center; gap: 7px; cursor: pointer; }
 .quick-enter input { accent-color: var(--text); }

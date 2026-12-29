@@ -1,7 +1,8 @@
 import { Check, CircleAlert, FileCode, GitCompare, ListChecks, Terminal, Wrench } from "lucide-react";
 import type { ToggleEvent } from "react";
 import type { SessionToolEvent, WorktreeRecord } from "@flow/shared";
-import { openFile, showChange } from "./actions";
+import { openFileAt, showChange } from "./actions";
+import { fileLocation } from "./fileSearch";
 import { fileLink } from "./fileLink";
 import { IconButton } from "./ui";
 
@@ -51,8 +52,8 @@ function Tool({ tool, wt, details }: { tool: SessionToolEvent; wt?: Checkout; de
       if (!file) return null;
       return <div className="tool-file" key={index}>
         <FileCode size={13}/><span>{actionNames[action]}</span>
-        <button className="truncate" title={file.path} disabled={action === "delete"}
-          onClick={() => openFile(wt.id, file.path, file.line)}>{file.path}</button>
+        <button className="truncate" title={fileLocation(file.path, file.line, file.column)} disabled={action === "delete"}
+          onClick={() => openFileAt(wt.id, file.path, file.line, file.column)}>{file.path}</button>
         {action !== "read" && <IconButton label={"查看变更 · " + file.path}
           onClick={() => showChange(wt.id, file.path)}><GitCompare/></IconButton>}
       </div>;

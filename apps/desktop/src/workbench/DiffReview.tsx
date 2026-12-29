@@ -1,17 +1,20 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, Columns2, FileCode, MessageSquare, Plus, RefreshCw, Rows2 } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, Columns2, FileCode, MessageSquare, Plus, RefreshCw, Rows2 } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { flow, notice, openDiff, openFile, show, showChange } from "./actions";
 import { parsePatch, patchExcerpt, sectionFor, type PatchLine, type Side } from "./patchRows";
 import { useReviews, type ReviewNote } from "./review";
 import { Action, IconButton, Popup } from "./ui";
+import { rememberReview, reviewKey, takeReviewLocation, useDetachedReviews } from "./detachedReview";
 
 type Selection = { side: Side; start: number; end: number };
 
 export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; path: string; focused: boolean }) {
   const root = useRef<HTMLDivElement>(null);
-  const diff = useFlowStore(s => s.activeDiff);
+  const key = reviewKey(wt.id, path);
+  const detached = useDetachedReviews(s => s[key]);
+  const diff = useFlowStore(s => s.activeDiff?.worktreeId === wt.id ? s.activeDiff : undefined);
   const review = useReviews(s => s.notes);
   const reveal = useReviews(s => s.reveal);
   const [parallel, setParallel] = useState<boolean>();
@@ -22,6 +25,29 @@ export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; 
   const source = useMemo(() => sectionFor(diff?.unifiedDiff ?? "", path), [diff?.unifiedDiff, path]);
   const split = parallel ?? wide;
   const patch = useMemo(() => parsePatch(source, split, limit), [source, split, limit]);
+  const headers = useMemo(() => patch.rows.flatMap((row, i) => "header" in row ? [i] : []), [patch]);
+  const [position, move] = useState(0);
+  const cursor = Math.max(0, Math.min(position, headers.length - 1));
+  useLayoutEffect(() => { move(0); setLimit(1500); setDrag(undefined); }, [wt.id, path, source]);
+  useLayoutEffect(() => {
+    if (!diff || !source) return;
+    if (detached) {
+      const row = patch.rows[headers[cursor]];
+      if (row && "header" in row) rememberReview(key, {
+        head: diff.headCommit, header: row.header, position: cursor, limit, parallel,
+      });
+      return;
+    }
+    const saved = takeReviewLocation(key);
+    if (saved && saved.head === diff.headCommit && source.includes("\n" + saved.header + "\n")) {
+      setLimit(saved.limit);
+      setParallel(saved.parallel);
+      move(saved.position);
+    }
+  }, [key, detached, source, diff?.headCommit]);
+  useLayoutEffect(() => {
+    if (headers.length) root.current?.querySelector('.patch-header[aria-current="step"]')?.scrollIntoView({ block: "start" });
+  }, [cursor, split, source]);
   const notes = useMemo(() => review.filter((n): n is ReviewNote & { side: Side } =>
     n.wtId === wt.id && n.path === path && !!n.side), [review, path, wt.id]);
   // Don't silently reattach an old comment to a line that changed under it.
@@ -45,10 +71,10 @@ export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; 
     return () => observer.disconnect();
   }, []);
   useEffect(() => {
-    if (!focused || !reveal || !notes.some(n => n.id === reveal)) return;
+    if (detached || !focused || !reveal || !notes.some(n => n.id === reveal)) return;
     root.current?.querySelector('[data-review-id="' + reveal + '"]')?.scrollIntoView({ block: "center" });
     useReviews.setState({ reveal: undefined });
-  }, [reveal, notes, focused]);
+  }, [reveal, notes, focused, detached]);
   const add = ({ side, start, end }: Selection) => {
     const excerpt = patchExcerpt(patch.rows, side, start, end);
     if (!excerpt) return notice("请在同一段差异内选择连续的行。");
@@ -99,7 +125,9 @@ export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; 
       {anchored.get(side + number)?.map(comment)}
     </div>;
   };
-  return <div className="patch-view" ref={root}>
+  return <>
+    {detached && <div className="empty-note" role="status">正在独立窗口只读评审 · {path}。关闭该窗口后在此继续。</div>}
+    <div className="patch-view" ref={root} inert={detached}>
     <div className="editor-header">
       <Popup label="选择变更文件" trigger={<><span className="truncate">{path}</span><ChevronDown size={12}/></>}
         className="patch-path" width={310}>
@@ -108,6 +136,11 @@ export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; 
       </Popup>
       {file && <small><span className="plus">+{file.additions}</span> <span className="minus">−{file.deletions}</span></small>}
       <div className="spacer"/>
+      <IconButton label="上一处改动" disabled={!cursor} onClick={() => move(cursor - 1)}><ArrowUp/></IconButton>
+      <span className="patch-count" role="status" title={patch.truncated ? "仅统计已加载的改动" : "当前改动 / 总数"}>
+        {headers.length ? cursor + 1 : 0} / {headers.length}{patch.truncated && "+"}
+      </span>
+      <IconButton label="下一处改动" disabled={cursor + 1 >= headers.length} onClick={() => move(cursor + 1)}><ArrowDown/></IconButton>
       <IconButton label="统一差异" aria-pressed={!split} onClick={() => setParallel(false)}><Rows2/></IconButton>
       <IconButton label="并排对照" aria-pressed={split} onClick={() => setParallel(true)}><Columns2/></IconButton>
       <IconButton label="查看评审意见" onClick={() => showChange(wt.id, path)}><MessageSquare/></IconButton>
@@ -118,7 +151,8 @@ export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; 
       <span>修改后 · 工作区</span></div>}
     <div className={"patch-scroll" + (split ? " parallel" : "")} tabIndex={0}>
       {!!stale.length && <div className="patch-stale">以下意见的原文已变化或未显示，点击查看原始片段。{stale.map(comment)}</div>}
-      {patch.rows.map((row, i) => "header" in row ? <div className="patch-header" key={i}>{row.header}</div> :
+      {patch.rows.map((row, i) => "header" in row ? <div className="patch-header" key={i}
+        aria-current={headers[cursor] === i ? "step" : undefined}>{row.header}</div> :
         <div className="patch-line" key={i}>{split ? <>{cell(row.left, "before")}{cell(row.right, "after")}</>
           : row.right ? cell(row.right, "after") : cell(row.left, "before")}</div>)}
       {!patch.rows.length && <p className="empty-note">{!diff ? "正在获取变更…" : diff.error ||
@@ -126,5 +160,5 @@ export default function DiffReview({ wt, path, focused }: { wt: WorktreeRecord; 
       {patch.truncated && <button className="secondary" onClick={() => setLimit(n => n + 1500)}>显示更多行</button>}
     </div>
     <div className="patch-hint">点击或拖动行号添加评审意见 · 双击修改后的代码打开文件</div>
-  </div>;
+  </div></>;
 }

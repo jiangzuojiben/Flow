@@ -1,0 +1,4 @@
+.cleanup-preview p, .cleanup-preview small { color: var(--muted); overflow-wrap: anywhere; }
+.cleanup-preview ul { padding: 0; max-height: 52vh; overflow: auto; }
+.cleanup-preview li { display: grid; grid-template-columns: 58px 1fr; padding: 12px 6px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.cleanup-preview small { display: block; margin: 3px 0 6px; user-select: text; }

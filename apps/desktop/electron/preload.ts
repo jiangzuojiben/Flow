@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import type { AppUpdateState, ConversationNotice, FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
 
 const bridge: FlowDesktopBridge = {
+  openReviewWindow: snapshot => ipcRenderer.invoke("flow:review-window", snapshot),
   isElectron: true,
   platform: process.platform,
   electronVersion: process.versions.electron,

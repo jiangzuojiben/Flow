@@ -35,6 +35,16 @@ describe("workspace media", () => {
   const read = (path: string, headers: Record<string, string> = { origin }, worktreeId = id, mode: "cors" | "no-cors" = "cors") =>
     fetch("http://127.0.0.1:" + server.port + "/api/media?" + new URLSearchParams({ path, worktreeId }), { headers, mode });
 
+  it("preflights editor and media paths without returning content or following links", async () => {
+    const check = (path: string) => server.executeCommand({ type: "files.checkOpen", worktreeId: id, path });
+    for (const path of ["截图 A.png", "demo.mp4", "vector.svg"]) {
+      await expect(check(path)).resolves.toEqual({ readable: true });
+    }
+    for (const path of ["missing.png", "bad.png", "secret.txt", "external/outside.mp4", "../external/outside.mp4", "hard.mp4"]) {
+      await expect(check(path)).rejects.toThrow();
+    }
+  });
+
   it("returns a typed image and prevents document execution or stale caching", async () => {
     const response = await read("截图 A.png");
     expect(response.status).toBe(200);

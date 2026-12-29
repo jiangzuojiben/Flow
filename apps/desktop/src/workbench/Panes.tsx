@@ -26,8 +26,10 @@ import { BrowserTab, usePreviews } from "./BrowserTab";
 import { NewTabMenu } from "./NewTabMenu";
 import { Room } from "./Room";
 import { TerminalShellMenu } from "./TerminalShells";
+import { QuickCommandLauncher } from "./TerminalQuickCommands";
 import { tabColor } from "./tabAppearance";
 import { TabOptions } from "./TabOptions";
+import { detachReview, reviewKey, useDetachedReviews } from "./detachedReview";
 import "./tabNavigation.css";
 
 const TerminalView = lazy(() => import("./TerminalView").then(m => ({ default: m.TerminalView })));
@@ -83,6 +85,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
   const popup = useRef<HTMLDivElement>(null);
   const group = groups[index];
   const tab = activeTab(group);
+  const detached = useDetachedReviews(s => tab.kind === "diff" && s[reviewKey(wt.id, tab.path)]);
   const chat = getChat(tab, snap);
   useLayoutEffect(() => {
     strip.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -167,6 +170,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
       })}
     </div>
     <NewTab index={index} wt={wt}/>
+    <QuickCommandLauncher key={wt.id} worktreeId={wt.id} index={index}/>
     <div className="spacer"/>
     {expanded && <IconButton label="还原窗格" shortcut="expandPane" onClick={toggleExpanded}><Minimize2/></IconButton>}
     <div className="tab-tools" ref={popup}>
@@ -174,6 +178,10 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
         {chat && <SurfaceSwitch chat={chat} wtId={wt.id} menu/>}
         {(chat || tab.kind === "terminal") && <Action icon={<Pencil/>} onClick={() => show({ type: "rename", wtId: wt.id, tab })}>重命名标签页</Action>}
         <TabOptions wtId={wt.id} tab={tab}/>
+        {tab.kind === "diff" && window.flowDesktop?.openReviewWindow &&
+          <Action icon={<FileDiff/>} disabled={detached} onClick={() => report(detachReview(wt.id, tab.path))}>
+            {detached ? "已在独立窗口评审" : "移至只读评审窗口"}
+          </Action>}
         <hr/>
         <Action icon={<Columns2/>} shortcut="splitRight" onClick={() => split("right")}>向右拆分</Action>
         <Action icon={<Rows2/>} shortcut="splitDown" onClick={() => split("down")}>向下拆分</Action>

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename } from "node:path";
 
@@ -68,6 +69,53 @@ function windowsStart(pid: number) {
   } finally {
     api.close(handle);
   }
+}
+
+// Sample only the PTY root. Never enumerate other processes for the status menu.
+// Check birth time on the same handle used to read the working set.
+function memoryReader() {
+  const koffi: typeof import("koffi") = createRequire(import.meta.url)("koffi");
+  return koffi.load("kernel32.dll").func("int __stdcall K32GetProcessMemoryInfo(intptr_t, void *, uint32_t)");
+}
+let memory: ReturnType<typeof memoryReader> | undefined;
+
+function linuxStart(pid: number) {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+  return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]; // field 22, starttime
+}
+
+export function trackRootMemory(pid: number): (() => number | undefined) | undefined {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0xffffffff) return;
+  try {
+    if (process.platform === "linux") {
+      const started = linuxStart(pid);
+      return () => {
+        try {
+          if (!started || linuxStart(pid) !== started) return;
+          const kb = /^VmRSS:\s+(\d+) kB$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))?.[1];
+          if (kb && Number(kb) > 0 && linuxStart(pid) === started) return Number(kb) * 1024;
+        } catch { return; }
+      };
+    }
+    if (process.platform !== "win32") return;
+    const started = windowsStart(pid);
+    const api = windows!;
+    return () => {
+      try {
+        const handle = api.open(0x1000, 0, pid);
+        if (!handle) return;
+        try {
+          if (processStart(api, handle) !== started) return;
+          const wide = process.arch !== "ia32";
+          const counters = Buffer.alloc(wide ? 72 : 40); // PROCESS_MEMORY_COUNTERS
+          counters.writeUInt32LE(counters.length);
+          if (!(memory ??= memoryReader())(handle, counters, counters.length)) return;
+          const bytes = wide ? Number(counters.readBigUInt64LE(16)) : counters.readUInt32LE(12);
+          if (Number.isSafeInteger(bytes) && bytes > 0) return bytes;
+        } finally { api.close(handle); }
+      } catch { return; }
+    };
+  } catch { return; }
 }
 
 // A remembered PID is only ever queried. Access denied, a failed wait or

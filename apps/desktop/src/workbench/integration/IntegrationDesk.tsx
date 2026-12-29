@@ -8,6 +8,7 @@ import { GitCommit } from "../GitCommit";
 import { IconButton, Modal } from "../ui";
 import { MergeSession } from "./MergeSession";
 import { ReviewBranch } from "./ReviewBranch";
+import { CleanupPreview } from "./CleanupPreview";
 import { TreeRail, treeChoices } from "./TreeRail";
 import { checkLocalDrafts, messageOf, openTree, Pending, short, useRead, type ChangeRequest } from "./shared";
 import "./integration.css";
@@ -27,6 +28,7 @@ export default function IntegrationDesk({ entry, Editor }: Props) {
   const [generation, reload] = useState(0);
   const [commit, committing] = useState<WorktreeRecord>();
   const [creating, create] = useState(false);
+  const [cleanup, previewCleanup] = useState(false);
   const [busy, working] = useState("");
   const [error, fail] = useState("");
   const [result, success] = useState("");
@@ -77,7 +79,10 @@ export default function IntegrationDesk({ entry, Editor }: Props) {
     try {
       const origin = "source" in change ? all.find(c => c.branch === change.source)?.wt : undefined;
       assertSaved(origin ? [target.id, origin.id] : [target.id]);
-      if (change.action === "retire" && origin) checkLocalDrafts(origin.id);
+      if (change.action === "retire") {
+        if (!origin || origin.isMainCheckout || origin.status === "busy") throw new Error("来源工作树已变化或有任务执行中，请重新核对。");
+        checkLocalDrafts(origin.id);
+      }
       if ("source" in change) select(change.source);
       else if (returnTo) {
         select(returnTo);
@@ -123,6 +128,7 @@ export default function IntegrationDesk({ entry, Editor }: Props) {
             {status.error ? "需核对" : operation ? operationNames[operation] + "中" : status.dirty ? status.dirty + " 未提交" :
               status.busy ? "占用中" : "干净"}</span>}
           <div className="spacer"/>
+          <button className="mi-link" onClick={() => previewCleanup(true)}>清理预览</button>
           {!!status?.dirty && !operation && <button className="mi-link" disabled={!!status.busy}
             onClick={() => committing(target)}>提交目标改动</button>}
           {!operation && <button className="secondary" disabled={!status?.head || !!status.error}
@@ -153,6 +159,7 @@ export default function IntegrationDesk({ entry, Editor }: Props) {
       </div>
       {busy && <div role="status" className="mi-cover"><span><LoaderCircle size={16} className="animate-spin"/>{busy}…</span></div>}
     </div>
+    {cleanup && <CleanupPreview target={target} trees={trees} close={() => previewCleanup(false)}/>}
     {confirm && <Modal title={confirm.title} width={530} close={() => ask(undefined)}>
       <div className="form-body"><p className="mi-confirm">{confirm.message}</p>
         <footer><button className="secondary" data-autofocus onClick={() => ask(undefined)}>取消</button>

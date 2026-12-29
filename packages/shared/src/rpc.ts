@@ -209,6 +209,16 @@ export type FlowCommand =
       type: "files.list";
       worktreeId: string;
       includeDirectories?: boolean;
+      indexed?: boolean;
+      refresh?: boolean;
+    }
+  | {
+      type: "files.find";
+      worktreeId: string;
+      query: string;
+      recent?: string[];
+      markdown?: boolean;
+      mention?: boolean;
     }
   | ({
       type: "files.search";
@@ -235,6 +245,11 @@ export type FlowCommand =
     }
   | {
       type: "files.read";
+      worktreeId: string;
+      path: string;
+    }
+  | {
+      type: "files.checkOpen";
       worktreeId: string;
       path: string;
     }
@@ -291,6 +306,9 @@ export type FlowCommand =
       label?: string;
     }
   | { type: "terminal.shells" }
+  | { type: "terminal.prefill"; terminalId: string; worktreeId: string; projectId: string; createdAt: string; text: string }
+  | { type: "terminal.resources" }
+  | { type: "usage.history"; projectId?: string; from: string; to: string }
   | { type: "terminal.read"; terminalId: string; cursor?: number; limit?: number }
   | { type: "terminal.send"; terminalId: string; text: string; enter?: boolean }
   | { type: "terminal.rename"; terminalId: string; title: string }
@@ -814,8 +832,10 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "worktree.branches": { branches: string[]; current: string };
   "worktree.switchBranch": { worktree: WorktreeRecord };
   "files.list": { paths: string[]; directories?: string[]; truncated: boolean };
+  "files.find": { paths: string[]; truncated: boolean };
   "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
   "files.read": { file: WorkspaceFile };
+  "files.checkOpen": { readable: true };
   "files.check": { file: WorkspaceFile | null };
   "files.create": { file: WorkspaceFile };
   "files.mkdir": { path: string };
@@ -833,6 +853,12 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "worktree.preview.refresh": MainPreviewRefreshResult;
   "worktree.preview.stop": MainPreviewStopResult;
   "terminal.shells": { shells: TerminalShellOption[] };
+  "terminal.prefill": { accepted: true };
+  "terminal.resources": { terminals: { id: string; createdAt: string; lastActivityAt?: number; rssBytes?: number }[] };
+  "usage.history": { rows: {
+    date: string; projectId: string; worktreeId: string; sessionId: string;
+    turns: number; characters: number; durationMs: number | null; timedTurns: number;
+  }[] };
   "terminal.read": {
     terminal: TerminalSessionRecord; data: string; oldestCursor: number; nextCursor: number;
     latestCursor: number; limited: boolean; lastOutputAt: number; lastInputAt?: number;
@@ -959,6 +985,7 @@ export type WsServerMessage =
   | { kind: "desktop.request"; id: string; worktreeId: string; request: DesktopNavigation }
   | { kind: "pong" }
   | { kind: "state.snapshot"; snapshot: AppStateSnapshot }
+  | { kind: "files.changed"; worktreeId: string }
   | { kind: "domain.event"; event: DomainEventRecord; snapshot: AppStateSnapshot }
   | { kind: "pty.scrollback"; terminalId: string; data: string }
   | { kind: "pty.output"; terminalId: string; data: string }

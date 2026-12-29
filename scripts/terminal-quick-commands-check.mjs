@@ -193,7 +193,7 @@ try {
     type: "session.create", worktreeId: two.id, providerId: "mock", title: "离线 CLI", surface: "cli",
   });
   await page.getByRole("tab", { name: "离线 CLI", exact: true }).click();
-  await page.locator(".terminal-pane .back-chat").waitFor();
+  await page.locator(".terminal-pane .back-chat.surface-switch").waitFor();
   await page.locator(".terminal-pane .xterm-helper-textarea").waitFor({ state: "attached" });
   assert.equal(await button("终端快捷命令").count(), 0);
   assert.deepEqual(writes, [[panel, "npm test\r"]]);

@@ -131,7 +131,9 @@ function MergeControls({ preview: p, origin, status, noteCount, request, next, s
   const [forceCommit, set] = useState(false);
   const fast = p.relation === "fast-forward" && !forceCommit;
   const { source, revision } = p;
-  const canRetire = origin && !origin.isMainCheckout && !p.blockers.length && !p.retirementBlocker && !noteCount;
+  const canRetire = origin && !origin.isMainCheckout && origin.status !== "busy" && origin.id === p.sourceId &&
+    status?.head === p.sourceHead && !status.error && !status.busy && !status.dirty && !status.operation &&
+    !p.blockers.length && !p.retirementBlocker && !noteCount;
   const lastTest = useTestFeed(s => s.items.find(t => t.worktreeId === origin?.id));
   const verified = useTestFeed(s => s.items.find(t => t.worktreeId === target.id &&
     t.head === p.targetHead && t.branch === p.target && !t.dirty));
@@ -163,7 +165,8 @@ function MergeControls({ preview: p, origin, status, noteCount, request, next, s
     {canRetire && <button className="secondary" onClick={() => request({
       title: "移除已合入的工作树", accept: "移除工作树", danger: true, change: { action: "retire", source, revision },
       message: route + "\n将删除本地工作目录及关联的 " + sessions + " 个会话、历史和工作区数据，无法撤销。保留本地分支 " +
-        source + "。\n" + origin.path + "\n如需保留会话，请取消并继续保留工作树。",
+        source + "。\n" + origin.path + "\n" + (p.remoteContainingSource ? "本地远程跟踪引用已包含来源提交 · " + p.remoteContainingSource :
+          "未推送或无法确认推送状态，建议保留工作树。") + "\n如需保留会话，请取消并继续保留工作树。",
     })}>移除工作树并保留分支</button>}
     {next && <button className="primary" onClick={next}>下一分支<ArrowRight size={14}/></button>}
   </div>;

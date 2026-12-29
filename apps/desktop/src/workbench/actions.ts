@@ -299,12 +299,12 @@ export function botChat(bot: RoleBotRecord) {
   desk().open(wt.id, pending);
 }
 
-function createOrdinaryTerminal(worktreeId: string, shell = desk().prefs.terminalShell, title?: string) {
+export function createOrdinaryTerminal(worktreeId: string, shell = desk().prefs.terminalShell, title?: string, signal?: AbortSignal) {
   if (flow().lastError instanceof TerminalShellError) flow().clearError();
   const windows = !window.flowDesktop || window.flowDesktop.platform === "win32";
   return flow().dispatchCommand({
     type: "terminal.create", worktreeId, shell: windows ? shell : undefined, title: title ?? (windows ? undefined : "终端"),
-  });
+  }, signal);
 }
 
 export function split(direction: Direction) {

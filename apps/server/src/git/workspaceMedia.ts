@@ -55,6 +55,12 @@ async function withMedia<T>(root: string, path: string, read: (file: FileHandle,
   } finally { await file.close(); }
 }
 
+// The picker only needs a verdict. Use the same checked handle and format
+// validation as playback, without requesting media bytes from the renderer.
+export function checkWorkspaceMedia(root: string, path: string) {
+  return withMedia(root, path, async () => undefined);
+}
+
 export function readGeneratedImage(root: string, path: string) {
   return withMedia(root, path, async (file, mime, size) => {
     if (!["image/png", "image/jpeg", "image/webp"].includes(mime) || size > 6 * 1024 * 1024) return;

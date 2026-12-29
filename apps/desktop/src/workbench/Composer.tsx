@@ -32,9 +32,10 @@ import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
 import { nextPrompt } from "./nextPrompt";
-import { agentDeclares, choiceGroup, completionToken, slashChoices, type ComposerChoice } from "./composerChoices";
+import { agentDeclares, choiceGroup, completionToken, mentionQuery, mentionText, slashChoices, type ComposerChoice } from "./composerChoices";
 import { useComposerCatalog } from "./useComposerCatalog";
-import { matchingFiles, useFiles } from "./useFiles";
+import { useFileMatches } from "./useFiles";
+import { fileLocation } from "./fileSearch";
 
 type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean };
 const retryHint = "未收到发送结果，草稿已保留。直接重试会核对同一条消息。";
@@ -91,14 +92,16 @@ export function Composer({ wt, chat, focused }: Props) {
     (text, pastes) => update({ text, pastes }), prompt.pastes);
   const token = completionToken(prefix);
   const mention = !recoveryOnly && token.startsWith("@");
-  const files = useFiles(mention ? wt.id : undefined);
+  const files = useFileMatches(mention ? wt.id : undefined, mentionQuery(token), "mention");
+  const location = files.target;
+  const tentative = mention && !token.startsWith('@"') && token.includes(" ");
   const split = /^\/split(?:\s|$)/i.test(text.trimStart());
   const catalog = useComposerCatalog(!recoveryOnly && (token.startsWith("/") || split) && connected && !unavailable, wt,
     chat.providerId, draft ? undefined : chat.id, snapshot.agentSettings?.revision);
   const choices: ComposerChoice[] = mention
-    ? matchingFiles(files.paths, token.slice(1), 10).map(token => ({ kind: "file", token, source: "" }))
+    ? files.paths.map(path => ({ kind: "file", token: path, source: fileLocation(path, location?.line, location?.column) }))
     : slashChoices(token, permissions, catalog.entries);
-  const showHints = Boolean(token);
+  const showHints = Boolean(token) && (!tentative || !!choices.length || files.loading);
   const selected = choices[index] ? index : 0;
   const source = messages?.at(-1)?.id;
   const eligible = showPredictions && focused && connected && !draft && chat.status === "idle" &&
@@ -147,7 +150,8 @@ export function Composer({ wt, chat, focused }: Props) {
 
   const choose = (choice: ComposerChoice) => {
     if (choice.kind === "file") {
-      insert((/\s/.test(choice.token) ? '@"' + choice.token + '"' : "@" + choice.token) + " ", token);
+      insert(mentionText(choice.token, location?.line, location?.column), token);
+      if (!choice.token.endsWith("/")) hide();
       return;
     }
     if (choice.kind !== "builtin") {
@@ -235,8 +239,8 @@ export function Composer({ wt, chat, focused }: Props) {
     if (composing || inputMethodActive(e.nativeEvent)) return;
     if (useFlowStore.getState().switchingSessionId === chat.id) return;
     if (e.key === "Escape" && document.querySelector(".usage-details:popover-open")) return;
-    if (showHints && e.key === "Escape") { e.preventDefault(); hide(); return; }
-    if (catalog.loading && !mention && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
+    if (showHints && e.key === "Escape") { e.preventDefault(); e.stopPropagation(); hide(); return; }
+    if ((mention ? files.loading : catalog.loading) && !e.shiftKey && (e.key === "Enter" || e.key === "Tab")) { e.preventDefault(); return; }
     if (showHints && choices.length && !e.shiftKey) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -245,9 +249,13 @@ export function Composer({ wt, chat, focused }: Props) {
       }
       if ((e.key === "Enter" || e.key === "Tab") && choices[selected]) {
         e.preventDefault();
-        choose(choices[selected]);
+        if (!e.repeat) choose(choices[selected]);
         return;
       }
+    }
+    if (mention && !e.shiftKey && e.key === "Enter" && (files.error || token.endsWith("/"))) {
+      e.preventDefault();
+      return;
     }
     if (prediction && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey &&
         (e.key === "Tab" || e.key === "ArrowRight" || e.key === "Escape")) {
@@ -308,6 +316,7 @@ export function Composer({ wt, chat, focused }: Props) {
         className={"completion-list" + (mention ? "" : " slash-list")} ref={suggestions}>
         <div className="menu-title">{mention ? "引用工作区文件" : "快捷命令"}
           {!mention && <span role="status">{catalog.note}</span>}
+          {mention && files.truncated && <span role="status">　仅显示部分匹配，请细化文件路径</span>}
         </div>
         {choices.map((choice, i) => {
           const origin = choice.kind === "builtin" ? "Flow 内置" :
@@ -316,15 +325,16 @@ export function Composer({ wt, chat, focused }: Props) {
           return <Fragment key={choice.kind + ":" + choice.token}>
             {group && (!i || choiceGroup(choices[i - 1]) !== group) && <div className="menu-title">{group}</div>}
             <button role="option" className="menu-row"
-              title={mention ? choice.token : [choice.token, origin, choice.description, choice.source].filter(Boolean).join(" · ")}
+              title={mention ? choice.source : [choice.token, origin, choice.description, choice.source].filter(Boolean).join(" · ")}
               aria-selected={i === selected} onMouseDown={e => e.preventDefault()} onClick={() => choose(choice)}>
-              {mention ? <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
-              <span className="truncate">{choice.token}</span>
+              {mention ? choice.token.endsWith("/") ? <Folder/> : <File/> : choice.kind === "skill" ? <Sparkles/> : <Slash/>}
+              <span className="truncate">{mention ? choice.source : choice.token}</span>
+              {mention && choice.token.endsWith("/") && <small>进入目录</small>}
               {!mention && <><small className="truncate">{choice.description || choice.source}</small><small className="choice-origin">{origin}</small></>}
             </button>
           </Fragment>;
         })}
-        {!choices.length && !catalog.loading && <div className="empty-note">{mention
+        {!choices.length && (mention || !catalog.loading) && <div className="empty-note" role="status">{mention
           ? files.loading ? "正在查找文件…" : files.error || "未找到匹配的文件" : "未找到匹配的命令或技能"}</div>}
       </div>}
       <QuotePreview id={chat.id} quotes={prompt.quotes} input={input}/>

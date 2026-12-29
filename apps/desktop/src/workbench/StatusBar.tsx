@@ -10,6 +10,8 @@ import { Action, AgentIcon, IconButton, Popup } from "./ui";
 import { QuotaDisplayToggle, QuotaPanel, quotaLevel, quotaRows, RefreshQuotaIcon, RefreshQuotas } from "./QuotaPanel";
 import { accountSummary, countdown, displayedPercent, formatRelativeFetched, quotaFor, supportsQuota } from "./accountQuota";
 import { UpdateBadge } from "./AppUpdates";
+import { TerminalResources } from "./TerminalResources";
+import { LocalUsage, UsageAction } from "./LocalUsage";
 
 const quotaStatus = {
   unauthenticated: "未登录", expired: "登录已过期", rate_limited: "请求受限", error: "查询失败", unavailable: "暂无数据",
@@ -62,6 +64,7 @@ export function StatusBar() {
   const recentDispatches = snap.dispatches?.filter(r => !dispatchActive(r.state)).slice(0, 3) ?? [];
   const floating = useDesk(s => current ? s.layouts[current]?.floating : undefined);
   const [awake, setAwake] = useState(false);
+  const [usage, setUsage] = useState(false);
   const preventAgentSleep = useDesk(s => s.prefs.preventAgentSleep);
   const display = useDesk(s => s.prefs.keepScreenOn);
   const autoAwake = preventAgentSleep && connected && snap.agentSessions.some(a => a.status === "running");
@@ -118,6 +121,7 @@ export function StatusBar() {
             quota={quotaFor(agent, snap.agentQuotas)}/>)}
       </div>
       <hr/>
+      <UsageAction open={() => setUsage(true)}/>
       <Action icon={<UserRoundCog/>} onClick={() => show({ type: "settings", page: "providers" })}>AI 提供商账户</Action>
       <Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
     </Popup>
@@ -140,11 +144,12 @@ export function StatusBar() {
             <span data-level={level}>{shown == null ? "—" : shown + "%"}</span>
             {!!sessions.length && <sup>{sessions.length}</sup>}
           </>}>
-          <QuotaPanel selected={agent.providerId} rows={rows}/>
+          <QuotaPanel selected={agent.providerId} rows={rows} openUsage={() => setUsage(true)}/>
         </Popup>;
       })}
       <RefreshQuotaIcon/>
     </div>}
+    {usage && <LocalUsage close={() => setUsage(false)}/>}
     <IconButton label="刷新工作区变更" onClick={() => void flow().refreshDiff()}><RefreshCw/></IconButton>
     <div className="spacer"/>
     <UpdateBadge/>
@@ -166,14 +171,10 @@ export function StatusBar() {
     {window.flowDesktop?.keepAwake && <IconButton label={autoAwake ? "智能体运行时防止休眠" : awake ? "允许电脑休眠" : "防止电脑休眠"}
       aria-pressed={awake || autoAwake} disabled={autoAwake} onClick={() => setAwake(!awake)}><Coffee/></IconButton>}
     <IconButton label="运行时事件" onClick={() => showPanel("events")}><Activity/></IconButton>
-    <Popup label="本地运行时与终端" className="status-item" above align="end" width={245}
+    <Popup label="本地运行时与终端" className="status-item" above align="end" width={366}
       trigger={connected ? <><Plug/>{terminals.length}</> : <><WifiOff/>正在重连…</>}>
       <div className="menu-title">{connected ? "已连接本地运行时" : "运行时已断开"}</div>
-      {terminals.length ? terminals.map(t =>
-        <Action key={t.id} icon={<SquareTerminal/>} onClick={() => {
-          flow().selectWorktree(t.worktreeId);
-          desk().open(t.worktreeId, t.linkedAgentSessionId ? { kind: "session", id: t.linkedAgentSessionId } : { kind: "terminal", id: t.id });
-        }}>{t.title}</Action>) : <p className="menu-note">没有正在运行的终端</p>}
+      <TerminalResources/>
       <hr/><Action icon={<Activity/>} onClick={() => showPanel("events")}>查看事件</Action>
     </Popup>
   </footer>;

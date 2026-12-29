@@ -15,19 +15,27 @@ import { sectionFor } from "./patchRows";
 import { Explorer } from "./Explorer";
 import { LocalServices } from "./LocalServices";
 
-function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: () => void }) {
-  const diff = useFlowStore(s => s.activeDiff);
+export function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: () => void }) {
+  const diff = useFlowStore(s => s.activeDiff?.worktreeId === wt.id ? s.activeDiff : undefined);
   const loading = useFlowStore(s => s.diffLoading);
   const [current, setCurrent] = useState("");
+  const [query, setQuery] = useState("");
+  const [match, setMatch] = useState("");
+  const terms = query.trim().toLowerCase().replaceAll("\\", "/").split(/\s+/);
+  const filtering = !!terms[0];
+  const visible = diff?.changedFiles.filter(f => terms.every(term => f.path.toLowerCase().includes(term))) ?? [];
+  const choose = filtering ? setMatch : setCurrent;
   const target = useDiffTarget(s => s.target);
   useEffect(() => {
     if (target?.wtId !== wt.id) return;
     setCurrent(target.path);
+    setQuery("");
+    setMatch("");
     useDiffTarget.setState({ target: undefined });
     void flow().refreshDiff(wt.id);
   }, [target, wt.id]);
-  const selected = diff?.changedFiles.find(f => f.path === current);
-  const output = selected ? sectionFor(diff!.unifiedDiff, selected.path) : diff?.unifiedDiff;
+  const selected = filtering ? visible.find(f => f.path === match) ?? visible[0] : visible.find(f => f.path === current);
+  const output = selected ? sectionFor(diff!.unifiedDiff, selected.path) : filtering ? "" : diff?.unifiedDiff;
   const lines = output?.split("\n", 3001);
   const checkpoint = async () => {
     const result = await flow().dispatchCommand({ type: "worktree.checkpoint", worktreeId: wt.id, label: "手动检查点" });
@@ -51,29 +59,40 @@ function WorkingChanges({ wt, viewBranch }: { wt: WorktreeRecord; viewBranch: ()
       <TestTubeDiagonal size={14}/>测试与 PR<span>CI 与验收</span>
     </button>
     {diff?.changedFiles.length ? <>
+      <div className="change-filter">
+        <Search size={14}/>
+        <input aria-label="筛选变更路径" placeholder="目录或文件名" value={query}
+          onChange={e => { setQuery(e.target.value); setMatch(""); }}
+          onKeyDown={e => {
+            if (e.key === "Escape" && query) { e.stopPropagation(); setQuery(""); }
+            if (e.key === "Enter" && selected && !e.nativeEvent.isComposing) openDiff(wt.id, selected.path);
+          }}/>
+        <span role="status">{visible.length} / {diff.changedFiles.length}</span>
+        {query && <IconButton label="清除路径筛选" onClick={() => setQuery("")}><X/></IconButton>}
+      </div>
       <div className="change-list">
-        <button className="file-row" aria-pressed={!selected} onClick={() => setCurrent("")}>全部更改 ({diff.changedFiles.length})</button>
-        {diff.changedFiles.map(file => <button className="file-row" aria-pressed={current === file.path}
-          title={file.path} key={file.path} onClick={() => setCurrent(file.path)}
+        <button className="file-row" aria-pressed={!selected && !filtering} onClick={() => { setQuery(""); setCurrent(""); }}>全部更改 ({diff.changedFiles.length})</button>
+        {visible.map(file => <button className="file-row" aria-pressed={selected?.path === file.path}
+          title={file.path} key={file.path} onClick={() => choose(file.path)}
           onDoubleClick={() => openDiff(wt.id, file.path)}>
           <code className={file.status === "D" ? "minus" : "plus"}>{file.status}</code>
           <span className="truncate">{file.path}</span>
           <small className="plus">+{file.additions}</small><small className="minus">−{file.deletions}</small>
         </button>)}
       </div>
-      <div className="change-actions">
+      {visible.length > 0 && <div className="change-actions">
         <button className="file-row open-file" onClick={() => openDiff(wt.id, (selected ?? diff.changedFiles[0]).path)}>
           <FileDiff/>对照与评审
         </button>
         {selected && selected.status !== "D" && <button className="file-row open-file" onClick={() => openFile(wt.id, selected.path)}>
           <File/>在编辑器中打开
         </button>}
-      </div>
-      <div key={current} className="diff-output inspector-scroll">
+      </div>}
+      <div key={selected?.path} className="diff-output inspector-scroll">
         {output ? lines?.slice(0, 3000).map((line, i) =>
           <div key={i} className={line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" :
             line.startsWith("@@") ? "chunk" : line.startsWith("diff --git") ? "diff-file" : ""}>{line || " "}</div>)
-          : <div className="empty-note">没有可显示的文本差异</div>}
+          : <div className="empty-note">{visible.length ? "没有可显示的文本差异" : "没有匹配的变更路径"}</div>}
         {(diff.truncated || (lines && lines.length > 3000)) && <div className="empty-note">仅显示部分差异，可在终端查看全部更改。</div>}
       </div>
     </> : <div className="empty-note">
@@ -140,7 +159,7 @@ export function Inspector({ wt }: { wt: WorktreeRecord }) {
       }}/>}
       {scope === "uncommitted" || wt.baseCommit === "NONE" ? <>
         <ReviewList wtId={wt.id}/>
-        <WorkingChanges wt={wt} viewBranch={() => setScope("branch")}/>
+        <WorkingChanges key={wt.id} wt={wt} viewBranch={() => setScope("branch")}/>
       </> : <GitHistory wt={wt} scope={scope} refresh={refresh}/>}
     </>}
     {panel === "events" && <Events/>}
