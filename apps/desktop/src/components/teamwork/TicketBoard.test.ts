@@ -1325,3 +1325,255 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
     }
   });
 });
+
+describe("TicketBoard E-21-T4 epic edit/delete, row inline edit/copy/context-menu & switch flush", () => {
+  it("supports editing epic title/summary and deleting empty or non-empty (cascade-confirmed) epics with live refresh", async () => {
+    const { wt, projectId } = await createProject();
+
+    // Epic 1 with 2 child tickets (for edit + cascade delete)
+    const t1 = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicTitle: "原始母单标题",
+      epicSummary: "原始母单总目标",
+      title: "母单一子单 1",
+      kind: "feature",
+      priority: "P1",
+      useCase: "测试母单编辑与级联删除",
+      acceptance: ["ok"],
+    })).ticket;
+    await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicId: t1.epicId,
+      title: "母单一子单 2",
+      kind: "task",
+      priority: "P2",
+      useCase: "同母单第二张子单",
+      acceptance: ["ok"],
+    });
+
+    // Epic 2: create a ticket then delete it so Epic 2 becomes an empty epic
+    const tEmpty = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicTitle: "待删空母单",
+      epicSummary: "删除子单后留空",
+      title: "将被删掉的唯一子单",
+      kind: "task",
+      priority: "P3",
+      useCase: "制造空母单",
+      acceptance: ["ok"],
+    })).ticket;
+    await server.executeCommand({ type: "ticket.delete", projectId, ticketId: tEmpty.id });
+
+    const { unsub, dispatchCommand } = mountBoard(wt.id);
+    try {
+      // 1. Edit Epic 1 title & summary via lightweight modal
+      fireEvent.click(screen.getByRole("button", { name: `编辑母单 ${t1.epicId}` }));
+      const editDialog = within(screen.getByRole("dialog", { name: `编辑母单 · ${t1.epicId}` }));
+      fireEvent.change(editDialog.getByLabelText("母单标题"), { target: { value: "更新后的母单标题" } });
+      fireEvent.change(editDialog.getByLabelText("母单总目标"), { target: { value: "更新后的母单总目标描述" } });
+      fireEvent.click(editDialog.getByRole("button", { name: "保存母单" }));
+
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: `编辑母单 · ${t1.epicId}` })).toBeNull());
+      expect(dispatchCommand).toHaveBeenCalledWith({
+        type: "ticket.epic.update",
+        projectId,
+        epicId: t1.epicId,
+        title: "更新后的母单标题",
+        summary: "更新后的母单总目标描述",
+      });
+      expect(screen.getByText(new RegExp(`${t1.epicId} · 更新后的母单标题`))).toBeTruthy();
+      expect(screen.getByText("更新后的母单总目标描述")).toBeTruthy();
+
+      // 2. Empty Epic 2 is visible and can be deleted cleanly (cascade: false)
+      expect(screen.getByText(new RegExp(`${tEmpty.epicId} · 待删空母单`))).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: `删除母单 ${tEmpty.epicId}` }));
+      const emptyDelDialog = within(screen.getByRole("dialog", { name: `删除空母单 · ${tEmpty.epicId}` }));
+      fireEvent.click(emptyDelDialog.getByRole("button", { name: "删除空母单" }));
+
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: `删除空母单 · ${tEmpty.epicId}` })).toBeNull());
+      expect(dispatchCommand).toHaveBeenCalledWith({
+        type: "ticket.epic.delete",
+        projectId,
+        epicId: tEmpty.epicId,
+        cascade: false,
+      });
+      expect(screen.queryByText(new RegExp(`${tEmpty.epicId} · 待删空母单`))).toBeNull();
+
+      // 3. Open drawer for t1, then cascade-delete Epic 1 with secondary confirmation checkbox
+      fireEvent.click(screen.getByText("母单一子单 1"));
+      expect(screen.getByLabelText(`单子详情 ${t1.id}`)).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: `删除母单 ${t1.epicId}` }));
+      const cascadeDialog = within(screen.getByRole("dialog", { name: `删除母单 · ${t1.epicId}` }));
+      const confirmBtn = cascadeDialog.getByRole("button", { name: /确认级联删除 \(2 张子单\)/ }) as HTMLButtonElement;
+      expect(confirmBtn.disabled).toBe(true);
+
+      fireEvent.click(cascadeDialog.getByRole("checkbox", { name: /确认级联删除该母单及其全部 2 张子单/ }));
+      expect(confirmBtn.disabled).toBe(false);
+      fireEvent.click(confirmBtn);
+
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: `删除母单 · ${t1.epicId}` })).toBeNull());
+      expect(dispatchCommand).toHaveBeenCalledWith({
+        type: "ticket.epic.delete",
+        projectId,
+        epicId: t1.epicId,
+        cascade: true,
+      });
+      expect(server.store.getSnapshot().ticketEpics.some(e => e.id === t1.epicId)).toBe(false);
+      expect(server.store.getSnapshot().teamTickets).toHaveLength(0);
+      // Drawer closes automatically because active ticket was deleted
+      expect(screen.queryByLabelText(`单子详情 ${t1.id}`)).toBeNull();
+    } finally {
+      unsub();
+    }
+  });
+
+  it("supports row double-click inline title editing (Enter save / Esc cancel), ID hover copy, and row context menu actions", async () => {
+    const { wt, projectId } = await createProject();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    const t1 = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicTitle: "行内快捷操作母单",
+      title: "原始子单标题",
+      kind: "polish",
+      priority: "P1",
+      useCase: "测试双击编辑和右键菜单",
+      tags: ["ux"],
+      acceptance: ["验收项 A", "验收项 B"],
+      verifyCommand: "npm run typecheck",
+    })).ticket;
+
+    const { unsub, dispatchCommand } = mountBoard(wt.id);
+    try {
+      const row = document.getElementById(`formal-${projectId}-${t1.id}`)!;
+      expect(row).toBeTruthy();
+
+      // 1. Hover ID one-click copy
+      fireEvent.click(within(row).getByRole("button", { name: `复制单号 ${t1.id}` }));
+      expect(writeText).toHaveBeenCalledWith(t1.id);
+
+      // 2. Double-click title -> edit -> Escape cancels without dispatching ticket.update
+      fireEvent.doubleClick(within(row).getByText("原始子单标题"));
+      const editInputEsc = within(row).getByLabelText(`编辑 ${t1.id} 标题`) as HTMLInputElement;
+      fireEvent.change(editInputEsc, { target: { value: "按 Esc 应取消的改动" } });
+      fireEvent.keyDown(editInputEsc, { key: "Escape" });
+      expect(within(row).queryByLabelText(`编辑 ${t1.id} 标题`)).toBeNull();
+      expect(within(row).getByText("原始子单标题")).toBeTruthy();
+      expect(dispatchCommand).not.toHaveBeenCalledWith(expect.objectContaining({ type: "ticket.update" }));
+
+      // 3. Double-click title -> edit -> Enter saves via ticket.update
+      fireEvent.doubleClick(within(row).getByText("原始子单标题"));
+      const editInputSave = within(row).getByLabelText(`编辑 ${t1.id} 标题`) as HTMLInputElement;
+      fireEvent.change(editInputSave, { target: { value: "双击回车保存后的标题" } });
+      fireEvent.keyDown(editInputSave, { key: "Enter" });
+
+      await waitFor(() => {
+        expect(server.store.getSnapshot().teamTickets.find(t => t.id === t1.id)?.title).toBe("双击回车保存后的标题");
+      });
+      expect(within(row).getByText("双击回车保存后的标题")).toBeTruthy();
+
+      // 4. Context menu -> 复制单号与标题
+      fireEvent.contextMenu(row, { clientX: 180, clientY: 160 });
+      const menu1 = within(screen.getByRole("menu", { name: `单子 ${t1.id} 快捷菜单` }));
+      fireEvent.click(menu1.getByRole("menuitem", { name: "复制单号与标题" }));
+      expect(writeText).toHaveBeenCalledWith(`${t1.id} 双击回车保存后的标题`);
+
+      // 5. Context menu -> 克隆为新子单
+      fireEvent.contextMenu(row, { clientX: 180, clientY: 160 });
+      const menu2 = within(screen.getByRole("menu", { name: `单子 ${t1.id} 快捷菜单` }));
+      fireEvent.click(menu2.getByRole("menuitem", { name: "克隆为新子单" }));
+
+      await waitFor(() => {
+        expect(server.store.getSnapshot().teamTickets).toHaveLength(2);
+      });
+      const cloned = server.store.getSnapshot().teamTickets.find(t => t.id !== t1.id)!;
+      expect(cloned).toMatchObject({
+        epicId: t1.epicId,
+        title: "双击回车保存后的标题（副本）",
+        kind: "polish",
+        priority: "P1",
+        tags: ["ux"],
+        verifyCommand: "npm run typecheck",
+      });
+      expect(cloned.acceptance.map(a => a.text)).toEqual(["验收项 A", "验收项 B"]);
+
+      // 6. Context menu -> 进入工作区 (no checked-out worktree on fresh git-less/unclaimed ticket triggers notice)
+      fireEvent.contextMenu(row, { clientX: 180, clientY: 160 });
+      const menu3 = within(screen.getByRole("menu", { name: `单子 ${t1.id} 快捷菜单` }));
+      fireEvent.click(menu3.getByRole("menuitem", { name: "进入工作区" }));
+      // Either switched worktree or notified; verify no uncaught error
+      expect(useFlowStore.getState().lastError).toBeNull();
+
+      // 7. Context menu -> 删除 (with confirmation modal)
+      fireEvent.contextMenu(row, { clientX: 180, clientY: 160 });
+      const menu4 = within(screen.getByRole("menu", { name: `单子 ${t1.id} 快捷菜单` }));
+      fireEvent.click(menu4.getByRole("menuitem", { name: "删除" }));
+      const delModal = within(screen.getByRole("dialog", { name: `删除单子 · ${t1.id}` }));
+      fireEvent.click(delModal.getByRole("button", { name: "确认删除" }));
+
+      await waitFor(() => {
+        expect(server.store.getSnapshot().teamTickets.some(t => t.id === t1.id)).toBe(false);
+      });
+      expect(document.getElementById(`formal-${projectId}-${t1.id}`)).toBeNull();
+    } finally {
+      unsub();
+    }
+  });
+
+  it("flushes pending TicketDrawer edits automatically when switching selected rows in TicketBoard", async () => {
+    const { wt, projectId } = await createProject();
+    const t1 = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicTitle: "切行自动保存母单",
+      title: "第一张子单",
+      kind: "feature",
+      priority: "P1",
+      useCase: "原描述 1",
+      acceptance: ["ok"],
+    })).ticket;
+    const t2 = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicId: t1.epicId,
+      title: "第二张子单",
+      kind: "task",
+      priority: "P2",
+      useCase: "原描述 2",
+      acceptance: ["ok"],
+    })).ticket;
+
+    const { unsub } = mountBoard(wt.id);
+    try {
+      // Open Ticket 1 and edit its title & verify command without clicking any save button
+      fireEvent.click(screen.getByText("第一张子单"));
+      const drawer1 = within(screen.getByLabelText(`单子详情 ${t1.id}`));
+      fireEvent.change(drawer1.getByLabelText("单子标题"), { target: { value: "第一张子单（切行前自动落盘）" } });
+      fireEvent.change(drawer1.getByLabelText("验收命令"), { target: { value: "npm run typecheck" } });
+
+      // Immediately switch to Ticket 2 before debounce expires
+      fireEvent.click(screen.getByText("第二张子单"));
+
+      // Drawer now shows Ticket 2 cleanly, while Ticket 1's edits were flushed to backend
+      const drawer2 = within(screen.getByLabelText(`单子详情 ${t2.id}`));
+      expect((drawer2.getByLabelText("单子标题") as HTMLInputElement).value).toBe("第二张子单");
+
+      await waitFor(() => {
+        const saved1 = server.store.getSnapshot().teamTickets.find(t => t.id === t1.id)!;
+        expect(saved1.title).toBe("第一张子单（切行前自动落盘）");
+        expect(saved1.verifyCommand).toBe("npm run typecheck");
+      });
+    } finally {
+      unsub();
+    }
+  });
+});

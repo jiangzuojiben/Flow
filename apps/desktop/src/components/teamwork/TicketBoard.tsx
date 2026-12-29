@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, BookOpen, CheckCircle2, CheckSquare, ChevronDown, ChevronLeft,
-  ChevronRight, Columns3, GitBranch, GitCommitHorizontal, LoaderCircle, Paperclip, Pause, Play, Plus, RefreshCw, Search,
-  SlidersHorizontal, Table2, Tag, Tickets, Trash2, X,
+  AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, BookOpen, Check, CheckCircle2, CheckSquare, ChevronDown,
+  ChevronLeft, ChevronRight, Columns3, Copy, CopyPlus, FolderOpen, GitBranch, GitCommitHorizontal, LoaderCircle,
+  Paperclip, Pause, PencilLine, Play, Plus, RefreshCw, Search, SlidersHorizontal, Table2, Tag, Tickets, Trash2, X,
 } from "lucide-react";
 import { DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND } from "@flow/shared";
 import type {
@@ -15,7 +15,7 @@ import {
   findProjectPreview, previewSourceInfo, refreshMainPreview, resolveTicketPreviewWorktree, startMainPreview,
 } from "../../workbench/mainPreview";
 import { worktreeName } from "../../workbench/tabs";
-import { Modal, relativeTime } from "../../workbench/ui";
+import { Action, Modal, Popup, relativeTime } from "../../workbench/ui";
 import { AssigneeField, HubBadge, isAssignedTo } from "./TeamHubDialog";
 import { TempCard, TempTicketDialog } from "./TempTickets";
 import { QuickTicketDialog, type QuickTicketSeed } from "./QuickTicketDialog";
@@ -1290,6 +1290,49 @@ export function TicketBoard({
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
   const batchBusy = batchClaiming || batchMutating;
 
+  // Epic edit / delete & single-ticket delete modals
+  const [editingEpic, setEditingEpic] = useState<{
+    epic: TicketEpicRecord;
+    title: string;
+    summary: string;
+    busy: boolean;
+    error: string;
+  } | null>(null);
+  const [deletingEpic, setDeletingEpic] = useState<{
+    epic: TicketEpicRecord;
+    cascadeConfirmed: boolean;
+    busy: boolean;
+    error: string;
+  } | null>(null);
+  const [deletingTicket, setDeletingTicket] = useState<{
+    ticket: TeamTicketRecord;
+    busy: boolean;
+    error: string;
+  } | null>(null);
+
+  // Row inline title edit, ID hover copy feedback & context menu
+  const [inlineTitleEdit, setInlineTitleEdit] = useState<{
+    projectId: string;
+    ticketId: string;
+    originalTitle: string;
+    value: string;
+    saving: boolean;
+  } | null>(null);
+  const inlineTitleGuardRef = useRef<"idle" | "canceled" | "committing">("idle");
+  const [copiedIdKey, setCopiedIdKey] = useState<string | null>(null);
+  const copiedIdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [rowContextMenu, setRowContextMenu] = useState<{
+    ticket: TeamTicketRecord;
+    siblings: TeamTicketRecord[];
+    x: number;
+    y: number;
+    target: HTMLElement;
+  } | null>(null);
+
+  useEffect(() => () => {
+    if (copiedIdTimerRef.current) clearTimeout(copiedIdTimerRef.current);
+  }, []);
+
   // Collapsible states
   const [collapsedEpics, setCollapsedEpics] = useState<Record<string, boolean>>({});
   const [expandedDoneEpics, setExpandedDoneEpics] = useState<Record<string, boolean>>({});
@@ -1798,6 +1841,15 @@ export function TicketBoard({
     const mainEpics: MainEpicGroup[] = [];
     const completedCollapsedEpics: CompletedCollapsedEpic[] = [];
 
+    const hasTicketAttrFilters = Boolean(
+      kindFilter.length ||
+      priorityFilter.length ||
+      assigneeFilter.length ||
+      reviewerFilter.length ||
+      reporterFilter.length ||
+      tagFilter.length
+    );
+
     for (const epic of sortedEpics) {
       const eKey = ticketKey(epic);
       const siblings = siblingsByEpic.get(eKey) ?? [];
@@ -1806,6 +1858,25 @@ export function TicketBoard({
       const epicBaseMatched = baseMatchedTickets
         .filter(t => t.projectId === epic.projectId && t.epicId === epic.id)
         .toSorted((a, b) => compareTickets(a, b, "epic"));
+
+      if (siblings.length === 0) {
+        if (preset === "all" && !hasTicketAttrFilters) {
+          const epicHay = `${epic.id} ${epic.title} ${epic.summary} ${projectNames.get(epic.projectId) ?? ""}`.toLowerCase();
+          if (!needle || epicHay.includes(needle)) {
+            mainEpics.push({
+              epic,
+              eKey,
+              siblings,
+              rows: [],
+              hiddenDone: [],
+              doneTotalCount: 0,
+              pendingUnlanded: false,
+            });
+          }
+        }
+        continue;
+      }
+
       if (!epicBaseMatched.length) continue;
 
       const epicVisible = filteredTickets
@@ -1877,6 +1948,8 @@ export function TicketBoard({
   }, [
     sortedEpics, siblingsByEpic, baseMatchedTickets, filteredTickets, hidesDoneByStatus,
     searchPenetratingDone, autoRunsByEpic, snap.worktrees, snap.mergeTrains, sortBy, sortDir, preset, hub.self,
+    kindFilter.length, priorityFilter.length, assigneeFilter.length, reviewerFilter.length, reporterFilter.length,
+    tagFilter.length, needle, projectNames,
   ]);
 
   const kanbanDoneTickets = useMemo(
@@ -2200,6 +2273,210 @@ export function TicketBoard({
     setBusyTicketKey(key);
     try { await fn(); }
     finally { setBusyTicketKey(prev => (prev === key ? null : prev)); }
+  };
+
+  const copyToClipboard = (text: string, message: string, idKey?: string) => {
+    const write = navigator.clipboard?.writeText
+      ? navigator.clipboard.writeText(text)
+      : Promise.reject(new Error("当前环境不支持剪贴板写入"));
+    report(write.then(() => {
+      notice(message);
+      if (idKey) {
+        setCopiedIdKey(idKey);
+        if (copiedIdTimerRef.current) clearTimeout(copiedIdTimerRef.current);
+        copiedIdTimerRef.current = setTimeout(() => {
+          setCopiedIdKey(curr => (curr === idKey ? null : curr));
+        }, 1500);
+      }
+    }));
+  };
+
+  const startInlineTitleEdit = (ticket: TeamTicketRecord) => {
+    inlineTitleGuardRef.current = "idle";
+    setInlineTitleEdit({
+      projectId: ticket.projectId,
+      ticketId: ticket.id,
+      originalTitle: ticket.title,
+      value: ticket.title,
+      saving: false,
+    });
+  };
+
+  const cancelInlineTitleEdit = () => {
+    inlineTitleGuardRef.current = "canceled";
+    setInlineTitleEdit(null);
+  };
+
+  const commitInlineTitleEdit = async () => {
+    if (inlineTitleGuardRef.current !== "idle") return;
+    const current = inlineTitleEdit;
+    if (!current || current.saving) return;
+    const cleanTitle = current.value.trim();
+    if (!cleanTitle) {
+      inlineTitleGuardRef.current = "canceled";
+      setInlineTitleEdit(null);
+      notice("单子标题不能为空");
+      return;
+    }
+    if (cleanTitle === current.originalTitle) {
+      inlineTitleGuardRef.current = "canceled";
+      setInlineTitleEdit(null);
+      return;
+    }
+    inlineTitleGuardRef.current = "committing";
+    setInlineTitleEdit(prev => (prev ? { ...prev, saving: true } : null));
+    try {
+      await flow().dispatchCommand({
+        type: "ticket.update",
+        projectId: current.projectId,
+        ticketId: current.ticketId,
+        title: cleanTitle,
+      });
+      setInlineTitleEdit(null);
+      notice(`已更新 ${current.ticketId} 标题`);
+    } catch (err) {
+      inlineTitleGuardRef.current = "idle";
+      setInlineTitleEdit(prev => (prev ? { ...prev, saving: false } : null));
+      throw err;
+    }
+  };
+
+  const cloneTicket = async (source: TeamTicketRecord) => {
+    const res = await flow().dispatchCommand({
+      type: "ticket.create",
+      projectId: source.projectId,
+      epicId: source.epicId,
+      title: `${source.title}（副本）`,
+      kind: resolveTicketKind(source.kind, DEFAULT_FORMAL_TICKET_KIND),
+      priority: source.priority,
+      useCase: source.useCase || source.title,
+      description: source.description,
+      tags: source.tags?.length ? [...source.tags] : undefined,
+      assignee: source.assignee || undefined,
+      reporter: hub.self?.name || source.reporter || undefined,
+      reviewer: source.reviewer || hub.self?.name || undefined,
+      agentSpec: source.agentSpec ? { ...source.agentSpec } : undefined,
+      dependsOn: source.dependsOn.length ? [...source.dependsOn] : undefined,
+      acceptance: source.acceptance.length
+        ? source.acceptance.map(a => a.text)
+        : ["完成功能实现并通过验收"],
+      verifyCommand: source.verifyCommand || undefined,
+      uiVerify: source.uiVerify ? { ...source.uiVerify } : undefined,
+      targetPaths: source.targetPaths?.length ? [...source.targetPaths] : undefined,
+    });
+    notice(`已克隆为新子单 ${res.ticket.id}`);
+    setSelectedRef({ projectId: res.ticket.projectId, ticketId: res.ticket.id });
+  };
+
+  const openEditEpicModal = (epic: TicketEpicRecord) => {
+    setEditingEpic({
+      epic,
+      title: epic.title,
+      summary: epic.summary,
+      busy: false,
+      error: "",
+    });
+  };
+
+  const submitEditEpic = async () => {
+    if (!editingEpic || editingEpic.busy) return;
+    const cleanTitle = editingEpic.title.trim();
+    const cleanSummary = editingEpic.summary.trim();
+    if (!cleanTitle) {
+      setEditingEpic(prev => (prev ? { ...prev, error: "母单标题不能为空" } : null));
+      return;
+    }
+    if (!cleanSummary) {
+      setEditingEpic(prev => (prev ? { ...prev, error: "母单总目标不能为空" } : null));
+      return;
+    }
+    if (cleanTitle === editingEpic.epic.title && cleanSummary === editingEpic.epic.summary) {
+      setEditingEpic(null);
+      return;
+    }
+    setEditingEpic(prev => (prev ? { ...prev, busy: true, error: "" } : null));
+    try {
+      await flow().dispatchCommand({
+        type: "ticket.epic.update",
+        projectId: editingEpic.epic.projectId,
+        epicId: editingEpic.epic.id,
+        title: cleanTitle,
+        summary: cleanSummary,
+      });
+      notice(`已更新母单 ${editingEpic.epic.id}`);
+      setEditingEpic(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      flow().clearError();
+      setEditingEpic(prev => (prev ? { ...prev, busy: false, error: msg } : null));
+    }
+  };
+
+  const openDeleteEpicModal = (epic: TicketEpicRecord) => {
+    setDeletingEpic({
+      epic,
+      cascadeConfirmed: false,
+      busy: false,
+      error: "",
+    });
+  };
+
+  const submitDeleteEpic = async () => {
+    if (!deletingEpic || deletingEpic.busy) return;
+    const { epic, cascadeConfirmed } = deletingEpic;
+    const children = siblingsByEpic.get(ticketKey(epic)) ?? [];
+    const needsCascade = children.length > 0;
+    if (needsCascade && !cascadeConfirmed) return;
+    setDeletingEpic(prev => (prev ? { ...prev, busy: true, error: "" } : null));
+    try {
+      const res = await flow().dispatchCommand({
+        type: "ticket.epic.delete",
+        projectId: epic.projectId,
+        epicId: epic.id,
+        cascade: needsCascade,
+      });
+      const deletedKeys = new Set(res.deletedTicketIds.map(id => `${epic.projectId}:${id}`));
+      if (deletedKeys.size > 0) {
+        setSelectedKeys(prev => prev.filter(k => !deletedKeys.has(k)));
+        if (selectedRef && deletedKeys.has(`${selectedRef.projectId}:${selectedRef.ticketId}`)) {
+          setSelectedRef(null);
+        }
+      }
+      setDeletingEpic(null);
+      notice(
+        res.deletedTicketIds.length > 0
+          ? `已删除母单 ${epic.id} 及 ${res.deletedTicketIds.length} 张子单`
+          : `已删除空母单 ${epic.id}`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      flow().clearError();
+      setDeletingEpic(prev => (prev ? { ...prev, busy: false, error: msg } : null));
+    }
+  };
+
+  const submitDeleteTicket = async () => {
+    if (!deletingTicket || deletingTicket.busy) return;
+    const target = deletingTicket.ticket;
+    setDeletingTicket(prev => (prev ? { ...prev, busy: true, error: "" } : null));
+    try {
+      await flow().dispatchCommand({
+        type: "ticket.delete",
+        projectId: target.projectId,
+        ticketId: target.id,
+      });
+      const tKey = ticketKey(target);
+      setSelectedKeys(prev => prev.filter(k => k !== tKey));
+      if (selectedRef && selectedRef.projectId === target.projectId && selectedRef.ticketId === target.id) {
+        setSelectedRef(null);
+      }
+      setDeletingTicket(null);
+      notice(`已删除 ${target.id}`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      flow().clearError();
+      setDeletingTicket(prev => (prev ? { ...prev, busy: false, error: msg } : null));
+    }
   };
 
   const revealFormalTicket = (formal?: TeamTicketRecord) => {
@@ -2531,6 +2808,8 @@ export function TicketBoard({
     const isSelected = activeTicket?.projectId === ticket.projectId && activeTicket?.id === ticket.id;
     const myReview = isMyReview(ticket);
     const isBatchChecked = selectedKeySet.has(tKey);
+    const isEditingTitle =
+      inlineTitleEdit?.projectId === ticket.projectId && inlineTitleEdit.ticketId === ticket.id;
     const visibleTags = ticket.tags?.slice(0, 3) ?? [];
     const extraTagCount = Math.max(0, (ticket.tags?.length ?? 0) - visibleTags.length);
 
@@ -2545,6 +2824,17 @@ export function TicketBoard({
         (isBatchChecked ? " is-batch-checked" : "")
       }
       onClick={() => setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id })}
+      onContextMenu={e => {
+        e.preventDefault();
+        e.stopPropagation();
+        setRowContextMenu({
+          ticket,
+          siblings,
+          x: e.clientX,
+          y: e.clientY,
+          target: e.currentTarget,
+        });
+      }}
       onKeyDown={e => {
         if (e.key === "Enter" && e.target === e.currentTarget) {
           setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id });
@@ -2565,6 +2855,18 @@ export function TicketBoard({
       <td className="col-id">
         <div className="bitable-id-cell">
           <code>{ticket.id}</code>
+          <button
+            type="button"
+            className={"bitable-id-copy-btn" + (copiedIdKey === tKey ? " is-copied" : "")}
+            aria-label={`复制单号 ${ticket.id}`}
+            title={`复制单号 ${ticket.id}`}
+            onClick={e => {
+              e.stopPropagation();
+              copyToClipboard(ticket.id, `已复制单号 ${ticket.id}`, tKey);
+            }}
+          >
+            {copiedIdKey === tKey ? <Check size={11}/> : <Copy size={11}/>}
+          </button>
           {waiting.length > 0 && (
             <span className="ticket-block" title={`等待前置单 ${waiting.join("、")} 完成`}>
               阻塞
@@ -2574,7 +2876,41 @@ export function TicketBoard({
       </td>
       <td className="col-title">
         <div className="bitable-title-cell">
-          <span className="bitable-title-text truncate" title={ticket.title}>{ticket.title}</span>
+          {isEditingTitle ? (
+            <input
+              autoFocus
+              aria-label={`编辑 ${ticket.id} 标题`}
+              className="bitable-inline-title-input"
+              value={inlineTitleEdit.value}
+              disabled={inlineTitleEdit.saving}
+              onClick={e => e.stopPropagation()}
+              onDoubleClick={e => e.stopPropagation()}
+              onChange={e => setInlineTitleEdit(prev => (prev ? { ...prev, value: e.target.value } : null))}
+              onBlur={() => report(commitInlineTitleEdit())}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  report(commitInlineTitleEdit());
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  cancelInlineTitleEdit();
+                }
+              }}
+            />
+          ) : (
+            <span
+              className="bitable-title-text truncate"
+              title={`${ticket.title}（双击行内编辑标题）`}
+              onDoubleClick={e => {
+                e.stopPropagation();
+                startInlineTitleEdit(ticket);
+              }}
+            >
+              {ticket.title}
+            </span>
+          )}
           {myReview && (
             <span className="bitable-my-review-badge" title="该单子已提交验收，当前验收人为你">
               待我验收
@@ -2777,6 +3113,26 @@ export function TicketBoard({
             )}
             <span className="bitable-epic-desc truncate" title={epic.summary}>{epic.summary}</span>
             {renderEpicControls(epic, siblings)}
+            <div className="bitable-epic-manage" onClick={e => e.stopPropagation()}>
+              <button
+                type="button"
+                className="bitable-epic-icon-btn"
+                aria-label={`编辑母单 ${epic.id}`}
+                title="编辑母单标题与总目标"
+                onClick={() => openEditEpicModal(epic)}
+              >
+                <PencilLine size={12}/>
+              </button>
+              <button
+                type="button"
+                className="bitable-epic-icon-btn is-danger"
+                aria-label={`删除母单 ${epic.id}`}
+                title={siblings.length === 0 ? "删除空母单" : `删除母单（含 ${siblings.length} 张子单级联删除）`}
+                onClick={() => openDeleteEpicModal(epic)}
+              >
+                <Trash2 size={12}/>
+              </button>
+            </div>
             <button
               type="button"
               className="bitable-group-add"
@@ -2787,6 +3143,29 @@ export function TicketBoard({
           </div>
         </td>
       </tr>
+      {!collapsed && siblings.length === 0 && (
+        <tr className="bitable-empty-epic-row">
+          <td colSpan={tableColSpan}>
+            <div className="bitable-empty-epic-bar">
+              <span>该母单暂无子单</span>
+              <button
+                type="button"
+                className="feishu-link-btn"
+                onClick={() => openInlineCreate(epic.projectId, epic.id)}
+              >
+                添加首张子单
+              </button>
+              <button
+                type="button"
+                className="feishu-link-btn is-danger"
+                onClick={() => openDeleteEpicModal(epic)}
+              >
+                删除空母单
+              </button>
+            </div>
+          </td>
+        </tr>
+      )}
       {!collapsed && rows.map(ticket => renderTicketRow(ticket, siblings))}
       {!collapsed && hiddenDone.length > 0 && doneExpanded && hiddenDone.map(ticket => renderTicketRow(ticket, siblings))}
       {!collapsed && hiddenDone.length > 0 && (
@@ -4005,6 +4384,244 @@ export function TicketBoard({
               onClick={() => report(runBatchDelete())}
             >
               {batchMutating ? "删除中…" : `确认删除 (${selectedTickets.length})`}
+            </button>
+          </footer>
+        </div>
+      </Modal>
+    )}
+
+    {/* Row Context Menu */}
+    {rowContextMenu && (() => {
+      const ctxTicket = tickets.find(
+        t => t.projectId === rowContextMenu.ticket.projectId && t.id === rowContextMenu.ticket.id
+      ) ?? rowContextMenu.ticket;
+      return (
+        <Popup
+          label={`单子 ${ctxTicket.id} 快捷菜单`}
+          trigger={null}
+          width={212}
+          context={{
+            x: rowContextMenu.x,
+            y: rowContextMenu.y,
+            target: rowContextMenu.target,
+            close: () => setRowContextMenu(null),
+          }}
+        >
+          <Action
+            icon={<Copy size={13}/>}
+            onClick={() => copyToClipboard(`${ctxTicket.id} ${ctxTicket.title}`, `已复制 ${ctxTicket.id} 与标题`)}
+          >
+            复制单号与标题
+          </Action>
+          <Action
+            icon={<PencilLine size={13}/>}
+            onClick={() => startInlineTitleEdit(ctxTicket)}
+          >
+            行内编辑标题
+          </Action>
+          <Action
+            icon={<CopyPlus size={13}/>}
+            onClick={() => report(runTicketAction(ctxTicket, () => cloneTicket(ctxTicket)))}
+          >
+            克隆为新子单
+          </Action>
+          <Action
+            icon={<FolderOpen size={13}/>}
+            onClick={() => enterTicket(ctxTicket, wt)}
+          >
+            进入工作区
+          </Action>
+          <div className="menu-sep" role="separator"/>
+          <Action
+            icon={<Trash2 size={13}/>}
+            danger
+            onClick={() => setDeletingTicket({ ticket: ctxTicket, busy: false, error: "" })}
+          >
+            删除
+          </Action>
+        </Popup>
+      );
+    })()}
+
+    {/* Edit Epic Lightweight Modal */}
+    {editingEpic && (
+      <Modal
+        title={`编辑母单 · ${editingEpic.epic.id}`}
+        close={() => !editingEpic.busy && setEditingEpic(null)}
+        width={460}
+      >
+        <form
+          className="form-body epic-edit-modal"
+          onSubmit={e => {
+            e.preventDefault();
+            void submitEditEpic();
+          }}
+        >
+          <label>
+            <span>母单标题</span>
+            <input
+              data-autofocus
+              aria-label="母单标题"
+              value={editingEpic.title}
+              disabled={editingEpic.busy}
+              placeholder="输入母单标题"
+              onChange={e => setEditingEpic(prev => (prev ? { ...prev, title: e.target.value, error: "" } : null))}
+            />
+          </label>
+          <label>
+            <span>母单总目标</span>
+            <textarea
+              aria-label="母单总目标"
+              rows={3}
+              value={editingEpic.summary}
+              disabled={editingEpic.busy}
+              placeholder="简述该母单要达成的核心目标与验收边界"
+              onChange={e => setEditingEpic(prev => (prev ? { ...prev, summary: e.target.value, error: "" } : null))}
+              onKeyDown={e => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void submitEditEpic();
+                }
+              }}
+            />
+          </label>
+          {editingEpic.error && (
+            <span role="alert" className="error-text">{editingEpic.error}</span>
+          )}
+          <footer>
+            <button
+              type="button"
+              className="secondary"
+              disabled={editingEpic.busy}
+              onClick={() => setEditingEpic(null)}
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              className="primary"
+              disabled={editingEpic.busy || !editingEpic.title.trim() || !editingEpic.summary.trim()}
+            >
+              {editingEpic.busy ? "保存中…" : "保存母单"}
+            </button>
+          </footer>
+        </form>
+      </Modal>
+    )}
+
+    {/* Delete Epic Confirmation Modal (Empty or Cascade) */}
+    {deletingEpic && (() => {
+      const targetEpic = deletingEpic.epic;
+      const childTickets = siblingsByEpic.get(ticketKey(targetEpic)) ?? [];
+      const isEmpty = childTickets.length === 0;
+      const unfinishedCount = childTickets.filter(t => t.status !== "done").length;
+      return (
+        <Modal
+          title={isEmpty ? `删除空母单 · ${targetEpic.id}` : `删除母单 · ${targetEpic.id}`}
+          close={() => !deletingEpic.busy && setDeletingEpic(null)}
+          width={460}
+        >
+          <div className="form-body ticket-batch-delete-modal">
+            {isEmpty ? (
+              <p className="ticket-batch-delete-warn">
+                确定要删除空母单 <strong>{targetEpic.id} · {targetEpic.title}</strong> 吗？此操作无法撤销。
+              </p>
+            ) : (
+              <>
+                <p className="ticket-batch-delete-warn">
+                  母单 <strong>{targetEpic.id} · {targetEpic.title}</strong> 下仍有 <strong>{childTickets.length}</strong> 张子单
+                  {unfinishedCount > 0 ? `（其中 ${unfinishedCount} 张未完成）` : ""}。删除母单将级联删除所有子单，此操作无法撤销。
+                </p>
+                <ul className="ticket-batch-delete-list" aria-label="待级联删除子单列表">
+                  {childTickets.slice(0, 8).map(t => (
+                    <li key={ticketKey(t)}>
+                      <code>{t.id}</code>
+                      <span className="truncate">{t.title}</span>
+                      <span className="ticket-status" data-status={t.status}>{STATUS_LABELS[t.status]}</span>
+                    </li>
+                  ))}
+                  {childTickets.length > 8 && (
+                    <li className="is-more">…以及其余 {childTickets.length - 8} 张子单</li>
+                  )}
+                </ul>
+                <label className="epic-delete-cascade-check">
+                  <input
+                    type="checkbox"
+                    className="bitable-checkbox"
+                    checked={deletingEpic.cascadeConfirmed}
+                    disabled={deletingEpic.busy}
+                    onChange={e => setDeletingEpic(prev => (prev ? { ...prev, cascadeConfirmed: e.target.checked, error: "" } : null))}
+                  />
+                  <span>确认级联删除该母单及其全部 {childTickets.length} 张子单</span>
+                </label>
+                <p className="ticket-batch-delete-note">
+                  若母单正在自动连跑、合入列车中、验收命令运行中，或关联隔离工作树存在未提交/未合入代码，后端将自动拦截保护。
+                </p>
+              </>
+            )}
+            {deletingEpic.error && (
+              <span role="alert" className="error-text">{deletingEpic.error}</span>
+            )}
+            <footer>
+              <button
+                type="button"
+                className="secondary"
+                disabled={deletingEpic.busy}
+                onClick={() => setDeletingEpic(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary is-danger-solid"
+                disabled={deletingEpic.busy || (!isEmpty && !deletingEpic.cascadeConfirmed)}
+                onClick={() => void submitDeleteEpic()}
+              >
+                {deletingEpic.busy
+                  ? "删除中…"
+                  : isEmpty
+                    ? "删除空母单"
+                    : `确认级联删除 (${childTickets.length} 张子单)`}
+              </button>
+            </footer>
+          </div>
+        </Modal>
+      );
+    })()}
+
+    {/* Single Ticket Delete Confirmation Modal (from Row Context Menu) */}
+    {deletingTicket && (
+      <Modal
+        title={`删除单子 · ${deletingTicket.ticket.id}`}
+        close={() => !deletingTicket.busy && setDeletingTicket(null)}
+        width={420}
+      >
+        <div className="form-body ticket-batch-delete-modal">
+          <p className="ticket-batch-delete-warn">
+            确定要永久删除 <strong>{deletingTicket.ticket.id} · {deletingTicket.ticket.title}</strong> 吗？
+          </p>
+          <p className="ticket-batch-delete-note">
+            同时解除其他子单对此单的依赖，保留工作区和聊天记录。
+          </p>
+          {deletingTicket.error && (
+            <span role="alert" className="error-text">{deletingTicket.error}</span>
+          )}
+          <footer>
+            <button
+              type="button"
+              className="secondary"
+              disabled={deletingTicket.busy}
+              onClick={() => setDeletingTicket(null)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              className="primary is-danger-solid"
+              disabled={deletingTicket.busy}
+              onClick={() => void submitDeleteTicket()}
+            >
+              {deletingTicket.busy ? "删除中…" : "确认删除"}
             </button>
           </footer>
         </div>
