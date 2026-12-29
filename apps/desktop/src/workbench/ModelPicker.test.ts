@@ -87,6 +87,16 @@ it("clears an explicit effort and distinguishes the inherited default from an ov
   expect(screen.getByTitle("high").getAttribute("aria-pressed")).toBe("false");
 });
 
+it("shows the configured CLI effort ahead of the model catalog recommendation after clearing", () => {
+  renderPicker({ ...codex, defaultModel: "quick", defaultEffort: "low", models: [
+    { id: "quick", label: "Quick", efforts: ["low", "medium", "high"], defaultEffort: "medium" },
+  ] }, { effort: "high" });
+  openPicker();
+  fireEvent.click(screen.getByRole("button", { name: "默认" }));
+  expect(trigger().textContent).toContain("低");
+  expect(trigger().textContent).not.toContain("中");
+});
+
 it.each(["fixed", "unknown"])("offers no speculative effort levels for %s", model => {
   const { change } = renderPicker(agent, { model, effort: "max" });
   expect(trigger().textContent).not.toContain("最高");

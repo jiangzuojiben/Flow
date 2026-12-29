@@ -32,7 +32,7 @@ export function PermissionPicker({ config, change, busy }: Omit<Props, "draft">)
 function modelInfo(agent?: AgentCliHealth, selected?: string) {
   const id = selected || agent?.defaultModel;
   const model = agent?.models?.find(m => m.id === id);
-  const defaultEffort = model?.defaultEffort || (id === agent?.defaultModel ? agent?.defaultEffort : undefined);
+  const defaultEffort = (id === agent?.defaultModel ? agent?.defaultEffort : undefined) ?? model?.defaultEffort;
   const supportsFast = agent?.providerId === "codex" && !!model?.supportsFast;
   return { levels: model?.efforts ?? [], defaultEffort, name: model?.label || id, supportsFast };
 }
