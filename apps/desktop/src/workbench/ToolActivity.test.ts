@@ -162,4 +162,104 @@ describe("ToolActivity visual filmstrip", () => {
       create: false,
     });
   });
+
+  it("ignores directory listing previews and preserves quoted image paths with spaces", () => {
+    const tools: SessionToolEvent[] = [
+      {
+        id: "t-list", name: "list_workspace", summary: "读取了 4 个文件或目录", status: "done",
+        outputPreview: "README.md, 正常 余额.png, 剩余.png, 耗尽.png",
+      },
+      {
+        id: "t-search", name: "search", summary: "搜索截图", status: "done",
+        outputPreview: "shots/match.png",
+      },
+      {
+        id: "t-bash", name: "Bash", summary: "export screenshot", status: "done",
+        outputPreview: 'saved "shots/正常 余额.png" and `shots/after view.webp`',
+      },
+    ];
+
+    expect(extractToolImages(tools, "C:/repo")).toEqual([
+      {
+        path: "shots/正常 余额.png",
+        name: "正常 余额.png",
+        label: "正常 余额",
+        viewed: false,
+        produced: true,
+        explicit: false,
+        status: "done",
+      },
+      {
+        path: "shots/after view.webp",
+        name: "after view.webp",
+        label: "after view",
+        viewed: false,
+        produced: true,
+        explicit: false,
+        status: "done",
+      },
+    ]);
+  });
+
+  it("does not raise global lastError when speculative uiReview.artifact.read probes miss", async () => {
+    const repoPath = mkdtempSync(join(root, "repo-probe-"));
+    const { mainWorktree: wt } = await server.executeCommand({
+      type: "project.import", repoPath,
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const cmd = JSON.parse(String(init?.body ?? "{}"));
+      try {
+        const result = await server.executeCommand(cmd);
+        return new Response(JSON.stringify({ ok: true, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      } catch (err) {
+        return new Response(JSON.stringify({ ok: false, error: err instanceof Error ? err.message : String(err) }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+    });
+    try {
+      const realDispatch = useFlowStore.getState().dispatchCommand;
+      const dispatchSpy = vi.fn(realDispatch);
+      useFlowStore.setState({
+        serverUrl: `http://${server.host}:${server.port}`,
+        snapshot: server.store.getSnapshot(),
+        connected: true,
+        selectedWorktreeId: wt.id,
+        activeNav: "workspace",
+        lastError: null,
+        dispatchCommand: dispatchSpy,
+      });
+
+      const tools: SessionToolEvent[] = [
+        {
+          id: "tool-missing", name: "Bash", summary: "check screenshot", status: "done",
+          outputPreview: "missing 余额.png",
+        },
+      ];
+
+      render(createElement(ToolActivity, {
+        tools,
+        wt: { id: wt.id, path: wt.path, projectId: wt.projectId },
+        details: activityState(new Set(), "msg-probe"),
+      }));
+
+      await waitFor(() => {
+        expect(fetchSpy).toHaveBeenCalled();
+        expect(dispatchSpy).toHaveBeenCalledWith(expect.objectContaining({
+          type: "uiReview.artifact.read",
+          source: { relativePath: "余额.png" },
+        }));
+      });
+      await waitFor(() => {
+        expect(screen.queryByRole("list", { name: "本轮工作区图像缩略图" })).toBeNull();
+      });
+      expect(useFlowStore.getState().lastError).toBeNull();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });

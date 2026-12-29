@@ -363,6 +363,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       ? AbortSignal.timeout(10_000) : undefined;
     const localGitError = cmd.type.startsWith("worktree.history") || cmd.type.startsWith("delivery.") ||
       /^worktree\.(catalog|compare|mergePatch|localChanges|mergeState|stagedPatch|conflictFile|integrate)$/.test(cmd.type);
+    const localUiArtifactError = cmd.type === "uiReview.artifact.read" || cmd.type === "uiReview.artifacts.scan";
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
     const res = await fetch(`${serverUrl}/api/command`, {
       method: "POST",
@@ -375,7 +376,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       const message = "无法连接本地运行时，请稍后重试。";
       if ((localGitError || panelQuery) && !signal?.aborted) throw new Error(message);
       const localFileError = ["files.list", "files.find", "files.read", "files.search", "files.check", "files.checkOpen", "files.symbols"].includes(cmd.type);
-      if (!localFileError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight" && !signal?.aborted) {
+      if (!localFileError && !localUiArtifactError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight" && !signal?.aborted) {
         set({ lastError: message, surfaceError: null });
       }
       throw error;
@@ -394,7 +395,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (cmd.type === "session.fork" && payload.code === "history-fork") throw new HistoryForkRequired(errMsg);
       if (cmd.type === "session.rewind" || cmd.type === "session.rewind.preview") throw new Error(errMsg);
       if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);
-      if (!cmd.type.startsWith("files.") && !localGitError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight") {
+      if (!cmd.type.startsWith("files.") && !localGitError && !localUiArtifactError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight") {
         set({ lastError: errMsg, surfaceError: null });
       }
       throw new Error(errMsg);
