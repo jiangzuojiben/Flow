@@ -795,12 +795,39 @@ export interface EpicLandPolicy {
   mode: "squash" | "merge";
   cleanupWorktree: boolean;
   verifyCommand?: string;
+  autoResolveConflicts?: boolean;
 }
 
 export type EpicDeliveryStatus =
   | "unavailable" | "no_changes" | "ready" | "base_dirty" | "conflict" | "blocked" | "landed";
 
 export type EpicLandedSource = "local" | "squash_equivalent" | "patch_equivalent";
+
+export type MergeTrainPhase =
+  | "queued"
+  | "preflight"
+  | "rebasing"
+  | "ai_resolving"
+  | "verifying"
+  | "landing"
+  | "cleanup";
+
+export interface MergeTrainEntry {
+  projectId: string;
+  epicId: string;
+  worktreeId?: string;
+  branch?: string;
+  baseBranch?: string;
+  /** 1-based FIFO position within the project's merge train (1 = currently active). */
+  position: number;
+  phase: MergeTrainPhase;
+  autoResolveConflicts: boolean;
+  sessionId?: string;
+  conflictFiles?: string[];
+  origHead?: string;
+  enqueuedAt: string;
+  updatedAt: string;
+}
 
 export interface EpicDeliveryState {
   projectId: string;
@@ -822,6 +849,10 @@ export interface EpicDeliveryState {
   mode?: EpicLandPolicy["mode"];
   cleanedUp?: boolean;
   cleanupError?: string;
+  train?: MergeTrainEntry;
+  gateId?: string;
+  aiConflictSessionId?: string;
+  rolledBackTo?: string;
 }
 
 export interface EpicAutoRunRecord {
@@ -835,6 +866,7 @@ export interface EpicAutoRunRecord {
   completedTicketIds: string[];
   verifiedHead?: string;
   delivery?: EpicDeliveryState;
+  train?: MergeTrainEntry;
   lastError?: string;
   updatedAt: string;
 }
@@ -886,6 +918,7 @@ export interface AppStateSnapshot {
   ticketVerifications?: TicketVerificationRecord[];
   uiReviewItems: UiReviewItemRecord[];
   epicAutoRuns?: EpicAutoRunRecord[];
+  mergeTrains?: MergeTrainEntry[];
   teamHub: TeamHubStatus;
   localTempTickets: LocalTempTicketRecord[];
   decisionGates: DecisionGateRecord[];

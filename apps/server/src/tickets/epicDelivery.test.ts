@@ -499,4 +499,347 @@ describe("Epic delivery", () => {
     expect(git(source, "rev-parse", "HEAD")).toBe(headBeforeConflict);
     expect(turns).toHaveBeenCalledTimes(1);
   }, 60_000);
+
+  it("enforces strict project-level FIFO merge train order and exposes queue positions and phases", async () => {
+    const { project, main, source, manager } = await prepare(true);
+    const run = server!.executeCommand;
+    const wtB = await manager.createIsolatedWorktree({ project, name: "epic-e-04", parentWorktreeId: "base" });
+    const wtC = await manager.createIsolatedWorktree({ project, name: "epic-e-05", parentWorktreeId: "base" });
+    store.insertWorktree(wtB);
+    store.insertWorktree(wtC);
+
+    const { ticketEpics: [epicA], teamTickets: [ticketA] } = store.getSnapshot();
+    const orderFile = join(root, "land-order.txt");
+    const gateFlag = join(root, "release-a.flag");
+    store.replaceTickets(project.id, [
+      epicA,
+      { ...epicA, id: "E-04", title: "母单 B" },
+      { ...epicA, id: "E-05", title: "母单 C" },
+    ], [
+      { ...ticketA, status: "done" },
+      { ...ticketA, epicId: "E-04", id: "E-04-T1", status: "done", worktreeId: wtB.id, branch: wtB.branch },
+      { ...ticketA, epicId: "E-05", id: "E-05-T1", status: "done", worktreeId: wtC.id, branch: wtC.branch },
+    ], "test.setup");
+
+    // Advance main so E-03 enters rebasing -> verifying and pauses briefly while E-04 & E-05 queue behind it
+    commitFile(main, "base-step.txt", "base\n");
+    commitFile(source, "a.txt", "A\n");
+    commitFile(wtB.path, "b.txt", "B\n");
+    commitFile(wtC.path, "c.txt", "C\n");
+
+    const toJs = (p: string) => `'${p.replace(/\\/g, "/")}'`;
+    const waitAndRecord = (name: string, waitForFlag: boolean) =>
+      `node -e "const fs=require('fs');${waitForFlag ? `const end=Date.now()+15000;while(!fs.existsSync(${toJs(gateFlag)})&&Date.now()<end){}` : ""}fs.appendFileSync(${toJs(orderFile)},'${name}\\n')"`;
+
+    await run({
+      type: "ticket.epic.policy.set",
+      ...target,
+      policy: { mode: "merge", verifyCommand: waitAndRecord("E-03", true) },
+    });
+    await run({
+      type: "ticket.epic.policy.set",
+      projectId: project.id,
+      epicId: "E-04",
+      policy: { mode: "merge", verifyCommand: waitAndRecord("E-04", false) },
+    });
+    await run({
+      type: "ticket.epic.policy.set",
+      projectId: project.id,
+      epicId: "E-05",
+      policy: { mode: "merge", verifyCommand: waitAndRecord("E-05", false) },
+    });
+
+    const pA = run({ type: "ticket.epic.land", ...target });
+    // Wait until E-03 enters the verifying phase before enqueueing E-04 and E-05 in strict FIFO order
+    await vi.waitFor(async () => {
+      const { entries } = await run({ type: "ticket.epic.train.list", projectId: project.id });
+      expect(entries).toMatchObject([{ epicId: "E-03", position: 1, phase: "verifying" }]);
+    }, { timeout: 10_000 });
+
+    const pB = run({ type: "ticket.epic.land", projectId: project.id, epicId: "E-04" });
+    await vi.waitFor(async () => {
+      const { entries } = await run({ type: "ticket.epic.train.list", projectId: project.id });
+      expect(entries.map(e => [e.epicId, e.position, e.phase])).toEqual([
+        ["E-03", 1, "verifying"],
+        ["E-04", 2, "queued"],
+      ]);
+    }, { timeout: 5_000 });
+
+    const pC = run({ type: "ticket.epic.land", projectId: project.id, epicId: "E-05" });
+    await vi.waitFor(async () => {
+      const { entries } = await run({ type: "ticket.epic.train.list", projectId: project.id });
+      expect(entries.map(e => [e.epicId, e.position, e.phase])).toEqual([
+        ["E-03", 1, "verifying"],
+        ["E-04", 2, "queued"],
+        ["E-05", 3, "queued"],
+      ]);
+    }, { timeout: 5_000 });
+
+    // Snapshot & inspect also expose the live merge train state
+    expect(store.getSnapshot().mergeTrains?.map(e => [e.epicId, e.position, e.phase])).toEqual([
+      ["E-03", 1, "verifying"],
+      ["E-04", 2, "queued"],
+      ["E-05", 3, "queued"],
+    ]);
+    const inspectedB = await run({ type: "ticket.epic.delivery.inspect", projectId: project.id, epicId: "E-04" });
+    expect(inspectedB.delivery.train).toMatchObject({ epicId: "E-04", position: 2, phase: "queued" });
+
+    // Release E-03 and verify strict FIFO landing alignment: E-03 -> E-04 -> E-05
+    writeFileSync(gateFlag, "go");
+    const [resA, resB, resC] = await Promise.all([pA, pB, pC]);
+    expect(resA.delivery).toMatchObject({ status: "landed", mode: "merge" });
+    expect(resB.delivery).toMatchObject({ status: "landed", mode: "merge", baseCommit: resA.delivery.landedCommit });
+    expect(resC.delivery).toMatchObject({ status: "landed", mode: "merge", baseCommit: resB.delivery.landedCommit });
+    expect(readFileSync(orderFile, "utf8").trim().split(/\r?\n/)).toEqual(["E-03", "E-04", "E-05"]);
+    expect((await run({ type: "ticket.epic.train.list", projectId: project.id })).entries).toEqual([]);
+    expect(store.getSnapshot().mergeTrains).toBeUndefined();
+    expect(existsSync(join(main, "a.txt"))).toBe(true);
+    expect(existsSync(join(main, "b.txt"))).toBe(true);
+    expect(existsSync(join(main, "c.txt"))).toBe(true);
+  }, 60_000);
+
+  it("auto-resolves rebase text conflict in 1 controlled AI turn and passes default npm run typecheck gate", async () => {
+    const { project, main, source, wt } = await prepare(true);
+    const run = server!.executeCommand;
+
+    // Seed package.json with a typecheck script and shared registry.ts on main, then branch E-03 from it
+    writeFileSync(
+      join(main, "package.json"),
+      JSON.stringify({
+        name: "train-test",
+        scripts: {
+          typecheck: `node -e "const fs=require('fs');const c=fs.readFileSync('registry.ts','utf8');if(!c.includes('ENTRY_A')||!c.includes('ENTRY_B'))process.exit(1);"`,
+        },
+      }),
+    );
+    writeFileSync(join(main, "registry.ts"), "export const REGISTRY = [\n  'BASE',\n];\n");
+    git(main, "add", "-A");
+    git(main, "commit", "-m", "chore: seed registry and typecheck");
+    const seededBase = git(main, "rev-parse", "HEAD");
+
+    // Re-point epic worktree to seededBase cleanly before diverging
+    git(source, "reset", "--hard", seededBase);
+    store.db.prepare("UPDATE worktrees SET base_commit = ? WHERE id = ?").run(seededBase, wt.id);
+
+    // Diverge both main and epic on registry.ts (classic registry text conflict)
+    writeFileSync(join(main, "registry.ts"), "export const REGISTRY = [\n  'BASE',\n  'ENTRY_A',\n];\n");
+    git(main, "add", "registry.ts");
+    git(main, "commit", "-m", "feat(main): register ENTRY_A");
+    const latestMain = git(main, "rev-parse", "HEAD");
+
+    writeFileSync(join(source, "registry.ts"), "export const REGISTRY = [\n  'BASE',\n  'ENTRY_B',\n];\n");
+    git(source, "add", "registry.ts");
+    git(source, "commit", "-m", "feat(E-03-T1): register ENTRY_B");
+    const origHead = git(source, "rev-parse", "HEAD");
+
+    const { ticketEpics, teamTickets: [ticket] } = store.getSnapshot();
+    store.replaceTickets(project.id, ticketEpics, [{
+      ...ticket,
+      status: "done",
+      title: "注册 ENTRY_B",
+      useCase: "在 registry.ts 中新增 ENTRY_B 条目",
+      agentSpec: { providerId: "mock" },
+    }], "test.setup");
+
+    const { policy } = await run({
+      type: "ticket.epic.policy.set",
+      ...target,
+      policy: { mode: "merge", autoResolveConflicts: true },
+    });
+    expect(policy.autoResolveConflicts).toBe(true);
+
+    let observedTrainDuringAi: unknown;
+    let capturedPrompt = "";
+    const turns = vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockImplementation(async (req, emit) => {
+      expect(req.cwd).toBe(source);
+      capturedPrompt = req.prompt;
+      observedTrainDuringAi = (await run({ type: "ticket.epic.train.list", projectId: project.id })).entries;
+      // Resolve registry.ts semantically keeping BOTH ENTRY_A and ENTRY_B, then continue rebase
+      writeFileSync(
+        join(req.cwd, "registry.ts"),
+        "export const REGISTRY = [\n  'BASE',\n  'ENTRY_A',\n  'ENTRY_B',\n];\n",
+      );
+      git(req.cwd, "add", "registry.ts");
+      execFileSync("git", ["rebase", "--continue"], {
+        cwd: req.cwd,
+        env: { ...process.env, GIT_EDITOR: "true" },
+        windowsHide: true,
+        stdio: "pipe",
+      });
+      const result = { outputText: "resolved registry.ts conflict", exitCode: 0, durationMs: 5 };
+      emit({ type: "text_delta", text: result.outputText });
+      emit({ type: "turn_done", ...result });
+      return result;
+    });
+
+    const { delivery } = await run({ type: "ticket.epic.land", ...target });
+    expect(turns).toHaveBeenCalledTimes(1);
+    expect(capturedPrompt).toContain("feat(main): register ENTRY_A");
+    expect(capturedPrompt).toContain("E-03-T1");
+    expect(capturedPrompt).toContain("registry.ts");
+    expect(capturedPrompt).toContain("严禁触碰主工作区");
+    expect(capturedPrompt).toContain("git push");
+    expect(observedTrainDuringAi).toMatchObject([{
+      epicId: "E-03",
+      position: 1,
+      phase: "ai_resolving",
+      autoResolveConflicts: true,
+      origHead,
+      conflictFiles: ["registry.ts"],
+      sessionId: expect.any(String),
+    }]);
+
+    expect(delivery).toMatchObject({
+      status: "landed",
+      mode: "merge",
+      baseCommit: latestMain,
+      aiConflictSessionId: expect.any(String),
+    });
+    expect(readFileSync(join(main, "registry.ts"), "utf8")).toContain("ENTRY_A");
+    expect(readFileSync(join(main, "registry.ts"), "utf8")).toContain("ENTRY_B");
+    expect(git(main, "status", "--porcelain")).toBe("");
+    expect(store.getSnapshot().decisionGates).toHaveLength(0);
+  }, 60_000);
+
+  it.each([
+    {
+      name: "rebase left unfinished",
+      expectedError: /中间态/,
+      act: () => {
+        // Leave rebase-merge in place without resolving
+      },
+    },
+    {
+      name: "leftover conflict markers committed",
+      expectedError: /冲突标记|diff --check/,
+      act: (cwd: string) => {
+        writeFileSync(cwd + "/registry.ts", "<<<<<<< HEAD\nENTRY_A\n=======\nENTRY_B\n>>>>>>> epic\n");
+        git(cwd, "add", "registry.ts");
+        execFileSync("git", ["rebase", "--continue"], {
+          cwd,
+          env: { ...process.env, GIT_EDITOR: "true" },
+          windowsHide: true,
+          stdio: "pipe",
+        });
+      },
+    },
+    {
+      name: "unclean working tree after rebase",
+      expectedError: /clean/,
+      act: (cwd: string) => {
+        writeFileSync(
+          cwd + "/registry.ts",
+          "export const REGISTRY = [\n  'BASE',\n  'ENTRY_A',\n  'ENTRY_B',\n];\n",
+        );
+        git(cwd, "add", "registry.ts");
+        execFileSync("git", ["rebase", "--continue"], {
+          cwd,
+          env: { ...process.env, GIT_EDITOR: "true" },
+          windowsHide: true,
+          stdio: "pipe",
+        });
+        writeFileSync(cwd + "/stray-untracked.txt", "leftover\n");
+      },
+    },
+    {
+      name: "verifyCommand fails",
+      expectedError: /验收命令失败/,
+      act: (cwd: string) => {
+        // Syntactically clean rebase without markers, but drops ENTRY_A so typecheck fails
+        writeFileSync(cwd + "/registry.ts", "export const REGISTRY = [\n  'BASE',\n  'ENTRY_B',\n];\n");
+        git(cwd, "add", "registry.ts");
+        execFileSync("git", ["rebase", "--continue"], {
+          cwd,
+          env: { ...process.env, GIT_EDITOR: "true" },
+          windowsHide: true,
+          stdio: "pipe",
+        });
+      },
+    },
+    {
+      name: "AI aborts rebase so latest base is missing",
+      expectedError: /未包含最新基准提交/,
+      act: (cwd: string) => {
+        git(cwd, "rebase", "--abort");
+      },
+    },
+  ])("losslessly rolls back to origHead and creates DecisionGate when AI gate fails: $name", async ({ expectedError, act }) => {
+    const { project, main, source, wt } = await prepare(true);
+    const run = server!.executeCommand;
+
+    writeFileSync(
+      join(main, "package.json"),
+      JSON.stringify({
+        name: "train-rollback-test",
+        scripts: {
+          typecheck: `node -e "const fs=require('fs');const c=fs.readFileSync('registry.ts','utf8');if(!c.includes('ENTRY_A')||!c.includes('ENTRY_B'))process.exit(1);"`,
+        },
+      }),
+    );
+    writeFileSync(join(main, "registry.ts"), "export const REGISTRY = [\n  'BASE',\n];\n");
+    git(main, "add", "-A");
+    git(main, "commit", "-m", "chore: seed");
+    const seededBase = git(main, "rev-parse", "HEAD");
+    git(source, "reset", "--hard", seededBase);
+    store.db.prepare("UPDATE worktrees SET base_commit = ? WHERE id = ?").run(seededBase, wt.id);
+
+    writeFileSync(join(main, "registry.ts"), "export const REGISTRY = [\n  'BASE',\n  'ENTRY_A',\n];\n");
+    git(main, "add", "registry.ts");
+    git(main, "commit", "-m", "feat: ENTRY_A");
+
+    writeFileSync(join(source, "registry.ts"), "export const REGISTRY = [\n  'BASE',\n  'ENTRY_B',\n];\n");
+    git(source, "add", "registry.ts");
+    git(source, "commit", "-m", "feat: ENTRY_B");
+    const origHead = git(source, "rev-parse", "HEAD");
+    const mainBefore = snapshot(main);
+
+    const { ticketEpics, teamTickets: [ticket] } = store.getSnapshot();
+    store.replaceTickets(project.id, ticketEpics, [{
+      ...ticket,
+      status: "done",
+      agentSpec: { providerId: "mock" },
+    }], "test.setup");
+
+    await run({
+      type: "ticket.epic.policy.set",
+      ...target,
+      policy: { mode: "merge", autoResolveConflicts: true },
+    });
+
+    vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockImplementation(async (req, emit) => {
+      act(req.cwd);
+      const result = { outputText: "attempted", exitCode: 0, durationMs: 2 };
+      emit({ type: "text_delta", text: result.outputText });
+      emit({ type: "turn_done", ...result });
+      return result;
+    });
+
+    const { delivery } = await run({ type: "ticket.epic.land", ...target });
+    expect(delivery).toMatchObject({
+      status: "conflict",
+      headCommit: origHead,
+      rolledBackTo: origHead,
+      conflictFiles: ["registry.ts"],
+      gateId: expect.any(String),
+      reason: expect.stringMatching(expectedError),
+    });
+
+    // Lossless rollback verified: origHead restored, branch intact, clean, no rebase state, main untouched
+    expect(git(source, "rev-parse", "HEAD")).toBe(origHead);
+    expect(git(source, "branch", "--show-current")).toBe(wt.branch);
+    expect(git(source, "status", "--porcelain")).toBe("");
+    expect(existsSync(join(git(source, "rev-parse", "--absolute-git-dir"), "rebase-merge"))).toBe(false);
+    expect(snapshot(main)).toEqual(mainBefore);
+
+    // DecisionGate created and linked
+    const gates = store.getSnapshot().decisionGates;
+    expect(gates).toHaveLength(1);
+    expect(gates[0]).toMatchObject({
+      id: delivery.gateId,
+      status: "needs_you",
+      title: expect.stringContaining("E-03"),
+      question: expect.stringContaining(origHead.slice(0, 8)),
+      evidenceSummary: expect.stringContaining("registry.ts"),
+    });
+  }, 60_000);
 });

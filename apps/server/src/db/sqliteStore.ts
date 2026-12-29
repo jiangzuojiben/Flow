@@ -13,6 +13,7 @@ import type {
   FlowCommand,
   FlowCommandResultMap,
   MainPreviewRecord,
+  MergeTrainEntry,
   PlanRecord,
   ProjectRecord,
   RoleBotRecord,
@@ -130,6 +131,7 @@ export class FlowSqliteStore {
   teamHub: TeamHubStatus = { paired: false, connected: false, members: [] };
   private liveTerminalsProvider: () => TerminalSessionRecord[] = () => [];
   private epicAutoRunsProvider: () => EpicAutoRunRecord[] = () => [];
+  private mergeTrainsProvider: () => MergeTrainEntry[] = () => [];
   private dispatchesProvider: () => NonNullable<AppStateSnapshot["dispatches"]> = () => [];
   private liveTurn: (sessionId: string) => AgentSessionRecord["turn"] = () => undefined;
 
@@ -730,6 +732,10 @@ export class FlowSqliteStore {
 
   setEpicAutoRunsProvider(provider: () => EpicAutoRunRecord[]): void {
     this.epicAutoRunsProvider = provider;
+  }
+
+  setMergeTrainsProvider(provider: () => MergeTrainEntry[]): void {
+    this.mergeTrainsProvider = provider;
   }
 
   setDispatchesProvider(provider: FlowSqliteStore["dispatchesProvider"]): void {
@@ -3265,6 +3271,7 @@ export class FlowSqliteStore {
 
     const queues = queuePreviews(this.db);
     const epicAutoRuns = this.epicAutoRunsProvider();
+    const mergeTrains = this.mergeTrainsProvider();
     const dispatches = this.dispatchesProvider();
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
@@ -3290,6 +3297,7 @@ export class FlowSqliteStore {
       ticketVerifications: this.listTicketVerifications(),
       uiReviewItems: this.listAllUiReviews(),
       ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
+      ...(mergeTrains.length ? { mergeTrains } : {}),
       ...(dispatches.length ? { dispatches } : {}),
       teamHub: this.teamHub,
       localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()

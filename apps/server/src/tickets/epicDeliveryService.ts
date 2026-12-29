@@ -1,13 +1,29 @@
-import { existsSync, readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { EpicAutoRunRecord, EpicDeliveryState, EpicLandPolicy, FlowCommand, ProjectRecord, WorktreeRecord } from "@flow/shared";
+import { agentPolicy, canLaunch, chooseAgent } from "@flow/shared";
+import type {
+  AgentProviderId,
+  EpicAutoRunRecord,
+  EpicDeliveryState,
+  EpicLandPolicy,
+  FlowCommand,
+  MergeTrainEntry,
+  MergeTrainPhase,
+  ProjectRecord,
+  TeamTicketRecord,
+  TicketEpicRecord,
+  WorktreeRecord,
+} from "@flow/shared";
+import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { DeliveryConflictError, type GitWorktreeManager } from "../git/worktreeManager.js";
 import { runGit } from "../git/runGit.js";
+import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions/agentSessionService.js";
 import { runCommand } from "../workflow/runCommand.js";
 
 type Target = { projectId: string; epicId: string };
-type LandOptions = Partial<Pick<EpicLandPolicy, "mode" | "cleanupWorktree">>;
+type LandOptions = Partial<Pick<EpicLandPolicy, "mode" | "cleanupWorktree" | "autoResolveConflicts">>;
 type Checkout = Awaited<ReturnType<GitWorktreeManager["deliveryCheckout"]>>;
 type RebaseResult = {
   worktreeId: string;
@@ -15,6 +31,12 @@ type RebaseResult = {
   headCommit: string;
   verifiedHead?: string;
   conflictFiles?: string[];
+  origHead?: string;
+  aiResolved?: boolean;
+  aiAttempted?: boolean;
+  aiSessionId?: string;
+  rolledBack?: boolean;
+  failureReason?: string;
 };
 type AutoDelivery = {
   run: EpicAutoRunRecord;
@@ -22,12 +44,73 @@ type AutoDelivery = {
   policy: EpicLandPolicy;
   verifiedTickets?: ReadonlyMap<string, string>;
 };
+type DeliverySessions = Pick<
+  AgentSessionService,
+  "createSession" | "sendMessage" | "waitForTurnIdle" | "listMessages" | "abortTurn"
+>;
+
+interface TrainSlot {
+  projectId: string;
+  epicId: string;
+  worktreeId?: string;
+  branch?: string;
+  baseBranch?: string;
+  phase: MergeTrainPhase;
+  autoResolveConflicts: boolean;
+  sessionId?: string;
+  conflictFiles?: string[];
+  origHead?: string;
+  enqueuedAt: string;
+  updatedAt: string;
+  turnReady: Promise<void>;
+  grantTurn: () => void;
+  cancelTurn: (error: unknown) => void;
+}
+
+class AiRebaseGateError extends Error {
+  constructor(
+    message: string,
+    readonly conflictFiles: string[],
+    readonly origHead: string,
+    readonly gateId: string,
+    readonly sessionId?: string,
+  ) {
+    super(message);
+    this.name = "AiRebaseGateError";
+  }
+}
+
 const defaults: EpicLandPolicy = { autoLand: false, mode: "squash", cleanupWorktree: false };
+const DEFAULT_AI_REBASE_VERIFY_COMMAND = "npm run typecheck";
+const DIFF_CHECK_WHITESPACE_CONFIG =
+  "core.whitespace=-trailing-space,-space-before-tab,-blank-at-eof,-blank-at-eol,-cr-at-eol";
+const REBASE_AND_MERGE_MARKERS = [
+  "rebase-merge",
+  "rebase-apply",
+  "MERGE_HEAD",
+  "CHERRY_PICK_HEAD",
+  "REVERT_HEAD",
+  "sequencer",
+] as const;
+
+const TRAIN_PHASE_LABELS: Record<MergeTrainPhase, string> = {
+  queued: "排队等待合入列车",
+  preflight: "合入列车预检中",
+  rebasing: "合入列车变基对齐最新基准分支中",
+  ai_resolving: "合入列车 AI 受控变基解冲突中",
+  verifying: "合入列车编译与门禁校验中",
+  landing: "合入列车写入基准分支中",
+  cleanup: "合入列车清理隔离工作树中",
+};
 
 function validatePolicy(policy: EpicLandPolicy) {
-  if ((policy.mode !== "squash" && policy.mode !== "merge") ||
-      typeof policy.cleanupWorktree !== "boolean" || typeof policy.autoLand !== "boolean" ||
-      (policy.verifyCommand !== undefined && typeof policy.verifyCommand !== "string")) {
+  if (
+    (policy.mode !== "squash" && policy.mode !== "merge") ||
+    typeof policy.cleanupWorktree !== "boolean" ||
+    typeof policy.autoLand !== "boolean" ||
+    (policy.verifyCommand !== undefined && typeof policy.verifyCommand !== "string") ||
+    (policy.autoResolveConflicts !== undefined && typeof policy.autoResolveConflicts !== "boolean")
+  ) {
     throw new Error("无效的母单合入策略。");
   }
   return policy;
@@ -37,8 +120,46 @@ function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
 }
 
+function describeTrainEntry(entry: MergeTrainEntry): string {
+  const label = TRAIN_PHASE_LABELS[entry.phase];
+  return entry.position > 1 ? `${label}（队列第 ${entry.position} 位）` : `${label}（队列第 1 位）`;
+}
+
+function resolveAiRebaseVerifyCommands(policy: EpicLandPolicy, tickets: TeamTicketRecord[]): string[] {
+  const commands = [
+    ...new Set(
+      [...tickets.map(t => t.verifyCommand?.trim()), policy.verifyCommand?.trim()]
+        .filter((cmd): cmd is string => Boolean(cmd)),
+    ),
+  ];
+  return commands.length ? commands : [DEFAULT_AI_REBASE_VERIFY_COMMAND];
+}
+
+function linkAbortSignals(a?: AbortSignal, b?: AbortSignal): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const sources = [a, b].filter((s): s is AbortSignal => Boolean(s));
+  const cleanups: Array<() => void> = [];
+  for (const src of sources) {
+    if (src.aborted) {
+      controller.abort(src.reason ?? new Error("操作已取消"));
+      return { signal: controller.signal, dispose: () => {} };
+    }
+    const onAbort = () => controller.abort(src.reason ?? new Error("操作已取消"));
+    src.addEventListener("abort", onAbort, { once: true });
+    cleanups.push(() => src.removeEventListener("abort", onAbort));
+  }
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      for (const fn of cleanups) fn();
+    },
+  };
+}
+
 export class EpicDeliveryService {
-  private readonly landingByBase = new Map<string, Promise<void>>();
+  private readonly trainByProject = new Map<string, TrainSlot[]>();
+  private readonly closingController = new AbortController();
+  private readonly runVerifyCommand: typeof runCommand;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -48,8 +169,68 @@ export class EpicDeliveryService {
       ensureIdle?: (id: string, owner?: EpicAutoRunRecord) => void;
       beforeCleanup?: (id: string) => Promise<void>;
       refresh?: (id: string) => void;
+      onTrainChanged?: (projectId: string) => void;
+      sessions?: DeliverySessions;
+      adapters?: AgentAdapterRegistry;
+      runVerifyCommand?: typeof runCommand;
     } = {},
-  ) {}
+  ) {
+    this.runVerifyCommand = hooks.runVerifyCommand ?? runCommand;
+  }
+
+  close(): void {
+    if (!this.closingController.signal.aborted) {
+      this.closingController.abort(new Error("服务正在关闭"));
+    }
+  }
+
+  listMergeTrain(projectId?: string): MergeTrainEntry[] {
+    const entries: MergeTrainEntry[] = [];
+    const queues = projectId !== undefined
+      ? (this.trainByProject.get(projectId) ? [this.trainByProject.get(projectId)!] : [])
+      : Array.from(this.trainByProject.values());
+    for (const queue of queues) {
+      queue.forEach((slot, index) => {
+        entries.push(this.snapshotSlot(slot, index + 1));
+      });
+    }
+    return entries;
+  }
+
+  getTrainEntry({ projectId, epicId }: Target): MergeTrainEntry | undefined {
+    const queue = this.trainByProject.get(projectId);
+    if (!queue) return undefined;
+    const index = queue.findIndex(slot => slot.epicId === epicId);
+    return index >= 0 ? this.snapshotSlot(queue[index], index + 1) : undefined;
+  }
+
+  private snapshotSlot(slot: TrainSlot, position: number): MergeTrainEntry {
+    return {
+      projectId: slot.projectId,
+      epicId: slot.epicId,
+      ...(slot.worktreeId ? { worktreeId: slot.worktreeId } : {}),
+      ...(slot.branch ? { branch: slot.branch } : {}),
+      ...(slot.baseBranch ? { baseBranch: slot.baseBranch } : {}),
+      position,
+      phase: slot.phase,
+      autoResolveConflicts: slot.autoResolveConflicts,
+      ...(slot.sessionId ? { sessionId: slot.sessionId } : {}),
+      ...(slot.conflictFiles?.length ? { conflictFiles: [...slot.conflictFiles] } : {}),
+      ...(slot.origHead ? { origHead: slot.origHead } : {}),
+      enqueuedAt: slot.enqueuedAt,
+      updatedAt: slot.updatedAt,
+    };
+  }
+
+  private updateSlot(
+    slot: TrainSlot | undefined,
+    patch: Partial<Pick<TrainSlot, "worktreeId" | "branch" | "baseBranch" | "phase" | "sessionId" | "conflictFiles" | "origHead">>,
+  ): void {
+    if (!slot) return;
+    Object.assign(slot, patch);
+    slot.updatedAt = new Date().toISOString();
+    this.hooks.onTrainChanged?.(slot.projectId);
+  }
 
   // Policies and squash receipts are local events, independent of remote
   // ticket replacement. A recycled short epic ID must not inherit auto-land.
@@ -73,17 +254,43 @@ export class EpicDeliveryService {
 
   setPolicy(cmd: Extract<FlowCommand, { type: "ticket.epic.policy.set" }>) {
     const { key, policy: current } = this.context(cmd);
-    if (!cmd.policy || typeof cmd.policy !== "object" || Array.isArray(cmd.policy) ||
-        Object.keys(cmd.policy).some(k => k !== "verifyCommand" && !Object.hasOwn(defaults, k))) throw new Error("无效的母单合入策略。");
+    if (
+      !cmd.policy ||
+      typeof cmd.policy !== "object" ||
+      Array.isArray(cmd.policy) ||
+      Object.keys(cmd.policy).some(
+        k => k !== "verifyCommand" && k !== "autoResolveConflicts" && !Object.hasOwn(defaults, k),
+      )
+    ) {
+      throw new Error("无效的母单合入策略。");
+    }
     const { mode, ...changes } = cmd.policy;
-    const policy = validatePolicy(mode === "auto_merge"
-      ? { ...current, autoLand: true, mode: "merge", cleanupWorktree: true, ...changes }
-      : { ...current, ...changes, mode: mode === undefined ? current.mode : mode });
+    const policy = validatePolicy(
+      mode === "auto_merge"
+        ? { ...current, autoLand: true, mode: "merge", cleanupWorktree: true, ...changes }
+        : { ...current, ...changes, mode: mode === undefined ? current.mode : mode },
+    );
     this.store.appendEvent("ticket.epic.policy.set", key, { projectId: cmd.projectId, epicId: cmd.epicId, policy });
     return policy;
   }
 
   inspect(target: Target) {
+    const activeTrain = this.getTrainEntry(target);
+    if (activeTrain) {
+      const { policy } = this.context(target);
+      return Promise.resolve<EpicDeliveryState>({
+        projectId: target.projectId,
+        epicId: target.epicId,
+        policy,
+        status: "blocked",
+        reason: describeTrainEntry(activeTrain),
+        worktreeId: activeTrain.worktreeId,
+        branch: activeTrain.branch,
+        baseBranch: activeTrain.baseBranch,
+        conflictFiles: activeTrain.conflictFiles ?? [],
+        train: activeTrain,
+      });
+    }
     return this.evaluate(target);
   }
 
@@ -95,11 +302,159 @@ export class EpicDeliveryService {
   finishAutoRun(auto: AutoDelivery) {
     const { projectId, epicId } = auto.run;
     const options = auto.verifiedTickets?.size && auto.policy.autoLand ? auto.policy : undefined;
-    return this.evaluate({ projectId, epicId }, options, auto);
+    if (!options) {
+      return this.evaluate({ projectId, epicId }, undefined, auto);
+    }
+    return this.enqueueTrainLanding({ projectId, epicId }, options, auto);
   }
 
   land({ projectId, epicId, ...options }: Target & LandOptions) {
-    return this.evaluate({ projectId, epicId }, options);
+    return this.enqueueTrainLanding({ projectId, epicId }, options);
+  }
+
+  private async enqueueTrainLanding(
+    target: Target,
+    land: LandOptions,
+    auto?: AutoDelivery,
+  ): Promise<EpicDeliveryState> {
+    const { projectId, epicId } = target;
+    let initialPolicy: EpicLandPolicy;
+    let initialWorktreeId: string | undefined;
+    let initialBranch: string | undefined;
+    let initialBaseBranch: string | undefined;
+    try {
+      const ctx = this.context(target);
+      initialPolicy = validatePolicy({
+        ...ctx.policy,
+        ...(land.mode !== undefined && { mode: land.mode }),
+        ...(land.cleanupWorktree !== undefined && { cleanupWorktree: land.cleanupWorktree }),
+        ...(land.autoResolveConflicts !== undefined && { autoResolveConflicts: land.autoResolveConflicts }),
+      });
+      const resolved = this.resolveContextSource(projectId, epicId, ctx.snapshot);
+      if (resolved.candidates.length === 1) {
+        const src = resolved.candidates[0];
+        initialWorktreeId = src.id;
+        initialBranch = src.branch;
+        initialBaseBranch = src.baseRef?.trim();
+      }
+    } catch (error) {
+      return {
+        projectId,
+        epicId,
+        policy: { ...defaults },
+        status: "blocked",
+        reason: message(error),
+        conflictFiles: [],
+      };
+    }
+
+    const existing = this.getTrainEntry(target);
+    if (existing) {
+      return {
+        projectId,
+        epicId,
+        policy: initialPolicy,
+        status: "blocked",
+        reason: `该母单已在合入列车中：${describeTrainEntry(existing)}。`,
+        worktreeId: existing.worktreeId ?? initialWorktreeId,
+        branch: existing.branch ?? initialBranch,
+        baseBranch: existing.baseBranch ?? initialBaseBranch,
+        conflictFiles: existing.conflictFiles ?? [],
+        train: existing,
+      };
+    }
+
+    const linked = linkAbortSignals(auto?.signal, this.closingController.signal);
+    const { signal } = linked;
+
+    let queue = this.trainByProject.get(projectId);
+    if (!queue) {
+      queue = [];
+      this.trainByProject.set(projectId, queue);
+    }
+
+    let grantTurn!: () => void;
+    let cancelTurn!: (error: unknown) => void;
+    const turnReady = new Promise<void>((resolve, reject) => {
+      grantTurn = resolve;
+      cancelTurn = reject;
+    });
+    const now = new Date().toISOString();
+    const slot: TrainSlot = {
+      projectId,
+      epicId,
+      worktreeId: initialWorktreeId,
+      branch: initialBranch,
+      baseBranch: initialBaseBranch,
+      phase: "queued",
+      autoResolveConflicts: Boolean(initialPolicy.autoResolveConflicts),
+      enqueuedAt: now,
+      updatedAt: now,
+      turnReady,
+      grantTurn,
+      cancelTurn,
+    };
+
+    const isHead = queue.length === 0;
+    queue.push(slot);
+    if (isHead) {
+      slot.grantTurn();
+    }
+    this.hooks.onTrainChanged?.(projectId);
+
+    let acquiredTurn = false;
+    try {
+      if (!isHead) {
+        if (signal.aborted) {
+          throw signal.reason ?? new Error("合入排队已取消。");
+        }
+        const onAbort = () => {
+          const idx = queue!.indexOf(slot);
+          if (idx > 0) {
+            queue!.splice(idx, 1);
+            this.hooks.onTrainChanged?.(projectId);
+            slot.cancelTurn(signal.reason ?? new Error("合入排队已取消。"));
+          }
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        try {
+          await slot.turnReady;
+        } finally {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+      acquiredTurn = true;
+      signal.throwIfAborted();
+      this.updateSlot(slot, { phase: "preflight" });
+      return await this.evaluate(target, land, auto, slot, signal);
+    } catch (error) {
+      return {
+        projectId,
+        epicId,
+        policy: initialPolicy,
+        status: "blocked",
+        reason: message(error),
+        worktreeId: slot.worktreeId,
+        branch: slot.branch,
+        baseBranch: slot.baseBranch,
+        conflictFiles: slot.conflictFiles ?? [],
+      };
+    } finally {
+      linked.dispose();
+      const currentQueue = this.trainByProject.get(projectId);
+      if (currentQueue) {
+        const idx = currentQueue.indexOf(slot);
+        if (idx >= 0) {
+          currentQueue.splice(idx, 1);
+        }
+        if (currentQueue.length === 0) {
+          this.trainByProject.delete(projectId);
+        } else if (acquiredTurn && idx === 0) {
+          currentQueue[0].grantTurn();
+        }
+      }
+      this.hooks.onTrainChanged?.(projectId);
+    }
   }
 
   async cleanupEpic({ projectId, epicId }: Target): Promise<EpicDeliveryState> {
@@ -131,7 +486,7 @@ export class EpicDeliveryService {
     if (typeof this.worktrees.assertManagedPath === "function") {
       this.worktrees.assertManagedPath(source);
     }
-    if (this.operations.has(source.id) || run?.status === "running" ||
+    if (this.operations.has(source.id) || this.getTrainEntry({ projectId, epicId }) || run?.status === "running" ||
         (!this.hooks.ensureIdle && this.store.hasRunningTasks(source.id))) {
       throw new Error("母单隔离工作树仍有任务正在进行，请稍后再试。");
     }
@@ -281,13 +636,22 @@ export class EpicDeliveryService {
     return undefined;
   }
 
-  private async evaluate({ projectId, epicId }: Target, land?: LandOptions, auto?: AutoDelivery): Promise<EpicDeliveryState> {
+  private async evaluate(
+    { projectId, epicId }: Target,
+    land?: LandOptions,
+    auto?: AutoDelivery,
+    slot?: TrainSlot,
+    trainSignal?: AbortSignal,
+  ): Promise<EpicDeliveryState> {
     const { snapshot, project, epic, key, policy, previous, rebase } = this.context({ projectId, epicId });
-    const { mode, cleanupWorktree } = validatePolicy({
+    const effectivePolicy = validatePolicy({
       ...policy,
       ...(land?.mode !== undefined && { mode: land.mode }),
       ...(land?.cleanupWorktree !== undefined && { cleanupWorktree: land.cleanupWorktree }),
+      ...(land?.autoResolveConflicts !== undefined && { autoResolveConflicts: land.autoResolveConflicts }),
     });
+    const { mode, cleanupWorktree } = effectivePolicy;
+    const autoResolveConflicts = Boolean(effectivePolicy.autoResolveConflicts);
     const state: EpicDeliveryState = { projectId, epicId, policy, status: "unavailable", conflictFiles: [] };
     if (!project.isGitRepo) return { ...state, reason: "当前项目不是 Git 仓库。" };
     const { run, tickets, ids, checkouts, candidates } = this.resolveContextSource(projectId, epicId, snapshot);
@@ -312,6 +676,7 @@ export class EpicDeliveryService {
     state.worktreeId = source.id;
     state.branch = source.branch;
     state.baseBranch = baseBranch;
+    this.updateSlot(slot, { worktreeId: source.id, branch: source.branch, baseBranch });
     const base = checkouts.find(w => source.parentWorktreeId ? w.id === source.parentWorktreeId : w.isMainCheckout);
     if (base) state.baseWorktreeId = base.id;
     if (!baseBranch || baseBranch.startsWith("-") || source.branch === baseBranch || baseBranch === "flow-tickets") {
@@ -328,22 +693,24 @@ export class EpicDeliveryService {
 
     const lockedIds = land && base ? [base.id, source.id] : [];
     const checkIds = land && base ? [base.id, source.id] : [source.id];
-    let release: (() => void) | undefined;
+    let acquiredLocks = false;
     try {
-      // Sibling epics may finish together. Re-read the entire context after the
-      // previous landing, but still reject duplicate requests for the same source.
-      const pending = land && base ? this.landingByBase.get(base.id) : undefined;
-      if (land && base && pending && !this.operations.has(source.id)) {
-        await pending;
-        auto?.signal.throwIfAborted();
-        return this.evaluate({ projectId, epicId }, land, auto);
-      }
       if (auto && source.id !== auto.run.worktreeId) throw new Error("母单隔离工作树已变化。");
       if (auto && land && (!base || !base.isMainCheckout || base.branch !== project.defaultBranch)) {
         throw new Error(`自动合入仅支持项目主工作区的 ${project.defaultBranch} 分支。`);
       }
+      const isSameAutoRun = Boolean(
+        auto &&
+        run &&
+        (run === auto.run || (
+          run.projectId === auto.run.projectId &&
+          run.epicId === auto.run.epicId &&
+          run.worktreeId === auto.run.worktreeId &&
+          run.updatedAt === auto.run.updatedAt
+        )),
+      );
       for (const id of checkIds) {
-        if (this.operations.has(id) || (run?.status === "running" && run !== auto?.run) ||
+        if (this.operations.has(id) || (run?.status === "running" && !isSameAutoRun) ||
             (!this.hooks.ensureIdle && this.store.hasRunningTasks(id))) {
           throw new Error(land ? "母单或基准工作区仍有任务正在进行，请稍后再试。" : "母单隔离工作树仍有任务正在进行，请稍后再试。");
         }
@@ -351,7 +718,7 @@ export class EpicDeliveryService {
       }
       if (land && base) {
         lockedIds.forEach(id => this.operations.add(id));
-        this.landingByBase.set(base.id, new Promise<void>(resolve => { release = resolve; }));
+        acquiredLocks = true;
       }
       if (land && base?.isMainCheckout) {
         const activePreview = snapshot.mainPreviews?.find(p => p.projectId === projectId);
@@ -407,8 +774,46 @@ export class EpicDeliveryService {
           rebase.headCommit === from.head && rebase.baseCommit === target.head) {
         throw new DeliveryConflictError("变基发生冲突，已中止，请在隔离工作树中解决。", rebase.conflictFiles);
       }
-      const preview = await this.worktrees.previewDelivery(base ?? { path: project.repoPath }, source, target, from);
-      if (preview.tree === target.tree) {
+
+      const verified = auto?.verifiedTickets ?? new Map(tickets.map(t => [t.id, t.updatedAt]));
+      const signal = trainSignal ?? auto?.signal ?? this.closingController.signal;
+      const beforeMerge = () => {
+        signal.throwIfAborted();
+        const latest = this.context({ projectId, epicId });
+        const current = latest.snapshot.teamTickets.filter(t => t.projectId === projectId && t.epicId === epicId);
+        if (
+          latest.key !== key ||
+          (auto && (
+            !latest.policy.autoLand ||
+            latest.policy.mode !== mode ||
+            latest.policy.cleanupWorktree !== cleanupWorktree ||
+            Boolean(latest.policy.autoResolveConflicts) !== Boolean(auto.policy.autoResolveConflicts)
+          )) ||
+          latest.policy.verifyCommand !== (auto ? auto.policy : policy).verifyCommand ||
+          current.length !== verified.size ||
+          current.some(t =>
+            verified.get(t.id) !== t.updatedAt ||
+            (auto && t.status !== "done" && !(t.status === "in_review" && auto.run.completedTicketIds.includes(t.id)))
+          )
+        ) {
+          throw new Error("母单策略或子单状态已变化，请重新核对后合入。");
+        }
+      };
+
+      const advanced = source.baseCommit !== target.head;
+      let preview: { sourceTree: string; tree: string } | undefined;
+      let previewConflict: DeliveryConflictError | undefined;
+      try {
+        preview = await this.worktrees.previewDelivery(base ?? { path: project.repoPath }, source, target, from);
+      } catch (error) {
+        if (error instanceof DeliveryConflictError && land && base && targetCheckout && autoResolveConflicts) {
+          previewConflict = error;
+        } else {
+          throw error;
+        }
+      }
+
+      if (preview && preview.tree === target.tree) {
         if (hasCommitsSinceBase) {
           return this.equivalentLandedState(state, target.head, "squash_equivalent");
         }
@@ -418,7 +823,6 @@ export class EpicDeliveryService {
       // must not be bypassed just because the base is now an ancestor.
       // However, if the epic branch already contains the rewritten base head
       // (e.g. after syncing main to origin/main and rebasing the epic), allow it.
-      const advanced = source.baseCommit !== target.head;
       if (
         advanced &&
         !await this.contains(source.path, source.baseCommit, target.head) &&
@@ -428,46 +832,127 @@ export class EpicDeliveryService {
       }
       if (!land || !base || !targetCheckout) return { ...state, status: "ready" };
 
-      const verified = auto?.verifiedTickets ?? new Map(tickets.map(t => [t.id, t.updatedAt]));
-      const beforeMerge = () => {
-        auto?.signal.throwIfAborted();
-        const latest = this.context({ projectId, epicId });
-        const current = latest.snapshot.teamTickets.filter(t => t.projectId === projectId && t.epicId === epicId);
-        if (latest.key !== key || (auto && (!latest.policy.autoLand || latest.policy.mode !== mode ||
-            latest.policy.cleanupWorktree !== cleanupWorktree)) ||
-            latest.policy.verifyCommand !== (auto ? auto.policy : policy).verifyCommand ||
-            current.length !== verified.size || current.some(t =>
-              verified.get(t.id) !== t.updatedAt ||
-              (auto && t.status !== "done" && !(t.status === "in_review" && auto.run.completedTicketIds.includes(t.id))))) {
-          throw new Error("母单策略或子单状态已变化，请重新核对后合入。");
+      let landFrom = from;
+      let landPreview = preview;
+      let aiConflictSessionId: string | undefined;
+      let preRebased: Checkout | undefined;
+
+      if (previewConflict) {
+        if (from.dirty) {
+          throw new DeliveryConflictError(
+            "隔离工作树存在未提交改动，无法自动变基解冲突，请先提交后再试。",
+            previewConflict.files,
+          );
         }
-      };
-      const rebaseAndVerify = async (current: Checkout) => {
-        state.headCommit = current.head;
+        beforeMerge();
+        const resolved = await this.rebaseWithAiResolution({
+          key,
+          project,
+          epic,
+          tickets,
+          base,
+          baseBranch,
+          source,
+          target: targetCheckout,
+          current: from,
+          policy: effectivePolicy,
+          initialConflictFiles: previewConflict.files,
+          slot,
+          auto,
+          beforeMerge,
+          signal,
+        });
+        preRebased = resolved.checkout;
+        landFrom = resolved.checkout;
+        landPreview = resolved.preview;
+        aiConflictSessionId = resolved.sessionId;
+        state.headCommit = resolved.checkout.head;
         state.hasUncommittedChanges = false;
-        const rebased = await this.rebase(key, source, current, target.head, preview.tree, auto);
-        state.headCommit = rebased.head;
-        const commands = new Set([...tickets.map(t => t.verifyCommand?.trim()), policy.verifyCommand?.trim()]);
-        const signal = auto?.signal ?? new AbortController().signal;
-        for (const command of commands) {
-          if (!command) continue;
-          beforeMerge();
-          const result = await runCommand(source.path, command, signal, 180_000);
-          if (!result.ok) {
-            const detail = (result.stderr || result.stdout).trim().slice(-300);
-            throw new Error(`变基后验收失败 (exit ${result.exitCode})，未合入。 ${detail}`.trim());
-          }
+        if (landPreview.tree === target.tree) {
+          return this.equivalentLandedState(state, target.head, "squash_equivalent");
         }
-        return rebased;
-      };
+      } else if (autoResolveConflicts && advanced && !from.dirty) {
+        // Run rebase upfront when autoResolveConflicts is enabled so intermediate
+        // commit conflicts can also enter the controlled AI conflict resolution + gate loop.
+        beforeMerge();
+        const resolved = await this.rebaseWithOptionalAi({
+          key,
+          project,
+          epic,
+          tickets,
+          base,
+          baseBranch,
+          source,
+          target: targetCheckout,
+          current: from,
+          expectedTree: preview!.tree,
+          policy: effectivePolicy,
+          slot,
+          auto,
+          beforeMerge,
+          signal,
+        });
+        preRebased = resolved.checkout;
+        landFrom = resolved.checkout;
+        landPreview = resolved.preview;
+        aiConflictSessionId = resolved.sessionId;
+        state.headCommit = resolved.checkout.head;
+        state.hasUncommittedChanges = false;
+        if (landPreview.tree === target.tree) {
+          return this.equivalentLandedState(state, target.head, "squash_equivalent");
+        }
+      }
+
+      const rebaseAndVerify = preRebased
+        ? async () => preRebased!
+        : advanced
+          ? async (current: Checkout) => {
+              state.headCommit = current.head;
+              state.hasUncommittedChanges = false;
+              this.updateSlot(slot, { phase: "rebasing", origHead: current.head });
+              const rebased = await this.rebase(key, source, current, target.head, landPreview!.tree, auto);
+              state.headCommit = rebased.head;
+              this.updateSlot(slot, { phase: "verifying" });
+              const commands = new Set([...tickets.map(t => t.verifyCommand?.trim()), effectivePolicy.verifyCommand?.trim()]);
+              for (const command of commands) {
+                if (!command) continue;
+                beforeMerge();
+                const result = await this.runVerifyCommand(source.path, command, signal, 180_000);
+                if (!result.ok) {
+                  const detail = (result.stderr || result.stdout).trim().slice(-300);
+                  throw new Error(`变基后验收失败 (exit ${result.exitCode})，未合入。 ${detail}`.trim());
+                }
+              }
+              return rebased;
+            }
+          : undefined;
+
       beforeMerge();
-      const { head, commit } = await this.worktrees.landDelivery(base, source, targetCheckout, from, preview,
-        mode, `[${epic.id}] ${epic.title}`, { beforeMerge, rebaseAndVerify: advanced ? rebaseAndVerify : undefined });
+      this.updateSlot(slot, { phase: "landing" });
+      const { head, commit } = await this.worktrees.landDelivery(
+        base,
+        source,
+        targetCheckout,
+        landFrom,
+        landPreview!,
+        mode,
+        `[${epic.id}] ${epic.title}`,
+        { beforeMerge, rebaseAndVerify },
+      );
       const delivery: EpicDeliveryState = {
-        ...state, status: "landed", mode, headCommit: head, hasUncommittedChanges: false,
-        landedCommit: commit, landedAt: new Date().toISOString(), landedSource: "local", cleanedUp: false,
+        ...state,
+        status: "landed",
+        mode,
+        headCommit: head,
+        hasUncommittedChanges: false,
+        landedCommit: commit,
+        landedAt: new Date().toISOString(),
+        landedSource: "local",
+        cleanedUp: false,
+        ...(aiConflictSessionId ? { aiConflictSessionId } : {}),
       };
       if (cleanupWorktree) {
+        this.updateSlot(slot, { phase: "cleanup" });
         try {
           await this.cleanup(project, source, head);
           delivery.cleanedUp = true;
@@ -478,20 +963,724 @@ export class EpicDeliveryService {
       this.store.appendEvent("ticket.epic.landed", key, { projectId, epicId, delivery });
       return delivery;
     } catch (error) {
+      if (error instanceof AiRebaseGateError) {
+        return {
+          ...state,
+          status: "conflict",
+          headCommit: error.origHead,
+          hasUncommittedChanges: false,
+          reason: error.message,
+          conflictFiles: error.conflictFiles,
+          gateId: error.gateId,
+          ...(error.sessionId ? { aiConflictSessionId: error.sessionId } : {}),
+          rolledBackTo: error.origHead,
+        };
+      }
       if (error instanceof DeliveryConflictError) {
         return { ...state, status: "conflict", reason: error.message, conflictFiles: error.files };
       }
       return { ...state, status: "blocked", reason: message(error) };
     } finally {
-      if (release && base) {
-        this.landingByBase.delete(base.id);
-        release();
+      if (acquiredLocks) {
         for (const id of lockedIds) {
           this.operations.delete(id);
           this.hooks.refresh?.(id);
         }
       }
     }
+  }
+
+  private async rebaseWithOptionalAi(params: {
+    key: string;
+    project: ProjectRecord;
+    epic: TicketEpicRecord;
+    tickets: TeamTicketRecord[];
+    base: WorktreeRecord;
+    baseBranch: string;
+    source: WorktreeRecord;
+    target: Checkout;
+    current: Checkout;
+    expectedTree: string;
+    policy: EpicLandPolicy;
+    slot?: TrainSlot;
+    auto?: AutoDelivery;
+    beforeMerge: () => void;
+    signal: AbortSignal;
+  }): Promise<{ checkout: Checkout; preview: { sourceTree: string; tree: string }; sessionId?: string }> {
+    const { key, source, target, current, expectedTree, policy, tickets, slot, auto, beforeMerge, signal } = params;
+    if (await this.contains(source.path, target.head, current.head)) {
+      this.updateSlot(slot, { phase: "verifying" });
+      const commands = new Set([...tickets.map(t => t.verifyCommand?.trim()), policy.verifyCommand?.trim()]);
+      for (const command of commands) {
+        if (!command) continue;
+        beforeMerge();
+        const result = await this.runVerifyCommand(source.path, command, signal, 180_000);
+        if (!result.ok) {
+          const detail = (result.stderr || result.stdout).trim().slice(-300);
+          throw new Error(`变基后验收失败 (exit ${result.exitCode})，未合入。 ${detail}`.trim());
+        }
+      }
+      return { checkout: current, preview: { sourceTree: current.tree, tree: expectedTree } };
+    }
+
+    signal.throwIfAborted();
+    this.updateSlot(slot, { phase: "rebasing", origHead: current.head });
+    let conflictFiles: string[] | undefined;
+    try {
+      await runGit(source.path, [
+        "-c", "rerere.enabled=false", "rebase", "--merge", "--no-update-refs",
+        "--no-autostash", "--no-fork-point", target.head,
+      ]);
+    } catch (error) {
+      const dir = join(current.gitDir, "rebase-merge");
+      const matches = (name: string, value: string) =>
+        existsSync(join(dir, name)) && readFileSync(join(dir, name), "utf8").trim() === value;
+      if (!matches("orig-head", current.head) || !matches("head-name", "refs/heads/" + source.branch) ||
+          !matches("onto", target.head)) {
+        throw error;
+      }
+      conflictFiles = await runGit(source.path, ["diff", "--name-only", "--diff-filter=U", "-z", "--"])
+        .then(({ stdout }) => stdout.split("\0").filter(Boolean), () => []);
+      if (!conflictFiles.length) {
+        await this.rollbackToOrigHead(source, current.head, current.gitDir);
+        throw error;
+      }
+    }
+
+    if (conflictFiles) {
+      return this.completeAiConflictResolution({
+        ...params,
+        origHead: current.head,
+        conflictFiles,
+      });
+    }
+
+    const updated = await this.worktrees.deliveryCheckout(source);
+    if (updated.dirty || updated.commonDir !== current.commonDir || updated.tree !== expectedTree ||
+        !await this.contains(source.path, target.head, updated.head)) {
+      throw new Error("变基结果与预检不一致，请在隔离工作树中核对。");
+    }
+    this.store.appendEvent("ticket.epic.rebase", key, {
+      worktreeId: source.id,
+      baseCommit: target.head,
+      headCommit: updated.head,
+      origHead: current.head,
+      verifiedHead: auto?.run.verifiedHead,
+    });
+    this.updateSlot(slot, { phase: "verifying" });
+    const commands = new Set([...tickets.map(t => t.verifyCommand?.trim()), policy.verifyCommand?.trim()]);
+    for (const command of commands) {
+      if (!command) continue;
+      beforeMerge();
+      const result = await this.runVerifyCommand(source.path, command, signal, 180_000);
+      if (!result.ok) {
+        const detail = (result.stderr || result.stdout).trim().slice(-300);
+        throw new Error(`变基后验收失败 (exit ${result.exitCode})，未合入。 ${detail}`.trim());
+      }
+    }
+    return { checkout: updated, preview: { sourceTree: updated.tree, tree: expectedTree } };
+  }
+
+  private async rebaseWithAiResolution(params: {
+    key: string;
+    project: ProjectRecord;
+    epic: TicketEpicRecord;
+    tickets: TeamTicketRecord[];
+    base: WorktreeRecord;
+    baseBranch: string;
+    source: WorktreeRecord;
+    target: Checkout;
+    current: Checkout;
+    policy: EpicLandPolicy;
+    initialConflictFiles: string[];
+    slot?: TrainSlot;
+    auto?: AutoDelivery;
+    beforeMerge: () => void;
+    signal: AbortSignal;
+  }): Promise<{ checkout: Checkout; preview: { sourceTree: string; tree: string }; sessionId?: string }> {
+    const { source, target, current, initialConflictFiles, slot, signal } = params;
+    const origHead = current.head;
+    signal.throwIfAborted();
+    this.updateSlot(slot, { phase: "rebasing", origHead, conflictFiles: initialConflictFiles });
+
+    let rebaseConflicted = false;
+    let conflictFiles = [...initialConflictFiles];
+    try {
+      await runGit(source.path, [
+        "-c", "rerere.enabled=false", "rebase", "--merge", "--no-update-refs",
+        "--no-autostash", "--no-fork-point", target.head,
+      ]);
+    } catch (error) {
+      const dir = join(current.gitDir, "rebase-merge");
+      const matches = (name: string, value: string) =>
+        existsSync(join(dir, name)) && readFileSync(join(dir, name), "utf8").trim() === value;
+      if (!matches("orig-head", origHead) || !matches("head-name", "refs/heads/" + source.branch) ||
+          !matches("onto", target.head)) {
+        await this.rollbackToOrigHead(source, origHead, current.gitDir);
+        throw error;
+      }
+      rebaseConflicted = true;
+      const detected = await runGit(source.path, ["diff", "--name-only", "--diff-filter=U", "-z", "--"])
+        .then(({ stdout }) => stdout.split("\0").filter(Boolean), () => []);
+      if (detected.length) conflictFiles = detected;
+    }
+
+    if (!rebaseConflicted) {
+      // Git rebase resolved cleanly despite merge-tree conflict (e.g. redundant commit dropped).
+      // Still enforce all post-rebase verification gates before landing.
+      return this.verifyRebasedAndPreview({
+        ...params,
+        origHead,
+        conflictFiles,
+        aiSessionId: undefined,
+      });
+    }
+
+    return this.completeAiConflictResolution({
+      ...params,
+      origHead,
+      conflictFiles,
+    });
+  }
+
+  private resolveAiConflictAgent(tickets: TeamTicketRecord[]): {
+    providerId: AgentProviderId;
+    model?: string;
+    effort?: string;
+    fast?: boolean;
+    policy: ReturnType<typeof resolveIsolatedAutoPolicy>;
+    allowIsolatedFullAccess: boolean;
+  } {
+    const adapters = this.hooks.adapters;
+    if (!adapters) {
+      throw new Error("当前服务未配置 AI 适配器，无法自动变基解冲突");
+    }
+    const settings = adapters.settings.settings;
+    const available = adapters.settings.agents.filter(a => canLaunch(a, "chat"));
+    const ticketSpec = [...tickets].reverse().find(t => t.agentSpec?.providerId)?.agentSpec;
+    const targetProvider = ticketSpec?.providerId;
+    let providerId: AgentProviderId;
+    let providerMatched: boolean;
+    if (targetProvider && available.some(a => a.providerId === targetProvider)) {
+      providerId = targetProvider;
+      providerMatched = true;
+    } else {
+      const chosen = chooseAgent(available, settings.preferred, "chat");
+      if (!chosen) {
+        throw new Error("没有可用于自动变基解冲突的聊天智能体，请先在设置中启用");
+      }
+      providerId = chosen.providerId;
+      providerMatched = !targetProvider;
+    }
+    const policy = resolveIsolatedAutoPolicy(settings, providerId);
+    const defaultPolicy = agentPolicy(settings, providerId, "chat");
+    const allowIsolatedFullAccess =
+      policy === "full-access" &&
+      (defaultPolicy === "full-access" || Boolean(settings.isolatedAutoFullAccess));
+    return {
+      providerId,
+      model: providerMatched ? ticketSpec?.model : undefined,
+      effort: providerMatched ? ticketSpec?.effort : undefined,
+      fast: providerId === "codex" && providerMatched ? ticketSpec?.fast : undefined,
+      policy,
+      allowIsolatedFullAccess,
+    };
+  }
+
+  private async collectBaseCommitSummary(source: WorktreeRecord, origHead: string, baseCommit: string): Promise<string> {
+    let rangeBase = source.baseCommit;
+    try {
+      const mb = await runGit(source.path, ["--no-optional-locks", "merge-base", origHead, baseCommit]);
+      if (mb.stdout.trim()) rangeBase = mb.stdout.trim();
+    } catch {
+      // Fall back to recorded baseCommit
+    }
+    try {
+      const range = rangeBase && rangeBase !== "UNBORN" && rangeBase !== "NONE"
+        ? `${rangeBase}..${baseCommit}`
+        : baseCommit;
+      const log = await runGit(source.path, [
+        "--no-optional-locks",
+        "log",
+        "--oneline",
+        "--no-decorate",
+        "-n",
+        "30",
+        range,
+      ]);
+      const text = log.stdout.trim();
+      return text ? text.slice(0, 4000) : "(未能获取新增提交摘要)";
+    } catch {
+      return "(未能获取新增提交摘要)";
+    }
+  }
+
+  private buildAiConflictPrompt(params: {
+    epic: TicketEpicRecord;
+    tickets: TeamTicketRecord[];
+    base: WorktreeRecord;
+    baseBranch: string;
+    baseCommit: string;
+    source: WorktreeRecord;
+    origHead: string;
+    conflictFiles: string[];
+    baseSummary: string;
+    verifyCommands: string[];
+  }): string {
+    const {
+      epic,
+      tickets,
+      base,
+      baseBranch,
+      baseCommit,
+      source,
+      origHead,
+      conflictFiles,
+      baseSummary,
+      verifyCommands,
+    } = params;
+    const ticketLines = tickets.length
+      ? tickets.map(t => {
+          const paths = t.targetPaths?.length ? `（涉及：${t.targetPaths.join("、")}）` : "";
+          return `- [${t.id} · ${t.priority}] ${t.title}：${t.useCase}${paths}`;
+        })
+      : ["- (无子单明细)"];
+
+    return [
+      `[${epic.id} · AI 合入列车受控变基解冲突（仅限 1 轮）]`,
+      `当前隔离工作树（分支 ${source.branch}，原提交 origHead=${origHead}）正在向最新基准分支 ${baseBranch}（${baseCommit}）执行变基并遇到文本冲突。`,
+      "",
+      `## 母单与子单意图`,
+      `母单：${epic.id} · ${epic.title}${epic.summary ? `（${epic.summary}）` : ""}`,
+      ...ticketLines,
+      "",
+      `## 基准分支 ${baseBranch} 新增提交摘要`,
+      baseSummary,
+      "",
+      `## 冲突文件清单`,
+      ...conflictFiles.map(file => `- ${file}`),
+      "",
+      `## 执行要求与红线约束`,
+      `1. 仅允许在当前隔离工作树（${source.path}，分支 ${source.branch}）内处理冲突，严禁触碰主工作区（${base.path}）。`,
+      `2. 严禁执行 git push、严禁切换或修改其他分支、严禁手动合入基准分支 ${baseBranch}。`,
+      `3. 结合基准新增提交摘要与母单子单意图，逐个语义化解决冲突文件，保留双方有效改动，彻底清除所有冲突标记（<<<<<<< / ======= / >>>>>>>）。`,
+      `4. 解决后执行 git add <file> 与 GIT_EDITOR=true git rebase --continue；若后续提交继续冲突，请在同轮内全部解决直至完全退出 rebase 中间态。`,
+      `5. 结束前务必确保工作树 clean（无未提交或残留临时文件）、已包含最新基准提交 ${baseCommit}，并可通过门禁验收命令：${verifyCommands.join(" && ")}。`,
+      `6. 本任务仅允许 1 轮受控回合：若无法确认语义或无法安全通过门禁，请直接说明原因并结束本轮，Flow 宿主机将自动无损回滚至 origHead（${origHead}）并转人工决策。`,
+    ].join("\n");
+  }
+
+  private async completeAiConflictResolution(params: {
+    key: string;
+    project: ProjectRecord;
+    epic: TicketEpicRecord;
+    tickets: TeamTicketRecord[];
+    base: WorktreeRecord;
+    baseBranch: string;
+    source: WorktreeRecord;
+    target: Checkout;
+    current: Checkout;
+    policy: EpicLandPolicy;
+    origHead: string;
+    conflictFiles: string[];
+    slot?: TrainSlot;
+    auto?: AutoDelivery;
+    beforeMerge: () => void;
+    signal: AbortSignal;
+  }): Promise<{ checkout: Checkout; preview: { sourceTree: string; tree: string }; sessionId?: string }> {
+    const {
+      key,
+      epic,
+      tickets,
+      base,
+      baseBranch,
+      source,
+      target,
+      current,
+      policy,
+      origHead,
+      conflictFiles,
+      slot,
+      signal,
+    } = params;
+    const sessions = this.hooks.sessions;
+    let aiSessionId: string | undefined;
+
+    const failAndRollback = async (failureReason: string): Promise<never> => {
+      await this.rollbackToOrigHead(source, origHead, current.gitDir);
+      this.store.appendEvent("ticket.epic.rebase", key, {
+        worktreeId: source.id,
+        baseCommit: target.head,
+        headCommit: origHead,
+        origHead,
+        conflictFiles,
+        aiAttempted: true,
+        ...(aiSessionId ? { aiSessionId } : {}),
+        rolledBack: true,
+        failureReason,
+      });
+      const fallbackSessionId =
+        aiSessionId ??
+        [...tickets].reverse().find(t => t.sessionId)?.sessionId ??
+        params.auto?.run.activeSessionId ??
+        source.id;
+      const gateId = this.createRollbackDecisionGate({
+        projectId: epic.projectId,
+        epicId: epic.id,
+        branch: source.branch,
+        baseBranch,
+        origHead,
+        baseCommit: target.head,
+        conflictFiles,
+        sourceId: fallbackSessionId,
+        failureReason,
+      });
+      throw new AiRebaseGateError(
+        `AI 变基解冲突门禁未通过（${failureReason}），已无损回滚至 ${origHead.slice(0, 8)} 并生成人工决策门禁。`,
+        conflictFiles,
+        origHead,
+        gateId,
+        aiSessionId,
+      );
+    };
+
+    if (!sessions || !this.hooks.adapters) {
+      return failAndRollback("当前服务未配置 AI 会话执行器");
+    }
+
+    let agentConfig: ReturnType<EpicDeliveryService["resolveAiConflictAgent"]>;
+    try {
+      agentConfig = this.resolveAiConflictAgent(tickets);
+    } catch (error) {
+      return failAndRollback(message(error));
+    }
+
+    const verifyCommands = resolveAiRebaseVerifyCommands(policy, tickets);
+    const baseSummary = await this.collectBaseCommitSummary(source, origHead, target.head);
+    const prompt = this.buildAiConflictPrompt({
+      epic,
+      tickets,
+      base,
+      baseBranch,
+      baseCommit: target.head,
+      source,
+      origHead,
+      conflictFiles,
+      baseSummary,
+      verifyCommands,
+    });
+
+    try {
+      const created = await sessions.createSession({
+        worktreeId: source.id,
+        providerId: agentConfig.providerId,
+        title: `[${epic.id}] AI 变基解冲突 (${source.branch} → ${baseBranch})`,
+        model: agentConfig.model,
+        effort: agentConfig.effort,
+        ...(agentConfig.fast !== undefined ? { fast: agentConfig.fast } : {}),
+        policy: agentConfig.policy,
+        confirmFullAccess: agentConfig.allowIsolatedFullAccess,
+        surface: "chat",
+      });
+      aiSessionId = created.session.id;
+      this.updateSlot(slot, {
+        phase: "ai_resolving",
+        sessionId: aiSessionId,
+        conflictFiles,
+        origHead,
+      });
+
+      // Temporarily exempt source.id from gitOperations only during synchronous sendMessage admission
+      // so AgentSessionService.assertAgentStart passes while base.id remains strictly locked.
+      this.operations.delete(source.id);
+      try {
+        await sessions.sendMessage(aiSessionId, prompt);
+      } finally {
+        this.operations.add(source.id);
+      }
+
+      const finishedSession = await sessions.waitForTurnIdle(aiSessionId, signal);
+      if (signal.aborted) {
+        sessions.abortTurn(aiSessionId);
+        await sessions.waitForTurnIdle(aiSessionId);
+        await this.rollbackToOrigHead(source, origHead, current.gitDir);
+        throw signal.reason ?? new Error("AI 变基解冲突已中止，隔离工作树已无损回滚。");
+      }
+
+      const messages = sessions.listMessages(aiSessionId);
+      const lastAssistant = [...messages].reverse().find(m => m.role === "assistant");
+      const pendingApproval = (this.store.getSnapshot().agentApprovals ?? []).find(
+        a => a.sessionId === aiSessionId,
+      );
+      if (
+        !finishedSession ||
+        finishedSession.status === "error" ||
+        pendingApproval ||
+        !lastAssistant ||
+        lastAssistant.status !== "completed"
+      ) {
+        const errDetail =
+          finishedSession?.lastError ||
+          (pendingApproval ? `等待人工审批：${pendingApproval.title}` : undefined) ||
+          "AI 变基解冲突回合未正常完成";
+        return failAndRollback(errDetail);
+      }
+    } catch (error) {
+      if (error instanceof AiRebaseGateError) throw error;
+      if (signal.aborted) {
+        await this.rollbackToOrigHead(source, origHead, current.gitDir);
+        throw error;
+      }
+      return failAndRollback(message(error));
+    }
+
+    return this.verifyRebasedAndPreview({
+      ...params,
+      origHead,
+      conflictFiles,
+      aiSessionId,
+    });
+  }
+
+  private async verifyRebasedAndPreview(params: {
+    key: string;
+    project: ProjectRecord;
+    epic: TicketEpicRecord;
+    tickets: TeamTicketRecord[];
+    base: WorktreeRecord;
+    baseBranch: string;
+    source: WorktreeRecord;
+    target: Checkout;
+    current: Checkout;
+    policy: EpicLandPolicy;
+    origHead: string;
+    conflictFiles: string[];
+    aiSessionId?: string;
+    slot?: TrainSlot;
+    auto?: AutoDelivery;
+    beforeMerge: () => void;
+    signal: AbortSignal;
+  }): Promise<{ checkout: Checkout; preview: { sourceTree: string; tree: string }; sessionId?: string }> {
+    const {
+      key,
+      epic,
+      tickets,
+      base,
+      baseBranch,
+      source,
+      target,
+      current,
+      policy,
+      origHead,
+      conflictFiles,
+      aiSessionId,
+      slot,
+      auto,
+      beforeMerge,
+      signal,
+    } = params;
+
+    this.updateSlot(slot, { phase: "verifying" });
+
+    const failAndRollback = async (failureReason: string): Promise<never> => {
+      await this.rollbackToOrigHead(source, origHead, current.gitDir);
+      this.store.appendEvent("ticket.epic.rebase", key, {
+        worktreeId: source.id,
+        baseCommit: target.head,
+        headCommit: origHead,
+        origHead,
+        conflictFiles,
+        aiAttempted: true,
+        ...(aiSessionId ? { aiSessionId } : {}),
+        rolledBack: true,
+        failureReason,
+      });
+      const fallbackSessionId =
+        aiSessionId ??
+        [...tickets].reverse().find(t => t.sessionId)?.sessionId ??
+        auto?.run.activeSessionId ??
+        source.id;
+      const gateId = this.createRollbackDecisionGate({
+        projectId: epic.projectId,
+        epicId: epic.id,
+        branch: source.branch,
+        baseBranch,
+        origHead,
+        baseCommit: target.head,
+        conflictFiles,
+        sourceId: fallbackSessionId,
+        failureReason,
+      });
+      throw new AiRebaseGateError(
+        `AI 变基解冲突门禁未通过（${failureReason}），已无损回滚至 ${origHead.slice(0, 8)} 并生成人工决策门禁。`,
+        conflictFiles,
+        origHead,
+        gateId,
+        aiSessionId,
+      );
+    };
+
+    try {
+      // Gate 1: Verify main/base checkout was never touched during AI resolution
+      const baseAfter = await this.worktrees.deliveryCheckout(base);
+      if (baseAfter.dirty || baseAfter.head !== target.head || baseAfter.tree !== target.tree) {
+        return failAndRollback("基准工作区在解冲突期间发生了意外改动");
+      }
+
+      // Gate 2: Must have completely exited rebase / merge intermediate state
+      const activeMarker = REBASE_AND_MERGE_MARKERS.find(marker => existsSync(join(current.gitDir, marker)));
+      if (activeMarker) {
+        return failAndRollback(`仍处于未完成的 Git 中间态 (${activeMarker})`);
+      }
+
+      // Gate 3: Worktree must be on source.branch and completely clean
+      let rebased: Checkout;
+      try {
+        rebased = await this.worktrees.deliveryCheckout(source);
+      } catch (error) {
+        return failAndRollback(`隔离工作树状态异常：${message(error)}`);
+      }
+      if (rebased.dirty) {
+        return failAndRollback("隔离工作树存在未提交或未清理改动，不满足 clean 门禁");
+      }
+      if (rebased.commonDir !== current.commonDir) {
+        return failAndRollback("隔离工作树仓库上下文发生异常变化");
+      }
+
+      // Gate 4: git diff --check must report zero leftover conflict markers
+      for (const args of [
+        ["-c", DIFF_CHECK_WHITESPACE_CONFIG, "diff", "--check"],
+        ["-c", DIFF_CHECK_WHITESPACE_CONFIG, "diff", "--check", `${target.head}..HEAD`],
+      ]) {
+        try {
+          await runGit(source.path, args);
+        } catch (error) {
+          const out = (error as { stdout?: string; stderr?: string });
+          const detail = (out.stdout || out.stderr || message(error)).trim().slice(0, 240);
+          return failAndRollback(`git diff --check 检测到残留冲突标记${detail ? `: ${detail}` : ""}`);
+        }
+      }
+
+      // Gate 5: Rebased branch must contain the latest base commit
+      if (!await this.contains(source.path, target.head, rebased.head)) {
+        return failAndRollback(`变基结果未包含最新基准提交 ${target.head.slice(0, 8)}`);
+      }
+
+      // Gate 6: Mandatory verification commands (default: npm run typecheck)
+      const verifyCommands = resolveAiRebaseVerifyCommands(policy, tickets);
+      for (const command of verifyCommands) {
+        beforeMerge();
+        const result = await this.runVerifyCommand(source.path, command, signal, 180_000);
+        if (signal.aborted) {
+          await this.rollbackToOrigHead(source, origHead, current.gitDir);
+          throw signal.reason ?? new Error("门禁校验已中止，隔离工作树已无损回滚。");
+        }
+        if (!result.ok) {
+          const detail = (result.stderr || result.stdout).trim().slice(-300);
+          return failAndRollback(`验收命令失败 (${command}, exit ${result.exitCode})${detail ? `: ${detail}` : ""}`);
+        }
+      }
+
+      // Post-verify immutability & cleanliness check
+      const afterVerify = await this.worktrees.deliveryCheckout(source);
+      if (afterVerify.dirty || afterVerify.head !== rebased.head || afterVerify.tree !== rebased.tree) {
+        return failAndRollback("门禁验收期间工作树产生了未预期改动");
+      }
+
+      const freshPreview = await this.worktrees.previewDelivery(base, source, target, rebased);
+      this.store.appendEvent("ticket.epic.rebase", key, {
+        worktreeId: source.id,
+        baseCommit: target.head,
+        headCommit: rebased.head,
+        origHead,
+        aiResolved: Boolean(aiSessionId),
+        ...(aiSessionId ? { aiSessionId } : {}),
+        verifiedHead: auto?.run.verifiedHead,
+      });
+      return { checkout: rebased, preview: freshPreview, sessionId: aiSessionId };
+    } catch (error) {
+      if (error instanceof AiRebaseGateError) throw error;
+      if (signal.aborted) {
+        await this.rollbackToOrigHead(source, origHead, current.gitDir);
+        throw error;
+      }
+      return failAndRollback(message(error));
+    }
+  }
+
+  private async rollbackToOrigHead(source: WorktreeRecord, origHead: string, gitDir: string): Promise<void> {
+    try {
+      if (existsSync(join(gitDir, "rebase-merge")) || existsSync(join(gitDir, "rebase-apply"))) {
+        try {
+          await runGit(source.path, ["rebase", "--abort"]);
+        } catch {
+          // If abort fails on a broken state, clear leftover rebase metadata before hard checkout to origHead.
+          for (const dir of ["rebase-merge", "rebase-apply"]) {
+            const full = join(gitDir, dir);
+            if (existsSync(full)) rmSync(full, { recursive: true, force: true });
+          }
+        }
+      }
+      if (existsSync(join(gitDir, "MERGE_HEAD"))) {
+        try {
+          await runGit(source.path, ["merge", "--abort"]);
+        } catch {
+          // Proceed to checkout -f -B below
+        }
+      }
+      await runGit(source.path, ["checkout", "-f", "-B", source.branch, origHead]);
+      await runGit(source.path, ["clean", "-fd"]);
+    } finally {
+      this.hooks.refresh?.(source.id);
+    }
+  }
+
+  private createRollbackDecisionGate(params: {
+    projectId: string;
+    epicId: string;
+    branch: string;
+    baseBranch: string;
+    origHead: string;
+    baseCommit: string;
+    conflictFiles: string[];
+    sourceId: string;
+    failureReason: string;
+  }): string {
+    const title = `${params.epicId} · AI 变基解冲突门禁未通过，已无损回滚`;
+    const existing = this.store.getSnapshot().decisionGates.find(
+      g =>
+        g.projectId === params.projectId &&
+        g.sourceType === "session" &&
+        g.sourceId === params.sourceId &&
+        g.title === title &&
+        g.status === "needs_you",
+    );
+    if (existing) return existing.id;
+
+    const gateId = randomUUID();
+    this.store.insertDecisionGate({
+      id: gateId,
+      projectId: params.projectId,
+      sourceType: "session",
+      sourceId: params.sourceId,
+      title,
+      question: `${params.failureReason}。隔离工作树 ${params.branch} 已无损回滚至 ${params.origHead.slice(0, 8)}，请人工处理冲突或确认后重试。`,
+      evidenceSummary: [
+        `${params.branch} → ${params.baseBranch}`,
+        `origHead: ${params.origHead}`,
+        `baseCommit: ${params.baseCommit}`,
+        ...params.conflictFiles,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+      options: [
+        { id: "manual", label: "我来处理", recommended: true },
+        { id: "defer", label: "暂缓处理" },
+      ],
+      status: "needs_you",
+      createdAt: new Date().toISOString(),
+    });
+    return gateId;
   }
 
   private async rebase(key: string, source: WorktreeRecord, current: Checkout, baseCommit: string,

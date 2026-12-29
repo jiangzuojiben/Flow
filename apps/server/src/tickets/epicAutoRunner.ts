@@ -50,7 +50,8 @@ const DEFAULT_MAX_VERIFY_RETRIES = 2;
 export interface EpicAutoRunnerOptions {
   maxVerifyRetries?: number;
   runVerifyCommand?: typeof runCommand;
-  delivery?: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
+  delivery?: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun"> &
+    Partial<Pick<EpicDeliveryService, "getTrainEntry">>;
   ticketVerify?: TicketVerifyService;
 }
 
@@ -64,7 +65,8 @@ export class EpicAutoRunner {
 
   private readonly maxVerifyRetries: number;
   private readonly runVerifyCommand: typeof runCommand;
-  private readonly delivery: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
+  private readonly delivery: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun"> &
+    Partial<Pick<EpicDeliveryService, "getTrainEntry">>;
   private readonly ticketVerify: TicketVerifyService;
 
   constructor(
@@ -115,9 +117,12 @@ export class EpicAutoRunner {
   }
 
   list(): EpicAutoRunRecord[] {
-    return Array.from(this.records.values()).sort((a, b) =>
-      b.updatedAt.localeCompare(a.updatedAt)
-    );
+    return Array.from(this.records.values())
+      .map(record => {
+        const train = this.delivery.getTrainEntry?.({ projectId: record.projectId, epicId: record.epicId });
+        return train ? { ...record, train } : record;
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   }
 
   isWorktreeBusy(worktreeId: string, owner?: EpicAutoRunRecord): boolean {
@@ -597,7 +602,7 @@ export class EpicAutoRunner {
     const reason = delivery.cleanupError ?? delivery.reason;
     if (policy.autoLand && canLand && reason && delivery.status !== "no_changes") {
       const sessionId = last?.sessionId ?? run.activeSessionId;
-      if (sessionId) this.requestDecision(delivery, sessionId, reason);
+      if (sessionId && !delivery.gateId) this.requestDecision(delivery, sessionId, reason);
       this.patchRun(key, controller, { status: "paused", lastError: reason, delivery });
       return;
     }

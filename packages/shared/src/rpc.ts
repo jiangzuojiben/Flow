@@ -12,6 +12,7 @@ import type {
   EpicDeliveryState,
   EpicLandPolicy,
   MainPreviewRecord,
+  MergeTrainEntry,
   PermissionPolicy,
   PlanDecisionAction,
   PlanDecisionsExport,
@@ -771,6 +772,11 @@ export type FlowCommand =
       epicId: string;
       mode?: EpicLandPolicy["mode"];
       cleanupWorktree?: boolean;
+      autoResolveConflicts?: boolean;
+    }
+  | {
+      type: "ticket.epic.train.list";
+      projectId?: string;
     }
   | {
       type: "ticket.epic.cleanup";
@@ -1101,6 +1107,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
   "ticket.epic.land": { delivery: EpicDeliveryState };
+  "ticket.epic.train.list": { entries: MergeTrainEntry[] };
   "ticket.epic.cleanup": { delivery: EpicDeliveryState };
   "ticket.epic.policy.set": { policy: EpicLandPolicy };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };

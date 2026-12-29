@@ -264,6 +264,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     delivery: {
       getPolicy: target => delivery.getPolicy(target),
       finishAutoRun: auto => trackLanding(auto.run.projectId, delivery.finishAutoRun(auto)),
+      getTrainEntry: target => delivery.getTrainEntry(target),
     },
     ticketVerify,
   });
@@ -355,7 +356,15 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       ptys.closeForWorktree(id);
     },
     refresh: refreshWorktree,
+    onTrainChanged: () => {
+      if (!closing && clients.size) {
+        broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
+      }
+    },
+    sessions,
+    adapters,
   });
+  store.setMergeTrainsProvider(() => delivery.listMergeTrain());
 
   function assertMainNotInPreview(wt: WorktreeRecord, actionLabel: string) {
     if (!wt.isMainCheckout) return;
@@ -376,7 +385,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       if (projectId) ensureGitIdle(store.listWorktreesForProject(projectId).find(w => w.isMainCheckout)?.id);
     }
     if ((gitOperations.size || rewinds.busy || /^(files\.(save|create|mkdir|rename)|worktree\.checkpoint|workflow\.run\.(start|resume)|team\.pipeline\.start)$/.test(cmd.type))
-      && cmd.type !== "session.rewind" && !cmd.type.startsWith("delivery.")) {
+      && cmd.type !== "session.rewind" && cmd.type !== "session.abort" && !cmd.type.startsWith("delivery.")) {
       const id = cmd.type === "session.fork" || cmd.type === "session.rewind.preview" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
         cmd.type === "ticket.verify.run"
           ? (cmd.action === "cancel" ? undefined : cmd.worktreeId ?? store.getTeamTicket(cmd.projectId, cmd.ticketId)?.worktreeId) :
@@ -1215,6 +1224,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "ticket.epic.land": {
         return { delivery: await trackLanding(cmd.projectId, delivery.land(cmd)) } as FlowCommandResultMap[C["type"]];
       }
+      case "ticket.epic.train.list": {
+        return { entries: delivery.listMergeTrain(cmd.projectId) } as FlowCommandResultMap[C["type"]];
+      }
       case "ticket.epic.cleanup": {
         return { delivery: await trackLanding(cmd.projectId, delivery.cleanupEpic(cmd)) } as FlowCommandResultMap[C["type"]];
       }
@@ -1573,6 +1585,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);
       await Promise.all([epicRunner.close(), ticketVerify.close(), dispatcher.close()]);
+      delivery.close();
       await Promise.allSettled(landings.keys());
       await hub.close();
       await Promise.all([workflows.disposeAll(), sessions.disposeAll(), forks.close(), rewinds.close(), teamwork.disposeAll(), agents.flush(), quotas.close()]);
