@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, BookOpen, CheckCircle2, CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch, LoaderCircle,
-  Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, X,
+  AlertTriangle, BookOpen, CheckCircle2, CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch,
+  GitCommitHorizontal, LoaderCircle, Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, X,
 } from "lucide-react";
 import { DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND } from "@flow/shared";
 import type {
@@ -158,6 +158,20 @@ function collectPersonOptions(
     result.push({ value: "__unassigned__", label: "未指派" });
   }
   return result;
+}
+
+export function isDirtyWorktreeRunAlert(
+  autoRun?: EpicAutoRunRecord,
+  worktree?: WorktreeRecord,
+): boolean {
+  if (!autoRun || (autoRun.status !== "paused" && autoRun.status !== "failed")) return false;
+  const text = `${autoRun.lastError ?? ""} ${autoRun.delivery?.reason ?? ""}`;
+  if (/未提交|脏工作树|偏离验收时的提交/.test(text)) return true;
+  if (autoRun.delivery?.hasUncommittedChanges) return true;
+  if (worktree && !worktree.isMainCheckout && worktree.status === "dirty" && Boolean(autoRun.lastError)) {
+    return true;
+  }
+  return false;
 }
 
 export function TicketBoard({
@@ -763,7 +777,11 @@ export function TicketBoard({
     return map;
   }, [snap.epicAutoRuns]);
 
-  const runEpicAutoAction = async (epic: TicketEpicRecord, action: "start" | "stop") => {
+  const runEpicAutoAction = async (
+    epic: TicketEpicRecord,
+    action: "start" | "stop",
+    options?: { checkpointDirty?: boolean },
+  ) => {
     const eKey = ticketKey(epic);
     if (busyEpicKey === eKey) return;
     setBusyEpicKey(eKey);
@@ -775,8 +793,15 @@ export function TicketBoard({
         epicId: epic.id,
         action,
         baseWorktreeId: baseWt?.id,
+        ...(options?.checkpointDirty ? { checkpointDirty: true } : {}),
       });
-      notice(action === "start" ? `${epic.id} 已启动自动连跑` : `${epic.id} 已暂停连跑`);
+      notice(
+        action === "stop"
+          ? `${epic.id} 已暂停连跑`
+          : options?.checkpointDirty
+            ? `${epic.id} 已触发一键收口提交并继续连跑`
+            : `${epic.id} 已启动自动连跑`
+      );
     } finally {
       setBusyEpicKey(prev => (prev === eKey ? null : prev));
     }
@@ -838,6 +863,14 @@ export function TicketBoard({
     const hasRunAlert = autoRun?.status === "paused" || autoRun?.status === "failed";
     const showInterruptedAlert = !hasRunAlert && Boolean(interruptedEntry);
     const shouldResumeLabel = hasRunAlert || showInterruptedAlert;
+    const epicWorktreeId = autoRun?.worktreeId ?? siblings.find(t => t.worktreeId)?.worktreeId;
+    const epicWorktree = epicWorktreeId
+      ? snap.worktrees.find(w => w.id === epicWorktreeId && w.status !== "archived")
+      : undefined;
+    const showDirtyCheckpointBtn =
+      hasRunAlert &&
+      isDirtyWorktreeRunAlert(autoRun, epicWorktree) &&
+      (unfinishedMine.length > 0 || siblings.some(t => t.status === "done" || t.status === "in_review"));
 
     return <div className="epic-autorun-controls" onClick={e => e.stopPropagation()}>
       {hasRunAlert && (
@@ -860,6 +893,19 @@ export function TicketBoard({
             <span className="truncate">{autoRun.lastError || "连跑已暂停"}</span>
           </span>
         )
+      )}
+
+      {showDirtyCheckpointBtn && (
+        <button
+          type="button"
+          className="epic-autorun-btn is-checkpoint"
+          disabled={busy}
+          title="先执行前序已完成子单验收并安全收口提交隔离工作树未提交改动，随后自动继续连跑"
+          onClick={() => report(runEpicAutoAction(epic, "start", { checkpointDirty: true }))}
+        >
+          <GitCommitHorizontal size={12}/>
+          <span>{busy ? "收口续跑中…" : "一键收口提交并继续连跑"}</span>
+        </button>
       )}
 
       {showInterruptedAlert && interruptedEntry && (
