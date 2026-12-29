@@ -1167,6 +1167,12 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.spawnFormal(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.attachment.read":
         return await tickets.readAttachment(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.attachment.add":
+        return await tickets.addAttachments(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.attachment.delete":
+        return await tickets.deleteAttachment(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.comment.add":
+        return await tickets.addComment(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.split.propose":
         return await tickets.proposeSplit(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.split.publish":

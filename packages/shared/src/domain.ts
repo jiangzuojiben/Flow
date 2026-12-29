@@ -560,6 +560,26 @@ export interface DomainEventRecord {
 }
 
 export type TicketPriority = "P0" | "P1" | "P2" | "P3";
+export const TICKET_KINDS = ["feature", "bug", "polish", "task"] as const;
+export type TicketKind = (typeof TICKET_KINDS)[number];
+export const DEFAULT_FORMAL_TICKET_KIND: TicketKind = "feature";
+export const DEFAULT_TEMP_TICKET_KIND: TicketKind = "bug";
+
+export function isTicketKind(value: unknown): value is TicketKind {
+  return typeof value === "string" && (TICKET_KINDS as readonly string[]).includes(value);
+}
+
+export const TICKET_COMMENT_KINDS = ["comment", "reject", "status_change"] as const;
+export type TicketCommentKind = (typeof TICKET_COMMENT_KINDS)[number];
+
+export interface TicketCommentRecord {
+  id: string;
+  author: string;
+  body: string;
+  kind?: TicketCommentKind;
+  createdAt: string;
+}
+
 export interface TeamMemberRecord {
   id: string;
   name: string;
@@ -595,6 +615,7 @@ export interface LocalTempTicketRecord {
   projectId: string;
   title: string;
   summary: string;
+  kind?: TicketKind;
   status: "local_fixing" | "pending_handoff" | "done";
   priority: TicketPriority;
   worktreeId?: string;
@@ -668,11 +689,16 @@ export interface TicketAgentSpec {
 
 export interface TicketSplitDraftItem {
   tempKey: string;
+  kind?: TicketKind;
   assignee?: string;
+  reporter?: string;
+  reviewer?: string;
   agentSpec?: TicketAgentSpec;
   title: string;
   priority: TicketPriority;
   useCase: string;
+  description?: string;
+  tags?: string[];
   dependsOn: string[];
   acceptance: string[];
   verifyCommand?: string;
@@ -692,6 +718,7 @@ export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" |
   projectId: string;
   status: TicketStatus;
   acceptance: TicketChecklistItem[];
+  comments?: TicketCommentRecord[];
   attachments?: TicketAttachmentMeta[];
   linkedTempRef?: { tempId: string; reporter: string; originKey?: string };
   worktreeId?: string;

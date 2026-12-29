@@ -38,9 +38,9 @@ export async function rootInfo(wt: WorktreeRecord, common?: string) {
   guardEnvironment();
   const [top, dir, gitCommon] = (await localGit(wt, ["rev-parse", "--path-format=absolute",
     "--show-toplevel", "--absolute-git-dir", "--git-common-dir"])).trimEnd().split(/\r?\n/);
-  if (!gitCommon || realpathSync(wt.path) !== realpathSync(top) || common && common !== realpathSync(gitCommon))
+  if (!gitCommon || realpathSync.native(wt.path) !== realpathSync.native(top) || common && common !== realpathSync.native(gitCommon))
     throw new Error("工作树已移动或不属于此仓库，请检查路径。");
-  return { dir: realpathSync(dir), common: realpathSync(gitCommon) };
+  return { dir: realpathSync.native(dir), common: realpathSync.native(gitCommon) };
 }
 
 export function operationAt(dir: string): IntegrationOperation | undefined {

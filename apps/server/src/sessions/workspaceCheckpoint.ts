@@ -54,8 +54,8 @@ export async function captureCheckpoint(wt: WorktreeRecord, save = true): Promis
     (await runGit(wt.path, ["--no-optional-locks", ...args], env, { timeout: 6000, input })).stdout;
   try {
     const [top, dir] = (await git(["rev-parse", "--show-toplevel", "--absolute-git-dir"])).trimEnd().split(/\r?\n/);
-    const root = realpathSync(wt.path);
-    if (!dir || relative(realpathSync(top), root) || existsSync(join(dir, "index.lock"))) return;
+    const root = realpathSync.native(wt.path);
+    if (!dir || relative(realpathSync.native(top), root) || existsSync(join(dir, "index.lock"))) return;
     if (existsSync(join(dir, "index"))) copyFileSync(join(dir, "index"), indexPath);
     const [status, tree] = await Promise.all([
       git(["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--no-renames", "--untracked-files=all", "-z"]),
@@ -182,7 +182,7 @@ export async function planRestore(wt: WorktreeRecord, rounds: Round[]) {
   return {
     files: changes.map(c => c.path),
     apply() {
-      if (realpathSync(wt.path) !== current.root) throw new Error(changed);
+      if (realpathSync.native(wt.path) !== current.root) throw new Error(changed);
       for (const change of changes) {
         replace(current.root, change.path, change.after, change.before);
         applied.push(change);

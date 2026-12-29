@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { MergeAction, MergePreview } from "@flow/shared";
@@ -37,6 +37,10 @@ function tree(path: string) {
 
 async function setup() {
   root = mkdtempSync(join(tmpdir(), "flow-integrate-"));
+  const emptyGitConfig = join(root, "empty.gitconfig");
+  writeFileSync(emptyGitConfig, "");
+  vi.stubEnv("GIT_CONFIG_GLOBAL", emptyGitConfig);
+  vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
   const dataDir = join(root, "runtime");
   const main = tree(join(root, "开发 仓库"));
   mkdirSync(main.path);
@@ -111,10 +115,10 @@ describe("parallel worktree integration", () => {
     other.write("pending", "not committed");
     expect((await run({ type: "worktree.localChanges", worktreeId: worktree.id })).changedFiles.map(f => f.path)).toContain("pending");
     await expect(advance(preview)).rejects.toThrow(/来源/);
-    rmSync(join(other.path, "pending"));
+    unlinkSync(join(other.path, "pending"));
     main.write("pending", "keep");
     await expect(advance(preview)).rejects.toThrow(/目标/);
-    rmSync(join(main.path, "pending"));
+    unlinkSync(join(main.path, "pending"));
     const busy = vi.spyOn(server.store, "hasRunningTasks").mockImplementation(id => id === worktree.id);
     expect((await compare()).blockers.join()).toContain("任务");
     await expect(advance(preview)).rejects.toThrow(/任务/);
@@ -271,7 +275,7 @@ describe("parallel worktree integration", () => {
     await expect(retire()).rejects.toThrow(/忽略/);
     await expect(run({ type: "worktree.remove", worktreeId: worktree.id })).rejects.toThrow(/忽略/);
     expect(other.read("config.env")).toBe("keep");
-    rmSync(join(other.path, "config.env"));
+    unlinkSync(join(other.path, "config.env"));
     const child = (await run({ type: "worktree.create", projectId: project.id, name: "downstream", parentWorktreeId: worktree.id })).worktree;
     await expect(retire()).rejects.toThrow(/下游/);
     await run({ type: "worktree.remove", worktreeId: child.id });
@@ -341,7 +345,7 @@ describe("parallel worktree integration", () => {
     expect(main.head()).toBe(left);
     expect(main.git("rev-parse", "MERGE_HEAD")).toBe(right);
     expect((await state()).managed).toBe(true);
-    rmSync(hook);
+    unlinkSync(hook);
     await finish(clean.revision);
     expect(main.git("show", "-s", "--format=%P")).toBe(left + " " + right);
   });

@@ -30,7 +30,7 @@ async function checkRoot(wt: WorktreeRecord) {
     process.env.GIT_COMMON_DIR || process.env.GIT_INDEX_FILE || process.env.GIT_OBJECT_DIRECTORY ||
     process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES) throw new Error("请选择本地 Git 工作区。");
   const root = await git(wt, ["rev-parse", "--show-toplevel"]);
-  if (realpathSync(root.trimEnd()) !== realpathSync(wt.path)) throw new Error("工作区的 Git 根目录已变化。");
+  if (realpathSync.native(root.trimEnd()) !== realpathSync.native(wt.path)) throw new Error("工作区的 Git 根目录已变化。");
 }
 
 async function branches(wt: WorktreeRecord): Promise<GitHistoryPage["branches"]> {

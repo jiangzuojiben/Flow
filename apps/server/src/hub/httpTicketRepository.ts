@@ -2,7 +2,7 @@ import type { ProjectRecord, TicketAttachmentPayload } from "@flow/shared";
 import type { HubConfig } from "../db/sqliteStore.js";
 import { runGit } from "../git/runGit.js";
 import { validateTicketData } from "../tickets/ticketData.js";
-import type { TicketData, TicketRepository, TicketUpload } from "../tickets/ticketRepository.js";
+import type { TicketAttachmentDeletion, TicketData, TicketRepository, TicketUpload } from "../tickets/ticketRepository.js";
 
 export function normalizeProjectKey(origin: string) {
   const remote = origin.trim();
@@ -86,7 +86,13 @@ export class HttpTicketRepository implements TicketRepository {
     return this.fetchRemote(project);
   }
 
-  async save(project: ProjectRecord, before: TicketData, after: TicketData, uploads: TicketUpload[] = []) {
+  async save(
+    project: ProjectRecord,
+    before: TicketData,
+    after: TicketData,
+    uploads: TicketUpload[] = [],
+    deletions: TicketAttachmentDeletion[] = [],
+  ) {
     const key = before.projectKey;
     if (!key || key !== this.keys.get(project.id)) {
       this.cache.delete(project.id);
@@ -94,7 +100,11 @@ export class HttpTicketRepository implements TicketRepository {
     }
     try {
       const res = await this.request<{ ok?: boolean; revision?: string | number }>(key, "tickets", {
-        revision: before.revision, epics: after.epics, tickets: after.tickets, attachments: uploads,
+        revision: before.revision,
+        epics: after.epics,
+        tickets: after.tickets,
+        attachments: uploads,
+        ...(deletions.length ? { deletedAttachments: deletions } : {}),
       });
       const revision = String(res?.revision ?? Number(before.revision ?? 0) + 1);
       const next: TicketData = {

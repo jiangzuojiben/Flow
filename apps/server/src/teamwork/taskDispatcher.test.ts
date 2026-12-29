@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -240,7 +240,7 @@ describe("parallel task dispatch", () => {
     const report = await call("report");
     expect(report.req.prompt).toContain("success.txt");
     expect(report.req.prompt).not.toContain("failed.txt");
-    expect(report.req.cwd).toBe(project);
+    expect(realpathSync.native(report.req.cwd)).toBe(realpathSync.native(project));
     report.finish();
     const done = await wait(a.id, run => run.state === "completed");
     const branches = done.tasks.flatMap(t => t.attempts).filter(attempt => attempt.branch);

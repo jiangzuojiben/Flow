@@ -14,10 +14,17 @@ export interface TicketData {
 }
 
 export type TicketUpload = TicketAttachmentPayload & { ticketId: string };
+export type TicketAttachmentDeletion = { ticketId: string; attachmentId: string };
 
 export interface TicketRepository {
   load(project: ProjectRecord): Promise<TicketData>;
-  save(project: ProjectRecord, before: TicketData, after: TicketData, uploads?: TicketUpload[]): Promise<void>;
+  save(
+    project: ProjectRecord,
+    before: TicketData,
+    after: TicketData,
+    uploads?: TicketUpload[],
+    deletions?: TicketAttachmentDeletion[],
+  ): Promise<void>;
   readAttachment?(project: ProjectRecord, ticketId: string, attachmentId: string): Promise<TicketAttachmentPayload>;
   sync(project: ProjectRecord): Promise<{ data: TicketData; remoteSynced: boolean; note: string }>;
   invalidate?(projectId?: string): void;

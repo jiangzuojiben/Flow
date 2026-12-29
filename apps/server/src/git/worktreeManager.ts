@@ -908,7 +908,7 @@ export class GitWorktreeManager {
   }
 
   assertManagedPath(worktree: WorktreeRecord) {
-    const path = relative(realpathSync(this.worktreesRootDir), realpathSync(worktree.path));
+    const path = relative(realpathSync.native(this.worktreesRootDir), realpathSync.native(worktree.path));
     if (worktree.isMainCheckout || !path || isAbsolute(path) || path === ".." || path.startsWith(".." + sep))
       throw new Error("仅可移除 Flow 管理的独立工作树。");
   }

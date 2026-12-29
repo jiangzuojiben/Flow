@@ -2268,7 +2268,8 @@ export class FlowSqliteStore {
   getTempTicket(projectId: string, id: string): LocalTempTicketRecord {
     const row = this.db.prepare("SELECT record_json FROM local_temp_tickets WHERE project_id=? AND id=?").get(projectId, id);
     if (!row) throw new Error("找不到本地临时单");
-    return JSON.parse(String(row.record_json));
+    const temp = JSON.parse(String(row.record_json)) as LocalTempTicketRecord;
+    return temp.kind === undefined ? { ...temp, kind: "bug" } : temp;
   }
 
   private writeTemp(ticket: LocalTempTicketRecord) {
@@ -2374,10 +2375,26 @@ export class FlowSqliteStore {
         AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
       if (linked) this.writeTemp(linked);
       if (!this.teamHub.paired) {
-        for (const file of files) this.db.prepare("INSERT INTO local_ticket_attachments VALUES (?,?,?,?)")
-          .run(projectId, entityId, file.id, JSON.stringify(file));
-        this.db.prepare(`DELETE FROM local_ticket_attachments WHERE project_id=?
-          AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
+        for (const file of files) {
+          this.db.prepare("INSERT INTO local_ticket_attachments VALUES (?,?,?,?)")
+            .run(projectId, entityId, file.id, JSON.stringify(file));
+        }
+        const validByTicket = new Map<string, Set<string>>();
+        for (const ticket of mergedTickets) {
+          validByTicket.set(ticket.id, new Set((ticket.attachments ?? []).map(a => a.id)));
+        }
+        const removeAttachment = this.db.prepare(
+          "DELETE FROM local_ticket_attachments WHERE project_id=? AND ticket_id=? AND id=?"
+        );
+        for (const row of this.db.prepare(
+          "SELECT ticket_id, id FROM local_ticket_attachments WHERE project_id=?"
+        ).all(projectId) as Array<Record<string, unknown>>) {
+          const tid = String(row.ticket_id);
+          const aid = String(row.id);
+          if (!validByTicket.get(tid)?.has(aid)) {
+            removeAttachment.run(projectId, tid, aid);
+          }
+        }
       }
     });
   }
@@ -2623,14 +2640,20 @@ export class FlowSqliteStore {
       ticketEpics: this.db.prepare("SELECT record_json FROM ticket_epics").all()
         .map(r => JSON.parse(String(r.record_json)) as TicketEpicRecord),
       teamTickets: this.db.prepare("SELECT record_json FROM team_tickets").all()
-        .map(r => JSON.parse(String(r.record_json)) as TeamTicketRecord),
+        .map(r => {
+          const ticket = JSON.parse(String(r.record_json)) as TeamTicketRecord;
+          return ticket.kind === undefined ? { ...ticket, kind: "feature" as const } : ticket;
+        }),
       uiReviewItems: this.db.prepare(`${uiReviewQuery} ORDER BY r.created_at DESC, r.rowid DESC`).all()
         .map(r => this.mapUiReview(r)),
       ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
       ...(dispatches.length ? { dispatches } : {}),
       teamHub: this.teamHub,
       localTempTickets: this.db.prepare("SELECT record_json FROM local_temp_tickets ORDER BY rowid DESC").all()
-        .map(r => JSON.parse(String(r.record_json)) as LocalTempTicketRecord),
+        .map(r => {
+          const temp = JSON.parse(String(r.record_json)) as LocalTempTicketRecord;
+          return temp.kind === undefined ? { ...temp, kind: "bug" as const } : temp;
+        }),
       decisionGates: gateRows.map((r) => this.mapGate(r)),
       ...this.agentState(),
       recentEvents: this.listEvents(undefined, 40).events.reverse(),

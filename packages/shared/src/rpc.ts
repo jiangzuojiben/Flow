@@ -30,9 +30,13 @@ import type {
   LocalTempTicketRecord,
   TicketAgentSpec,
   TicketAttachmentInput,
+  TicketAttachmentMeta,
   TicketAttachmentPayload,
   TicketChecklistItem,
+  TicketCommentKind,
+  TicketCommentRecord,
   TicketEpicRecord,
+  TicketKind,
   TicketPriority,
   TicketSplitDraftItem,
   TicketSplitProposal,
@@ -605,6 +609,7 @@ export type FlowCommand =
       baseWorktreeId?: string;
       title: string;
       summary: string;
+      kind?: TicketKind;
       priority?: TicketPriority;
       status?: Exclude<LocalTempTicketRecord["status"], "done">;
       startLocalFix?: boolean;
@@ -616,6 +621,7 @@ export type FlowCommand =
       tempTicketId: string;
       title?: string;
       summary?: string;
+      kind?: TicketKind;
       priority?: TicketPriority;
       status?: LocalTempTicketRecord["status"];
     }
@@ -627,9 +633,14 @@ export type FlowCommand =
       epicId?: string;
       epicTitle?: string;
       title: string;
+      kind?: TicketKind;
       priority: TicketPriority;
       useCase: string;
+      description?: string;
+      tags?: string[];
       assignee: string;
+      reporter?: string;
+      reviewer?: string;
       agentSpec?: TicketAgentSpec;
       acceptance: string[];
       verifyCommand?: string;
@@ -637,6 +648,26 @@ export type FlowCommand =
       attachments?: TicketAttachmentInput[];
     }
   | { type: "ticket.attachment.read"; projectId: string; ticketId: string; attachmentId: string }
+  | {
+      type: "ticket.attachment.add";
+      projectId: string;
+      ticketId: string;
+      attachments: TicketAttachmentInput[];
+    }
+  | {
+      type: "ticket.attachment.delete";
+      projectId: string;
+      ticketId: string;
+      attachmentId: string;
+    }
+  | {
+      type: "ticket.comment.add";
+      projectId: string;
+      ticketId: string;
+      body: string;
+      kind?: TicketCommentKind;
+      author?: string;
+    }
   | {
       type: "ticket.split.propose";
       projectId: string;
@@ -661,9 +692,14 @@ export type FlowCommand =
       epicTitle?: string;
       epicSummary?: string;
       title: string;
+      kind?: TicketKind;
       priority: TicketPriority;
       useCase: string;
+      description?: string;
+      tags?: string[];
       assignee?: string;
+      reporter?: string;
+      reviewer?: string;
       agentSpec?: TicketAgentSpec;
       dependsOn?: string[];
       acceptance: string[];
@@ -728,8 +764,11 @@ export type FlowCommand =
       projectId: string;
       ticketId: string;
       title?: string;
+      kind?: TicketKind;
       priority?: TicketPriority;
       useCase?: string;
+      description?: string;
+      tags?: string[];
       status?: TicketStatus;
       expectedStatus?: TicketStatus;
       dependsOn?: string[];
@@ -738,6 +777,8 @@ export type FlowCommand =
       verifyCommand?: string;
       uiVerify?: TicketUiVerifySlot;
       assignee?: string;
+      reporter?: string;
+      reviewer?: string;
       agentSpec?: TicketAgentSpec | null;
     }
   | { type: "ticket.delete"; projectId: string; ticketId: string }
@@ -981,6 +1022,9 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.temp.delete": { deletedId: string };
   "ticket.temp.spawnFormal": { tempTicket: LocalTempTicketRecord; epic: TicketEpicRecord; formalTicket: TeamTicketRecord };
   "ticket.attachment.read": { attachment: TicketAttachmentPayload };
+  "ticket.attachment.add": { ticket: TeamTicketRecord; added: TicketAttachmentMeta[] };
+  "ticket.attachment.delete": { ticket: TeamTicketRecord; deletedId: string };
+  "ticket.comment.add": { ticket: TeamTicketRecord; comment: TicketCommentRecord };
   "ticket.split.propose": { proposal: TicketSplitProposal };
   "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
   "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
