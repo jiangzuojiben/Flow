@@ -551,6 +551,9 @@ async function createMainWindow(): Promise<void> {
       await mainWindow.loadFile(indexHtml);
     }
     mainWindowLoaded = true;
+    if (isWindowTest) {
+      void win.webContents.capturePage(undefined, { stayHidden: true, stayAwake: true }).catch(() => {});
+    }
     if (isWindowTest && process.env.FLOW_TEST_SPLASH === "1") {
       updateStartupState({ phase: "ready", progress: 100, stepLabel: "准备就绪" });
       closeSplashWindow();

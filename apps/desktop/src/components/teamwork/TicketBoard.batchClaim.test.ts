@@ -122,8 +122,8 @@ describe("TicketBoard batch claim", () => {
     expect(useFlowStore.getState().activeNav).toBe("teamwork");
     expect(useDesk.getState().layouts[wt1.id].groups[0].tabs).toContainEqual({ kind: "session", id: "sess-1" });
     expect(useDesk.getState().layouts[wt2.id].groups[0].tabs).toContainEqual({ kind: "session", id: "sess-2" });
-    expect(useBuffers.getState().prompts["sess-1"]?.text).toContain("[E-05-T1 · P1]");
-    expect(useBuffers.getState().prompts["sess-2"]?.text).toContain("[E-05-T2 · P1]");
+    expect(useBuffers.getState().prompts["sess-1"]?.text).toContain("[E-05-T1 · 需求 · P1]");
+    expect(useBuffers.getState().prompts["sess-2"]?.text).toContain("[E-05-T2 · 需求 · P1]");
   });
 
   it("supports select-all in kanban view and cross-project batch claiming", async () => {
