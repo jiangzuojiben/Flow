@@ -106,6 +106,7 @@ export interface FlowDesktopBridge {
   openUpdateRelease: () => Promise<void>;
   checkForUpdates: () => Promise<AppUpdateState>;
   downloadUpdate: () => Promise<AppUpdateState>;
+  cancelUpdateDownload?: () => Promise<AppUpdateState>;
   installUpdate: (runningTasks: number) => Promise<boolean>;
   onUpdateState: (callback: (state: AppUpdateState) => void) => () => void;
   pickDirectory: () => Promise<string | null>;

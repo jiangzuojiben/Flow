@@ -45,6 +45,7 @@ const bridge: FlowDesktopBridge = {
   openUpdateRelease: () => ipcRenderer.invoke("flow:updater-release"),
   checkForUpdates: () => ipcRenderer.invoke("flow:updater-check"),
   downloadUpdate: () => ipcRenderer.invoke("flow:updater-download"),
+  cancelUpdateDownload: () => ipcRenderer.invoke("flow:updater-cancel"),
   installUpdate: runningTasks => ipcRenderer.invoke("flow:updater-install", runningTasks),
   onUpdateState: callback => {
     const handle = (_event: unknown, state: AppUpdateState) => callback(state);
