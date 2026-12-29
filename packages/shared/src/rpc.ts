@@ -42,6 +42,7 @@ import type {
   TicketSplitProposal,
   TicketStatus,
   TicketUiVerifySlot,
+  TicketVerificationRecord,
   TerminalSessionRecord,
   UiReviewArtifactCandidate,
   UiReviewCaptureSource,
@@ -835,6 +836,15 @@ export type FlowCommand =
   | { type: "ticket.delete"; projectId: string; ticketId: string }
   | { type: "ticket.sync"; projectId: string }
   | {
+      type: "ticket.verify.run";
+      projectId: string;
+      ticketId: string;
+      worktreeId?: string;
+      command?: string;
+      timeoutMs?: number;
+      action?: "run" | "cancel";
+    }
+  | {
       type: "team.pipeline.start";
       projectId: string;
       worktreeId: string;
@@ -1094,6 +1104,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.update": { ticket: TeamTicketRecord };
   "ticket.delete": { deletedId: string };
   "ticket.sync": { syncedEpics: number; syncedTickets: number; remoteSynced: boolean; note: string };
+  "ticket.verify.run": { verification?: TicketVerificationRecord; cancelled?: boolean };
   "team.pipeline.start": { pipeline: TeamReviewPipelineRecord };
   "team.room.create": { room: TeamRoomRecord };
   "team.room.send": { room: TeamRoomRecord; messages: TeamRoomMessageRecord[] };

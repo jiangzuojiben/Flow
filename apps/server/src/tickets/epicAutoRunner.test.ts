@@ -236,6 +236,18 @@ describe("isolated worktree permissions & verify self-healing", () => {
 
           const ticket = server.store.getSnapshot().teamTickets.find(t => t.id === published.tickets[0].id);
           expect(ticket?.status).toBe("in_review");
+          const verification = server.store.getSnapshot().ticketVerifications?.find(
+            v => v.projectId === projectId && v.ticketId === published.tickets[0].id,
+          );
+          expect(verification).toMatchObject({
+            projectId,
+            ticketId: published.tickets[0].id,
+            command: "npm run test:unit",
+            status: "passed",
+            source: "autorun",
+            exitCode: 0,
+          });
+          expect(verification?.durationMs).toBeGreaterThanOrEqual(0);
           const msgs = ticket?.sessionId ? server.sessions.listMessages(ticket.sessionId) : [];
           const retryUserMsg = msgs.find(m => m.role === "user" && m.content.includes("第 1/2 次自动修复"));
           expect(retryUserMsg?.content).toContain("AssertionError: expected 1 to be 2");
@@ -310,6 +322,19 @@ describe("isolated worktree permissions & verify self-healing", () => {
           expect(finalRun?.status).toBe("failed");
           expect(finalRun?.lastError).toContain("still broken");
           expect(runVerifyCommand).toHaveBeenCalledTimes(2);
+          const verification = server.store.getSnapshot().ticketVerifications?.find(
+            v => v.projectId === projectId && v.ticketId === published.tickets[0].id,
+          );
+          expect(verification).toMatchObject({
+            projectId,
+            ticketId: published.tickets[0].id,
+            command: "npm run test:unit",
+            status: "failed",
+            source: "autorun",
+            exitCode: 1,
+          });
+          expect(verification?.summary).toContain("still broken");
+          expect(verification?.outputLog).toContain("FAIL persistent.test.ts");
         } finally {
           await runner.close();
         }

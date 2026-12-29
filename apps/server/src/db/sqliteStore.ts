@@ -26,6 +26,7 @@ import type {
   TicketAgentSpec,
   TicketAttachmentPayload,
   TicketEpicRecord,
+  TicketVerificationRecord,
   TerminalSessionRecord,
   UiReviewDecision,
   UiReviewFrameImage,
@@ -507,6 +508,14 @@ export class FlowSqliteStore {
         status TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         PRIMARY KEY (project_id, epic_id)
+      );
+      CREATE TABLE IF NOT EXISTS ticket_verifications (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        ticket_id TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, ticket_id)
       );
       CREATE TABLE IF NOT EXISTS team_pipelines (
         id TEXT PRIMARY KEY,
@@ -1838,6 +1847,36 @@ export class FlowSqliteStore {
             .run(row.project_id, row.epic_id);
         }
       }
+      const interruptedVerifications = this.db
+        .prepare("SELECT project_id, ticket_id, record_json FROM ticket_verifications WHERE status = 'running'")
+        .all() as Array<{ project_id: string; ticket_id: string; record_json: string }>;
+      for (const row of interruptedVerifications) {
+        try {
+          const parsed = JSON.parse(row.record_json) as TicketVerificationRecord;
+          const startMs = Date.parse(parsed.startedAt);
+          const endMs = Date.parse(interruptedAt);
+          const durationMs = Number.isFinite(startMs) && Number.isFinite(endMs)
+            ? Math.max(0, endMs - startMs)
+            : parsed.durationMs ?? 0;
+          const next: TicketVerificationRecord = {
+            ...parsed,
+            status: "cancelled",
+            durationMs,
+            finishedAt: interruptedAt,
+            summary: "服务重启，验收命令已中断",
+          };
+          this.db
+            .prepare(
+              `UPDATE ticket_verifications SET record_json = ?, status = ?, updated_at = ?
+               WHERE project_id = ? AND ticket_id = ?`
+            )
+            .run(JSON.stringify(next), next.status, interruptedAt, row.project_id, row.ticket_id);
+        } catch {
+          this.db
+            .prepare("DELETE FROM ticket_verifications WHERE project_id = ? AND ticket_id = ?")
+            .run(row.project_id, row.ticket_id);
+        }
+      }
       for (const row of this.db.prepare("SELECT id FROM team_pipelines WHERE status = 'running'").all()) {
         this.updateTeamPipeline(String(row.id), {
           status: "failed", error: "服务中断，评审已停止。请检查工作树中的改动后重新发起评审。",
@@ -2310,6 +2349,7 @@ export class FlowSqliteStore {
       if (this.getHubConfig()?.serverUrl !== config?.serverUrl) {
         this.db.prepare(`UPDATE ui_review_items SET ticket_id = NULL, updated_at = ?
           WHERE (project_id, ticket_id) IN (SELECT project_id, id FROM team_tickets)`).run(new Date().toISOString());
+        this.db.exec("DELETE FROM ticket_verifications");
       }
       this.db.exec("DELETE FROM hub_config; DELETE FROM ticket_epics; DELETE FROM team_tickets");
       if (config) this.db.prepare("INSERT INTO hub_config VALUES (1,?,?,?,?)")
@@ -2398,10 +2438,12 @@ export class FlowSqliteStore {
           SET record_json = json_set(json_remove(record_json, '$.linkedFormalTicketId', '$.linkedFormalCreatedAt'), '$.updatedAt', ?)
           WHERE project_id=? AND json_extract(record_json, '$.linkedFormalTicketId')=?`);
         const deleteAgent = this.db.prepare("DELETE FROM local_ticket_agents WHERE project_id=? AND ticket_id=?");
+        const deleteVerify = this.db.prepare("DELETE FROM ticket_verifications WHERE project_id=? AND ticket_id=?");
         const now = new Date().toISOString();
         for (const id of removed) {
           unlink.run(now, projectId, id);
           deleteAgent.run(projectId, id);
+          deleteVerify.run(projectId, id);
           this.unlinkUiReviews(projectId, id);
         }
       }
@@ -2429,6 +2471,8 @@ export class FlowSqliteStore {
         for (const record of records) insert.run(projectId, record.id, JSON.stringify(record));
       }
       this.db.prepare(`DELETE FROM local_ticket_agents WHERE project_id=?
+        AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
+      this.db.prepare(`DELETE FROM ticket_verifications WHERE project_id=?
         AND ticket_id NOT IN (SELECT id FROM team_tickets WHERE project_id=?)`).run(projectId, projectId);
       if (linked) this.writeTemp(linked);
       if (!this.teamHub.paired) {
@@ -3087,6 +3131,91 @@ export class FlowSqliteStore {
     return { events, more: rows.length > limit, nextSince: events.at(-1)?.seq ?? since ?? 0 };
   }
 
+  getTeamTicket(projectId: string, ticketId: string): TeamTicketRecord | undefined {
+    const row = this.db
+      .prepare("SELECT record_json FROM team_tickets WHERE project_id = ? AND id = ?")
+      .get(projectId, ticketId) as { record_json?: unknown } | undefined;
+    if (!row?.record_json) return undefined;
+    try {
+      const ticket = JSON.parse(String(row.record_json)) as TeamTicketRecord;
+      return ticket.kind === undefined ? { ...ticket, kind: "feature" as const } : ticket;
+    } catch {
+      return undefined;
+    }
+  }
+
+  getTicketVerification(projectId: string, ticketId: string): TicketVerificationRecord | undefined {
+    const row = this.db
+      .prepare("SELECT record_json FROM ticket_verifications WHERE project_id = ? AND ticket_id = ?")
+      .get(projectId, ticketId) as { record_json?: unknown } | undefined;
+    if (!row?.record_json) return undefined;
+    try {
+      return JSON.parse(String(row.record_json)) as TicketVerificationRecord;
+    } catch {
+      return undefined;
+    }
+  }
+
+  listTicketVerifications(projectId?: string): TicketVerificationRecord[] {
+    const rows = (projectId
+      ? this.db
+          .prepare("SELECT record_json FROM ticket_verifications WHERE project_id = ? ORDER BY updated_at DESC")
+          .all(projectId)
+      : this.db
+          .prepare("SELECT record_json FROM ticket_verifications ORDER BY updated_at DESC")
+          .all()) as Array<{ record_json: string }>;
+    const items: TicketVerificationRecord[] = [];
+    for (const row of rows) {
+      try {
+        items.push(JSON.parse(row.record_json) as TicketVerificationRecord);
+      } catch {
+        // Ignore corrupted rows
+      }
+    }
+    return items;
+  }
+
+  upsertTicketVerification(record: TicketVerificationRecord, eventType?: string): TicketVerificationRecord {
+    const updatedAt = record.finishedAt ?? record.startedAt;
+    const write = () => {
+      this.db
+        .prepare(
+          `INSERT INTO ticket_verifications (project_id, ticket_id, record_json, status, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(project_id, ticket_id) DO UPDATE SET
+             record_json = excluded.record_json,
+             status = excluded.status,
+             updated_at = excluded.updated_at`
+        )
+        .run(record.projectId, record.ticketId, JSON.stringify(record), record.status, updatedAt);
+    };
+    if (eventType) {
+      this.appendEvent(
+        eventType,
+        record.ticketId,
+        {
+          projectId: record.projectId,
+          ticketId: record.ticketId,
+          worktreeId: record.worktreeId,
+          status: record.status,
+          source: record.source,
+          exitCode: record.exitCode,
+          durationMs: record.durationMs,
+        },
+        write
+      );
+    } else {
+      write();
+    }
+    return record;
+  }
+
+  deleteTicketVerification(projectId: string, ticketId: string): void {
+    this.db
+      .prepare("DELETE FROM ticket_verifications WHERE project_id = ? AND ticket_id = ?")
+      .run(projectId, ticketId);
+  }
+
   getSnapshot(): AppStateSnapshot {
     const projectRows = this.db
       .prepare("SELECT * FROM projects ORDER BY created_at ASC")
@@ -3158,6 +3287,7 @@ export class FlowSqliteStore {
           const ticket = JSON.parse(String(r.record_json)) as TeamTicketRecord;
           return ticket.kind === undefined ? { ...ticket, kind: "feature" as const } : ticket;
         }),
+      ticketVerifications: this.listTicketVerifications(),
       uiReviewItems: this.listAllUiReviews(),
       ...(epicAutoRuns.length ? { epicAutoRuns } : {}),
       ...(dispatches.length ? { dispatches } : {}),

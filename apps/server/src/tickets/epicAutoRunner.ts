@@ -20,47 +20,17 @@ import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions
 import { runCommand } from "../workflow/runCommand.js";
 import { EpicDeliveryService } from "./epicDeliveryService.js";
 import type { TicketService } from "./ticketService.js";
+import {
+  cleanVerifyOutput,
+  formatVerifyFailureLog,
+  summarizeVerifyFailure,
+  TicketVerifyService,
+} from "./ticketVerifyService.js";
+
+export { cleanVerifyOutput, formatVerifyFailureLog, summarizeVerifyFailure };
 
 function epicKey(projectId: string, epicId: string): string {
   return `${projectId}:${epicId}`;
-}
-
-const ANSI_PATTERN = /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
-const CONTROL_PATTERN = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
-const DIVIDER_LINE_PATTERN = /^[\u23af\u2500\u2501\-=_*\s[\]0-9/]+$/;
-const FAILURE_LINE_PATTERN = /(?:^FAIL\b|AssertionError|TypeError|ReferenceError|SyntaxError|\berror TS\d+|\bError:|\bERR_)/;
-
-export function cleanVerifyOutput(text: string): string {
-  return text
-    .replace(/\r\n?/g, "\n")
-    .replace(ANSI_PATTERN, "")
-    .replace(CONTROL_PATTERN, "");
-}
-
-export function formatVerifyFailureLog(stderr: string, stdout: string, maxChars = 3000): string {
-  const errText = cleanVerifyOutput(stderr).trim();
-  const outText = cleanVerifyOutput(stdout).trim();
-  const sections: string[] = [];
-  if (errText) sections.push(`[stderr]\n${errText}`);
-  if (outText) sections.push(`[stdout]\n${outText}`);
-  const combined = sections.join("\n\n").trim();
-  if (!combined) return "(命令未输出详细错误日志)";
-  if (combined.length <= maxChars) return combined;
-  return `…[前文已截断]\n${combined.slice(-maxChars)}`;
-}
-
-export function summarizeVerifyFailure(stderr: string, stdout: string, maxChars = 240): string {
-  const raw = cleanVerifyOutput(stderr).trim() || cleanVerifyOutput(stdout).trim();
-  if (!raw) return "";
-  const lines = raw
-    .split("\n")
-    .map(line => line.replace(/\s+/g, " ").trim())
-    .filter(line => line.length > 0 && !DIVIDER_LINE_PATTERN.test(line));
-  if (!lines.length) return "";
-  const hitIndex = lines.findIndex(line => FAILURE_LINE_PATTERN.test(line));
-  const picked = hitIndex >= 0 ? lines.slice(hitIndex, hitIndex + 3) : lines.slice(-3);
-  const joined = picked.join(" | ");
-  return joined.length > maxChars ? `${joined.slice(0, maxChars - 1)}…` : joined;
 }
 
 export function isWindowsCodexSandboxed(
@@ -81,6 +51,7 @@ export interface EpicAutoRunnerOptions {
   maxVerifyRetries?: number;
   runVerifyCommand?: typeof runCommand;
   delivery?: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
+  ticketVerify?: TicketVerifyService;
 }
 
 export class EpicAutoRunner {
@@ -94,6 +65,7 @@ export class EpicAutoRunner {
   private readonly maxVerifyRetries: number;
   private readonly runVerifyCommand: typeof runCommand;
   private readonly delivery: Pick<EpicDeliveryService, "getPolicy" | "finishAutoRun">;
+  private readonly ticketVerify: TicketVerifyService;
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -110,6 +82,10 @@ export class EpicAutoRunner {
     this.maxVerifyRetries = Math.max(0, options?.maxVerifyRetries ?? DEFAULT_MAX_VERIFY_RETRIES);
     this.runVerifyCommand = options?.runVerifyCommand ?? runCommand;
     this.delivery = options?.delivery ?? new EpicDeliveryService(store, worktrees);
+    this.ticketVerify = options?.ticketVerify ?? new TicketVerifyService(store, {
+      runCommand: this.runVerifyCommand,
+      onWorktreeChanged: events.onWorktreeChanged,
+    });
     this.reloadFromStore();
   }
 
@@ -876,12 +852,25 @@ export class EpicAutoRunner {
         const verifyCmd = freshTicket.verifyCommand?.trim();
         if (verifyCmd) {
           for (let attempt = 0; attempt <= this.maxVerifyRetries; attempt += 1) {
-            const cmdRes = await this.runVerifyCommand(epicWt.path, verifyCmd, signal, 180_000);
-            this.events.onWorktreeChanged?.(epicWt.id);
-            if (signal.aborted || this.closing) {
+            const verifyOutcome = await this.ticketVerify.runForAutoRun({
+              project,
+              ticket: freshTicket,
+              worktree: epicWt,
+              command: verifyCmd,
+              signal,
+              timeoutMs: 180_000,
+              runner: this.runVerifyCommand,
+            });
+            if (signal.aborted || this.closing || verifyOutcome.cancelled) {
               this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
               return;
             }
+            const cmdRes = verifyOutcome.commandResult ?? {
+              ok: verifyOutcome.verification.status === "passed",
+              exitCode: verifyOutcome.verification.exitCode ?? 1,
+              stdout: "",
+              stderr: verifyOutcome.verification.outputLog,
+            };
             if (cmdRes.ok) {
               break;
             }

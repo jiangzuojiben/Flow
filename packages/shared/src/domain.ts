@@ -836,6 +836,35 @@ export interface EpicAutoRunRecord {
   updatedAt: string;
 }
 
+export const TICKET_VERIFICATION_STATUSES = [
+  "running",
+  "passed",
+  "failed",
+  "timeout",
+  "cancelled",
+] as const;
+
+export type TicketVerificationStatus = (typeof TICKET_VERIFICATION_STATUSES)[number];
+
+export type TicketVerificationSource = "manual" | "autorun";
+
+export interface TicketVerificationRecord {
+  projectId: string;
+  ticketId: string;
+  worktreeId?: string;
+  branch?: string;
+  command: string;
+  status: TicketVerificationStatus;
+  source: TicketVerificationSource;
+  exitCode?: number;
+  durationMs?: number;
+  startedAt: string;
+  finishedAt?: string;
+  summary?: string;
+  outputLog: string;
+  truncated?: boolean;
+}
+
 export interface AppStateSnapshot {
   projects: ProjectRecord[];
   worktrees: WorktreeRecord[];
@@ -851,6 +880,7 @@ export interface AppStateSnapshot {
   teamRooms: TeamRoomRecord[];
   ticketEpics: TicketEpicRecord[];
   teamTickets: TeamTicketRecord[];
+  ticketVerifications?: TicketVerificationRecord[];
   uiReviewItems: UiReviewItemRecord[];
   epicAutoRuns?: EpicAutoRunRecord[];
   teamHub: TeamHubStatus;

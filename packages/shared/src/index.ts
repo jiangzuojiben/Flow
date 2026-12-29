@@ -9,6 +9,7 @@ export {
   isWorkspaceStage,
   TICKET_COMMENT_KINDS,
   TICKET_KINDS,
+  TICKET_VERIFICATION_STATUSES,
   UI_REVIEW_DECISIONS,
   UI_REVIEW_KINDS,
   workspaceStages,
