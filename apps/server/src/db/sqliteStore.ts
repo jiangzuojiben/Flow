@@ -15,6 +15,7 @@ import type {
   MainPreviewRecord,
   MergeTrainEntry,
   PlanRecord,
+  ProjectGitDeliveryPolicy,
   ProjectRecord,
   RoleBotRecord,
   TeamReviewPipelineRecord,
@@ -179,6 +180,7 @@ export class FlowSqliteStore {
         default_branch TEXT NOT NULL,
         is_git_repo INTEGER NOT NULL DEFAULT 1,
         memory_rules_json TEXT NOT NULL DEFAULT '[]',
+        git_delivery_policy_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -587,6 +589,9 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'memory_rules_json'").get()) {
       this.db.exec("ALTER TABLE projects ADD COLUMN memory_rules_json TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'git_delivery_policy_json'").get()) {
+      this.db.exec("ALTER TABLE projects ADD COLUMN git_delivery_policy_json TEXT");
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_forks') WHERE name = 'history_only'").get()) {
       this.db.exec("ALTER TABLE session_forks ADD COLUMN history_only INTEGER NOT NULL DEFAULT 0");
     }
@@ -825,15 +830,18 @@ export class FlowSqliteStore {
       () => {
         const hasRules = project.memoryRules !== undefined;
         const rulesJson = JSON.stringify(project.memoryRules ?? []);
+        const hasPolicy = project.gitDeliveryPolicy !== undefined;
+        const policyJson = project.gitDeliveryPolicy ? JSON.stringify(project.gitDeliveryPolicy) : null;
         this.db
           .prepare(
-            `INSERT INTO projects (id, name, repo_path, default_branch, is_git_repo, memory_rules_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO projects (id, name, repo_path, default_branch, is_git_repo, memory_rules_json, git_delivery_policy_json, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(repo_path) DO UPDATE SET
                name = excluded.name,
                is_git_repo = excluded.is_git_repo,
                default_branch = excluded.default_branch,
                memory_rules_json = CASE WHEN ? = 1 THEN excluded.memory_rules_json ELSE projects.memory_rules_json END,
+               git_delivery_policy_json = CASE WHEN ? = 1 THEN excluded.git_delivery_policy_json ELSE projects.git_delivery_policy_json END,
                updated_at = excluded.updated_at`
           )
           .run(
@@ -843,9 +851,11 @@ export class FlowSqliteStore {
             project.defaultBranch,
             project.isGitRepo ? 1 : 0,
             rulesJson,
+            policyJson,
             project.createdAt,
             project.updatedAt,
-            hasRules ? 1 : 0
+            hasRules ? 1 : 0,
+            hasPolicy ? 1 : 0
           );
 
         this.db
@@ -879,22 +889,40 @@ export class FlowSqliteStore {
     );
   }
 
-  updateProject(projectId: string, patch: { name?: string; memoryRules?: string[] }): ProjectRecord {
+  updateProject(
+    projectId: string,
+    patch: { name?: string; memoryRules?: string[]; gitDeliveryPolicy?: ProjectGitDeliveryPolicy | null }
+  ): ProjectRecord {
     const current = this.getProject(projectId);
     if (!current) throw new Error("找不到该项目");
     const nextName = patch.name !== undefined ? (patch.name.trim() || current.name) : current.name;
     const nextRules = patch.memoryRules !== undefined
       ? [...new Set(patch.memoryRules.map(r => (typeof r === "string" ? r.trim() : "")).filter(Boolean))]
       : (current.memoryRules ?? []);
+    const nextPolicy = patch.gitDeliveryPolicy === undefined
+      ? current.gitDeliveryPolicy
+      : (patch.gitDeliveryPolicy ?? undefined);
     const now = new Date().toISOString();
     this.appendEvent(
       "project.updated",
       projectId,
-      { name: nextName, memoryRuleCount: nextRules.length },
+      {
+        name: nextName,
+        memoryRuleCount: nextRules.length,
+        ...(nextPolicy ? { gitUploadMode: nextPolicy.uploadMode } : {}),
+      },
       () => {
         this.db
-          .prepare("UPDATE projects SET name = ?, memory_rules_json = ?, updated_at = ? WHERE id = ?")
-          .run(nextName, JSON.stringify(nextRules), now, projectId);
+          .prepare(
+            "UPDATE projects SET name = ?, memory_rules_json = ?, git_delivery_policy_json = ?, updated_at = ? WHERE id = ?"
+          )
+          .run(
+            nextName,
+            JSON.stringify(nextRules),
+            nextPolicy ? JSON.stringify(nextPolicy) : null,
+            now,
+            projectId
+          );
       }
     );
     return this.getProject(projectId)!;
@@ -3330,6 +3358,27 @@ export class FlowSqliteStore {
         // Ignore invalid legacy JSON
       }
     }
+    let gitDeliveryPolicy: ProjectGitDeliveryPolicy | undefined;
+    if (typeof r.git_delivery_policy_json === "string" && r.git_delivery_policy_json) {
+      try {
+        const parsed = JSON.parse(r.git_delivery_policy_json) as Record<string, unknown>;
+        if (parsed && (parsed.uploadMode === "direct_main" || parsed.uploadMode === "branch_pr")) {
+          const remoteName = typeof parsed.remoteName === "string" && parsed.remoteName.trim()
+            ? parsed.remoteName.trim()
+            : undefined;
+          const branchPrefix = typeof parsed.branchPrefix === "string" && parsed.branchPrefix.trim()
+            ? parsed.branchPrefix.trim()
+            : undefined;
+          gitDeliveryPolicy = {
+            uploadMode: parsed.uploadMode,
+            ...(remoteName ? { remoteName } : {}),
+            ...(branchPrefix ? { branchPrefix } : {}),
+          };
+        }
+      } catch {
+        // Ignore invalid legacy JSON
+      }
+    }
     return {
       id: String(r.id),
       name: String(r.name),
@@ -3337,6 +3386,7 @@ export class FlowSqliteStore {
       defaultBranch: String(r.default_branch),
       isGitRepo: Boolean(r.is_git_repo),
       ...(rules.length ? { memoryRules: rules } : {}),
+      ...(gitDeliveryPolicy ? { gitDeliveryPolicy } : {}),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };

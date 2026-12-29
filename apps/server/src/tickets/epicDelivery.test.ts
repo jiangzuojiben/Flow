@@ -37,6 +37,27 @@ function snapshot(path: string) {
   };
 }
 
+function attachBareRemote(main: string, rootDir: string) {
+  const bareDir = join(rootDir, "remote.git");
+  mkdirSync(bareDir, { recursive: true });
+  git(bareDir, "init", "--bare", "--initial-branch=main", "--template=");
+  git(main, "remote", "add", "origin", bareDir);
+  git(main, "push", "-u", "origin", "main");
+  return bareDir;
+}
+
+function pushFromOtherClone(bareDir: string, rootDir: string, name: string, fileName: string, content: string) {
+  const cloneDir = join(rootDir, name);
+  git(rootDir, "clone", bareDir, cloneDir);
+  git(cloneDir, "config", "user.name", "Teammate");
+  git(cloneDir, "config", "user.email", "teammate@flow.local");
+  git(cloneDir, "config", "commit.gpgSign", "false");
+  git(cloneDir, "config", "core.autocrlf", "false");
+  const sha = commitFile(cloneDir, fileName, content);
+  git(cloneDir, "push", "origin", "main");
+  return sha;
+}
+
 async function prepare(withServer = false) {
   root = mkdtempSync(join(tmpdir(), "flow-epic-test-"));
   const main = join(root, "repo");
@@ -842,4 +863,326 @@ describe("Epic delivery", () => {
       evidenceSummary: expect.stringContaining("registry.ts"),
     });
   }, 60_000);
+});
+
+describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
+  it("pushes local default branch directly after E-03 land + cleanup in direct_main mode and refuses non-fast-forward", async () => {
+    const { main, source, wt, project } = await prepare(true);
+    const bareDir = attachBareRemote(main, root);
+    const run = server!.executeCommand;
+    const { ticketEpics, teamTickets } = store.getSnapshot();
+    await new GitTicketRepository(root).save(project, { epics: [], tickets: [] }, { epics: ticketEpics, tickets: teamTickets });
+
+    await run({
+      type: "project.update",
+      projectId: project.id,
+      gitDeliveryPolicy: { uploadMode: "direct_main", remoteName: "origin" },
+    });
+
+    commitFile(source, "direct-feature.txt", "direct main feature\n");
+    const { delivery: landed } = await run({
+      type: "ticket.epic.land",
+      ...target,
+      mode: "squash",
+      cleanupWorktree: true,
+    });
+    expect(landed).toMatchObject({ status: "landed", cleanedUp: true });
+    expect(existsSync(source)).toBe(false);
+    expect(store.getWorktree(wt.id)).toBeUndefined();
+
+    const preflight = await run({ type: "ticket.epic.git.status", ...target });
+    expect(preflight).toMatchObject({
+      strategy: "direct_main",
+      selectedRemote: "origin",
+      targetBranch: "main",
+      landedCommit: landed.landedCommit,
+      ahead: 1,
+      behind: 0,
+      canPush: true,
+    });
+
+    const pushed = await run({
+      type: "ticket.epic.git.push",
+      ...target,
+      revision: preflight.revision,
+    });
+    expect(pushed.strategy).toBe("direct_main");
+    expect(pushed.rebased).toBe(false);
+    expect(pushed.gitDelivery).toMatchObject({
+      remote: "origin",
+      branch: "main",
+      commitSha: landed.landedCommit,
+    });
+    expect(pushed.delivery.gitDelivery).toEqual(pushed.gitDelivery);
+    expect(git(bareDir, "rev-parse", "refs/heads/main")).toBe(landed.landedCommit);
+
+    // Persisted receipt survives server restart.
+    await server!.close();
+    server = await createFlowServer({ port: 0, dataDir: root });
+    const afterRestart = await server.executeCommand({ type: "ticket.epic.delivery.inspect", ...target });
+    expect(afterRestart.delivery.gitDelivery).toEqual(pushed.gitDelivery);
+
+    // Non-fast-forward protection when remote main advances independently.
+    const remoteHead = pushFromOtherClone(bareDir, root, "teammate-direct", "remote-only.txt", "remote\n");
+    commitFile(main, "local-diverge.txt", "local\n");
+    const diverged = await server.executeCommand({ type: "ticket.epic.git.status", ...target });
+    expect(diverged.canPush).toBe(false);
+    expect(diverged.behind).toBe(1);
+    expect(diverged.blockReason).toMatch(/非快进|强制推送|落后/);
+    await expect(
+      server.executeCommand({ type: "ticket.epic.git.push", ...target, revision: diverged.revision })
+    ).rejects.toThrow(/非快进|强制推送|落后/);
+    expect(git(bareDir, "rev-parse", "refs/heads/main")).toBe(remoteHead);
+  });
+
+  it("extracts a clean PR branch from origin/main + landedCommit in a temp worktree, pushes it, persists receipt, and cleans up", async () => {
+    const { main, source, wt, project } = await prepare(true);
+    const bareDir = attachBareRemote(main, root);
+    const run = server!.executeCommand;
+    const { ticketEpics, teamTickets } = store.getSnapshot();
+    await new GitTicketRepository(root).save(project, { epics: [], tickets: [] }, { epics: ticketEpics, tickets: teamTickets });
+
+    await run({
+      type: "project.update",
+      projectId: project.id,
+      gitDeliveryPolicy: { uploadMode: "branch_pr", remoteName: "origin", branchPrefix: "feat/" },
+    });
+
+    // Advance remote origin/main independently AND add an unrelated local-only commit on local main.
+    const remoteMainHead = pushFromOtherClone(bareDir, root, "teammate-pr", "remote-base.txt", "from origin/main\n");
+    commitFile(main, "unrelated-local.txt", "must not leak into PR\n");
+    commitFile(source, "epic-clean.txt", "only epic feature\n");
+
+    const { delivery: landed } = await run({
+      type: "ticket.epic.land",
+      ...target,
+      mode: "squash",
+      cleanupWorktree: true,
+    });
+    expect(landed).toMatchObject({ status: "landed", cleanedUp: true });
+    expect(existsSync(source)).toBe(false);
+    expect(store.getWorktree(wt.id)).toBeUndefined();
+    const localMainBefore = git(main, "rev-parse", "HEAD");
+
+    const preflight = await run({ type: "ticket.epic.git.status", ...target });
+    expect(preflight).toMatchObject({
+      strategy: "cherry_pick_pr",
+      selectedRemote: "origin",
+      targetBranch: "feat/e-03",
+      suggestedBranch: "feat/e-03",
+      landedCommit: landed.landedCommit,
+      remoteDefaultCommit: remoteMainHead,
+      canPush: true,
+    });
+
+    // Policy intercepts pushing default branch or wrong prefix.
+    const blockedMain = await run({ type: "ticket.epic.git.status", ...target, targetBranch: "main" });
+    expect(blockedMain.canPush).toBe(false);
+    expect(blockedMain.blockReason).toMatch(/branch_pr|主分支/);
+
+    const worktreesBefore = git(main, "worktree", "list", "--porcelain");
+    const pushed = await run({
+      type: "ticket.epic.git.push",
+      ...target,
+      revision: preflight.revision,
+    });
+    expect(pushed.strategy).toBe("cherry_pick_pr");
+    expect(pushed.gitDelivery).toMatchObject({
+      remote: "origin",
+      branch: "feat/e-03",
+    });
+    expect(pushed.delivery.gitDelivery).toEqual(pushed.gitDelivery);
+
+    // Remote PR branch is cleanly based on latest origin/main and contains ONLY the epic commit.
+    const prHead = git(bareDir, "rev-parse", "refs/heads/feat/e-03");
+    expect(prHead).toBe(pushed.gitDelivery.commitSha);
+    expect(git(bareDir, "rev-parse", `${prHead}^`)).toBe(remoteMainHead);
+    expect(git(bareDir, "show", `${prHead}:epic-clean.txt`)).toBe("only epic feature");
+    expect(git(bareDir, "show", `${prHead}:remote-base.txt`)).toBe("from origin/main");
+    expect(() => git(bareDir, "show", `${prHead}:unrelated-local.txt`)).toThrow();
+
+    // Local main is untouched and no temporary worktree remains registered.
+    expect(git(main, "rev-parse", "HEAD")).toBe(localMainBefore);
+    expect(git(main, "worktree", "list", "--porcelain")).toBe(worktreesBefore);
+
+    // Persisted receipt survives server restart.
+    await server!.close();
+    server = await createFlowServer({ port: 0, dataDir: root });
+    const afterRestart = await server.executeCommand({ type: "ticket.epic.delivery.inspect", ...target });
+    expect(afterRestart.delivery.gitDelivery).toEqual(pushed.gitDelivery);
+
+    // Verify compareUrl generation for hosted remote URLs in cherry_pick_pr preflight (without external network).
+    git(main, "remote", "add", "hosted", "https://127.0.0.1:1/acme/flow.git");
+    git(main, "update-ref", "refs/remotes/hosted/main", remoteMainHead);
+    const hostedStatus = await server.executeCommand({
+      type: "ticket.epic.git.status",
+      ...target,
+      remote: "hosted",
+      targetBranch: "feat/e-03",
+    });
+    expect(hostedStatus.compareUrl).toBe("https://127.0.0.1:1/acme/flow/compare/main...feat/e-03");
+  });
+
+  it("handles 2-parent merge landedCommit and protects against cherry-pick conflicts without leaking temp worktrees", async () => {
+    const { main, source, project } = await prepare(true);
+    const bareDir = attachBareRemote(main, root);
+    const run = server!.executeCommand;
+
+    await run({
+      type: "project.update",
+      projectId: project.id,
+      gitDeliveryPolicy: { uploadMode: "branch_pr", remoteName: "origin" },
+    });
+
+    // Land a 2-parent merge commit touching `file`.
+    commitFile(source, file, "epic content\n");
+    const { delivery: landed } = await run({
+      type: "ticket.epic.land",
+      ...target,
+      mode: "merge",
+      cleanupWorktree: true,
+    });
+    expect(landed).toMatchObject({ status: "landed", mode: "merge", cleanedUp: true });
+    expect(git(main, "rev-list", "--parents", "-n", "1", landed.landedCommit!).split(/\s+/)).toHaveLength(3);
+
+    // First: push cleanly while origin/main has no conflict (verifies -m 1 merge cherry-pick).
+    const cleanStatus = await run({ type: "ticket.epic.git.status", ...target, targetBranch: "flow/e-03-clean" });
+    expect(cleanStatus.canPush).toBe(true);
+    const cleanPush = await run({
+      type: "ticket.epic.git.push",
+      ...target,
+      targetBranch: "flow/e-03-clean",
+      revision: cleanStatus.revision,
+    });
+    expect(git(bareDir, "show", `${cleanPush.gitDelivery.commitSha}:${file}`)).toBe("epic content");
+
+    // Second: remote origin/main modifies the exact same file -> conflict protection!
+    pushFromOtherClone(bareDir, root, "teammate-conflict", file, "conflicting origin/main content\n");
+    const worktreesBefore = git(main, "worktree", "list", "--porcelain");
+    const conflictStatus = await run({
+      type: "ticket.epic.git.status",
+      ...target,
+      targetBranch: "flow/e-03-conflict",
+    });
+    expect(conflictStatus.canPush).toBe(false);
+    expect(conflictStatus.conflictFiles).toEqual([file]);
+    expect(conflictStatus.blockReason).toMatch(/冲突/);
+
+    await expect(
+      run({
+        type: "ticket.epic.git.push",
+        ...target,
+        targetBranch: "flow/e-03-conflict",
+      })
+    ).rejects.toThrow(/冲突/);
+    expect(() => git(bareDir, "rev-parse", "--verify", "refs/heads/flow/e-03-conflict")).toThrow();
+    expect(git(main, "worktree", "list", "--porcelain")).toBe(worktreesBefore);
+  });
+
+  it("rebases an unlanded branch_pr worktree onto latest origin/main, runs verifyCommand, pushes PR branch without polluting local main, and blocks conflicts/verify failures", async () => {
+    const { main, initial, source, project } = await prepare(true);
+    const bareDir = attachBareRemote(main, root);
+    const run = server!.executeCommand;
+
+    await run({
+      type: "project.update",
+      projectId: project.id,
+      gitDeliveryPolicy: { uploadMode: "branch_pr", remoteName: "origin", branchPrefix: "feat/" },
+    });
+
+    // Pollute local main working directory (must remain completely untouched by worktree_pr!).
+    writeFileSync(join(main, "main-local-draft.txt"), "do not touch main\n");
+
+    // Remote origin/main advances independently.
+    const remoteMainHead = pushFromOtherClone(bareDir, root, "teammate-wt-pr", "remote-upstream.txt", "upstream\n");
+
+    // Epic worktree commits its own feature + configures a verifyCommand requiring BOTH remote-upstream.txt and epic-wt.txt.
+    commitFile(source, "epic-wt.txt", "epic worktree change\n");
+    await run({
+      type: "ticket.epic.policy.set",
+      ...target,
+      policy: {
+        verifyCommand: `node -e "const fs=require('fs');fs.accessSync('remote-upstream.txt');fs.accessSync('epic-wt.txt')"`,
+      },
+    });
+
+    const preflight = await run({ type: "ticket.epic.git.status", ...target });
+    expect(preflight).toMatchObject({
+      strategy: "worktree_pr",
+      selectedRemote: "origin",
+      targetBranch: "feat/e-03",
+      needsRebase: true,
+      remoteDefaultCommit: remoteMainHead,
+      canPush: true,
+    });
+    expect(preflight.verifyCommands).toHaveLength(1);
+
+    const pushed = await run({
+      type: "ticket.epic.git.push",
+      ...target,
+      revision: preflight.revision,
+    });
+    expect(pushed.strategy).toBe("worktree_pr");
+    expect(pushed.rebased).toBe(true);
+    expect(pushed.gitDelivery).toMatchObject({
+      remote: "origin",
+      branch: "feat/e-03",
+    });
+
+    // Verify bare remote has the rebased commit on top of origin/main.
+    const prHead = git(bareDir, "rev-parse", "refs/heads/feat/e-03");
+    expect(prHead).toBe(pushed.gitDelivery.commitSha);
+    expect(git(bareDir, "rev-parse", `${prHead}^`)).toBe(remoteMainHead);
+    expect(git(bareDir, "show", `${prHead}:epic-wt.txt`)).toBe("epic worktree change");
+    expect(git(bareDir, "show", `${prHead}:remote-upstream.txt`)).toBe("upstream");
+
+    // Local main was NEVER touched or polluted!
+    expect(git(main, "rev-parse", "HEAD")).toBe(initial);
+    expect(readFileSync(join(main, "main-local-draft.txt"), "utf8")).toBe("do not touch main\n");
+    expect(existsSync(join(main, "epic-wt.txt"))).toBe(false);
+
+    // Verify failing verifyCommand after rebase blocks push even on retry.
+    const remoteMainHead2 = pushFromOtherClone(bareDir, root, "teammate-wt-pr-2", "remote-upstream-2.txt", "v2\n");
+    await run({
+      type: "ticket.epic.policy.set",
+      ...target,
+      policy: { verifyCommand: `node -e "process.exit(9)"` },
+    });
+    const statusBeforeFail = await run({
+      type: "ticket.epic.git.status",
+      ...target,
+      targetBranch: "feat/e-03-v2",
+    });
+    expect(statusBeforeFail.needsRebase).toBe(true);
+    await expect(
+      run({
+        type: "ticket.epic.git.push",
+        ...target,
+        targetBranch: "feat/e-03-v2",
+        revision: statusBeforeFail.revision,
+      })
+    ).rejects.toThrow(/变基后验收失败 \(exit 9\)/);
+    // Even though rebase already moved HEAD onto remoteMainHead2, retrying push must STILL run verify and fail!
+    expect(git(source, "rev-parse", "HEAD^")).toBe(remoteMainHead2);
+    await expect(
+      run({
+        type: "ticket.epic.git.push",
+        ...target,
+        targetBranch: "feat/e-03-v2",
+      })
+    ).rejects.toThrow(/变基后验收失败 \(exit 9\)/);
+    expect(() => git(bareDir, "rev-parse", "--verify", "refs/heads/feat/e-03-v2")).toThrow();
+
+    // Verify rebase conflict against origin/main is blocked cleanly.
+    commitFile(source, file, "local conflicting edit\n");
+    pushFromOtherClone(bareDir, root, "teammate-wt-conflict", file, "remote conflicting edit\n");
+    const conflictPreflight = await run({
+      type: "ticket.epic.git.status",
+      ...target,
+      targetBranch: "feat/e-03-v3",
+    });
+    expect(conflictPreflight.canPush).toBe(false);
+    expect(conflictPreflight.conflictFiles).toEqual([file]);
+    expect(conflictPreflight.blockReason).toMatch(/冲突/);
+  });
 });

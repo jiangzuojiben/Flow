@@ -38,6 +38,7 @@ const positions: Partial<Record<Method, string[]>> = {
   "worktree.checkpoint": ["label"], "worktree.commit": ["message"], "session.images": ["message-id"],
   "session.rewind.preview": ["session", "message-id"], "session.turn": ["message-id"],
   "ticket.update": ["ticket-id"], "ticket.delete": ["ticket-id"], "ticket.claim": ["ticket-id"],
+  "ticket.git.status": ["ticket-id"], "ticket.epic.git.status": ["epic-id"],
   "ticket.temp.delete": ["temp-ticket-id"], "ticket.epic.delivery.inspect": ["epic-id"],
   "bot.delete": ["bot-id"], "plan.delete": ["plan-id"], "workflow.delete": ["workflow-id"],
   "team.room.send": ["room-id", "message"], "team.room.stop": ["room-id"], "team.room.delete": ["room-id"],

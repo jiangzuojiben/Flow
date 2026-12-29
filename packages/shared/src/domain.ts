@@ -57,6 +57,14 @@ export interface AgentCliHealth extends AgentModelCatalog {
   defaultFast?: boolean;
 }
 
+export type GitUploadMode = "direct_main" | "branch_pr";
+
+export interface ProjectGitDeliveryPolicy {
+  uploadMode: GitUploadMode;
+  remoteName?: string;
+  branchPrefix?: string;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -64,6 +72,7 @@ export interface ProjectRecord {
   defaultBranch: string;
   isGitRepo: boolean;
   memoryRules?: string[];
+  gitDeliveryPolicy?: ProjectGitDeliveryPolicy;
   createdAt: string;
   updatedAt: string;
 }
@@ -773,6 +782,85 @@ export interface TicketSplitProposal {
   tickets: TicketSplitDraftItem[];
 }
 
+export interface TicketGitDeliveryRecord {
+  remote: string;
+  branch: string;
+  commitSha: string;
+  pushedAt: string;
+  pushedBy: string;
+  compareUrl?: string;
+}
+
+export interface GitRemoteInfo {
+  name: string;
+  url: string;
+}
+
+export interface TicketGitFileEntry {
+  path: string;
+  staged: boolean;
+  unstaged: boolean;
+  status: string;
+}
+
+export interface TicketGitStatusSnapshot {
+  ticketId: string;
+  projectId: string;
+  worktreeId: string;
+  revision: string;
+  branch: string;
+  defaultBranch: string;
+  headCommit: string;
+  policy: ProjectGitDeliveryPolicy;
+  remotes: GitRemoteInfo[];
+  selectedRemote?: string;
+  targetBranch: string;
+  suggestedBranch?: string;
+  uncommittedFiles: TicketGitFileEntry[];
+  hasUncommittedChanges: boolean;
+  ahead: number;
+  behind: number;
+  remoteBranchExists: boolean;
+  compareUrl?: string;
+  latestDelivery?: TicketGitDeliveryRecord;
+  upToDateWithDelivery: boolean;
+  canPush: boolean;
+  blockReason?: string;
+  defaultCommitMessage?: string;
+}
+
+export type EpicGitPushStrategy = "direct_main" | "cherry_pick_pr" | "worktree_pr";
+
+export interface EpicGitStatusSnapshot {
+  projectId: string;
+  epicId: string;
+  revision: string;
+  strategy: EpicGitPushStrategy;
+  policy: ProjectGitDeliveryPolicy;
+  defaultBranch: string;
+  remotes: GitRemoteInfo[];
+  selectedRemote?: string;
+  targetBranch: string;
+  suggestedBranch?: string;
+  sourceWorktreeId?: string;
+  sourceBranch?: string;
+  headCommit?: string;
+  landedCommit?: string;
+  remoteDefaultCommit?: string;
+  needsRebase: boolean;
+  hasUncommittedChanges: boolean;
+  ahead: number;
+  behind: number;
+  remoteBranchExists: boolean;
+  verifyCommands: string[];
+  conflictFiles: string[];
+  compareUrl?: string;
+  latestDelivery?: TicketGitDeliveryRecord;
+  upToDateWithDelivery: boolean;
+  canPush: boolean;
+  blockReason?: string;
+}
+
 export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" | "acceptance"> {
   id: string;
   epicId: string;
@@ -785,6 +873,7 @@ export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" |
   worktreeId?: string;
   branch?: string;
   sessionId?: string;
+  gitDelivery?: TicketGitDeliveryRecord;
   createdAt: string;
   updatedAt: string;
 }
@@ -849,6 +938,7 @@ export interface EpicDeliveryState {
   mode?: EpicLandPolicy["mode"];
   cleanedUp?: boolean;
   cleanupError?: string;
+  gitDelivery?: TicketGitDeliveryRecord;
   train?: MergeTrainEntry;
   gateId?: string;
   aiConflictSessionId?: string;

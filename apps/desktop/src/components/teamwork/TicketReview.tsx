@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  CheckSquare, Code2, Eye, GalleryHorizontal, GitMerge, MessageSquareReply, Plus, RotateCcw, Send, UserCheck,
+  CheckSquare, Code2, Eye, GalleryHorizontal, GitMerge, MessageSquareReply, Plus, RotateCcw, Send, Upload, UserCheck,
 } from "lucide-react";
 import { create } from "zustand";
 import type {
@@ -11,6 +11,7 @@ import { desk, flow, notice, openChat, openIntegration, report } from "../../wor
 import { blankPrompt, useBuffers } from "../../workbench/desk";
 import { Modal } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
+import { TicketGitDeliveryBadge, TicketGitUploadDialog } from "./TicketGitUploadDialog";
 import {
   CodeAcceptanceStage, TicketChecks, UnitAcceptanceStage, VisualAcceptanceStage,
 } from "./TicketReviewStages";
@@ -264,10 +265,12 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
   const [feedback, setFeedback] = useState("");
   const [busy, setBusy] = useState(false);
   const [rejecting, setRejecting] = useState(false);
+  const [uploadOpen, setUploadOpen] = useState(false);
 
   useEffect(() => {
     setRejecting(false);
-  }, [ticket?.projectId, ticket?.id]);
+    setUploadOpen(false);
+  }, [ticket?.projectId, ticket?.id, target?.wtId, target?.ticketId]);
 
   // Reset to effect-first Visual Acceptance whenever switching target ticket/worktree.
   useEffect(() => {
@@ -292,6 +295,8 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
 
   if (!ticket) return null;
 
+  const project = snap.projects.find(p => p.id === wt.projectId);
+  const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
   const epic = snap.ticketEpics.find(e => e.projectId === ticket.projectId && e.id === ticket.epicId);
   const reviewer = resolveTicketReviewer(ticket, epic);
   const isMyReview = isAssignedTo(reviewer, snap.teamHub.self);
@@ -302,7 +307,10 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
   const checkedCount = ticket.acceptance.filter(item => item.checked).length;
   const changedFileCount = activeDiff?.changedFiles.length ?? 0;
 
-  const close = () => useTicketReview.setState({ target: undefined });
+  const close = () => {
+    setUploadOpen(false);
+    useTicketReview.setState({ target: undefined });
+  };
 
   const openUiReviewHub = () => {
     useTicketReview.setState({ uiTarget: { projectId: ticket.projectId, ticketId: ticket.id, create: false } });
@@ -313,8 +321,12 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
     setBusy(true);
     try {
       await setTicketStatus(ticket, status);
-      close();
-      notice(ticket.id + " 已结单");
+      if (project?.isGitRepo) {
+        notice(`${ticket.id} 已结单，可点击「上传 Git」推送改动`);
+      } else {
+        close();
+        notice(ticket.id + " 已结单");
+      }
     } finally {
       setBusy(false);
     }
@@ -373,6 +385,12 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
         <code>{ticket.id}</code>
         <strong className="truncate" title={ticket.title}>{ticket.title}</strong>
         <span className="ticket-status" data-status={ticket.status}>{TICKET_STATUS_LABELS[ticket.status]}</span>
+        {ticket.gitDelivery && (
+          <TicketGitDeliveryBadge
+            delivery={ticket.gitDelivery}
+            onClick={canUploadGit ? () => setUploadOpen(true) : undefined}
+          />
+        )}
         <span className="ticket-review-reviewer" data-mine={isMyReview} title={reviewerTitle}>
           <UserCheck size={12}/>
           <span>验收人：{reviewer || "未指定"}{isMyReview ? "（我）" : ""}</span>
@@ -387,6 +405,16 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
             打回修改
           </button>
         </>}
+        {canUploadGit && (
+          <button
+            type="button"
+            disabled={busy || missingWt || wrongBranch}
+            className={ticket.gitDelivery ? "secondary" : "primary"}
+            onClick={() => setUploadOpen(true)}
+          >
+            <Upload size={13}/>{ticket.gitDelivery ? "再次上传 Git" : "上传 Git"}
+          </button>
+        )}
         {!wt.isMainCheckout && !wrongBranch && !missingWt && (
           <button type="button" className="secondary" disabled={busy} onClick={() => openIntegration(wt)}>
             <GitMerge size={13}/>评审与合并
@@ -395,6 +423,12 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
         <button type="button" className="secondary" onClick={close}>收起</button>
       </div>
     </header>
+
+    {canUploadGit && !ticket.gitDelivery && !missingWt && !wrongBranch && (
+      <div className="ticket-review-upload-guide" role="status">
+        <span>已通过对比验收结单 · 可一键点击「上传 Git」预检未提交改动、确认交付规范并推送到远端。</span>
+      </div>
+    )}
 
     {(missingWt || wrongBranch) && (
       <p className="danger tr-alert" role="alert">
@@ -525,6 +559,13 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
         initialReason={feedback}
         close={() => setRejecting(false)}
         onRejected={() => close()}
+      />
+    )}
+    {uploadOpen && canUploadGit && (
+      <TicketGitUploadDialog
+        ticket={ticket}
+        worktreeId={ticket.worktreeId ?? (!wrongBranch ? wt.id : undefined)}
+        onClose={() => setUploadOpen(false)}
       />
     )}
   </section>;

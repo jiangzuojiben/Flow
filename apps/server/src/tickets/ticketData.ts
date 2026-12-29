@@ -8,6 +8,7 @@ import {
   type TicketChecklistItem,
   type TicketCommentKind,
   type TicketCommentRecord,
+  type TicketGitDeliveryRecord,
   type TicketKind,
   type TicketPriority,
   type TicketSplitDraftItem,
@@ -246,12 +247,39 @@ export function normalizeProposal(input: TicketSplitProposal): TicketSplitPropos
   };
 }
 
+function cleanGitDelivery(delivery?: TicketGitDeliveryRecord): TicketGitDeliveryRecord | undefined {
+  if (delivery === undefined) return undefined;
+  if (!delivery || typeof delivery !== "object") throw new Error("无效的 Git 上传回执");
+  const remote = required(delivery.remote, "远端名称");
+  const branch = required(delivery.branch, "推送分支");
+  const commitSha = required(delivery.commitSha, "提交哈希");
+  if (!/^[0-9a-f]{7,64}$/i.test(commitSha)) throw new Error("无效的提交哈希");
+  const pushedAt = required(delivery.pushedAt, "推送时间");
+  const pushedBy = required(delivery.pushedBy, "推送人");
+  const compareUrl = delivery.compareUrl?.trim() || undefined;
+  if (compareUrl) {
+    const url = URL.parse(compareUrl);
+    if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) {
+      throw new Error("请填写不含账号密码的 HTTP 或 HTTPS 对比地址");
+    }
+  }
+  return {
+    remote,
+    branch,
+    commitSha,
+    pushedAt,
+    pushedBy,
+    ...(compareUrl ? { compareUrl } : {}),
+  };
+}
+
 export function validateTicket(ticket: TeamTicketRecord) {
   if (!["open", "in_progress", "in_review", "done"].includes(ticket.status)) throw new Error("无效的单子状态");
   const ref = ticket.linkedTempRef;
   const originKey = ref?.originKey === undefined ? undefined : required(ref.originKey, "临时单指纹");
   if (originKey && originKey.length > 64) throw new Error("临时单指纹过长");
   if (ref && !/^TMP-\d+$/.test(ref.tempId)) throw new Error("无效的来源临时单");
+  const gitDelivery = cleanGitDelivery(ticket.gitDelivery);
   const { id, epicId, projectId, status, worktreeId, branch, sessionId, createdAt, updatedAt } = ticket;
   const comments = ticketComments(ticket.comments);
   return {
@@ -260,6 +288,7 @@ export function validateTicket(ticket: TeamTicketRecord) {
     ...(comments ? { comments } : {}),
     attachments: ticket.attachments && metadata(ticket.attachments),
     linkedTempRef: ref && { tempId: ref.tempId, reporter: required(ref.reporter, "发起人"), originKey },
+    ...(gitDelivery ? { gitDelivery } : {}),
   };
 }
 

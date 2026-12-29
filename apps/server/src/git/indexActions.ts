@@ -16,7 +16,7 @@ async function patch(wt: WorktreeRecord, cached: boolean) {
   return stdout;
 }
 
-async function checkRoot(wt: WorktreeRecord) {
+export async function assertWorktreeGitRoot(wt: WorktreeRecord): Promise<{ topLevel: string; gitDir: string }> {
   if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE || process.env.GIT_COMMON_DIR)
     throw new Error("当前环境指定了外部 Git 目录或暂存区，请在终端处理。");
   const root = await runGit(wt.path, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
@@ -24,17 +24,23 @@ async function checkRoot(wt: WorktreeRecord) {
   if (!gitDir || realpathSync.native(top) !== realpathSync.native(wt.path)) throw new Error("工作区的 Git 根目录已变化。");
   if (["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer"]
     .some(marker => existsSync(join(gitDir, marker)))) throw new Error(unsupported);
+  return { topLevel: top, gitDir };
 }
 
 // Porcelain v2 gives us the HEAD and index object IDs as well as literal paths.
 // This distinguishes a new staged blob even when the two status letters and
 // filename did not change between the preview and the user's confirmation.
-async function status(wt: WorktreeRecord) {
+export async function readWorktreeStatus(wt: WorktreeRecord) {
   const { stdout } = await runGit(wt.path, ["--no-optional-locks", "status", "--porcelain=v2", "-z",
     "--branch", "--no-ahead-behind", "--no-renames", "--untracked-files=all"]);
   const files = new Map<string, GitIndexSnapshot["files"][number]>();
   let branch = "";
+  let headCommit = "UNBORN";
   for (const entry of stdout.split("\0")) {
+    if (entry.startsWith("# branch.oid ")) {
+      const oid = entry.slice("# branch.oid ".length).trim();
+      headCommit = oid && oid !== "(initial)" ? oid : "UNBORN";
+    }
     if (entry.startsWith("# branch.head ")) branch = entry.slice("# branch.head ".length);
     if (!entry || entry.startsWith("# ")) continue;
     if (entry.startsWith("u ")) throw new Error(unsupported);
@@ -72,16 +78,16 @@ async function status(wt: WorktreeRecord) {
     hash.update(JSON.stringify(stamps));
   }
   const unstagedDiff = pending.some(f => f.unstagedStatus !== "?") ? await patch(wt, false) : "";
-  return { branch, revision: hash.update(unstagedDiff).digest("hex"), files: [...files.values()], unstagedDiff };
+  return { branch, headCommit, revision: hash.update(unstagedDiff).digest("hex"), files: [...files.values()], unstagedDiff };
 }
 
 export async function readIndex(wt: WorktreeRecord, activePreview?: MainPreviewRecord): Promise<GitIndexSnapshot> {
   await assertMainCheckoutNotInPreview(wt, "查看暂存区与提交", activePreview);
-  await checkRoot(wt);
-  const current = await status(wt);
+  await assertWorktreeGitRoot(wt);
+  const current = await readWorktreeStatus(wt);
   const stagedDiff = current.files.some(f => f.staged) ? await patch(wt, true) : "";
-  if ((await status(wt)).revision !== current.revision) throw new Error(changed);
-  return { ...current, stagedDiff };
+  if ((await readWorktreeStatus(wt)).revision !== current.revision) throw new Error(changed);
+  return { branch: current.branch, revision: current.revision, files: current.files, unstagedDiff: current.unstagedDiff, stagedDiff };
 }
 
 export async function changeStage(
@@ -91,8 +97,8 @@ export async function changeStage(
 ) {
   await assertMainCheckoutNotInPreview(wt, cmd.staged ? "暂存文件" : "取消暂存文件", activePreview);
   if (!cmd.path || typeof cmd.path !== "string" || typeof cmd.staged !== "boolean") throw new Error("请选择文件。");
-  await checkRoot(wt);
-  const current = await status(wt);
+  await assertWorktreeGitRoot(wt);
+  const current = await readWorktreeStatus(wt);
   if (current.revision !== cmd.revision) throw new Error(changed);
   const file = current.files.find(f => f.path === cmd.path);
   if (!file || file.staged === cmd.staged) throw new Error("请选择已列出的变更文件。");
@@ -115,8 +121,8 @@ export async function commitIndex(
   if (typeof cmd.message !== "string" || !cmd.message.trim() || cmd.message.length > 4000 || cmd.message.includes("\0")) {
     throw new Error("请输入 1 到 4,000 个字符的提交说明。");
   }
-  await checkRoot(wt);
-  const current = await status(wt);
+  await assertWorktreeGitRoot(wt);
+  const current = await readWorktreeStatus(wt);
   if (current.revision !== cmd.revision) throw new Error(changed);
   if (!current.files.some(f => f.staged)) throw new Error("请先暂存要提交的文件。");
   // Use the real index, including any existing partial stages. Respect hooks,

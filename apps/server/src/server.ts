@@ -23,6 +23,11 @@ import type { GithubApi } from "./delivery/githubApi.js";
 import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
+import {
+  cleanProjectGitDeliveryPolicy,
+  inspectTicketGitStatus,
+  pushTicketChanges,
+} from "./git/ticketPush.js";
 import { searchSymbols } from "./git/workspaceSymbols.js";
 import { WorkspaceIndexes } from "./git/workspaceIndex.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
@@ -473,6 +478,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           defaultBranch: activePreview ? (existing?.defaultBranch ?? preservedBranch) : info.defaultBranch,
           isGitRepo: info.isGitRepo,
           ...(existing?.memoryRules?.length ? { memoryRules: existing.memoryRules } : {}),
+          ...(existing?.gitDeliveryPolicy ? { gitDeliveryPolicy: existing.gitDeliveryPolicy } : {}),
           createdAt: existing?.createdAt ?? now,
           updatedAt: now,
         };
@@ -506,9 +512,16 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           if (typeof line !== "string") throw new Error("项目记忆规则必须是文本");
           return line.trim();
         }).filter(Boolean);
+        const gitDeliveryPolicy =
+          cmd.gitDeliveryPolicy === undefined
+            ? undefined
+            : cmd.gitDeliveryPolicy === null
+              ? null
+              : cleanProjectGitDeliveryPolicy(cmd.gitDeliveryPolicy);
         const project = store.updateProject(cmd.projectId, {
           name: cmd.name,
           memoryRules: cleanedRules ? [...new Set(cleanedRules)] : undefined,
+          gitDeliveryPolicy,
         });
         return { project } as FlowCommandResultMap[C["type"]];
       }
@@ -1215,6 +1228,53 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.deleteTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.sync":
         return await tickets.sync(cmd.projectId) as FlowCommandResultMap[C["type"]];
+      case "ticket.git.status": {
+        const { project, ticket, worktree } = await tickets.resolveTicketForGit(
+          cmd.projectId,
+          cmd.ticketId,
+          cmd.worktreeId
+        );
+        ensureGitIdle(worktree.id);
+        return await inspectTicketGitStatus({
+          project,
+          ticket,
+          worktree,
+          remote: cmd.remote,
+          targetBranch: cmd.targetBranch,
+        }) as FlowCommandResultMap[C["type"]];
+      }
+      case "ticket.git.push": {
+        const { project, ticket, worktree } = await tickets.resolveTicketForGit(
+          cmd.projectId,
+          cmd.ticketId,
+          cmd.worktreeId
+        );
+        assertMainNotInPreview(worktree, "上传 Git");
+        ensureIdle(worktree.id);
+        gitOperations.add(worktree.id);
+        try {
+          const pushResult = await pushTicketChanges({
+            project,
+            ticket,
+            worktree,
+            revision: cmd.revision,
+            remote: cmd.remote,
+            targetBranch: cmd.targetBranch,
+            commitMessage: cmd.commitMessage,
+            commitUncommitted: cmd.commitUncommitted,
+            pushedBy: tickets.currentMemberName,
+          });
+          const updatedTicket = await tickets.recordGitDelivery(project.id, ticket.id, pushResult.delivery);
+          return {
+            ticket: updatedTicket,
+            delivery: pushResult.delivery,
+            committed: pushResult.committed,
+          } as FlowCommandResultMap[C["type"]];
+        } finally {
+          gitOperations.delete(worktree.id);
+          refreshWorktree(worktree.id);
+        }
+      }
       case "ticket.verify.run":
         return await ticketVerify.run(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "ticket.epic.delivery.inspect":
@@ -1229,6 +1289,27 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       }
       case "ticket.epic.cleanup": {
         return { delivery: await trackLanding(cmd.projectId, delivery.cleanupEpic(cmd)) } as FlowCommandResultMap[C["type"]];
+      }
+      case "ticket.epic.git.status": {
+        return (await delivery.inspectGitPush({
+          projectId: cmd.projectId,
+          epicId: cmd.epicId,
+          remote: cmd.remote,
+          targetBranch: cmd.targetBranch,
+        })) as FlowCommandResultMap[C["type"]];
+      }
+      case "ticket.epic.git.push": {
+        return (await trackLanding(
+          cmd.projectId,
+          delivery.pushGit({
+            projectId: cmd.projectId,
+            epicId: cmd.epicId,
+            revision: cmd.revision,
+            remote: cmd.remote,
+            targetBranch: cmd.targetBranch,
+            pushedBy: tickets.currentMemberName,
+          })
+        )) as FlowCommandResultMap[C["type"]];
       }
       case "ticket.epic.autorun": {
         const autoRun = cmd.action === "stop"

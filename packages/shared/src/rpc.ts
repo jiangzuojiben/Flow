@@ -10,6 +10,8 @@ import type {
   DomainEventRecord,
   EpicAutoRunRecord,
   EpicDeliveryState,
+  EpicGitPushStrategy,
+  EpicGitStatusSnapshot,
   EpicLandPolicy,
   MainPreviewRecord,
   MergeTrainEntry,
@@ -17,6 +19,7 @@ import type {
   PlanDecisionAction,
   PlanDecisionsExport,
   PlanRecord,
+  ProjectGitDeliveryPolicy,
   ProjectRecord,
   RoleBotRecord,
   SendNow,
@@ -37,6 +40,8 @@ import type {
   TicketCommentKind,
   TicketCommentRecord,
   TicketEpicRecord,
+  TicketGitDeliveryRecord,
+  TicketGitStatusSnapshot,
   TicketKind,
   TicketPriority,
   TicketSplitDraftItem,
@@ -184,6 +189,7 @@ export type FlowCommand =
       projectId: string;
       name?: string;
       memoryRules?: string[];
+      gitDeliveryPolicy?: ProjectGitDeliveryPolicy | null;
     }
   | {
       type: "project.remove";
@@ -790,6 +796,21 @@ export type FlowCommand =
       policy: Partial<Omit<EpicLandPolicy, "mode">> & { mode?: EpicLandPolicy["mode"] | "auto_merge" };
     }
   | {
+      type: "ticket.epic.git.status";
+      projectId: string;
+      epicId: string;
+      remote?: string;
+      targetBranch?: string;
+    }
+  | {
+      type: "ticket.epic.git.push";
+      projectId: string;
+      epicId: string;
+      revision?: string;
+      remote?: string;
+      targetBranch?: string;
+    }
+  | {
       type: "ticket.epic.autorun";
       projectId: string;
       epicId: string;
@@ -847,6 +868,25 @@ export type FlowCommand =
     }
   | { type: "ticket.delete"; projectId: string; ticketId: string }
   | { type: "ticket.sync"; projectId: string }
+  | {
+      type: "ticket.git.status";
+      projectId: string;
+      ticketId: string;
+      worktreeId?: string;
+      remote?: string;
+      targetBranch?: string;
+    }
+  | {
+      type: "ticket.git.push";
+      projectId: string;
+      ticketId: string;
+      worktreeId?: string;
+      revision: string;
+      remote?: string;
+      targetBranch?: string;
+      commitMessage?: string;
+      commitUncommitted?: boolean;
+    }
   | {
       type: "ticket.verify.run";
       projectId: string;
@@ -1110,6 +1150,13 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.epic.train.list": { entries: MergeTrainEntry[] };
   "ticket.epic.cleanup": { delivery: EpicDeliveryState };
   "ticket.epic.policy.set": { policy: EpicLandPolicy };
+  "ticket.epic.git.status": EpicGitStatusSnapshot;
+  "ticket.epic.git.push": {
+    delivery: EpicDeliveryState;
+    gitDelivery: TicketGitDeliveryRecord;
+    strategy: EpicGitPushStrategy;
+    rebased: boolean;
+  };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.claim.batch": {
     claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord }>;
@@ -1118,6 +1165,12 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.update": { ticket: TeamTicketRecord };
   "ticket.delete": { deletedId: string };
   "ticket.sync": { syncedEpics: number; syncedTickets: number; remoteSynced: boolean; note: string };
+  "ticket.git.status": TicketGitStatusSnapshot;
+  "ticket.git.push": {
+    ticket: TeamTicketRecord;
+    delivery: TicketGitDeliveryRecord;
+    committed: boolean;
+  };
   "ticket.verify.run": { verification?: TicketVerificationRecord; cancelled?: boolean };
   "team.pipeline.start": { pipeline: TeamReviewPipelineRecord };
   "team.room.create": { room: TeamRoomRecord };

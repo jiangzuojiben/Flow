@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AtSign, Check, Columns2, Copy, Eye, GitBranch, Link2, MessageSquare, PencilLine, Plus, RotateCcw, Send, Trash2,
-  UserCheck, X,
+  Upload, UserCheck, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -15,6 +15,7 @@ import { isAssignedTo } from "./TeamHubDialog";
 import {
   extractClipboardFiles, TicketFiles, useTicketAttachmentUploader,
 } from "./TicketAttachments";
+import { TicketGitDeliveryBadge, TicketGitDeliveryCard, TicketGitUploadDialog } from "./TicketGitUploadDialog";
 import { RejectTicketDialog, setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
 import {
   enterTicket, InlineAssigneeCell, InlineReviewerCell, parseTagsInput, PRIORITIES, ProjectBadge,
@@ -564,19 +565,23 @@ export function TicketDrawer({
   epic,
   siblings,
   wt,
+  onUploadGit,
   onClose,
 }: {
   ticket: TeamTicketRecord;
   epic?: TicketEpicRecord;
   siblings: TeamTicketRecord[];
   wt: WorktreeRecord;
+  onUploadGit?: (ticket: TeamTicketRecord) => void;
   onClose: () => void;
 }) {
   const hub = useFlowStore(s => s.snapshot.teamHub);
+  const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === ticket.projectId));
   const localCheckout = useFlowStore(s =>
     s.snapshot.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived")
   );
   const mine = isAssignedTo(ticket.assignee, hub.self);
+  const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
 
   const initialBody = resolveTicketBody(ticket);
   const [title, setTitle] = useState(ticket.title);
@@ -588,6 +593,12 @@ export function TicketDrawer({
   const [busy, setBusy] = useState(false);
   const [fileDragging, setFileDragging] = useState(false);
   const [rejecting, setRejecting] = useState(false);
+  const [localUploadOpen, setLocalUploadOpen] = useState(false);
+
+  const openUpload = () => {
+    if (onUploadGit) onUploadGit(ticket);
+    else setLocalUploadOpen(true);
+  };
 
   const drawerRef = useRef<HTMLElement>(null);
   const syncedRef = useRef({
@@ -616,6 +627,7 @@ export function TicketDrawer({
       setNewCheck("");
       setNewTag("");
       setRejecting(false);
+      setLocalUploadOpen(false);
     } else {
       setTitle(curr => (curr === prev.title ? ticket.title : curr));
       setBodyText(curr => (curr === prev.body ? nextBody : curr));
@@ -847,6 +859,13 @@ export function TicketDrawer({
         <span className="truncate drawer-epic-tag" title={epic?.title}>
           {epic ? `${epic.id} · ${epic.title}` : ticket.epicId}
         </span>
+        {ticket.gitDelivery && (
+          <TicketGitDeliveryBadge
+            delivery={ticket.gitDelivery}
+            compact
+            onClick={canUploadGit ? openUpload : undefined}
+          />
+        )}
       </div>
       <div className="drawer-header-tools">
         <IconButton label={`删除 ${ticket.id}`} onClick={() => show({
@@ -1232,6 +1251,16 @@ export function TicketDrawer({
         <TicketFiles ticket={ticket} editable disabled={busy} uploader={uploader}/>
       </section>
 
+      {ticket.gitDelivery && (
+        <section className="drawer-section">
+          <div className="drawer-section-head"><span>Git 上传回执</span></div>
+          <TicketGitDeliveryCard
+            delivery={ticket.gitDelivery}
+            policyMode={project?.gitDeliveryPolicy?.uploadMode ?? "branch_pr"}
+          />
+        </section>
+      )}
+
       {(ticket.branch || ticket.linkedTempRef || (ticket.uiVerify && ticket.uiVerify.mode !== "none") || !!ticket.targetPaths?.length) && (
         <section className="drawer-section">
           <div className="drawer-section-head"><span>研发上下文</span></div>
@@ -1303,6 +1332,16 @@ export function TicketDrawer({
       )}
       {ticket.status === "done" && (
         <>
+          {canUploadGit && (
+            <button
+              type="button"
+              className={ticket.gitDelivery ? "secondary" : "primary"}
+              disabled={busy}
+              onClick={openUpload}
+            >
+              <Upload size={13}/>{ticket.gitDelivery ? "再次上传 Git" : "上传 Git"}
+            </button>
+          )}
           {localCheckout && (
             <button type="button" className="secondary" disabled={busy} onClick={() => enterTicket(ticket, wt)}>
               查看工作区
@@ -1315,6 +1354,14 @@ export function TicketDrawer({
         </>
       )}
     </footer>
+
+    {localUploadOpen && canUploadGit && (
+      <TicketGitUploadDialog
+        ticket={ticket}
+        worktreeId={ticket.worktreeId}
+        onClose={() => setLocalUploadOpen(false)}
+      />
+    )}
 
     {rejecting && (
       <RejectTicketDialog

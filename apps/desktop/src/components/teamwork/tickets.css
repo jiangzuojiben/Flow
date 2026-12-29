@@ -319,7 +319,7 @@ button.ticket-tag-pill.is-active {
 .bitable-table .col-reviewer { width: 118px; }
 .bitable-table .col-reporter { width: 104px; }
 .bitable-table .col-checks { width: 82px; }
-.bitable-table .col-actions { width: 152px; padding-right: 14px; }
+.bitable-table .col-actions { width: 184px; padding-right: 14px; }
 
 .bitable-group-row td {
   padding: 0; background: #191b1f; border-bottom: 1px solid #2a2d34; border-top: 1px solid #262930;
@@ -547,6 +547,18 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .form-body.epic-land .epic-land-options label.epic-land-ai-option input { margin-top: 3px; }
 .form-body.epic-land .epic-land-options label.epic-land-ai-option small { color: #9ea5b2; font-weight: 400; }
 .form-body.epic-land .epic-land-options input { width: auto; padding: 0; accent-color: #8abaff; }
+.epic-remote-section { display: grid; gap: 10px; padding-top: 4px; border-top: 1px solid #2b2f37; }
+.epic-remote-strategy {
+  padding: 8px 10px; border-radius: 7px; background: #1d2633; border: 1px solid #2f4361; color: #cfe0fb;
+  font-size: 11.5px;
+}
+.epic-remote-strategy strong { font-size: 12px; color: #eaf2ff; display: block; margin-bottom: 2px; }
+.epic-autorun-btn.is-upload {
+  color: #cbe2ff; background: #1c324e; box-shadow: inset 0 0 0 1px #67a6ff45;
+}
+.epic-autorun-btn.is-upload:hover:not(:disabled) {
+  color: #fff; background: #264369;
+}
 
 .bitable-row {
   height: 38px; border-bottom: 1px solid #232323; background: var(--canvas);
@@ -639,6 +651,7 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 
 .bitable-actions-cell { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; }
 .bitable-action-btn {
+  display: inline-flex; align-items: center; gap: 4px;
   height: 24px; padding: 0 8px; border-radius: 5px; font-size: 11px; font-weight: 530;
   color: #dcdcdc; background: #2c2c2c; box-shadow: inset 0 0 0 1px #ffffff14; white-space: nowrap;
 }
@@ -647,6 +660,8 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .bitable-action-btn.is-primary:hover:not(:disabled) { background: #355680; color: #fff; }
 .bitable-action-btn.is-review { background: #433059; color: #e7d4ff; box-shadow: inset 0 0 0 1px #c394ff38; }
 .bitable-action-btn.is-review:hover:not(:disabled) { background: #533c6e; color: #fff; }
+.bitable-action-btn.is-upload { background: #1c3f2e; color: #b7f0cc; box-shadow: inset 0 0 0 1px #61cc8c45; }
+.bitable-action-btn.is-upload:hover:not(:disabled) { background: #24523c; color: #fff; }
 .bitable-done-text { font-size: 11px; color: #6f9e80; }
 
 /* Inline Quick Create Row */
@@ -2074,8 +2089,255 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   background: #1b1c20; color: #969da8; font-size: 12px; text-align: center; line-height: 1.55;
 }
 
+/* E-10: Ticket Git Upload Dialog, Post-Done Guide & Delivery Badges */
+.ticket-git-badge {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  height: 20px; padding: 0 7px; border-radius: 99px; font-size: 11px; font-weight: 560;
+  color: #a9ebc2; background: #193827; box-shadow: inset 0 0 0 1px #5ad08b45;
+  white-space: nowrap;
+}
+.ticket-git-badge code {
+  font: 600 10.5px var(--font-mono); color: #dcfbe8;
+}
+.ticket-git-badge-time { color: #87cba1; font-weight: 480; }
+.ticket-git-badge.is-clickable { cursor: pointer; }
+.ticket-git-badge.is-clickable:hover { background: #214a34; color: #fff; }
+.ticket-git-badge.is-compact { height: 19px; padding: 0 6px; font-size: 10.5px; }
+
+.kanban-card-git { display: flex; align-items: center; min-width: 0; }
+
+.ticket-review-upload-guide {
+  display: flex; align-items: center; gap: 8px; padding: 5px 12px;
+  background: #1a3326; border-bottom: 1px solid #4ebd7e42; color: #b8efd0; font-size: 11.5px;
+}
+
+.ticket-git-receipt-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 11px; border-radius: 8px;
+  background: #1a241f; border: 1px solid #355945;
+}
+.ticket-git-receipt-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.ticket-git-receipt-time { font-size: 11px; color: #95b8a3; font-variant-numeric: tabular-nums; }
+.ticket-git-receipt-grid { display: grid; gap: 5px; }
+.ticket-git-receipt-row {
+  display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: #dce6e0; min-width: 0;
+}
+.ticket-git-receipt-key { width: 54px; flex: none; color: #8da899; }
+.ticket-git-receipt-row code {
+  font: 550 11px var(--font-mono); color: #c4f4d8; user-select: text;
+}
+.ticket-git-mini-btn {
+  display: inline-flex; align-items: center; gap: 3px; height: 21px; padding: 0 6px;
+  border-radius: 5px; font-size: 11px; color: #b6d6c3; background: #ffffff10; flex: none;
+}
+.ticket-git-mini-btn:hover { background: #ffffff1e; color: #fff; }
+.ticket-git-receipt-links {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding-top: 2px;
+}
+.ticket-git-pr-link {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px;
+  border-radius: 6px; font-size: 11.5px; font-weight: 580; text-decoration: none;
+  color: #e4f2ff; background: #24456c; box-shadow: inset 0 0 0 1px #75b4ff45;
+}
+.ticket-git-pr-link:hover { background: #2d5687; color: #fff; }
+
+.git-upload-dialog { gap: 12px; }
+.git-upload-ticket-head {
+  display: flex; align-items: center; gap: 7px; min-width: 0;
+  padding: 7px 10px; border-radius: 8px; background: #1e2025; border: 1px solid #30343e;
+}
+.git-upload-ticket-head code { font: 600 11.5px var(--font-mono); color: #cbd5e4; flex: none; }
+.git-upload-ticket-head strong { font-size: 12.5px; color: #f0f2f6; min-width: 0; }
+.git-upload-refresh-btn {
+  display: inline-flex; align-items: center; gap: 4px; height: 25px; padding: 0 8px;
+  font-size: 11.5px; flex: none;
+}
+
+.git-upload-section-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-size: 11.5px; font-weight: 600; color: #b7bec9;
+}
+.git-upload-section-head small { font-weight: 450; color: #8c96a6; }
+
+.git-upload-policy { display: flex; flex-direction: column; gap: 7px; }
+.git-upload-policy-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+}
+.git-upload-policy-card {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 4px;
+  padding: 9px 11px; border-radius: 8px; text-align: left;
+  background: #1d1f24; border: 1px solid #323640; color: #a7aeb9;
+  transition: border-color 100ms, background 100ms;
+}
+.git-upload-policy-card:hover:not(:disabled) { border-color: #4b5568; background: #22262e; }
+.git-upload-policy-card.is-active {
+  background: #1d2a3a; border-color: #6ea7f7; color: #dbe9ff;
+  box-shadow: inset 0 0 0 1px #6ea7f735;
+}
+.git-upload-policy-title {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; color: #edf1f8; font-size: 12px;
+}
+.git-upload-policy-title code {
+  font: 550 10.5px var(--font-mono); padding: 1px 5px; border-radius: 4px;
+  background: #ffffff12; color: #c4d7f5;
+}
+.git-upload-policy-card > span { font-size: 11px; line-height: 1.45; }
+
+.git-upload-loading {
+  display: flex; align-items: center; justify-content: center; gap: 8px;
+  padding: 24px 14px; border-radius: 8px; background: #1d1e22; border: 1px solid #2e313a;
+  color: #aeb6c4; font-size: 12px;
+}
+
+.git-upload-summary {
+  display: flex; flex-direction: column; gap: 9px; padding: 11px 12px;
+  border-radius: 8px; background: #1c1d22; border: 1px solid #2e323c;
+}
+.git-upload-field-pair {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px;
+}
+.git-upload-field-pair label { min-width: 0; }
+.git-upload-readonly-field {
+  display: flex; align-items: center; gap: 6px; min-height: 33px; padding: 0 10px;
+  border-radius: 7px; background: #15161a; border: 1px solid #30343e; font-size: 12px; color: #c7ceda;
+}
+.git-upload-readonly-field strong { color: #eef2f8; flex: none; }
+.git-upload-branch-input-row { display: flex; align-items: center; gap: 6px; }
+.git-upload-branch-input-row input { flex: 1; min-width: 0; font-family: var(--font-mono); font-size: 12px; }
+.git-upload-branch-input-row button { flex: none; height: 31px; padding: 0 9px; font-size: 11.5px; }
+
+.git-upload-metrics { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.git-upload-metric {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px;
+  border-radius: 5px; font-size: 11px; color: #bac2ce; background: #262932;
+}
+.git-upload-metric code { font: 550 11px var(--font-mono); color: #e2e8f2; }
+.git-upload-metric.is-ahead { color: #b8dcff; background: #1d3452; }
+.git-upload-metric.is-behind { color: #ffd492; background: #493215; }
+
+.git-upload-prev-delivery {
+  display: flex; align-items: center; gap: 6px; padding: 6px 9px; border-radius: 6px;
+  background: #182b21; border: 1px solid #325a43; color: #a7e4bf; font-size: 11.5px;
+}
+.git-upload-prev-delivery code { font: 550 11px var(--font-mono); color: #dbf9e7; }
+
+.git-upload-alert {
+  display: flex; align-items: flex-start; gap: 9px; padding: 10px 12px; border-radius: 8px;
+  font-size: 12px; line-height: 1.5;
+}
+.git-upload-alert > svg { flex: none; margin-top: 2px; }
+.git-upload-alert.is-warning {
+  background: #332714; border: 1px solid #9e7331; color: #ffe0ad;
+}
+.git-upload-alert.is-danger {
+  background: #371c1d; border: 1px solid #964245; color: #ffcac7;
+}
+.git-upload-alert-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
+.git-upload-alert-body strong { font-size: 12.5px; color: #fff; }
+.git-upload-alert-body p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
+.git-upload-alert-body small { font-size: 11px; opacity: 0.9; }
+.git-upload-error-detail {
+  max-height: 110px; overflow-y: auto; padding: 6px 8px; border-radius: 6px;
+  background: #00000038; font: 480 11.5px/1.45 var(--font-mono);
+}
+.git-upload-alert-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-top: 3px; }
+.git-upload-alert-actions :is(.primary, .secondary) {
+  display: inline-flex; align-items: center; gap: 5px; height: 27px; padding: 0 10px; font-size: 11.5px;
+}
+
+.git-upload-draft-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.git-upload-draft-chip {
+  padding: 2px 7px; border-radius: 5px; background: #00000035; border: 1px solid #ffcb7d44;
+  color: #ffe7bd; font-size: 11px;
+}
+.git-upload-draft-chip:hover { background: #00000055; color: #fff; }
+.git-upload-draft-chip code { font-family: var(--font-mono); }
+
+.git-upload-changes { display: flex; flex-direction: column; gap: 8px; }
+.git-upload-commit-check {
+  display: inline-flex !important; flex-direction: row !important; align-items: center;
+  gap: 6px !important; font-size: 11.5px; color: #cfd6e2; cursor: pointer;
+}
+.git-upload-commit-check input { accent-color: #6ea8ff; }
+
+.git-upload-file-list {
+  display: flex; flex-direction: column; gap: 2px; max-height: 156px; overflow-y: auto;
+  padding: 6px; border-radius: 8px; background: #17181c; border: 1px solid #2d3039;
+}
+.git-upload-file-row {
+  display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 5px;
+  font-size: 11.5px; color: #dde2eb;
+}
+.git-upload-file-row:hover { background: #ffffff0a; }
+.git-upload-file-row small { margin-left: auto; color: #8c95a3; flex: none; font-size: 10.5px; }
+.git-upload-file-status {
+  width: 18px; text-align: center; font: 700 11px var(--font-mono);
+  color: #f3c87b; flex: none;
+}
+.git-upload-file-status.is-add { color: #7ee0a3; }
+.git-upload-file-status.is-del { color: #ff9490; }
+
+.git-upload-clean-box {
+  display: flex; align-items: center; gap: 7px; padding: 10px 12px; border-radius: 8px;
+  background: #192620; border: 1px solid #2e4c3b; color: #a8e2bf; font-size: 12px;
+}
+.git-upload-info-note {
+  margin: 0; padding: 8px 10px; border-radius: 7px; background: #20242d;
+  border: 1px solid #343b49; color: #bac6d9; font-size: 11.5px; line-height: 1.5;
+}
+.git-upload-info-note code { font-family: var(--font-mono); color: #dbe9ff; }
+
+.git-upload-success { display: flex; flex-direction: column; gap: 12px; }
+.git-upload-success-banner {
+  display: flex; align-items: flex-start; gap: 10px; padding: 12px 14px; border-radius: 9px;
+  background: linear-gradient(180deg, #1b3828 0%, #162b20 100%); border: 1px solid #48ad7255;
+  color: #b7f0cc;
+}
+.git-upload-success-banner > svg { flex: none; margin-top: 2px; color: #68df97; }
+.git-upload-success-banner strong { display: block; font-size: 14px; color: #ecfff3; }
+.git-upload-success-banner p { margin: 2px 0 0; font-size: 12px; color: #a7dfc0; }
+
+.git-upload-receipt-box {
+  display: flex; flex-direction: column; gap: 8px; padding: 11px 13px; border-radius: 8px;
+  background: #1b1d22; border: 1px solid #30343e;
+}
+.git-upload-receipt-item {
+  display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 12px; color: #e2e7f0;
+}
+.git-upload-receipt-label { width: 62px; flex: none; color: #949daa; font-size: 11.5px; }
+.git-upload-receipt-item code {
+  font: 600 12px var(--font-mono); color: #9ee5bb; user-select: text;
+}
+.git-upload-receipt-full {
+  flex: 1; font: 450 11px var(--font-mono); color: #7e8795; user-select: text;
+}
+.git-upload-copy-btn {
+  display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px;
+  font-size: 11px; flex: none;
+}
+
+.git-upload-pr-callout {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 14px; border-radius: 9px;
+  background: linear-gradient(180deg, #1c2d45 0%, #182538 100%); border: 1px solid #6ba6fa66;
+}
+.git-upload-pr-callout-copy strong {
+  display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: #eaf3ff;
+}
+.git-upload-pr-callout-copy p {
+  margin: 4px 0 0; font-size: 12px; color: #b7d2f5; line-height: 1.5;
+}
+.git-upload-pr-callout-actions, .git-upload-compare-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.git-upload-pr-primary {
+  display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 14px;
+  border-radius: 7px; font-size: 12.5px; font-weight: 600; text-decoration: none;
+}
+
 @media (max-width: 580px) {
-  .ticket-split .form-pair, .handoff-form .form-pair, .form-triple, .handoff-form .handoff-title-triple {
+  .ticket-split .form-pair, .handoff-form .form-pair, .form-triple, .handoff-form .handoff-title-triple,
+  .git-upload-policy-grid, .git-upload-field-pair {
     grid-template-columns: minmax(0, 1fr);
   }
   .ticket-split > .ticket-row, .ticket-split .ticket-draft > .ticket-row { flex-wrap: wrap; }

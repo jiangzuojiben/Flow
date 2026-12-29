@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, BookOpen, CheckCircle2, CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch,
-  GitCommitHorizontal, LoaderCircle, Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, X,
+  GitCommitHorizontal, LoaderCircle, Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, Upload, X,
 } from "lucide-react";
 import { DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND } from "@flow/shared";
 import type {
@@ -19,6 +19,7 @@ import { TempCard, TempTicketDialog } from "./TempTickets";
 import { QuickTicketDialog, type QuickTicketSeed } from "./QuickTicketDialog";
 import { EpicDeliveryControls } from "./EpicLandDialog";
 import { TicketDrawer } from "./TicketDrawer";
+import { TicketGitDeliveryBadge, TicketGitUploadDialog } from "./TicketGitUploadDialog";
 import { setTicketStatus } from "./TicketReview";
 import {
   batchClaimTickets, enterTicket, getTicketClaimState, InlineAssigneeCell, InlineReviewerCell, isMineTicket, PRIORITIES,
@@ -208,6 +209,7 @@ export function TicketBoard({
 
   const [creatingTemp, setCreatingTemp] = useState(false);
   const [quickDialogSeed, setQuickDialogSeed] = useState<QuickTicketSeed | null>(null);
+  const [uploadTarget, setUploadTarget] = useState<{ projectId: string; ticketId: string } | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [busyTicketKey, setBusyTicketKey] = useState<string | null>(null);
   const [busyEpicKey, setBusyEpicKey] = useState<string | null>(null);
@@ -279,6 +281,11 @@ export function TicketBoard({
   const reviewerOf = (ticket: TeamTicketRecord) => resolveTicketReviewer(ticket, epicOf(ticket));
   const isMyReview = (ticket: TeamTicketRecord) =>
     ticket.status === "in_review" && isAssignedTo(reviewerOf(ticket), hub.self);
+
+  const projectsById = useMemo(
+    () => new Map(snap.projects.map(p => [p.id, p])),
+    [snap.projects]
+  );
 
   const projectNames = useMemo(
     () => new Map(snap.projects.map(p => [p.id, p.name])),
@@ -644,6 +651,12 @@ export function TicketBoard({
     () => activeTicket ? (siblingsByEpic.get(`${activeTicket.projectId}:${activeTicket.epicId}`) ?? [activeTicket]) : [],
     [activeTicket, siblingsByEpic]
   );
+  const uploadTicket = useMemo(
+    () => uploadTarget
+      ? tickets.find(t => t.projectId === uploadTarget.projectId && t.id === uploadTarget.ticketId)
+      : undefined,
+    [tickets, uploadTarget]
+  );
 
   const syncTickets = async () => {
     if (syncing) return;
@@ -968,6 +981,8 @@ export function TicketBoard({
   const renderPrimaryAction = (ticket: TeamTicketRecord, siblings: TeamTicketRecord[]) => {
     const key = ticketKey(ticket);
     const busy = busyTicketKey === key;
+    const project = projectsById.get(ticket.projectId);
+    const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
     const localCheckout = snap.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
     const previewWt = resolveTicketPreviewWorktree(ticket, snap);
     const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
@@ -1039,19 +1054,32 @@ export function TicketBoard({
         </button>
       )}
       {ticket.status === "done" && (
-        canReview ? (
-          <button type="button" className="bitable-action-btn" disabled={busy}
-            onClick={() => enterTicket(ticket, wt, true)}>
-            对比验收
-          </button>
-        ) : localCheckout ? (
-          <button type="button" className="bitable-action-btn" disabled={busy}
-            onClick={() => enterTicket(ticket, wt)}>
-            工作区
-          </button>
-        ) : (
-          <span className="bitable-done-text">已结单</span>
-        )
+        <>
+          {canUploadGit && (
+            <button
+              type="button"
+              className={"bitable-action-btn" + (ticket.gitDelivery ? "" : " is-upload")}
+              disabled={busy}
+              title={ticket.gitDelivery ? "已上传 Git，点击检查本地新提交或再次上传更新" : "提交并推送本单改动到 Git 远端"}
+              onClick={() => setUploadTarget({ projectId: ticket.projectId, ticketId: ticket.id })}
+            >
+              <Upload size={11}/>{ticket.gitDelivery ? "再次上传" : "上传 Git"}
+            </button>
+          )}
+          {canReview ? (
+            <button type="button" className="bitable-action-btn" disabled={busy}
+              onClick={() => enterTicket(ticket, wt, true)}>
+              对比验收
+            </button>
+          ) : localCheckout ? (
+            <button type="button" className="bitable-action-btn" disabled={busy}
+              onClick={() => enterTicket(ticket, wt)}>
+              工作区
+            </button>
+          ) : !canUploadGit ? (
+            <span className="bitable-done-text">已结单</span>
+          ) : null}
+        </>
       )}
     </div>;
   };
@@ -1136,6 +1164,19 @@ export function TicketBoard({
             </span>
           )}
           {renderSessionHealthBadge(ticket)}
+          {ticket.gitDelivery && (
+            <TicketGitDeliveryBadge
+              delivery={ticket.gitDelivery}
+              onClick={
+                ticket.status === "done" && projectsById.get(ticket.projectId)?.isGitRepo
+                  ? e => {
+                      e.stopPropagation();
+                      setUploadTarget({ projectId: ticket.projectId, ticketId: ticket.id });
+                    }
+                  : undefined
+              }
+            />
+          )}
           {ticket.agentSpec && <TicketAgentBadge spec={ticket.agentSpec}/>}
           {!!ticket.attachments?.length && (
             <span className="bitable-meta-tag" title={`${ticket.attachments.length} 个附件`}>
@@ -1619,6 +1660,13 @@ export function TicketBoard({
         onCreated={created => setSelectedRef({ projectId: created.projectId, ticketId: created.id })}
       />
     )}
+    {uploadTicket && (
+      <TicketGitUploadDialog
+        ticket={uploadTicket}
+        worktreeId={uploadTicket.worktreeId}
+        onClose={() => setUploadTarget(null)}
+      />
+    )}
 
     {/* Main Workspace Split: Left Table/Kanban + Right Details Drawer */}
     <div className="ticket-board-body">
@@ -2072,6 +2120,21 @@ export function TicketBoard({
                               <TicketAgentBadge spec={ticket.agentSpec}/>
                             </div>
                           )}
+                          {ticket.gitDelivery && (
+                            <div className="kanban-card-git">
+                              <TicketGitDeliveryBadge
+                                delivery={ticket.gitDelivery}
+                                onClick={
+                                  ticket.status === "done" && projectsById.get(ticket.projectId)?.isGitRepo
+                                    ? e => {
+                                        e.stopPropagation();
+                                        setUploadTarget({ projectId: ticket.projectId, ticketId: ticket.id });
+                                      }
+                                    : undefined
+                                }
+                              />
+                            </div>
+                          )}
 
                           <div className="kanban-card-people">
                             <span
@@ -2132,6 +2195,7 @@ export function TicketBoard({
           epic={activeEpic}
           siblings={activeSiblings}
           wt={wt}
+          onUploadGit={t => setUploadTarget({ projectId: t.projectId, ticketId: t.id })}
           onClose={() => setSelectedRef(null)}
         />
       )}

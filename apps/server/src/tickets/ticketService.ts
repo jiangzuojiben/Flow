@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { canLaunch, DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND, operationNames } from "@flow/shared";
 import type {
   AgentProviderId, AgentSessionRecord, FlowCommand, ProjectRecord, TeamTicketRecord,
-  TicketCommentRecord, TicketEpicRecord, WorktreeRecord, LocalTempTicketRecord,
+  TicketCommentRecord, TicketEpicRecord, TicketGitDeliveryRecord, WorktreeRecord, LocalTempTicketRecord,
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { modelRoster } from "../adapters/cliHealth.js";
@@ -189,6 +189,10 @@ export class TicketService {
         : lt.updatedAt >= rt.updatedAt;
       const base = preferLocal ? lt : rt;
       const agentSpec = lt.agentSpec ?? rt.agentSpec;
+      const gitDelivery =
+        lt.gitDelivery && rt.gitDelivery
+          ? (lt.gitDelivery.pushedAt >= rt.gitDelivery.pushedAt ? lt.gitDelivery : rt.gitDelivery)
+          : (base.gitDelivery ?? lt.gitDelivery ?? rt.gitDelivery);
       const mergedComments = (() => {
         const all = [...(rt.comments ?? []), ...(lt.comments ?? [])];
         if (!all.length) return undefined;
@@ -202,6 +206,7 @@ export class TicketService {
         attachments: rt.attachments,
         ...(mergedComments ? { comments: mergedComments } : {}),
         ...(agentSpec ? { agentSpec } : {}),
+        ...(gitDelivery ? { gitDelivery } : {}),
       };
     });
 
@@ -1281,6 +1286,87 @@ export class TicketService {
         ? { ...t, dependsOn: t.dependsOn.filter(dep => dep !== id), updatedAt: new Date().toISOString() } : t);
       await this.persist(project, data, { epics: data.epics, tickets }, "ticket.deleted", id);
       return { deletedId: id };
+    });
+  }
+
+  resolveTicketForGit(projectId: string, ticketId: string, preferredWorktreeId?: string) {
+    return this.serial(projectId, async project => {
+      if (!project.isGitRepo) throw new Error("普通文件夹项目不支持 Git 上传");
+      const data = await this.loadWithLocalAgents(project);
+      const ticket = findTicket(data, ticketId);
+      if (ticket.status !== "done") {
+        throw new Error(`仅已验收结单（done）的单子可发起 Git 上传，当前状态为 ${ticket.status}`);
+      }
+      const activeWorktrees = this.store
+        .listWorktreesForProject(project.id)
+        .filter(w => w.status !== "archived");
+
+      let worktree: WorktreeRecord | undefined;
+      if (ticket.worktreeId) {
+        if (preferredWorktreeId && preferredWorktreeId !== ticket.worktreeId) {
+          throw new Error("指定工作区与单子绑定的工作区不一致");
+        }
+        worktree = activeWorktrees.find(w => w.id === ticket.worktreeId);
+        if (!worktree || !existsSync(worktree.path)) {
+          throw new Error("找不到单子绑定的工作区，请检查工作区是否已删除或归档");
+        }
+      } else if (preferredWorktreeId) {
+        worktree = activeWorktrees.find(w => w.id === preferredWorktreeId);
+        if (!worktree || !existsSync(worktree.path)) {
+          throw new Error("找不到指定的工作区");
+        }
+      } else if (ticket.branch) {
+        worktree = activeWorktrees.find(w => w.branch === ticket.branch && existsSync(w.path));
+        if (!worktree) {
+          throw new Error(`找不到与单子分支 ${ticket.branch} 匹配的活动工作区`);
+        }
+      } else {
+        worktree = activeWorktrees.find(w => w.isMainCheckout && existsSync(w.path));
+        if (!worktree) {
+          throw new Error("找不到当前项目的可用工作区");
+        }
+      }
+
+      if (ticket.branch && worktree.branch !== ticket.branch) {
+        throw new Error(`单子绑定分支（${ticket.branch}）与工作区当前分支（${worktree.branch}）不一致，请先核对分支`);
+      }
+
+      return { project, ticket, worktree };
+    });
+  }
+
+  recordGitDelivery(projectId: string, ticketId: string, delivery: TicketGitDeliveryRecord) {
+    return this.serial(projectId, async project => {
+      const apply = (data: TicketData): { ticket: TeamTicketRecord; next: TicketData } => {
+        const current = findTicket(data, ticketId);
+        const ticket = validateTicket({
+          ...current,
+          gitDelivery: delivery,
+          updatedAt: new Date().toISOString(),
+        });
+        return { ticket, next: this.withTicket(data, ticket) };
+      };
+
+      const data = await this.loadWithLocalAgents(project);
+      const { ticket, next } = apply(data);
+      try {
+        await this.persist(project, data, next, "ticket.git.pushed", ticket.id);
+        return ticket;
+      } catch (err) {
+        if (this.remote && this.isConflictError(err)) {
+          const fresh = await this.loadRemoteFreshWithLocalAgents(project);
+          const retried = apply(fresh);
+          await this.persist(project, fresh, retried.next, "ticket.git.pushed", retried.ticket.id);
+          return retried.ticket;
+        }
+        if (this.remote) {
+          // Push already succeeded on the Git remote; retain receipt locally and flush once Hub recovers.
+          this.store.replaceTickets(project.id, next.epics, next.tickets, "ticket.git.pushed", ticket.id);
+          this.dirtyRemoteProjects.add(project.id);
+          return ticket;
+        }
+        throw err;
+      }
     });
   }
 }

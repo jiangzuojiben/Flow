@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { agentPolicy, canLaunch, chooseAgent } from "@flow/shared";
@@ -6,6 +6,8 @@ import type {
   AgentProviderId,
   EpicAutoRunRecord,
   EpicDeliveryState,
+  EpicGitPushStrategy,
+  EpicGitStatusSnapshot,
   EpicLandPolicy,
   FlowCommand,
   MergeTrainEntry,
@@ -13,12 +15,28 @@ import type {
   ProjectRecord,
   TeamTicketRecord,
   TicketEpicRecord,
+  TicketGitDeliveryRecord,
   WorktreeRecord,
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
 import { DeliveryConflictError, type GitWorktreeManager } from "../git/worktreeManager.js";
 import { runGit } from "../git/runGit.js";
+import {
+  buildCompareUrl,
+  countRevList,
+  fetchRemoteBranch,
+  isAncestor,
+  previewMergeAgainstCommit,
+  pushDirectDefaultBranch,
+  pushLandedCommitAsPrBranch,
+  pushRefNonForce,
+  resolveLandedCommitSpec,
+  resolveProjectGitPolicy,
+  selectProjectRemote,
+  suggestEpicPrBranch,
+  validateTargetBranch,
+} from "../git/ticketPush.js";
 import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions/agentSessionService.js";
 import { runCommand } from "../workflow/runCommand.js";
 
@@ -38,6 +56,26 @@ type RebaseResult = {
   rolledBack?: boolean;
   failureReason?: string;
 };
+type PushedReceipt = {
+  delivery: TicketGitDeliveryRecord;
+  strategy?: EpicGitPushStrategy;
+  landedCommit?: string;
+  sourceHead?: string;
+};
+type RemoteVerifyFailure = {
+  worktreeId: string;
+  headCommit: string;
+};
+
+export interface InspectEpicGitOptions extends Target {
+  remote?: string;
+  targetBranch?: string;
+}
+
+export interface PushEpicGitOptions extends InspectEpicGitOptions {
+  revision?: string;
+  pushedBy: string;
+}
 type AutoDelivery = {
   run: EpicAutoRunRecord;
   signal: AbortSignal;
@@ -118,6 +156,27 @@ function validatePolicy(policy: EpicLandPolicy) {
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+function computeRevision(parts: Array<string | undefined>): string {
+  const hash = createHash("sha256");
+  for (const part of parts) {
+    hash.update(part ?? "").update("\0");
+  }
+  return hash.digest("hex");
+}
+
+async function revListLeftRight(cwd: string, leftRef: string, rightRef: string): Promise<{ ahead: number; behind: number }> {
+  try {
+    const { stdout } = await runGit(cwd, ["rev-list", "--left-right", "--count", `${leftRef}...${rightRef}`]);
+    const [aheadRaw, behindRaw] = stdout.trim().split(/\s+/);
+    return {
+      ahead: Number.parseInt(aheadRaw || "0", 10) || 0,
+      behind: Number.parseInt(behindRaw || "0", 10) || 0,
+    };
+  } catch {
+    return { ahead: 0, behind: 0 };
+  }
 }
 
 function describeTrainEntry(entry: MergeTrainEntry): string {
@@ -249,7 +308,9 @@ export class EpicDeliveryService {
     const policy: EpicLandPolicy = last("ticket.epic.policy.set")?.policy ?? { ...defaults };
     const previous: EpicDeliveryState | undefined = last("ticket.epic.landed")?.delivery;
     const rebase: RebaseResult | undefined = last("ticket.epic.rebase");
-    return { snapshot, project, epic, key, policy, previous, rebase };
+    const pushed: PushedReceipt | undefined = last("ticket.epic.pushed");
+    const remoteVerifyFailed: RemoteVerifyFailure | undefined = last("ticket.epic.git.verify_failed");
+    return { snapshot, project, epic, key, policy, previous, rebase, pushed, remoteVerifyFailed };
   }
 
   setPolicy(cmd: Extract<FlowCommand, { type: "ticket.epic.policy.set" }>) {
@@ -277,8 +338,8 @@ export class EpicDeliveryService {
   inspect(target: Target) {
     const activeTrain = this.getTrainEntry(target);
     if (activeTrain) {
-      const { policy } = this.context(target);
-      return Promise.resolve<EpicDeliveryState>({
+      const { policy, pushed } = this.context(target);
+      return Promise.resolve<EpicDeliveryState>(this.withGitDelivery({
         projectId: target.projectId,
         epicId: target.epicId,
         policy,
@@ -289,9 +350,13 @@ export class EpicDeliveryService {
         baseBranch: activeTrain.baseBranch,
         conflictFiles: activeTrain.conflictFiles ?? [],
         train: activeTrain,
-      });
+      }, pushed));
     }
     return this.evaluate(target);
+  }
+
+  private withGitDelivery(state: EpicDeliveryState, pushed?: PushedReceipt): EpicDeliveryState {
+    return pushed?.delivery ? { ...state, gitDelivery: pushed.delivery } : state;
   }
 
   getPolicy(target: Target) {
@@ -643,7 +708,7 @@ export class EpicDeliveryService {
     slot?: TrainSlot,
     trainSignal?: AbortSignal,
   ): Promise<EpicDeliveryState> {
-    const { snapshot, project, epic, key, policy, previous, rebase } = this.context({ projectId, epicId });
+    const { snapshot, project, epic, key, policy, previous, rebase, pushed } = this.context({ projectId, epicId });
     const effectivePolicy = validatePolicy({
       ...policy,
       ...(land?.mode !== undefined && { mode: land.mode }),
@@ -652,7 +717,10 @@ export class EpicDeliveryService {
     });
     const { mode, cleanupWorktree } = effectivePolicy;
     const autoResolveConflicts = Boolean(effectivePolicy.autoResolveConflicts);
-    const state: EpicDeliveryState = { projectId, epicId, policy, status: "unavailable", conflictFiles: [] };
+    const state: EpicDeliveryState = this.withGitDelivery(
+      { projectId, epicId, policy, status: "unavailable", conflictFiles: [] },
+      pushed
+    );
     if (!project.isGitRepo) return { ...state, reason: "当前项目不是 Git 仓库。" };
     const { run, tickets, ids, checkouts, candidates } = this.resolveContextSource(projectId, epicId, snapshot);
     if (candidates.length > 1) {
@@ -663,7 +731,7 @@ export class EpicDeliveryService {
       if (previous?.worktreeId && ids.has(previous.worktreeId) && previous.landedCommit && previous.baseBranch) {
         try {
           if (await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
-            return { ...previous, policy };
+            return this.withGitDelivery({ ...previous, policy }, pushed);
           }
         } catch (error) {
           return { ...state, reason: message(error) };
@@ -761,7 +829,7 @@ export class EpicDeliveryService {
       }
       if (!from.dirty && previous?.worktreeId === source.id && previous.headCommit === from.head &&
           previous.landedCommit && await this.contains(project.repoPath, previous.landedCommit, target.head)) {
-        return { ...previous, policy };
+        return this.withGitDelivery({ ...previous, policy }, pushed);
       }
       const hasCommitsSinceBase = await this.hasCommitsForEquivalence(source, target.head, from);
       if (hasCommitsSinceBase && typeof this.worktrees.arePatchesAbsorbed === "function" &&
@@ -939,7 +1007,7 @@ export class EpicDeliveryService {
         `[${epic.id}] ${epic.title}`,
         { beforeMerge, rebaseAndVerify },
       );
-      const delivery: EpicDeliveryState = {
+      const delivery: EpicDeliveryState = this.withGitDelivery({
         ...state,
         status: "landed",
         mode,
@@ -950,7 +1018,7 @@ export class EpicDeliveryService {
         landedSource: "local",
         cleanedUp: false,
         ...(aiConflictSessionId ? { aiConflictSessionId } : {}),
-      };
+      }, pushed);
       if (cleanupWorktree) {
         this.updateSlot(slot, { phase: "cleanup" });
         try {
@@ -1750,5 +1818,739 @@ export class EpicDeliveryService {
     await this.worktrees.removeIsolatedWorktree(project, source);
     this.store.deleteWorktree(source.id);
     await this.worktrees.deleteLandedBranch(project, source, head);
+  }
+
+  async inspectGitPush(options: InspectEpicGitOptions): Promise<EpicGitStatusSnapshot> {
+    return (await this.inspectGitPushInternal(options)).snapshot;
+  }
+
+  private async inspectGitPushInternal(options: InspectEpicGitOptions): Promise<{
+    snapshot: EpicGitStatusSnapshot;
+    project: ProjectRecord;
+    key: string;
+    source?: WorktreeRecord;
+    sourceCheckout?: Checkout;
+    mainWorktree?: WorktreeRecord;
+    landedBaseBranch?: string;
+    landedDelivery?: EpicDeliveryState;
+    selectedRemoteUrl?: string;
+    remoteVerifyFailed?: RemoteVerifyFailure;
+  }> {
+    const { projectId, epicId } = options;
+    const { snapshot, project, key, policy, previous, pushed, remoteVerifyFailed } = this.context({ projectId, epicId });
+    if (!project.isGitRepo) {
+      throw new Error("普通文件夹项目不支持 Git 上传。");
+    }
+
+    const gitPolicy = resolveProjectGitPolicy(project);
+    const defaultBranch = project.defaultBranch || "main";
+    const { run, tickets, ids, checkouts, candidates } = this.resolveContextSource(projectId, epicId, snapshot);
+    const mainWorktree = checkouts.find(w => w.isMainCheckout);
+    const verifyCommands = [
+      ...new Set(
+        [...tickets.map(t => t.verifyCommand?.trim()), policy.verifyCommand?.trim()].filter((v): v is string => Boolean(v))
+      ),
+    ];
+
+    const latestDelivery = pushed?.delivery;
+
+    if (candidates.length > 1) {
+      return {
+        snapshot: {
+          projectId,
+          epicId,
+          revision: computeRevision(["blocked", "multiple-worktrees"]),
+          strategy: gitPolicy.uploadMode === "direct_main" ? "direct_main" : "worktree_pr",
+          policy: gitPolicy,
+          defaultBranch,
+          remotes: [],
+          targetBranch: defaultBranch,
+          needsRebase: false,
+          hasUncommittedChanges: false,
+          ahead: 0,
+          behind: 0,
+          remoteBranchExists: false,
+          verifyCommands,
+          conflictFiles: [],
+          ...(latestDelivery ? { latestDelivery } : {}),
+          upToDateWithDelivery: false,
+          canPush: false,
+          blockReason: "子单分布在多个隔离工作树，请先确认交付范围。",
+        },
+        project,
+        key,
+        mainWorktree,
+      };
+    }
+
+    const source = candidates[0];
+    let sourceCheckout: Checkout | undefined;
+    let sourceConflictFiles: string[] = [];
+    let sourceError: string | undefined;
+
+    if (source) {
+      if (
+        (run?.worktreeId === source.id && run.branch && run.branch !== source.branch) ||
+        tickets.some(t => t.worktreeId === source.id && t.branch && t.branch !== source.branch) ||
+        snapshot.teamTickets.some(t => t.projectId === projectId && t.worktreeId === source.id && t.epicId !== epicId)
+      ) {
+        sourceError = "母单工作树与单子记录不匹配或被其他母单占用。";
+      } else {
+        try {
+          sourceCheckout = await this.worktrees.deliveryCheckout(source);
+        } catch (error) {
+          if (error instanceof DeliveryConflictError) {
+            sourceConflictFiles = error.files;
+            sourceError = error.message;
+          } else {
+            sourceError = message(error);
+          }
+        }
+      }
+    }
+
+    // Determine whether this epic is already landed locally (with landedCommit still on its base branch).
+    let landedDelivery: EpicDeliveryState | undefined;
+    if (previous?.landedCommit && previous.baseBranch && previous.worktreeId && ids.has(previous.worktreeId)) {
+      const landedBaseRef = `refs/heads/${previous.baseBranch}`;
+      const landedPresent = await this.contains(project.repoPath, previous.landedCommit, landedBaseRef).catch(() => false);
+      if (landedPresent) {
+        const sourceMatchesLanded =
+          !source ||
+          (sourceCheckout &&
+            !sourceCheckout.dirty &&
+            previous.worktreeId === source.id &&
+            previous.headCommit === sourceCheckout.head);
+        if (sourceMatchesLanded) {
+          landedDelivery = previous;
+        }
+      }
+    }
+
+    if (!landedDelivery && !source) {
+      const { remotes, selectedRemoteInfo } = await selectProjectRemote(project.repoPath, gitPolicy, options.remote).catch(
+        () => ({ remotes: [], selectedRemoteInfo: undefined })
+      );
+      return {
+        snapshot: {
+          projectId,
+          epicId,
+          revision: computeRevision(["unavailable", projectId, epicId]),
+          strategy: gitPolicy.uploadMode === "direct_main" ? "direct_main" : "cherry_pick_pr",
+          policy: gitPolicy,
+          defaultBranch,
+          remotes,
+          ...(selectedRemoteInfo ? { selectedRemote: selectedRemoteInfo.name } : {}),
+          targetBranch: defaultBranch,
+          needsRebase: false,
+          hasUncommittedChanges: false,
+          ahead: 0,
+          behind: 0,
+          remoteBranchExists: false,
+          verifyCommands,
+          conflictFiles: [],
+          ...(latestDelivery ? { latestDelivery } : {}),
+          upToDateWithDelivery: false,
+          canPush: false,
+          blockReason: previous?.landedCommit
+            ? "基准分支已不再包含上次的合入提交，且找不到可用的隔离工作树。"
+            : "找不到母单关联的隔离工作树或已合入提交。",
+        },
+        project,
+        key,
+        mainWorktree,
+      };
+    }
+
+    // Path A: Epic has already landed locally (with landedCommit, worktree may already be cleaned up).
+    if (landedDelivery && landedDelivery.landedCommit && landedDelivery.baseBranch) {
+      const landedCommit = landedDelivery.landedCommit;
+      const landedBaseBranch = landedDelivery.baseBranch;
+      const strategy: EpicGitPushStrategy =
+        gitPolicy.uploadMode === "direct_main" ? "direct_main" : "cherry_pick_pr";
+      const { remotes, selectedRemoteInfo, blockReason: remoteBlock } = await selectProjectRemote(
+        project.repoPath,
+        gitPolicy,
+        options.remote
+      );
+      let blockReason = remoteBlock;
+      let conflictFiles: string[] = [];
+
+      if (strategy === "direct_main") {
+        const targetBranch = options.targetBranch?.trim()
+          ? await validateTargetBranch(project.repoPath, options.targetBranch)
+          : landedBaseBranch;
+        if (targetBranch === "flow-tickets") {
+          blockReason ??= "禁止推送到单子元数据保留分支 flow-tickets。";
+        }
+        const localHead = (await runGit(project.repoPath, ["rev-parse", `refs/heads/${landedBaseBranch}`])).stdout.trim();
+        let ahead = 0;
+        let behind = 0;
+        let remoteBranchExists = false;
+        let remoteTargetCommit: string | undefined;
+
+        if (selectedRemoteInfo) {
+          const remoteTarget = await fetchRemoteBranch(project.repoPath, selectedRemoteInfo.name, targetBranch);
+          if (remoteTarget.fetchError) {
+            blockReason ??= `拉取远端分支状态失败：${remoteTarget.fetchError}`;
+          }
+          remoteBranchExists = remoteTarget.exists;
+          remoteTargetCommit = remoteTarget.commit;
+          if (remoteTarget.exists && remoteTarget.commit) {
+            const counts = await revListLeftRight(project.repoPath, localHead, remoteTarget.commit);
+            ahead = counts.ahead;
+            behind = counts.behind;
+            if (behind > 0) {
+              blockReason ??= `远端分支 ${selectedRemoteInfo.name}/${targetBranch} 存在未同步的新提交（落后 ${behind} 个提交），Flow 已拒绝强制推送。请先拉取合并远端更新后再重试。`;
+            }
+          } else {
+            ahead = await countRevList(project.repoPath, [localHead]);
+          }
+        }
+
+        const compareUrl =
+          selectedRemoteInfo && targetBranch !== defaultBranch
+            ? buildCompareUrl(selectedRemoteInfo.url, defaultBranch, targetBranch)
+            : undefined;
+        const upToDateWithDelivery = Boolean(
+          latestDelivery &&
+            latestDelivery.commitSha === localHead &&
+            latestDelivery.branch === targetBranch &&
+            (!selectedRemoteInfo || latestDelivery.remote === selectedRemoteInfo.name)
+        );
+        const revision = computeRevision([
+          "direct_main",
+          selectedRemoteInfo?.name,
+          targetBranch,
+          landedBaseBranch,
+          localHead,
+          remoteTargetCommit,
+          landedCommit,
+          gitPolicy.uploadMode,
+        ]);
+
+        return {
+          snapshot: {
+            projectId,
+            epicId,
+            revision,
+            strategy,
+            policy: gitPolicy,
+            defaultBranch,
+            remotes,
+            ...(selectedRemoteInfo ? { selectedRemote: selectedRemoteInfo.name } : {}),
+            targetBranch,
+            headCommit: localHead,
+            landedCommit,
+            ...(remoteTargetCommit ? { remoteDefaultCommit: remoteTargetCommit } : {}),
+            needsRebase: false,
+            hasUncommittedChanges: false,
+            ahead,
+            behind,
+            remoteBranchExists,
+            verifyCommands: [],
+            conflictFiles,
+            ...(compareUrl ? { compareUrl } : {}),
+            ...(latestDelivery ? { latestDelivery } : {}),
+            upToDateWithDelivery,
+            canPush: !blockReason,
+            ...(blockReason ? { blockReason } : {}),
+          },
+          project,
+          key,
+          mainWorktree,
+          landedBaseBranch,
+          landedDelivery,
+          selectedRemoteUrl: selectedRemoteInfo?.url,
+        };
+      }
+
+      // strategy === "cherry_pick_pr": extract clean PR branch from origin/<defaultBranch> + landedCommit
+      const suggestedBranch = suggestEpicPrBranch(epicId, gitPolicy, undefined, defaultBranch);
+      const targetBranch = options.targetBranch?.trim()
+        ? await validateTargetBranch(project.repoPath, options.targetBranch)
+        : suggestedBranch;
+
+      if (targetBranch === "flow-tickets") {
+        blockReason ??= "禁止推送到单子元数据保留分支 flow-tickets。";
+      } else if (targetBranch === defaultBranch) {
+        blockReason ??= `当前项目交付规范为 branch_pr，禁止直接推送默认主分支 "${defaultBranch}"，请使用特性分支（建议：${suggestedBranch}）推送。`;
+      } else if (gitPolicy.branchPrefix && !targetBranch.startsWith(gitPolicy.branchPrefix)) {
+        blockReason ??= `当前项目交付规范要求特性分支以前缀 "${gitPolicy.branchPrefix}" 开头（建议：${suggestedBranch}）。`;
+      }
+
+      let remoteDefaultCommit: string | undefined;
+      let remoteTargetCommit: string | undefined;
+      let remoteBranchExists = false;
+      let ahead = 1;
+      let behind = 0;
+
+      if (selectedRemoteInfo) {
+        const remoteDefault = await fetchRemoteBranch(project.repoPath, selectedRemoteInfo.name, defaultBranch);
+        if (remoteDefault.fetchError) {
+          blockReason ??= `拉取远端默认分支失败：${remoteDefault.fetchError}`;
+        } else if (!remoteDefault.exists || !remoteDefault.commit) {
+          blockReason ??= `远端仓库尚无默认分支 "${defaultBranch}"，请先推送默认分支后再抽干净分支提 PR。`;
+        } else {
+          remoteDefaultCommit = remoteDefault.commit;
+          const spec = await resolveLandedCommitSpec(
+            project.repoPath,
+            landedCommit,
+            landedDelivery.mode,
+            landedDelivery.baseCommit
+          );
+          if (spec.kind === "range" && spec.startBase) {
+            ahead = Math.max(1, await countRevList(project.repoPath, [`${spec.startBase}..${spec.tipCommit}`]));
+          }
+          if (spec.startBase) {
+            try {
+              const preview = await previewMergeAgainstCommit({
+                repoPath: project.repoPath,
+                baseCommit: remoteDefault.commit,
+                headCommit: spec.tipCommit,
+                mergeBase: spec.startBase,
+              });
+              if (preview.empty) {
+                blockReason ??= "远端默认分支已包含该母单的全部代码变更，无需重复创建 PR 分支。";
+              }
+            } catch (error) {
+              if (error instanceof DeliveryConflictError) {
+                conflictFiles = error.files;
+                blockReason ??= "将已合入提交 cherry-pick 到最新远端默认分支将产生冲突，请先处理冲突后再提 PR。";
+              } else {
+                blockReason ??= message(error);
+              }
+            }
+          }
+        }
+
+        const remoteTarget = await fetchRemoteBranch(project.repoPath, selectedRemoteInfo.name, targetBranch);
+        remoteBranchExists = remoteTarget.exists;
+        remoteTargetCommit = remoteTarget.commit;
+        if (remoteTarget.exists && remoteTarget.commit && remoteDefaultCommit) {
+          const sameAsDefault = remoteTarget.commit === remoteDefaultCommit;
+          if (!sameAsDefault) {
+            behind = 1;
+          }
+        }
+      }
+
+      const compareUrl =
+        selectedRemoteInfo && targetBranch !== defaultBranch
+          ? buildCompareUrl(selectedRemoteInfo.url, defaultBranch, targetBranch)
+          : undefined;
+      const upToDateWithDelivery = Boolean(
+        latestDelivery &&
+          pushed?.landedCommit === landedCommit &&
+          latestDelivery.branch === targetBranch &&
+          (!selectedRemoteInfo || latestDelivery.remote === selectedRemoteInfo.name) &&
+          (!remoteTargetCommit || latestDelivery.commitSha === remoteTargetCommit)
+      );
+      const revision = computeRevision([
+        "cherry_pick_pr",
+        selectedRemoteInfo?.name,
+        targetBranch,
+        landedCommit,
+        remoteDefaultCommit,
+        remoteTargetCommit,
+        gitPolicy.uploadMode,
+      ]);
+
+      return {
+        snapshot: {
+          projectId,
+          epicId,
+          revision,
+          strategy,
+          policy: gitPolicy,
+          defaultBranch,
+          remotes,
+          ...(selectedRemoteInfo ? { selectedRemote: selectedRemoteInfo.name } : {}),
+          targetBranch,
+          suggestedBranch,
+          headCommit: landedCommit,
+          landedCommit,
+          ...(remoteDefaultCommit ? { remoteDefaultCommit } : {}),
+          needsRebase: false,
+          hasUncommittedChanges: false,
+          ahead,
+          behind,
+          remoteBranchExists,
+          verifyCommands: [],
+          conflictFiles,
+          ...(compareUrl ? { compareUrl } : {}),
+          ...(latestDelivery ? { latestDelivery } : {}),
+          upToDateWithDelivery,
+          canPush: !blockReason,
+          ...(blockReason ? { blockReason } : {}),
+        },
+        project,
+        key,
+        mainWorktree,
+        landedBaseBranch,
+        landedDelivery,
+        selectedRemoteUrl: selectedRemoteInfo?.url,
+      };
+    }
+
+    // Path B: Epic is still in its isolated worktree (not landed locally) -> rebase on origin/<defaultBranch> + verify + push feature branch without touching local main.
+    const activeSource = source!;
+    const strategy: EpicGitPushStrategy = "worktree_pr";
+    const { remotes, selectedRemoteInfo, blockReason: remoteBlock } = await selectProjectRemote(
+      activeSource.path,
+      gitPolicy,
+      options.remote
+    );
+    let blockReason = sourceError ?? remoteBlock;
+    let conflictFiles = [...sourceConflictFiles];
+
+    const suggestedBranch = suggestEpicPrBranch(epicId, gitPolicy, activeSource.branch, defaultBranch);
+    const targetBranch = options.targetBranch?.trim()
+      ? await validateTargetBranch(activeSource.path, options.targetBranch)
+      : suggestedBranch;
+
+    if (sourceCheckout?.dirty) {
+      blockReason ??= "隔离工作树存在未提交改动，请先提交后再变基并推送提 PR。";
+    }
+
+    if (targetBranch === "flow-tickets") {
+      blockReason ??= "禁止推送到单子元数据保留分支 flow-tickets。";
+    } else if (gitPolicy.uploadMode === "direct_main" && !options.targetBranch?.trim()) {
+      blockReason ??= `当前项目交付规范为 direct_main 且母单尚未合入本地默认分支 "${defaultBranch}"，请先合入本地默认分支后再直推，或指定特性分支推送提 PR。`;
+    } else if (targetBranch === defaultBranch) {
+      blockReason ??= `当前项目交付规范为 branch_pr，禁止直接推送默认主分支 "${defaultBranch}"，请使用特性分支（建议：${suggestedBranch}）推送。`;
+    } else if (gitPolicy.branchPrefix && !targetBranch.startsWith(gitPolicy.branchPrefix)) {
+      blockReason ??= `当前项目交付规范要求特性分支以前缀 "${gitPolicy.branchPrefix}" 开头（建议：${suggestedBranch}）。`;
+    }
+
+    let remoteDefaultCommit: string | undefined;
+    let remoteTargetCommit: string | undefined;
+    let remoteBranchExists = false;
+    let needsRebase = false;
+    let ahead = 0;
+    let behind = 0;
+
+    if (selectedRemoteInfo && sourceCheckout) {
+      const remoteDefault = await fetchRemoteBranch(activeSource.path, selectedRemoteInfo.name, defaultBranch);
+      if (remoteDefault.fetchError) {
+        blockReason ??= `拉取远端默认分支失败：${remoteDefault.fetchError}`;
+      } else if (remoteDefault.exists && remoteDefault.commit) {
+        remoteDefaultCommit = remoteDefault.commit;
+        needsRebase = !(await isAncestor(activeSource.path, remoteDefault.commit, sourceCheckout.head));
+        if (!sourceCheckout.dirty) {
+          try {
+            const preview = await previewMergeAgainstCommit({
+              repoPath: activeSource.path,
+              baseCommit: remoteDefault.commit,
+              headCommit: sourceCheckout.head,
+            });
+            if (preview.empty) {
+              blockReason ??= "当前隔离工作树相对远端默认分支没有待推送的代码变更。";
+            }
+          } catch (error) {
+            if (error instanceof DeliveryConflictError) {
+              conflictFiles = error.files;
+              blockReason ??= "基于最新远端默认分支变基将产生冲突，请先在隔离工作树中解决冲突。";
+            } else {
+              blockReason ??= message(error);
+            }
+          }
+        }
+      }
+
+      const remoteTarget = await fetchRemoteBranch(activeSource.path, selectedRemoteInfo.name, targetBranch);
+      remoteBranchExists = remoteTarget.exists;
+      remoteTargetCommit = remoteTarget.commit;
+      if (remoteTarget.exists && remoteTarget.commit) {
+        const counts = await revListLeftRight(activeSource.path, sourceCheckout.head, remoteTarget.commit);
+        ahead = counts.ahead;
+        behind = counts.behind;
+        if (!needsRebase && behind > 0) {
+          blockReason ??= `远端分支 ${selectedRemoteInfo.name}/${targetBranch} 存在未同步的新提交（落后 ${behind} 个提交），Flow 已拒绝强制推送。`;
+        }
+      } else if (remoteDefaultCommit) {
+        ahead = await countRevList(activeSource.path, [`${remoteDefaultCommit}..${sourceCheckout.head}`]);
+      } else if (activeSource.baseCommit && activeSource.baseCommit !== "UNBORN") {
+        ahead = await countRevList(activeSource.path, [`${activeSource.baseCommit}..${sourceCheckout.head}`]);
+      }
+    }
+
+    const compareUrl =
+      selectedRemoteInfo && targetBranch !== defaultBranch
+        ? buildCompareUrl(selectedRemoteInfo.url, defaultBranch, targetBranch)
+        : undefined;
+    const upToDateWithDelivery = Boolean(
+      latestDelivery &&
+        sourceCheckout &&
+        !sourceCheckout.dirty &&
+        !needsRebase &&
+        latestDelivery.commitSha === sourceCheckout.head &&
+        latestDelivery.branch === targetBranch &&
+        (!selectedRemoteInfo || latestDelivery.remote === selectedRemoteInfo.name)
+    );
+    const revision = computeRevision([
+      "worktree_pr",
+      selectedRemoteInfo?.name,
+      targetBranch,
+      activeSource.id,
+      sourceCheckout?.head,
+      String(Boolean(sourceCheckout?.dirty)),
+      remoteDefaultCommit,
+      remoteTargetCommit,
+      gitPolicy.uploadMode,
+    ]);
+
+    return {
+      snapshot: {
+        projectId,
+        epicId,
+        revision,
+        strategy,
+        policy: gitPolicy,
+        defaultBranch,
+        remotes,
+        ...(selectedRemoteInfo ? { selectedRemote: selectedRemoteInfo.name } : {}),
+        targetBranch,
+        suggestedBranch,
+        sourceWorktreeId: activeSource.id,
+        sourceBranch: activeSource.branch,
+        headCommit: sourceCheckout?.head,
+        ...(remoteDefaultCommit ? { remoteDefaultCommit } : {}),
+        needsRebase,
+        hasUncommittedChanges: Boolean(sourceCheckout?.dirty),
+        ahead,
+        behind,
+        remoteBranchExists,
+        verifyCommands,
+        conflictFiles,
+        ...(compareUrl ? { compareUrl } : {}),
+        ...(latestDelivery ? { latestDelivery } : {}),
+        upToDateWithDelivery,
+        canPush: !blockReason,
+        ...(blockReason ? { blockReason } : {}),
+      },
+      project,
+      key,
+      source: activeSource,
+      sourceCheckout,
+      mainWorktree,
+      selectedRemoteUrl: selectedRemoteInfo?.url,
+      remoteVerifyFailed,
+    };
+  }
+
+  async pushGit(options: PushEpicGitOptions): Promise<{
+    delivery: EpicDeliveryState;
+    gitDelivery: TicketGitDeliveryRecord;
+    strategy: EpicGitPushStrategy;
+    rebased: boolean;
+  }> {
+    if (this.getTrainEntry({ projectId: options.projectId, epicId: options.epicId })) {
+      throw new Error("母单正在合入列车中，请等待合入完成后再推送远端。");
+    }
+    const initial = await this.inspectGitPushInternal(options);
+    const lockId =
+      initial.snapshot.strategy === "worktree_pr"
+        ? initial.source?.id
+        : initial.mainWorktree?.id;
+
+    if (lockId) {
+      if (this.operations.has(lockId) || (!this.hooks.ensureIdle && this.store.hasRunningTasks(lockId))) {
+        throw new Error("目标工作区仍有任务正在进行，请稍后再试。");
+      }
+      if (initial.snapshot.strategy === "worktree_pr" || initial.snapshot.strategy === "direct_main") {
+        this.hooks.ensureIdle?.(lockId);
+      }
+      this.operations.add(lockId);
+    }
+
+    let gitDelivery: TicketGitDeliveryRecord;
+    let strategy: EpicGitPushStrategy;
+    let rebased = false;
+
+    try {
+      const inspected = await this.inspectGitPushInternal(options);
+      const { snapshot: preflight, project, key, source, sourceCheckout, landedBaseBranch, landedDelivery, selectedRemoteUrl, remoteVerifyFailed } = inspected;
+      strategy = preflight.strategy;
+
+      if (options.revision !== undefined && preflight.revision !== options.revision) {
+        throw new Error("母单或远端状态已变化，请重新预检后再推送。");
+      }
+      if (!preflight.canPush || !preflight.selectedRemote) {
+        if (preflight.conflictFiles.length > 0) {
+          throw new DeliveryConflictError(
+            preflight.blockReason || "推送前预检发现冲突，请先解决冲突。",
+            preflight.conflictFiles
+          );
+        }
+        throw new Error(preflight.blockReason || "当前不满足母单 Git 上传条件，请先处理阻塞项。");
+      }
+
+      let pushedSourceHead: string | undefined;
+
+      if (strategy === "direct_main") {
+        if (!preflight.landedCommit || !preflight.headCommit || !landedBaseBranch) {
+          throw new Error("找不到已合入的本地默认分支提交，无法直推。");
+        }
+        gitDelivery = await pushDirectDefaultBranch({
+          repoPath: project.repoPath,
+          remoteName: preflight.selectedRemote,
+          remoteUrl: selectedRemoteUrl ?? "",
+          defaultBranch: landedBaseBranch,
+          targetBranch: preflight.targetBranch,
+          expectedHead: preflight.headCommit,
+          landedCommit: preflight.landedCommit,
+          pushedBy: options.pushedBy,
+        });
+      } else if (strategy === "cherry_pick_pr") {
+        if (!preflight.landedCommit || !preflight.remoteDefaultCommit) {
+          throw new Error("缺少已合入提交或远端默认分支基准，无法抽干净分支提 PR。");
+        }
+        gitDelivery = await pushLandedCommitAsPrBranch({
+          repoPath: project.repoPath,
+          remoteName: preflight.selectedRemote,
+          remoteUrl: selectedRemoteUrl ?? "",
+          defaultBranch: preflight.defaultBranch,
+          remoteBaseCommit: preflight.remoteDefaultCommit,
+          targetBranch: preflight.targetBranch,
+          landedCommit: preflight.landedCommit,
+          deliveryMode: landedDelivery?.mode,
+          baseCommit: landedDelivery?.baseCommit,
+          pushedBy: options.pushedBy,
+        });
+      } else {
+        // worktree_pr: rebase isolated worktree onto latest origin/<defaultBranch> + verify + push feature branch (never touching local main)
+        if (!source || !sourceCheckout) {
+          throw new Error("找不到母单关联的隔离工作树。");
+        }
+        let current = sourceCheckout;
+        const needsVerifyRetry = Boolean(
+          remoteVerifyFailed &&
+            remoteVerifyFailed.worktreeId === source.id &&
+            remoteVerifyFailed.headCommit === current.head
+        );
+
+        if (preflight.needsRebase && preflight.remoteDefaultCommit) {
+          const preview = await previewMergeAgainstCommit({
+            repoPath: source.path,
+            baseCommit: preflight.remoteDefaultCommit,
+            headCommit: current.head,
+          });
+          current = await this.rebaseOntoCommit(source, current, preflight.remoteDefaultCommit, preview.tree);
+          rebased = true;
+        }
+
+        if ((rebased || needsVerifyRetry) && preflight.verifyCommands.length > 0) {
+          const signal = this.closingController.signal;
+          for (const command of preflight.verifyCommands) {
+            const result = await this.runVerifyCommand(source.path, command, signal, 180_000);
+            if (!result.ok) {
+              this.store.appendEvent("ticket.epic.git.verify_failed", key, {
+                worktreeId: source.id,
+                headCommit: current.head,
+              });
+              const detail = (result.stderr || result.stdout).trim().slice(-300);
+              throw new Error(`变基后验收失败 (exit ${result.exitCode})，未推送。 ${detail}`.trim());
+            }
+          }
+          const afterVerify = await this.worktrees.deliveryCheckout(source);
+          if (afterVerify.dirty || afterVerify.head !== current.head || afterVerify.tree !== current.tree) {
+            throw new Error("验收命令运行后隔离工作树发生了变化，已中止推送，请先核对改动。");
+          }
+        }
+
+        pushedSourceHead = current.head;
+        const refspec =
+          preflight.targetBranch === source.branch
+            ? `refs/heads/${source.branch}:refs/heads/${preflight.targetBranch}`
+            : `HEAD:refs/heads/${preflight.targetBranch}`;
+        await pushRefNonForce(source.path, preflight.selectedRemote, refspec, {
+          setUpstream: preflight.targetBranch === source.branch,
+        });
+
+        const compareUrl =
+          preflight.targetBranch !== preflight.defaultBranch
+            ? buildCompareUrl(selectedRemoteUrl ?? "", preflight.defaultBranch, preflight.targetBranch)
+            : undefined;
+        gitDelivery = {
+          remote: preflight.selectedRemote,
+          branch: preflight.targetBranch,
+          commitSha: current.head,
+          pushedAt: new Date().toISOString(),
+          pushedBy: options.pushedBy.trim() || "local",
+          ...(compareUrl ? { compareUrl } : {}),
+        };
+      }
+
+      this.store.appendEvent("ticket.epic.pushed", key, {
+        projectId: options.projectId,
+        epicId: options.epicId,
+        delivery: gitDelivery,
+        strategy,
+        ...(preflight.landedCommit ? { landedCommit: preflight.landedCommit } : {}),
+        ...(pushedSourceHead ? { sourceHead: pushedSourceHead } : {}),
+      });
+    } finally {
+      if (lockId) {
+        this.operations.delete(lockId);
+        this.hooks.refresh?.(lockId);
+      }
+    }
+
+    const delivery = await this.inspect({ projectId: options.projectId, epicId: options.epicId });
+    return { delivery, gitDelivery, strategy, rebased };
+  }
+
+  private async rebaseOntoCommit(
+    source: WorktreeRecord,
+    current: Checkout,
+    targetCommit: string,
+    expectedTree: string
+  ): Promise<Checkout> {
+    if (await this.contains(source.path, targetCommit, current.head)) return current;
+    try {
+      await runGit(source.path, [
+        "-c",
+        "rerere.enabled=false",
+        "rebase",
+        "--merge",
+        "--no-update-refs",
+        "--no-autostash",
+        "--no-fork-point",
+        targetCommit,
+      ]);
+    } catch (error) {
+      const dir = join(current.gitDir, "rebase-merge");
+      const matches = (name: string, value: string) =>
+        existsSync(join(dir, name)) && readFileSync(join(dir, name), "utf8").trim() === value;
+      if (
+        !matches("orig-head", current.head) ||
+        !matches("head-name", "refs/heads/" + source.branch) ||
+        !matches("onto", targetCommit)
+      ) {
+        throw error;
+      }
+      const conflictFiles = await runGit(source.path, ["diff", "--name-only", "--diff-filter=U", "-z", "--"]).then(
+        ({ stdout }) => stdout.split("\0").filter(Boolean),
+        () => []
+      );
+      try {
+        await runGit(source.path, ["rebase", "--abort"]);
+      } catch {
+        throw new DeliveryConflictError("变基无法自动中止，已保留隔离工作树现场，请手动处理。", conflictFiles);
+      }
+      if (!conflictFiles.length) throw error;
+      throw new DeliveryConflictError("基于最新远端默认分支变基发生冲突，已中止，请在隔离工作树中解决。", conflictFiles);
+    }
+    const updated = await this.worktrees.deliveryCheckout(source);
+    if (
+      updated.dirty ||
+      updated.commonDir !== current.commonDir ||
+      updated.tree !== expectedTree ||
+      !(await this.contains(source.path, targetCommit, updated.head))
+    ) {
+      throw new Error("变基结果与预检不一致，请在隔离工作树中核对。");
+    }
+    return updated;
   }
 }
