@@ -413,7 +413,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "agents.refreshQuotas":
         return await quotas.refresh(cmd.manual === true) as FlowCommandResultMap[C["type"]];
       case "agents.probeModels":
-        return await agents.probeModels(cmd.binaryPath) as FlowCommandResultMap[C["type"]];
+        return await agents.probeModels(cmd.id, cmd.binaryPath) as FlowCommandResultMap[C["type"]];
       case "agents.discover":
         return await sessions.discover(cmd) as FlowCommandResultMap[C["type"]];
       case "agents.checkUpdates":

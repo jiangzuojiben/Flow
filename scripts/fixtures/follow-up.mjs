@@ -29,6 +29,7 @@ if (args[0] === "exec") {
     log(frame);
     const { id, method, params } = frame;
     if (method === "initialize") write({ id, result: {} });
+    if (method === "model/list") write({ id, result: { data: [{ model: "offline", isDefault: true }] } });
     if (method === "thread/start" || method === "thread/resume") {
       write({ id, result: { ...params, model: "offline", thread: { id: threadId } } });
     }

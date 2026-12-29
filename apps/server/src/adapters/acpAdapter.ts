@@ -103,6 +103,8 @@ async function configureSession(rpc: AgentRpc, opened: ObjectValue, sessionId: s
       switched = true;
     }
   }
+  // Capture a model-specific default before any explicit effort overrides it.
+  const switchedEffort = learnedEfforts ? stringValue(effortOption(options)?.currentValue) : undefined;
   if (level) {
     const effort = effortOption(options);
     if (!effort) throw new Error("当前模型未提供推理强度选项，请清除该设置后重试");
@@ -114,7 +116,7 @@ async function configureSession(rpc: AgentRpc, opened: ObjectValue, sessionId: s
     }
   }
   const catalog = readCatalog({ ...opened, configOptions: options }, req.providerId);
-  return { ...catalog, learnedEfforts };
+  return { ...catalog, learnedEfforts, switchedEffort };
 }
 
 function describeTool(update: ObjectValue) {
@@ -193,6 +195,15 @@ export class CatalogAdapter implements AgentAdapter {
     const started = Date.now();
     const revision = this.settings.settings.revision;
     const { file, base, env, custom, permissions } = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    if (req.providerSessionId) {
+      // session/load reports the last turn's settings. Recover the CLI defaults separately after a refresh.
+      if (!req.model && !this.settings.getAgent(this.providerId).defaultModel) {
+        await this.settings.probeModels(this.providerId, file);
+        signal.throwIfAborted();
+        if (revision !== this.settings.settings.revision) throw new Error("智能体设置已变更，请重新发送。");
+      }
+      req = { ...req, ...this.settings.resumeModel(this.providerId, req.model, req.effort) };
+    }
     let legacyGemini = false;
     if (this.providerId === "gemini") {
       env.NO_BROWSER = "true";
@@ -357,8 +368,10 @@ export class CatalogAdapter implements AgentAdapter {
       }
       const prior = this.settings.getAgent(this.providerId);
       const initial = readCatalog(open, this.providerId, prior.models);
-      if (req.providerSessionId && prior.defaultModel && initial.models.some(m => m.id === prior.defaultModel)) {
-        // Resuming a conversation reports its selection, not the CLI's default.
+      if (req.providerSessionId && !req.model && initial.defaultModel)
+        throw new Error("无法确认智能体的默认模型，请重试或手动选择模型");
+      if (req.providerSessionId || (req.model && (this.providerId === "gemini" || this.providerId === "omp"))) {
+        // A resumed or command-line-selected model is not the CLI's default.
         initial.defaultModel = prior.defaultModel;
         initial.defaultEffort = prior.defaultEffort;
         for (const m of initial.models) m.defaultEffort = prior.models?.find(p => p.id === m.id)?.defaultEffort;
@@ -371,8 +384,10 @@ export class CatalogAdapter implements AgentAdapter {
         this.settings.observeModels(this.providerId, revision, {
           ...initial, models: initial.models.map(m => {
             const learned = configured.models.find(o => o.id === m.id);
-            return learned && learned.id === configured.defaultModel && learned.efforts.length
-              ? { ...m, efforts: learned.efforts } : m;
+            if (!learned || learned.id !== configured.defaultModel || !learned.efforts.length) return m;
+            const { switchedEffort } = configured;
+            const defaultEffort = switchedEffort && learned.efforts.includes(switchedEffort) ? switchedEffort : undefined;
+            return { ...m, efforts: learned.efforts, defaultEffort: m.defaultEffort ?? defaultEffort };
           }),
         });
       }

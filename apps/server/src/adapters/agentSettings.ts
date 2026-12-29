@@ -224,6 +224,16 @@ export class AgentSettingsService {
   }
   getEnv(id: AgentProviderId) { return launchEnv(this.environment[id]); }
 
+  // Resolve cleared overrides only for the outgoing turn. The stored session
+  // must keep following CLI defaults when the user changes them later.
+  resumeModel(id: AgentProviderId, model?: string, effort?: string) {
+    const agent = this.getAgent(id);
+    model ??= agent.defaultModel;
+    if (model === agent.defaultModel) effort ??= agent.defaultEffort;
+    effort ??= agent.models?.find(m => m.id === model)?.defaultEffort;
+    return { model, effort };
+  }
+
   async checkUpdates(manual: boolean) {
     await this.queue;
     if (this.lifetime.signal.aborted || (!manual && !this.current.checkCliUpdates)) return { releases: [] };
@@ -305,12 +315,14 @@ export class AgentSettingsService {
     return this.cachedCommands(id, scope) ?? [];
   }
 
-  async probeModels(binaryPath: string) {
+  async probeModels(id: AgentProviderId, binaryPath: string) {
     await this.queue;
-    const agent = this.getAgent("antigravity");
-    check(canLaunch(agent, "chat") && binaryPath && agent.binaryPath === binaryPath, "程序路径已更改，请刷新后重试");
-    if (!this.cached(agent, "models") || !this.cached(agent, "commands")) await this.ensureCatalog("antigravity");
-    return { found: !!this.getAgent("antigravity").models?.length };
+    const agent = this.getAgent(id);
+    check(AGENT_CATALOG[id].acp || id === "gemini", "此智能体不支持 ACP 模型探测");
+    check(canLaunch(agent, "chat") && binaryPath && (agent.chatBinaryPath ?? agent.binaryPath) === binaryPath,
+      "程序路径已更改，请刷新后重试");
+    if (!agent.defaultModel || !this.cached(agent, "models") || !this.cached(agent, "commands")) await this.ensureCatalog(id);
+    return { found: !!this.getAgent(id).models?.length };
   }
 
   // Share one short-lived metadata connection across pickers and the first
@@ -320,12 +332,9 @@ export class AgentSettingsService {
     const file = agent.chatBinaryPath ?? agent.binaryPath;
     if (!file || !canLaunch(agent, "chat") || this.lifetime.signal.aborted) return;
     const pending = this.catalogProbes.get(id);
-    if (pending) {
-      await pending;
-      if (!this.lastProbe.has(id)) return this.ensureCatalog(id);
-      return;
-    }
-    if (Date.now() - (this.lastProbe.get(id) ?? 0) < 60_000) return;
+    if (pending) return pending;
+    const last = this.lastProbe.get(id);
+    if (last !== undefined && Date.now() - last < 60_000) return;
     const revision = this.current.revision;
     const program = this.probeProgram(file);
     Object.assign(program.env, { NO_BROWSER: "true", AGY_CLI_DISABLE_AUTO_UPDATE: "true", KIMI_CODE_NO_AUTO_UPDATE: "1" });
@@ -334,19 +343,20 @@ export class AgentSettingsService {
     const job = (async () => {
       const signal = AbortSignal.any([this.lifetime.signal, AbortSignal.timeout(8000)]);
       const result = await probeAcpCatalog(id, program, signal).catch(() => undefined);
-      if (!valid()) return;
+      if (!valid() || signal.aborted) return;
       if (result) {
         const { commands, ...catalog } = result;
         if (commands) this.cache(agent, "commands", commands);
         this.observeModels(id, revision, catalog);
+        if (catalog.models.length) this.lastProbe.set(id, Date.now());
       }
       if (id === "antigravity" && !result?.models.some(m => m.efforts.length)) {
         const fallback = await readAntigravityModels(program, this.lifetime.signal).catch(() => undefined);
         if (!valid() || !fallback?.models.length) return;
-        this.observeModels(id, revision, { ...fallback, defaultModel: result?.defaultModel });
+        this.observeModels(id, revision, { ...fallback, defaultModel: result?.defaultModel, defaultEffort: result?.defaultEffort });
+        this.lastProbe.set(id, Date.now());
       }
     })().finally(() => {
-      if (valid()) this.lastProbe.set(id, Date.now());
       this.catalogProbes.delete(id);
     });
     this.catalogProbes.set(id, job);

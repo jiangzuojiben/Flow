@@ -191,13 +191,18 @@ export async function runCodexChat(
       capabilities: { experimentalApi: true },
     });
     rpc.notify("initialized", {});
-    const serviceTier = req.fast === true
-      ? "fast"
-      : req.providerSessionId && req.fast === false
-        ? "default"
-        : undefined;
+    const serviceTier = req.fast === undefined ? undefined : req.fast ? "fast" : "default";
+    let model = req.model, effort = req.effort;
+    if (req.providerSessionId && !model) {
+      // With no model in config.toml, use the catalog default, never the resumed thread's model.
+      const catalog = await rpc.call("model/list", {});
+      const entry = records(catalog.data).find(m => m.isDefault === true);
+      model = stringValue(entry?.model) || stringValue(entry?.id);
+      if (!model) throw new Error("Codex 未返回默认模型，请先选择模型");
+      effort ??= stringValue(entry?.defaultReasoningEffort) || undefined;
+    }
     const thread = await rpc.call(req.providerSessionId ? "thread/resume" : "thread/start", {
-      ...permission, cwd: req.cwd, model: req.model, threadId: req.providerSessionId,
+      ...permission, cwd: req.cwd, model, threadId: req.providerSessionId,
       ...(req.nativeQuestions && !plan && { config: { "features.default_mode_request_user_input": true } }),
       ...(serviceTier ? { serviceTier } : {}),
       developerInstructions: req.systemPrompt,
@@ -220,16 +225,17 @@ export async function runCodexChat(
     }
     // A read-only sandbox alone does not activate Codex's plan tools. Set the
     // mode on every interactive turn so a resumed plan can return to default.
-    const model = req.model || stringValue(thread.model);
-    if (plan && !model) throw new Error("Codex 未返回规划模型，请先选择模型");
+    const collaborationModel = model || stringValue(thread.model);
+    const reasoningEffort = effort ?? (req.providerSessionId ? null : thread.reasoningEffort ?? null);
+    if (plan && !collaborationModel) throw new Error("Codex 未返回规划模型，请先选择模型");
     if (!req.providerSessionId) emit({ type: "session_init", providerSessionId: threadId });
     else emit({ type: "turn_progress", progress: "waiting" });
     const result = await rpc.call("turn/start", {
-      threadId, cwd: req.cwd, model: req.model, effort: req.effort,
+      threadId, cwd: req.cwd, model, effort,
       ...(serviceTier ? { serviceTier } : {}),
-      collaborationMode: model ? {
+      collaborationMode: collaborationModel ? {
         mode: plan ? "plan" : "default",
-        settings: { model, reasoning_effort: req.effort ?? thread.reasoningEffort ?? null, developer_instructions: null },
+        settings: { model: collaborationModel, reasoning_effort: reasoningEffort, developer_instructions: null },
       } : undefined,
       approvalPolicy: permission.approvalPolicy, approvalsReviewer: permission.approvalsReviewer,
       input: [{ type: "text", text: req.prompt, text_elements: [] }, ...images.map(path => ({ type: "localImage", path }))],

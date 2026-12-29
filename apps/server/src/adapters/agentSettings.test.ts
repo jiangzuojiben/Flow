@@ -12,6 +12,7 @@ import { detectInstalledAgentClis } from "./cliHealth.js";
 import { buildInteractive } from "./agentLaunch.js";
 import { geminiAcpFlag } from "./cliProbe.js";
 import { CliUpdates, identifyNpm } from "./cliUpdates.js";
+import * as acpCatalog from "./acpCatalog.js";
 
 let runtime: FlowServerHandle | undefined;
 const roots: string[] = [];
@@ -286,6 +287,27 @@ describe("launch settings and isolated CLI processes", () => {
     expect(JSON.stringify(server.sessions.listMessages(session.id))).not.toContain(secret);
   }, 10000);
 
+  it("overrides the local Codex Fast tier in both directions on exec and resume", async () => {
+    const { cmd, worktreeId, root, file, log, server } = await prepare();
+    const home = join(root, "codex-home");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "config.toml"), 'service_tier = "fast"\nmodel = "local"\nmodel_reasoning_effort = "low"\n');
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {
+      command: file, permission: "worktree_write",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: "codex", worktreeId, effort: "high" });
+    expect(session.fast).toBe(true);
+    const sessionId = session.id;
+    for (const fast of [true, false]) {
+      if (!fast) await cmd({ type: "session.update", sessionId, model: "", fast });
+      await cmd({ type: "session.send", sessionId, prompt: "测试" });
+      await vi.waitFor(() => expect(server.store.getAgentSession(sessionId)?.status).toBe("idle"), { timeout: 5000 });
+    }
+    const [start, resume] = log().filter(l => l.args);
+    expect(start.args.slice(-5)).toEqual(["--effort", "high", "-c", "service_tier=fast", "-"]);
+    expect(resume.args.slice(-8)).toEqual(["-m", "local", "--effort", "low", "-c", "service_tier=default", "offline-session", "-"]);
+  });
+
   it("applies actual arguments, environment and model on chat and PTY launches", async () => {
     const { server, cmd, worktreeId, file, log, project, snap } = await prepare();
     const id = "codex";
@@ -353,6 +375,9 @@ describe("launch settings and isolated CLI processes", () => {
       const providerId = a.providerId;
       // Never fall through to a real agent from the developer's PATH.
       expect(a.chatBinaryPath || a.binaryPath).toBe(executables.get(providerId));
+      if (providerId === "dsh") {
+        expect(await cmd({ type: "agents.probeModels", id: providerId, binaryPath: a.chatBinaryPath! })).toEqual({ found: true });
+      }
       const { session } = await cmd({ type: "session.create", providerId, worktreeId, surface: "chat" });
       await cmd({ type: "session.send", sessionId: session.id, prompt: "local test" });
       await vi.waitFor(() => expect(snap().agentApprovals?.[0]?.sessionId, providerId).toBe(session.id), { timeout: 6000 });
@@ -385,6 +410,32 @@ describe("launch settings and isolated CLI processes", () => {
     expect(agent().supportsImageInput).toBeUndefined();
   }, 10000);
 
+  it("shares an ACP probe and allows immediate retries after failure, timeout or an empty catalog", async () => {
+    const { cmd, file, snap } = await prepare();
+    const id = "kimi";
+    await cmd({ type: "agents.update", change: { kind: "profile", id, patch: { command: file } } });
+    const probe = { type: "agents.probeModels", id, binaryPath: file } as const;
+    await expect(cmd({ ...probe, id: "codex" })).rejects.toThrow("ACP");
+    const spy = vi.spyOn(acpCatalog, "probeAcpCatalog")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockRejectedValueOnce(new DOMException("timeout", "TimeoutError"))
+      .mockResolvedValueOnce({ ...acpCatalog.readCatalog({}, id), commands: [] });
+    try {
+      expect(await Promise.all([cmd(probe), cmd(probe)])).toEqual([{ found: false }, { found: false }]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(await cmd(probe)).toEqual({ found: false });
+      expect(await cmd(probe)).toEqual({ found: false });
+      expect(await cmd(probe)).toEqual({ found: true });
+      expect(await cmd(probe)).toEqual({ found: true });
+      expect(spy).toHaveBeenCalledTimes(4);
+      expect(snap().installedAgents.find(a => a.providerId === id)).toMatchObject({
+        defaultModel: "offline", defaultEffort: "low",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("restores a probed Antigravity catalog and re-selects thought_level after changing models", async () => {
     const { cmd, file, snap, worktreeId, server, log, dataDir } = await prepare();
     const id = "antigravity";
@@ -409,7 +460,7 @@ describe("launch settings and isolated CLI processes", () => {
     runtime = await createFlowServer({ port: 0, dataDir });
     const restored = () => runtime!.store.getSnapshot().installedAgents.find(a => a.providerId === id)!;
     expect(restored()).toMatchObject({ defaultModel: "offline", defaultEffort: "low",
-      models: [{ id: "offline", efforts: ["low", "high"] }, { id: "test-pro", efforts: ["none", "low", "max"] }] });
+      models: [{ id: "offline", efforts: ["low", "high"] }, { id: "test-pro", efforts: ["none", "low", "max"], defaultEffort: "max" }] });
     await runtime.executeCommand({ type: "agents.update", change: { kind: "profile", id, patch: { args: null } } });
     await runtime.executeCommand({ type: "agents.refresh" });
     expect(restored().models).toBeUndefined();
@@ -448,7 +499,10 @@ describe("launch settings and isolated CLI processes", () => {
       content: "已读取 src/index.ts", thinking: "正在检查…",
       toolEvents: [{ status: "done", files: [{ path: "src/index.ts", action: "read" }] }],
     });
+    await cmd({ type: "session.update", sessionId, model: "", effort: "" });
     const second = await ask();
+    expect(log().filter(l => l.method === "session/set_config_option").slice(-2)
+      .map(l => [l.params.configId, l.params.value])).toEqual([["model", "offline"], ["thinking_level", "low"]]);
     await cmd({ type: "agents.respond", id: second.id, optionId: "no" });
     await idle();
     expect(log().filter(l => l.method === "session/load")[0].params.sessionId).toBe("offline-session");
@@ -505,6 +559,33 @@ describe("launch settings and isolated CLI processes", () => {
     await expect(cmd({ type: "session.create", providerId: "aider", worktreeId, surface: "cli", policy: "plan_readonly" })).rejects.toThrow("权限");
     await expect(cmd({ type: "session.create", providerId: "aider", worktreeId, surface: "cli", policy: "full-access" })).rejects.toThrow("确认");
     expect(log()).toEqual([]);
+  });
+
+  it.each([true, false])("resets Codex resume and collaboration settings to CLI defaults (configured=%s)", async configured => {
+    const { cmd, file, root, worktreeId, log, server } = await prepare();
+    if (configured) {
+      const home = join(root, "codex-home");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, "config.toml"), 'model = "local"\nmodel_reasoning_effort = "low"\n');
+    }
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {
+      command: file, args: "--test-chat-output", permission: "ask", model: "test-pro", effort: "high",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: "codex", worktreeId, fast: false });
+    const sessionId = session.id;
+    for (const prompt of ["开始", "恢复默认"]) {
+      if (prompt === "恢复默认") await cmd({ type: "session.update", sessionId, model: "", effort: "" });
+      await cmd({ type: "session.send", sessionId, prompt });
+      await vi.waitFor(() => expect(server.store.getAgentSession(sessionId)?.status).toBe("idle"), { timeout: 5000 });
+    }
+    const model = configured ? "local" : "offline", effort = configured ? "low" : "medium";
+    expect(log().find(l => l.method === "thread/start").params).toMatchObject({ model: "test-pro", serviceTier: "default" });
+    expect(log().find(l => l.method === "thread/resume").params).toMatchObject({ model, serviceTier: "default" });
+    expect(log().findLast(l => l.method === "turn/start").params).toMatchObject({
+      model, effort, serviceTier: "default", collaborationMode: { settings: { model, reasoning_effort: effort } },
+    });
+    expect(server.store.getAgentSession(sessionId)?.model).toBeUndefined();
+    expect(server.store.getAgentSession(sessionId)?.effort).toBeUndefined();
   });
 
   it("round-trips Codex approvals on app-server, respects the reviewer and deduplicates completed messages", async () => {

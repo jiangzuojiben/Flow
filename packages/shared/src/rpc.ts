@@ -152,7 +152,7 @@ export type FlowCommand =
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
   | { type: "agents.refresh" }
   | { type: "agents.refreshQuotas"; manual?: boolean }
-  | { type: "agents.probeModels"; id: "antigravity"; binaryPath: string }
+  | { type: "agents.probeModels"; id: AgentProviderId; binaryPath: string }
   | { type: "agents.discover"; worktreeId: string; providerId: AgentProviderId; sessionId?: string }
   | { type: "agents.checkUpdates"; manual: boolean }
   | { type: "agents.version"; id: AgentProviderId; surface: SessionSurfaceMode; binaryPath: string }
