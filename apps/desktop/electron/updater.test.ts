@@ -9,6 +9,7 @@ import { registerAppUpdater } from "./updater.js";
 
 const mocks = vi.hoisted(() => ({
   handle: vi.fn(), confirm: vi.fn(), open: vi.fn(), root: "", packaged: true,
+  netFetch: undefined as typeof fetch | undefined,
   updater: undefined as NsisUpdater | undefined,
 }));
 vi.mock("electron", () => ({
@@ -17,11 +18,14 @@ vi.mock("electron", () => ({
     getVersion: () => "0.1.1",
     getPath: (key: string) => key === "exe" ? join(mocks.root, "Flow.exe") : mocks.root,
   },
-  ipcMain: { handle: mocks.handle }, dialog: { showMessageBoxSync: mocks.confirm }, shell: { openExternal: mocks.open },
+  ipcMain: { handle: mocks.handle },
+  dialog: { showMessageBoxSync: mocks.confirm },
+  shell: { openExternal: mocks.open },
+  net: { get fetch() { return mocks.netFetch; } },
 }));
 vi.mock("electron-updater", async importOriginal => {
-  const { NsisUpdater } = await importOriginal<typeof import("electron-updater")>();
-  return { NsisUpdater, get autoUpdater() { return mocks.updater; } };
+  const { NsisUpdater, CancellationToken } = await importOriginal<typeof import("electron-updater")>();
+  return { NsisUpdater, CancellationToken, get autoUpdater() { return mocks.updater; } };
 });
 
 const originalResources = process.resourcesPath;
@@ -43,6 +47,7 @@ beforeEach(() => {
   mocks.root = mkdtempSync(join(tmpdir(), "flow-updater-"));
   Object.assign(process, { resourcesPath: mocks.root });
   mocks.packaged = true;
+  mocks.netFetch = undefined;
   mocks.confirm.mockReturnValue(1);
   vi.stubGlobal("fetch", vi.fn(async () => new Response(`${digest}  ${filename}\r\n`)));
 });
@@ -188,4 +193,62 @@ it.each(["missing", "corrupt", "changed", "shutdown"])("fails closed on %s", asy
   expect(invoke("state").status).toBe("error");
   expect(install).not.toHaveBeenCalled();
   if (failure !== "shutdown") expect(stop).not.toHaveBeenCalled();
+});
+
+it("prefers Electron net.fetch, falls back from GitHub API 403 to latest.yml, and formats speed + cause errors", async () => {
+  vi.stubEnv("FLOW_UPDATE_FEED_URL", "");
+  const netFetch = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response("rate limit", { status: 403 }))
+    .mockResolvedValueOnce(new Response(metadata("0.2.0")));
+  mocks.netFetch = netFetch;
+  const { invoke, updater, download } = setup();
+  const checked = await invoke("check");
+  expect(checked).toMatchObject({ status: "available", availableVersion: "0.2.0" });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(netFetch).toHaveBeenNthCalledWith(
+    1,
+    "https://api.github.com/repos/jiangzuojiben/Flow/releases/latest",
+    expect.objectContaining({ bypassCustomProtocolHandlers: true }),
+  );
+  expect(netFetch).toHaveBeenNthCalledWith(
+    2,
+    "https://github.com/jiangzuojiben/Flow/releases/latest/download/latest.yml",
+    expect.objectContaining({ bypassCustomProtocolHandlers: true }),
+  );
+
+  // Surface error.cause on failure and allow direct retry without re-checking.
+  const causeErr = new TypeError("fetch failed", { cause: Object.assign(new Error("connect ETIMEDOUT"), { code: "ETIMEDOUT" }) });
+  netFetch.mockRejectedValueOnce(causeErr).mockRejectedValueOnce(causeErr).mockRejectedValueOnce(causeErr);
+  const failedPromise = invoke("download");
+  await vi.advanceTimersByTimeAsync(5_000);
+  const failed = await failedPromise;
+  expect(failed.status).toBe("error");
+  expect(failed.availableVersion).toBe("0.2.0");
+  expect(failed.error).toContain("ETIMEDOUT");
+
+  netFetch.mockResolvedValueOnce(new Response(`${digest}  ${filename}\r\n`));
+  download.mockImplementationOnce(async () => {
+    updater.emit("download-progress", {
+      percent: 42, bytesPerSecond: 1.5 * 1024 * 1024, transferred: 1024 * 1024, total: 2.5 * 1024 * 1024, delta: 1024,
+    });
+    expect(invoke("state").detail).toContain("1.5 MB/s");
+    expect(invoke("state").detail).toContain("1.0 MB / 2.5 MB");
+    return [join(mocks.root, filename)];
+  });
+  const retried = await invoke("download");
+  expect(retried.status).toBe("downloaded");
+});
+
+it("cancels an in-flight download cleanly and restores available state", async () => {
+  const { invoke, download } = setup();
+  await invoke("check");
+  download.mockImplementationOnce((token) => new Promise<string[]>((_resolve, reject) => {
+    token?.on("cancel", () => reject(Object.assign(new Error("cancelled"), { name: "CancellationError" })));
+  }));
+  const downloading = invoke("download");
+  await vi.waitFor(() => expect(download).toHaveBeenCalledOnce());
+  const cancelled = await invoke("cancel");
+  expect(cancelled).toMatchObject({ status: "available", availableVersion: "0.2.0", progress: undefined });
+  expect(cancelled.detail).toContain("已取消下载");
+  expect((await downloading).status).toBe("available");
 });
