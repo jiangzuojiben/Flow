@@ -23,6 +23,7 @@ import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
+import { serveWorkspaceMedia } from "./git/workspaceMedia.js";
 import { createDirectory, renameEntry } from "./git/workspaceTree.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
 import { detectTerminalShells, resolveTerminalShell } from "./pty/terminalShells.js";
@@ -1232,6 +1233,27 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       }
 
       const url = new URL(req.url || "/", "http://127.0.0.1");
+
+      if (req.method === "GET" && url.pathname === "/api/media") {
+        // Electron's file:// renderer omits Origin on CORS media loads.
+        // A plain third-party embed uses no-cors. Cross-origin CORS requests
+        // from web pages carry an Origin and are checked by localOrigin above.
+        const destination = req.headers["sec-fetch-dest"];
+        if (!req.headers.origin && (req.headers["sec-fetch-mode"] !== "cors" ||
+            (destination !== "image" && destination !== "video" && destination !== "audio"))) {
+          return sendJson(res, 403, { ok: false });
+        }
+        const wt = store.getWorktree(url.searchParams.get("worktreeId") ?? "");
+        if (!wt) return sendJson(res, 404, { ok: false });
+        setCors(res);
+        try {
+          await serveWorkspaceMedia(wt.path, url.searchParams.get("path") ?? "", res);
+        } catch {
+          if (!res.headersSent && !res.destroyed) sendJson(res, 404, { ok: false });
+          else if (!res.destroyed) res.destroy();
+        }
+        return;
+      }
 
       if (req.method === "GET" && url.pathname === "/api/health") {
         sendJson(res, 200, {

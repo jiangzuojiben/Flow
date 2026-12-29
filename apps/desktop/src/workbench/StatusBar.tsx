@@ -1,14 +1,53 @@
 import { useEffect, useState } from "react";
-import { Activity, Coffee, GitBranch, GitFork, GitMerge, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, TestTubeDiagonal, WifiOff } from "lucide-react";
+import { Activity, Coffee, GitBranch, GitFork, GitMerge, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, TestTubeDiagonal, UserRoundCog, WifiOff } from "lucide-react";
 import { useTestActivity } from "./delivery/testFeed";
-import { dispatchActive, dispatchCounts, dispatchLabels, operationNames } from "@flow/shared";
+import { dispatchActive, dispatchCounts, dispatchLabels, operationNames, type AgentCliHealth, type AgentQuota } from "@flow/shared";
 import { openDispatch } from "./notifications";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
 import { useDesk } from "./desk";
 import { Action, AgentIcon, IconButton, Popup } from "./ui";
-import { QuotaPanel, quotaLevel, quotaRows } from "./QuotaPanel";
+import { QuotaDisplayToggle, QuotaPanel, quotaLevel, quotaRows, RefreshQuotaIcon, RefreshQuotas } from "./QuotaPanel";
+import { accountSummary, countdown, displayedPercent, formatRelativeFetched, quotaFor, supportsQuota } from "./accountQuota";
 import { UpdateBadge } from "./AppUpdates";
+
+const quotaStatus = {
+  unauthenticated: "未登录", expired: "登录已过期", rate_limited: "请求受限", error: "查询失败", unavailable: "暂无数据",
+};
+
+function AccountRow({ agent, quota, auto, now }: { agent: AgentCliHealth; quota?: AgentQuota; auto: boolean; now: number }) {
+  const summary = quota && accountSummary(quota);
+  const hint = agent.providerId === "mock" ? "已安装"
+    : !supportsQuota(agent) ? "不支持查询"
+    : quota && quota.status !== "ok" ? quotaStatus[quota.status] : auto ? "暂无数据" : "未查询";
+  const text = summary ? [summary.bucket?.label, summary.value].filter(Boolean).join(" · ") : hint;
+  const resetHint = summary?.bucket?.resetAt && Date.parse(summary.bucket.resetAt) > now
+    ? countdown(summary.bucket.resetAt, now) + "后重置" : "";
+  const fetchedRel = quota?.fetchedAt ? formatRelativeFetched(quota.fetchedAt, now) : "";
+  const level = auto && summary?.warning ? (summary.exhausted ? "critical" : "warning") : undefined;
+  return <button type="button" role="menuitem" data-close className="menu-row account-row"
+    title={[
+      agent.displayName,
+      quota?.planType,
+      text,
+      resetHint,
+      quota && `上次查询 ${fetchedRel || new Date(quota.fetchedAt).toLocaleString()}`,
+    ].filter(Boolean).join(" · ")}
+    onClick={() => show({ type: "settings", agent: agent.providerId })}>
+    <AgentIcon id={agent.providerId}/>
+    <span className="truncate">{agent.displayName}</span>
+    <small data-level={level}>
+      {auto && summary?.remaining != null && (
+        <span className="quota-mini-bar" data-level={summary.level} aria-hidden="true">
+          <span style={{ width: summary.remaining + "%" }}/>
+        </span>
+      )}
+      {!auto && summary && "上次 "}
+      {summary?.bucket && <><span className="truncate">{summary.bucket.label}</span> · </>}
+      <span className="truncate">{summary?.value ?? hint}</span>
+    </small>
+  </button>;
+}
 
 export function StatusBar() {
   const snap = useFlowStore(s => s.snapshot);
@@ -27,8 +66,12 @@ export function StatusBar() {
   const display = useDesk(s => s.prefs.keepScreenOn);
   const autoAwake = preventAgentSleep && connected && snap.agentSessions.some(a => a.status === "running");
   const rows = quotaRows(snap);
-  const inventory = rows.filter(row => row.agent.enabled !== false).map(row => row.agent.providerId).join(",");
-  const canRefresh = connected && !!inventory && snap.agentQuotas !== undefined;
+  const auto = useDesk(s => s.prefs.autoRefreshQuotas);
+  const quotaDisplay = useDesk(s => s.prefs.quotaDisplay);
+  const hasAnyPercent = auto && connected && rows.some(r => r.quota?.status === "ok" && r.quota.usedPercent != null);
+  const now = Date.now();
+  const inventory = snap.installedAgents.filter(supportsQuota).map(a => a.providerId).join(",");
+  const canRefresh = auto && connected && !!inventory && snap.agentQuotas !== undefined;
   useEffect(() => {
     if (!canRefresh) return;
     // The runtime deduplicates requests from multiple windows and enforces the per-account TTL.
@@ -62,27 +105,45 @@ export function StatusBar() {
           onClick={() => openDispatch(r)}>{r.title}</Action>;
       })}
     </Popup>}
-    <Popup label="本机智能体" className="status-item" above trigger={<span>本机</span>} width={265}>
-      <div className="menu-title">本机智能体</div>
-      {snap.installedAgents.filter(a => a.installed).map(agent =>
-        <Action key={agent.providerId} icon={<AgentIcon id={agent.providerId}/>}
-          hint={agent.enabled === false ? "已停用" : "已安装"} onClick={() => show({ type: "settings", agent: agent.providerId })}>{agent.displayName}</Action>)}
-      <hr/><Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
+    <Popup label="本机智能体" className="status-item" above trigger={<span>本机</span>} width={352}>
+      <div className="quota-header">
+        <strong>本机智能体</strong>
+        {!auto && <span>自动查询已关闭</span>}
+        <div className="spacer"/>
+        <RefreshQuotas label="刷新余额"/>
+      </div>
+      <div className="quota-list">
+        {snap.installedAgents.filter(a => a.installed && a.enabled !== false).map(agent =>
+          <AccountRow key={agent.providerId} agent={agent} auto={auto && connected} now={now}
+            quota={quotaFor(agent, snap.agentQuotas)}/>)}
+      </div>
+      <hr/>
+      <Action icon={<UserRoundCog/>} onClick={() => show({ type: "settings", page: "providers" })}>AI 提供商账户</Action>
+      <Action icon={<Settings/>} shortcut="settings" onClick={() => show({ type: "settings" })}>设置</Action>
     </Popup>
     {!!rows.length && <div className="quota-strip">
+      {hasAnyPercent && <QuotaDisplayToggle compact/>}
       {rows.map(({ agent, quota, sessions }) => {
-        const used = quota?.usedPercent;
-        const summary = agent.enabled === false ? "已停用" : used == null ? "暂无已用比例" : "最高已用 " + used + "%";
-        return <Popup key={agent.providerId} className="status-item quota-pill" above width={442}
+        const used = auto && connected && quota?.status === "ok" ? quota.usedPercent : null;
+        const shown = used == null ? null : displayedPercent(used, quotaDisplay);
+        const level = quotaLevel(used);
+        const acct = auto && connected && quota ? accountSummary(quota) : undefined;
+        const summary = shown != null ? (quotaDisplay === "remaining" ? "最低剩余 " : "最高已用 ") + shown + "%"
+          : acct?.value ? "余额 " + acct.value : "暂无已用比例";
+        return <Popup key={agent.providerId} className="status-item quota-pill" above width={452}
           label={`${agent.displayName} · ${summary} · ${sessions.length} 个运行中 · 智能体调度`}
           trigger={<>
             <AgentIcon id={agent.providerId} size={12}/>
-            <span data-level={quotaLevel(used)}>{used == null ? "—" : used + "%"}</span>
+            {shown != null && <span className="quota-mini-bar" data-level={level} aria-hidden="true">
+              <span style={{ width: shown + "%" }}/>
+            </span>}
+            <span data-level={level}>{shown == null ? "—" : shown + "%"}</span>
             {!!sessions.length && <sup>{sessions.length}</sup>}
           </>}>
           <QuotaPanel selected={agent.providerId} rows={rows}/>
         </Popup>;
       })}
+      <RefreshQuotaIcon/>
     </div>}
     <IconButton label="刷新工作区变更" onClick={() => void flow().refreshDiff()}><RefreshCw/></IconButton>
     <div className="spacer"/>

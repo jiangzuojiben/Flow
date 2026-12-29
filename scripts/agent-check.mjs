@@ -30,7 +30,7 @@ const server = await createFlowServer({ port, dataDir: join(root, "runtime") });
 const createSession = server.sessions.createSession.bind(server.sessions);
 const checkOffline = id => {
   if (id === "mock") return;
-  assert.ok(["antigravity", "claude"].includes(id), "Only offline test adapters may start here");
+  assert.ok(["antigravity", "claude", "codex"].includes(id), "Only offline test adapters may start here");
   assert.equal(prefs().profiles[id]?.command, fixture);
   assert.equal(snap().installedAgents.find(a => a.providerId === id)?.binaryPath, fixture);
   assert.ok(prefs().permission !== "full-access" && prefs().profiles[id].permission !== "full-access");
@@ -226,7 +226,9 @@ async function agentChecks(window, radio, composer) {
 }
 
 async function questions(composer) {
-  await save("profile", { enabled: true, command: fixture, args: "--test-questions", permission: "ask", surface: "chat" }, "claude");
+  await resize(1460, 920);
+  await shot("agents-enabled");
+  await save("profile", { enabled: true, command: fixture, args: "--test-questions --test-suggestion", permission: "ask", surface: "chat" }, "claude");
   await command({ type: "agents.update", change: { kind: "environment", id: "claude", name: "CLAUDE_CONFIG_DIR", value: join(root, "claude") } });
   await save("defaults", { preferred: "claude" });
   await page.keyboard.press("Control+,");
@@ -246,18 +248,58 @@ async function questions(composer) {
   assert.equal(snap().agentApprovals.length, 1, "Navigating to a question must not submit an answer");
   await button("1 项待处理").click();
   await page.locator(".activity-row").filter({ hasText: "等待回答" }).click();
-  const submit = button("提交回答", form);
-  assert.ok(await submit.isDisabled());
+  const next = button("下一题", form);
+  assert.ok(await next.isDisabled());
   await form.getByRole("checkbox", { name: /登录页面/ }).check();
   await form.getByRole("checkbox", { name: /会话管理/ }).check();
+  await shot("agents-choices");
+  await next.click();
+  const submit = button("提交回答", form);
+  assert.ok(await submit.isDisabled());
   await form.getByLabel("自定义回答 2").fill("未登录时回到登录页");
+  await button("上一题", form).click();
+  assert.ok(await form.getByRole("checkbox", { name: /登录页面/ }).isChecked());
+  await next.click();
+  assert.equal(await form.getByLabel("自定义回答 2").inputValue(), "未登录时回到登录页");
   assert.ok(await submit.isEnabled());
   await shot("agents-questions");
   await submit.click();
   await form.waitFor({ state: "hidden" });
   await until(() => snap().agentSessions.some(s => s.providerId === "claude" && s.status === "idle"), "Question did not resolve");
   assert.equal(snap().agentApprovals.length, 0);
+  await page.locator(".prompt-suggestion").getByText("请补充登录状态过期的测试").waitFor();
+  assert.ok(await composer.evaluate(el => el === document.activeElement), "Focus did not return after answering");
+  await page.keyboard.press("Tab");
+  assert.equal(await composer.inputValue(), "请补充登录状态过期的测试");
+  await composer.fill("");
   console.log("Grouped questions, inbox, custom text and multiple selections passed");
+
+  await save("profile", { enabled: true, command: fixture, args: "--test-questions --test-recommended --test-live-progress",
+    permission: "worktree_write", surface: "chat" }, "codex");
+  await command({ type: "agents.update", change: { kind: "environment", id: "codex", name: "CODEX_HOME", value: join(root, "codex") } });
+  await save("defaults", { preferred: "codex" });
+  await page.keyboard.press("Control+,");
+  await button("默认智能体").filter({ hasText: "Codex" }).waitFor();
+  await button("关闭设置").click();
+  await page.keyboard.press("Control+Shift+U");
+  await page.getByText("开始与 Codex 聊天").waitFor();
+  await composer.fill("请先确认登录检查的范围。");
+  await composer.press("Enter");
+  await form.getByText("推荐", { exact: true }).waitFor();
+  assert.equal(await form.getAttribute("data-provider"), "codex");
+  await page.locator(".live-turn").filter({ hasText: "Codex" }).filter({ hasText: "等待回答" }).waitFor();
+  await page.locator(".thinking-detail summary").filter({ hasText: "检查当前分支和文件状态" }).waitFor();
+  await page.locator(".from-agent .message-body").filter({ hasText: "我会先检查工作区的改动。" }).waitFor();
+  assert.equal(await form.getByRole("textbox").count(), 0);
+  await shot("agents-codex-choices");
+  await form.getByRole("radio", { name: /登录页面/ }).click();
+  await form.getByLabel("自定义回答 2").fill("保留原始草稿");
+  assert.ok(await submit.isEnabled());
+  await submit.click();
+  await form.waitFor({ state: "hidden" });
+  await page.locator(".from-agent").filter({ hasText: "已收到回答" }).waitFor();
+  assert.equal(snap().agentApprovals.length, 0);
+  console.log("Codex workspace choices, recommended label and automatic next step passed");
 }
 
 async function configureAgent(window) {
@@ -469,5 +511,12 @@ async function configuredAppearance(window) {
   await save("defaults", { permission: "ask", preferred: "mock" });
   await button("关闭设置").click();
   await window.waitFor({ state: "hidden" });
+  const active = snap().installedAgents.filter(a => a.installed && a.enabled !== false && a.providerId !== "mock");
+  const pills = page.locator(".quota-strip .quota-pill");
+  await until(async () => await pills.count() === active.length, "disabled agents leaked into the status strip");
+  for (const agent of active) {
+    assert.ok(await pills.evaluateAll((els, name) => els.some(el =>
+      el.getAttribute("aria-label")?.startsWith(name + " · ")), agent.displayName), "Missing " + agent.displayName);
+  }
   console.log("Confirmation, reset and screenshot parity passed");
 }

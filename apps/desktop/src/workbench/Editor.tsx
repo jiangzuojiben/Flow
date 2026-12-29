@@ -7,7 +7,9 @@ import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, synt
 import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
 import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
-import type { WorktreeRecord } from "@flow/shared";
+import { mediaType, type WorktreeRecord } from "@flow/shared";
+import { workspaceMedia } from "./media";
+import { ChatMedia } from "./ChatMedia";
 import { copyText, flow, notice, overlayOpen, report, selected, show } from "./actions";
 import { matchShortcut } from "./keybindings";
 import { shortcutBlocked } from "./shortcuts";
@@ -97,9 +99,29 @@ useDesk.subscribe(() => {
   for (const key of recent.keys()) if (!isOpen(key)) recent.delete(key);
 });
 
-export function Editor({ wt, tab, focused }: {
+type EditorProps = {
   wt: WorktreeRecord; tab: Extract<Tab, { kind: "file" }>; focused: boolean;
-}) {
+};
+
+export function Editor(props: EditorProps) {
+  const { wt, tab } = props;
+  const [revision, reload] = useState(0);
+  const mime = mediaType(tab.path);
+  // SVG source remains editable as text.
+  const item = mime && mime !== "image/svg+xml" && workspaceMedia(flow().serverUrl, wt.id, tab.path);
+  if (!item) return <TextEditor {...props}/>;
+  return <div className="editor-pane">
+    <div className="editor-header">
+      <span className="truncate">{tab.path}</span>
+      <div className="spacer"/>
+      <IconButton label="复制相对路径" onClick={() => copyText(tab.path)}><Copy/></IconButton>
+      <IconButton label="重新加载文件" onClick={() => reload(i => i + 1)}><RefreshCw/></IconButton>
+    </div>
+    <div className="media-file"><ChatMedia key={item.src + revision} item={item}/></div>
+  </div>;
+}
+
+function TextEditor({ wt, tab, focused }: EditorProps) {
   const key = wt.id + ":" + tab.id;
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);

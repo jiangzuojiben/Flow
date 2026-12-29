@@ -59,6 +59,7 @@ export interface FlowDesktopBridge {
   readonly platform: string;
   readonly electronVersion: string;
   getHostname: () => Promise<string>;
+  getFilePath: (file: File) => string;
   keepAwake: (enabled: boolean, display?: boolean) => Promise<boolean>;
   notify: (target: ConversationNotice, muteFocused: boolean) => Promise<boolean>;
   onNotificationClick: (callback: (target: ConversationNotice) => void) => () => void;

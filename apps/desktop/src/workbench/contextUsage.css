@@ -6,6 +6,55 @@
 }
 .context-bar .context-usage svg { width: 14px; height: 14px; }
 .context-bar .context-usage[data-critical=true] { color: var(--warning); }
+.context-bar button.account-warning {
+  flex: none;
+  max-width: none;
+  padding: 0 7px;
+  font-variant-numeric: tabular-nums;
+  color: var(--warning);
+  background: var(--warning-bg);
+}
+.context-bar .account-warning[data-exhausted=true] { color: var(--danger); background: var(--danger-bg); }
+.context-bar .account-warning:is(:hover, :focus-visible) { box-shadow: inset 0 0 0 1px currentColor; }
+.account-details header { align-items: center; margin-bottom: 6px; gap: 6px; }
+.account-title { display: inline-flex; align-items: center; gap: 5px; min-width: 0; }
+.account-plan {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--button);
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+.account-details b { flex: none; color: var(--warning); font-weight: 560; }
+.account-warning[data-exhausted=true] + .account-details b { color: var(--danger); }
+.account-metric { font-weight: 500; color: var(--text); }
+.account-meter {
+  height: 5px;
+  margin: 7px 0;
+  border-radius: 999px;
+  background: var(--active-strong);
+  overflow: hidden;
+  --meter-color: var(--quota-healthy);
+}
+.account-meter[data-level=warning] { --meter-color: var(--quota-warning); }
+.account-meter[data-level=critical] { --meter-color: var(--quota-critical); }
+.account-meter div {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--meter-color);
+  transition: width 240ms ease;
+}
+.account-reset { color: var(--secondary); margin-top: 2px; }
+.account-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+}
+.account-actions .quota-action { flex: 1; justify-content: center; height: 26px; }
 .usage-details {
   position: fixed;
   inset: auto;
@@ -13,7 +62,7 @@
   justify-self: end;
   position-try-fallbacks: flip-inline;
   margin: 0 0 6px;
-  width: min(264px, calc(100vw - 12px));
+  width: min(286px, calc(100vw - 12px));
   padding: 12px 14px;
   border: 1px solid var(--border);
   border-radius: 11px;
@@ -33,7 +82,9 @@
 .usage-details p { color: var(--muted); margin-top: 5px; }
 @container (max-width: 540px) {
   .context-usage .usage-name { display: none; }
+  .context-bar:has(.account-warning) .context-provider span { display: none; }
 }
 @container (max-width: 420px) {
   .context-bar:has(.context-usage) .context-provider span { display: none; }
+  .context-bar:has(.context-usage) .account-warning span { display: none; }
 }

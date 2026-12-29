@@ -98,7 +98,7 @@ Flow 只保存 Shell 类型，每次启动前会重新查找程序。如果程�
 Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持聊天的 26 个智能体包括 Claude、Codex、Gemini、Pi 及 22 个支持 ACP 的程序，例如 Antigravity、GitHub Copilot、DeepSeek Harness 和 Kimi。能否聊天、选择模型、审批工具或恢复会话，取决于本机安装的版本和账户。其余智能体可通过原生终端启动。
 
 1. 在「已安装」中点「刷新」重新扫描本地路径和安装信息。扫描不会运行程序。未检测到的程序可在「可安装」中查看安装说明，或展开行选择本机程序。Flow 不会自动下载安装软件。
-2. 全局打开方式和权限用于新会话。可按智能体单独覆盖，点行尾「…」恢复跟随全局设置，也可在「新智能体」中一次性让全部打开方式或权限跟随默认值。开关控制能否新建或继续发送，停用后仍保留历史。默认智能体不可用时会回退到可用项。「空白终端」打开普通 Shell。
+2. 全局打开方式和权限用于新会话。可按智能体单独覆盖，点行尾「…」恢复跟随全局设置，也可在「新智能体」中一次性让全部打开方式或权限跟随默认值。开关控制能否新建或继续发送。底部智能体栏只显示已安装且启用的真实智能体，停用后仍保留历史。默认智能体不可用时会回退到可用项。「空白终端」打开普通 Shell。
 3. 展开行可设置命令、启动参数、模型、推理强度和环境变量。程序路径与参数分开填写，含空格的参数使用引号。点击路径旁的「检查版本」会单独运行该程序的 `--version`，不会传递自定义参数或变量。Codex 读取对应 `CODEX_HOME` 的模型目录。支持返回模型列表的智能体会在连接后更新选择器。`Ctrl+F` 可搜索「权限」「缓存」或「agy 启动参数」。在工作台按 `Ctrl+K` 搜索「agy 设置」也可直接跳转。
 4. 输入框左下角可切换当前聊天的权限。选择「完全访问」需要确认。支持交互审批的工具请求显示在聊天中和「待决事项」里。切换全局偏好不会修改已创建会话的权限。Flow 不导入 Orca 的个人权限、账号、命令或密钥。
 5. 选择 Codex「只读规划」可在聊天里使用原生计划模式。它会拒绝额外权限，仍可向你提问。切回「请求批准」即可在原会话中继续。Claude 或 Codex 发来问题时，在输入框上方按提示选择、填写答案或跳过。切到其他标签后，可从「待决事项」返回。停止回合也会取消待处理的问题和审批。
@@ -119,6 +119,14 @@ Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持�
 ### 聊天和待发消息
 
 **本轮进度**　发送后可看到智能体名称、已用时间和当前操作。Codex、Antigravity 等会话会随协议事件显示公开摘要、任务计划、工具名称和结果。点击工具行可看命令及输出。等待批准、需要回答和连接中断时，状态会说明原因。智能体没有报告具体操作时，Flow 只显示已知阶段。重新连接会恢复进行中的内容，结束后保留本轮用时。
+
+**图片和录屏**　点击附件主体即可预览，只有右侧的「×」会移除附件。聊天里会显示上传的图片、智能体返回的图片和指向工作区媒体的 Markdown 链接。连续的截图链接会排成一组。点击放大后，滚轮或双击缩放，拖动画面可查看细节，按 `0` 适应窗口，左右键切换同一条消息的资源，按 `Esc` 返回。外部网页的图片或视频需要点击后才会加载。
+
+「＋ → 引用工作区音视频」会把相对路径发给智能体。工作区外的音视频只在当前草稿中预览，发送前需要移除。开启「同时保留草稿附件」后，工作区媒体只保存引用，文件移动或删除后预览可能失效。播放能力取决于桌面端支持的编码。
+
+**智能体提问**　Claude、Codex 和支持相应协议的 Qwen Code、Antigravity 可在输入框上方显示带有智能体标识的问题。按提示单选、多选或填写自定义回答。选项框获得焦点后可用数字键选择。多步问题支持返回修改，最后点击「提交回答」。跳过问题不会批准工具操作。Codex 的普通模式提问需要支持该功能的客户端。Windows 缺少可用的工作区写入沙箱时，Flow 会保留原有的命令行发送方式。
+
+**预测消息**　在「设置 → 聊天与输入」切换「显示预测消息」。默认开启，优先显示智能体返回的建议，其余情况由本机根据最近的问答和工具结果生成建议。输入框为空时，按 `Tab` 或右方向键填入草稿，按 `Esc` 收起。接受建议不会自动发送。可选的「使用 Codex 模型预测」默认关闭，在支持的直接聊天中开启后，每轮完成时会额外请求一次建议，可能消耗模型额度。
 
 输入 `/` 或选择「＋ → 快捷命令」。选中「Flow 内置」会执行对应操作，选中智能体命令或技能只会在光标处填入文本，确认后再发送。同名项可按来源区分。比如，Claude 可从 `.claude/commands/*.md` 和 `.claude/skills/<名称>/SKILL.md` 发现工作区条目，Codex 技能从 `.agents/skills` 或 `.codex/skills` 发现，填入时使用 `$名称`。
 
@@ -290,6 +298,8 @@ node scripts/delivery-check.mjs
 
 桌面检查会创建临时 Git 仓库、本地网页、独立端口和 Electron 配置目录，在真实窗口中通过 Playwright 驱动操作。聊天测试使用本地 Mock，CLI 适配器测试使用离线进程。截图保存在 `output/playwright/`。
 
+构建后可用 `node scripts/desktop-check.mjs --suite=chat` 单独验证附件预览、图片分组、录屏播放和预测输入。安装支持 `thread/sample` 的 Codex 后，可运行 `node scripts/codex-local-check.mjs --predictions`，通过临时配置和本地模拟服务验证原生提问与预测，不使用个人账号。
+
 先运行 `npm run build`，再运行 `node scripts/delivery-check.mjs`，验证三棵临时工作树的并行测试、失败分析、PR 创建与评审、讨论处理、CI 重跑、拒绝旧版本操作和合并后回归。GitHub 请求使用进程内模拟，无需凭据，也不会写入远端。推送测试只使用临时裸仓库。
 
 在装有 PowerShell、CMD 和 Git for Windows 的电脑上，构建后运行 `node scripts/terminal-shell-check.mjs` 可验证三种 Shell 的启动、默认值持久化、单次选择和失效恢复。
@@ -303,6 +313,8 @@ node scripts/delivery-check.mjs
 ## 来源
 
 交互和布局参考 [Orca v1.4.322](https://github.com/stablyai/orca/tree/v1.4.322) 与同版本本地桌面端。部分图标和 Bot 头像来自该版本，许可见 [Orca MIT](apps/desktop/public/licenses/Orca.txt)。工作区看板参考 [Orca v1.4.323 的工作区分列与搜索](https://github.com/stablyai/orca/tree/v1.4.323/src/renderer/src/components/sidebar/workspace-board) 和本机 1.4.323 版。界面字体 Geist 的许可见 [SIL OFL](apps/desktop/public/licenses/Geist.txt)。
+
+聊天预览、提问和预测参考本机 Orca 1.4.323 桌面应用及 v1.4.322 源码中的[生成图片解析](https://github.com/stablyai/orca/blob/v1.4.322/src/main/codex/structured/items/codex-image-item-translation.ts)、[问题卡片](https://github.com/stablyai/orca/tree/v1.4.322/src/renderer/src/components/native-chat/prompts)和[输入预测](https://github.com/stablyai/orca/blob/v1.4.322/src/main/codex/structured/turns/codex-composer-predictions.ts)。Flow 通过自己的工作区文件服务加载本地媒体。
 
 会话管理与交接参考本机 Orca 1.4.323，以及同版源码的[智能体面板](https://github.com/stablyai/orca/tree/v1.4.323/src/renderer/src/components/dashboard)和[会话续接](https://github.com/stablyai/orca/tree/v1.4.323/src/renderer/src/components/agent-session-continuation)。Flow 的交接使用本地可编辑草稿，续接依赖各智能体提供的原生会话记录。
 

@@ -1,5 +1,6 @@
-import type { ChatImage } from "@flow/shared";
+import { mediaType, type ChatImage } from "@flow/shared";
 import type { Attachment } from "./desk";
+import { fileLink } from "./fileLink";
 
 export const imageSource = (image: ChatImage) => `data:${image.mime};base64,${image.base64}`;
 
@@ -24,11 +25,25 @@ export function checkLimits(attachments: Attachment[]) {
   }
 }
 
-export async function readAttachments(files: File[], allowImages: boolean): Promise<Attachment[]> {
-  if (files.length > 20 || files.reduce((n, file) => n + file.size, 0) > 6 * 1024 * 1024 + 256 * 1024) {
+export const localPreviews = new WeakMap<Attachment, File>();
+
+const reference = (file: File) => {
+  const mime = mediaType(file.name);
+  return mime && !["image/jpeg", "image/png", "image/webp"].includes(mime);
+};
+
+export async function readAttachments(files: File[], allowImages: boolean, workspace?: string): Promise<Attachment[]> {
+  if (files.length > 20 || files.reduce((n, file) => n + (workspace && reference(file) ? 0 : file.size), 0) > 6 * 1024 * 1024 + 256 * 1024) {
     throw new Error("附件过多或过大，请减少所选文件。");
   }
   const attachments = await Promise.all(files.map(async file => {
+    if (workspace && reference(file)) {
+      const full = window.flowDesktop?.getFilePath?.(file);
+      const path = full && fileLink(encodeURI(full.replaceAll("\\", "/")).replaceAll("#", "%23"), workspace)?.path;
+      const attachment = { name: file.name, text: path || "", media: true };
+      if (!path) localPreviews.set(attachment, file);
+      return attachment;
+    }
     if (file.type.startsWith("image/")) {
       if (!allowImages) throw new Error("当前智能体只接受文本或代码文件，请切换到支持图片的智能体。");
       if (!["image/jpeg", "image/png", "image/webp"].includes(file.type)) throw new Error("请选择 PNG、JPEG 或 WebP 图片。");
@@ -41,4 +56,10 @@ export async function readAttachments(files: File[], allowImages: boolean): Prom
   }));
   checkLimits(attachments);
   return attachments;
+}
+
+export function attachmentText(file: Attachment) {
+  if (!file.media) return "附件 " + file.name + "\n" + file.text;
+  if (!file.text) throw new Error("仅供预览的资源无法发送，请先移除或改用工作区内的文件。");
+  return "工作区资源 @" + JSON.stringify(file.text);
 }

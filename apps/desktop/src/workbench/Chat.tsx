@@ -21,16 +21,15 @@ import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
 import { activityState, ToolActivity } from "./ToolActivity";
 import { Thinking, TurnStatus } from "./TurnStatus";
 import { checkLimits, imageSource } from "./attachments";
-import { openDispatch, useDismissOnNotice } from "./notifications";
+import { openDispatch } from "./notifications";
+import { ChatMedia, UserMedia } from "./ChatMedia";
 
 const Reply = lazy(() => import("./Reply"));
 
 function Images({ messageId, heights }: { messageId: string; heights: Map<string, number> }) {
   const element = useRef<HTMLDivElement>(null);
   const [images, setImages] = useState<ChatImage[]>([]);
-  const [open, setOpen] = useState<ChatImage>();
   const [failed, setFailed] = useState(false);
-  useDismissOnNotice(!!open, () => setOpen(undefined));
   useEffect(() => {
     const observer = new IntersectionObserver(([entry]) => {
       if (!entry.isIntersecting) return;
@@ -53,12 +52,8 @@ function Images({ messageId, heights }: { messageId: string; heights: Map<string
   return <div className="message-images" ref={element}
     style={{ minHeight: !failed && !images.length ? heights.get(messageId) : undefined }}>
     {failed && <span>图片加载失败</span>}
-    {images.map((image, i) => <button key={i} title={image.name} onClick={() => setOpen(image)}>
-      <img src={imageSource(image)} alt={image.name}/>
-    </button>)}
-    {open && <Modal title={open.name} width={970} close={() => setOpen(undefined)}>
-      <img className="image-preview" src={imageSource(open)} alt={open.name}/>
-    </Modal>}
+    {images.map((image, i) => <ChatMedia key={i}
+      item={{ name: image.name, kind: "image", src: imageSource(image) }}/>)}
   </div>;
 }
 
@@ -171,7 +166,8 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
     {message.content && <div className={"message-body " + message.status}>
-      {user ? message.content : <Suspense fallback={message.content}>
+      {user ? (wt && message.content.includes("工作区资源 @")
+        ? <UserMedia text={message.content} worktreeId={wt.id}/> : message.content) : <Suspense fallback={message.content}>
         <Reply content={message.content} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
       </Suspense>}
     </div>}

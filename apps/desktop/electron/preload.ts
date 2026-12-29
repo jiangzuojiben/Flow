@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer, webFrame } from "electron";
+import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 import type { AppUpdateState, ConversationNotice, FlowDesktopBridge, PreviewShortcut } from "../src/types/desktop.js";
 
 const bridge: FlowDesktopBridge = {
@@ -6,6 +6,7 @@ const bridge: FlowDesktopBridge = {
   platform: process.platform,
   electronVersion: process.versions.electron,
   getHostname: () => ipcRenderer.invoke("flow:hostname"),
+  getFilePath: file => webUtils.getPathForFile(file),
   keepAwake: (enabled, display) => ipcRenderer.invoke("flow:keep-awake", enabled, display),
   notify: (target, muteFocused) => ipcRenderer.invoke("flow:notify", target, muteFocused),
   onNotificationClick: callback => {

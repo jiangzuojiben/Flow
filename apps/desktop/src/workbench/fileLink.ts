@@ -3,15 +3,17 @@
 // workspace file service (which also checks real paths and symlinks).
 export function fileLink(href: string, root: string, document?: string) {
   if (!href || !root || /^[#?]/.test(href) || href.includes("?")) return;
+  // A literal '#' separates a fragment, but %23 is part of the filename.
+  const [raw, fragment] = href.split("#", 2);
   let value: string;
-  try { value = decodeURIComponent(href).replaceAll("\\", "/"); } catch { return; }
+  try { value = decodeURIComponent(raw).replaceAll("\\", "/"); } catch { return; }
   if (/[\0-\x1f\x7f]/.test(value)) return;
   if (/^file:\/\/\/(?!\/)/i.test(value)) value = value.slice(7);
   if (value.startsWith("//")) return;
   if (/^\/[a-z]:\//i.test(value)) value = value.slice(1);
-  const line = value.match(/(?:#L?(\d{1,8})(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d{1,8})(?::\d+)?)$/i);
-  if (line) value = value.slice(0, line.index);
-  else if (value.includes("#")) value = value.slice(0, value.indexOf("#"));
+  const suffix = value.match(/:(\d{1,8})(?::\d+)?$/);
+  if (suffix) value = value.slice(0, suffix.index);
+  const line = fragment?.match(/^L?(\d{1,8})(?:C\d+)?(?:-L?\d+(?:C\d+)?)?$/i)?.[1] ?? suffix?.[1];
 
   const base = root.replaceAll("\\", "/").replace(/\/+$/, "");
   const windows = /^[a-z]:/i.test(base);
@@ -33,5 +35,5 @@ export function fileLink(href: string, root: string, document?: string) {
       parts.push(segment);
     }
   }
-  if (parts.length) return { path: parts.join("/"), line: line ? Math.max(1, Number(line[1] ?? line[2])) : undefined };
+  if (parts.length) return { path: parts.join("/"), line: line ? Math.max(1, Number(line)) : undefined };
 }

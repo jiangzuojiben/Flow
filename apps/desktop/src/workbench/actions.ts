@@ -18,7 +18,7 @@ import { cyclePane, expandPane } from "./paneLayout";
 export type Overlay =
   | { type: "import" | "orcaProjects" | "shortcuts" | "teamHub" | "workspaceBoard" }
   | { type: "onboarding"; step?: OnboardingStep; replay?: boolean }
-  | { type: "settings"; agent?: AgentProviderId; page?: "general" | "appearance" | "agents" | "terminal" | "shortcuts" | "checklist" }
+  | { type: "settings"; agent?: AgentProviderId; page?: "general" | "appearance" | "agents" | "providers" | "terminal" | "shortcuts" | "checklist" }
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace"; query?: string }
   | { type: "sessionCenter"; provider?: AgentProviderId; worktreeId?: string }
   | { type: "handoff"; source: HandoffSource }

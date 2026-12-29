@@ -16,6 +16,7 @@ describe("Markdown links to workspace files", () => {
   it("resolves documentation links relative to their source", () => {
     expect(fileLink("../src/index.ts#L2", windows, "docs/README.md")).toEqual({ path: "src/index.ts", line: 2 });
     expect(fileLink("guide.md#examples", windows, "docs/index.md")?.path).toBe("docs/guide.md");
+    expect(fileLink("demo%20%231.webm#preview", windows)?.path).toBe("demo #1.webm");
     expect(fileLink("D:/dev/flow/README.md", windows, "docs/index.md")?.path).toBe("README.md");
   });
   it("leaves outside paths, network URLs and non-file schemes alone", () => {

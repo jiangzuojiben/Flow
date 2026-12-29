@@ -8,7 +8,7 @@ import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { createFlowServer } from "../apps/server/dist/server.js";
-import { checkCliHistory, checkNativeTerminal, importFixture, isolateCli } from "./fixtures/isolatedCli.mjs";
+import { checkCliHistory, checkNativeTerminal, fixtureRule, importFixture, isolateCli } from "./fixtures/isolatedCli.mjs";
 
 const parent = resolve("output");
 mkdirSync(parent, { recursive: true });
@@ -39,7 +39,7 @@ const endpoint = createServer(async (req, res) => {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const request = JSON.parse(Buffer.concat(chunks));
-  if (JSON.stringify(request.system ?? "").includes("[Flow 单子驱动工作流（软约束）]")) receivedFlowInstructions = true;
+  if (JSON.stringify(request.system ?? "").includes(fixtureRule)) receivedFlowInstructions = true;
   // Plan mode can append a system reminder after the last user message.
   const latest = JSON.stringify(request.messages?.findLast(m => m.role === "user"));
   const prompt = /Flow fixture ([1234])/.exec(latest);
@@ -89,7 +89,7 @@ try {
   });
   runtime = await createFlowServer({ dataDir: join(root, "flow"), port: 0 });
   const cmd = runtime.executeCommand;
-  const mainWorktree = await importFixture(cmd, cwd);
+  const mainWorktree = await importFixture(cmd, cwd, [fixtureRule]);
   await cmd({ type: "agents.update", change: { kind: "profile", id: "claude", patch: {
     args: "--setting-sources user --strict-mcp-config --tools Read,Write,AskUserQuestion", permission: "ask",
   } } });

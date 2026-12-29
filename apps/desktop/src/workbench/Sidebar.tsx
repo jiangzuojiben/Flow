@@ -20,7 +20,7 @@ import {
   findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview, startMainPreview, stopMainPreview,
 } from "./mainPreview";
 import { worktreeName, type DraftTab } from "./tabs";
-import { revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
+import { formatRunningSummary, revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
 import { FilterSummary, WorkspaceControls } from "./WorkspaceControls";
 import { StageMenu } from "./StageMenu";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
@@ -225,6 +225,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
   const isPreviewSource = !wt.isMainCheckout && activePreview?.sourceWorktreeId === wt.id;
   const isSwitchingPreview = !wt.isMainCheckout && Boolean(activePreview && activePreview.sourceWorktreeId !== wt.id);
   const name = worktreeName(wt);
+  const runningLabel = formatRunningSummary(row.runningCount, row.runningBreakdown);
   const browse = () => show({ type: "sessionCenter", worktreeId: wt.id });
   const ref = useRef<HTMLDivElement>(null);
   const selectRow = () => {
@@ -256,6 +257,14 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
       }}
       onClick={() => { selectRow(); }}>
       <span className="truncate">{name}</span>
+      {row.running && <span className="workspace-running" role="img" title={runningLabel} aria-label={runningLabel}
+        data-count={row.runningCount}>
+        <span className="ai-spinner" aria-hidden="true"/>
+        {row.runningCount > 1 && <span className="workspace-running-count" aria-hidden="true">{row.runningCount}</span>}
+      </span>}
+      {!row.running && !row.pending && row.failed && (
+        <span className="workspace-failed" role="img" title="有 AI 任务执行失败" aria-label="有 AI 任务执行失败"/>
+      )}
       {wt.isMainCheckout && <House/>}
       {isMainPreviewing && previewSource && (
         <span className="main-preview-badge" title={`正在试玩 ${previewSource.label} (${previewSource.shortSha})`}>

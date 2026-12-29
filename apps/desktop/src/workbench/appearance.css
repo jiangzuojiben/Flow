@@ -27,6 +27,10 @@
   --danger-bg: light-dark(#fff0ef, #352525);
   --warning: light-dark(#805209, #edbd61);
   --warning-bg: light-dark(#fff6db, #382d20);
+  --ai-working: light-dark(#b45309, #facc15);
+  --quota-healthy: light-dark(#15803d, #34d399);
+  --quota-warning: light-dark(#b75800, #f59e0b);
+  --quota-critical: light-dark(#c12737, #ef4444);
   --match-bg: light-dark(#f2b92445, #f5c36a30);
   --diff-add: light-dark(#105f32, #b5e8c0);
   --diff-add-bg: light-dark(#ddf6e6, #23372a);

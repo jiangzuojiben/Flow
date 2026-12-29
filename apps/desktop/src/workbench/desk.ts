@@ -32,12 +32,16 @@ export type Preferences = Appearance & {
   wrapLines: boolean;
   floatingHeight: number;
   sendWithMod: boolean;
+  showPromptSuggestions: boolean;
+  sampleCodexSuggestions: boolean;
   shortcuts: ShortcutOverrides;
   sideQuestion?: { providerId: AgentProviderId; model?: string };
   rail: boolean;
   rememberDrafts: boolean;
   rememberDraftAttachments: boolean;
   agentTitles: boolean;
+  autoRefreshQuotas: boolean;
+  quotaDisplay: "used" | "remaining";
   preventAgentSleep: boolean;
   keepScreenOn: boolean;
   notifyCompletion: boolean;
@@ -52,9 +56,9 @@ export const defaults: Preferences = {
   leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, roomModes: {}, avatars: {}, preferred: "codex", policy: "worktree_write",
   ...restoreAppearance(),
-  zoom: 1, sendWithMod: false, rail: true, rememberDrafts: true,
+  zoom: 1, sendWithMod: false, showPromptSuggestions: true, sampleCodexSuggestions: false, rail: true, rememberDrafts: true,
   rememberDraftAttachments: false, wrapLines: false, floatingHeight: 350, shortcuts: {},
-  agentTitles: false, preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
+  agentTitles: false, autoRefreshQuotas: true, quotaDisplay: "used", preventAgentSleep: false, keepScreenOn: false, cacheTimer: false, cacheMinutes: 5,
   notifyCompletion: false, notifyInput: false, muteFocused: true, onboardingDone: false,
 };
 
@@ -115,7 +119,12 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 }
 
 // Keep file contents and attachment data out of persistent preferences.
-export type Attachment = { name: string; text: string; image?: ChatImage; unavailable?: "loading" | "missing" };
+export type Attachment = {
+  name: string; text: string; image?: ChatImage;
+  /** Media references carry a relative workspace path in text. File-only previews stay in memory. */
+  media?: boolean;
+  unavailable?: "loading" | "missing";
+};
 export type PromptDraft = PasteDraft & { attachments: Attachment[]; reviewRefs?: ReviewRef[] };
 export const blankPrompt: PromptDraft = { text: "", attachments: [] };
 // An in-flight submit may outlive the pane. A handoff or a surface change

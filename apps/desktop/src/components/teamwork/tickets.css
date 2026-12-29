@@ -642,7 +642,10 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .ticket-file { display: flex; align-items: center; gap: 6px; background: #2c2c2c; color: #ddd; border-radius: 6px; padding: 4px 7px; max-width: 100%; }
 .ticket-file small { flex: none; color: #aaa; }
 .ticket-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; overflow: auto; max-height: 65vh; }
-.ticket-preview img { object-fit: contain; max-width: 100%; max-height: 74vh; }
+.ticket-file > button { display: flex; align-items: center; border-radius: 4px; gap: 6px; padding: 3px; }
+.ticket-file > button:first-child { min-width: 0; cursor: zoom-in; }
+.ticket-file > button > img { width: 22px; height: 22px; object-fit: cover; border-radius: 3px; }
+.ticket-file > button:last-child:hover { background: #653632; }
 
 /* Phase 4: Ticket Agent Assignment Badge & Selector */
 .ticket-agent-badge {

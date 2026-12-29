@@ -3,13 +3,15 @@ import { Paperclip, X } from "lucide-react";
 import type { TeamTicketRecord, TicketAttachmentMeta, TicketAttachmentPayload } from "@flow/shared";
 import { copyText, flow, report } from "../../workbench/actions";
 import { useFlowStore } from "../../store/useFlowStore";
-import { checkLimits, readAttachments } from "../../workbench/attachments";
+import { checkLimits, imageSource, readAttachments } from "../../workbench/attachments";
+import { MediaViewer } from "../../workbench/MediaViewer";
 import type { Attachment } from "../../workbench/desk";
 import { Modal } from "../../workbench/ui";
 
 export function useTicketFiles() {
   const upload = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<Attachment[]>([]);
+  const [viewing, setViewing] = useState<number>();
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
   const paired = useFlowStore(s => s.snapshot.teamHub.paired);
@@ -50,10 +52,17 @@ export function useTicketFiles() {
     </button>
     {!paired && <small className="modal-sub">Git 模式只在本机保存附件正文。跨机器交接请先配对 Hub。</small>}
     {!!files.length && <div className="ticket-row">
-      {files.map((file, i) => <button type="button" key={i} className="ticket-file" disabled={reading}
-        title={"移除 " + file.name} onClick={() => setFiles(files.filter((_, n) => n !== i))}>
-        <span className="truncate">{file.name}</span><X size={12}/>
-      </button>)}
+      {files.map((file, i) => <div key={i} className="ticket-file">
+        <button type="button" title={"预览 " + file.name} onClick={() => setViewing(i)}>
+          {file.image ? <img src={imageSource(file.image)} alt=""/> : <Paperclip size={12}/>}
+          <span className="truncate">{file.name}</span>
+        </button>
+        <button type="button" title={"移除 " + file.name} disabled={reading}
+          onClick={() => setFiles(files.filter((_, n) => n !== i))}><X size={12}/></button>
+      </div>)}
+      {viewing !== undefined && <MediaViewer initial={viewing} close={() => setViewing(undefined)}
+        items={files.map(file => file.image ? { name: file.name, kind: "image", src: imageSource(file.image) }
+          : { name: file.name, kind: "text", text: file.text })}/>}
     </div>}
     {error && <span role="alert" className="error-text">{error}</span>}
   </div>;
@@ -92,13 +101,14 @@ export function TicketFiles({ ticket }: { ticket: TeamTicketRecord }) {
       <Paperclip size={12}/><span className="truncate">{loading === file.id ? "读取中…" : file.name}</span>
       <small>{(file.sizeBytes / 1024).toFixed(1)} KB</small>
     </button>)}
-    {preview && <Modal title={preview.name} width={880} close={() => setPreview(undefined)}>
+    {preview && (preview.kind === "image"
+      ? <MediaViewer items={[{ name: preview.name, kind: "image", src: `data:${preview.mime};base64,${preview.base64}` }]}
+        close={() => setPreview(undefined)}/>
+      : <Modal title={preview.name} width={880} close={() => setPreview(undefined)}>
       <div className="form-body ticket-preview">
-        {preview.kind === "image"
-          ? <img src={`data:${preview.mime};base64,${preview.base64}`} alt={preview.name}/>
-          : <><pre>{preview.text}</pre>
-            <footer><button className="secondary" onClick={() => copyText(preview.text ?? "")}>复制文本</button></footer></>}
+        <pre>{preview.text}</pre>
+        <footer><button className="secondary" onClick={() => copyText(preview.text ?? "")}>复制文本</button></footer>
       </div>
-    </Modal>}
+    </Modal>)}
   </div>;
 }

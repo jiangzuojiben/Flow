@@ -1,9 +1,10 @@
 // Cold launches of the built app, including failures before the first renderer import.
 import assert from "node:assert/strict";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import electronPath from "electron";
 import { _electron as electron } from "playwright-core";
 import { createFlowServer } from "../apps/server/dist/server.js";
@@ -72,6 +73,12 @@ function inject(fault) {
 }
 
 const root = mkdtempSync(join(tmpdir(), "flow-draft-cold-"));
+// The cold copy has no parent node_modules. Link only the actual external
+// updater module so it loads the same code as the normal desktop build.
+const requireDesktop = createRequire(resolve("apps/desktop/package.json"));
+const updater = join(root, "node_modules", "electron-updater");
+mkdirSync(dirname(updater));
+symlinkSync(dirname(requireDesktop.resolve("electron-updater/package.json")), updater, "junction");
 const reservation = createServer();
 const port = await bindTestPort(reservation);
 await new Promise(resolve => reservation.close(resolve));
@@ -123,7 +130,7 @@ try {
     const observer = fault === "decode" || fault === "observe" ? `(${observeDraftRestore.toString()})(${fault === "decode"});` : "";
     writeFileSync(index, html.replace("<head>", () =>
       `<head><script>${observer}(${inject.toString()})(${JSON.stringify(fault)});(${interceptDraftCommands.toString()})();</script>`));
-    app = await electron.launch({ executablePath: electronPath, env, args: [
+    app = await electron.launch({ executablePath: electronPath, env, timeout: 25_000, args: [
       join(root, "dist-electron", "main.cjs"), "--user-data-dir=" + join(root, profile),
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",
     ] });
@@ -288,5 +295,6 @@ try {
 } finally {
   await app?.close().catch(() => {});
   await server.close();
+  unlinkSync(updater);
   rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 180 });
 }

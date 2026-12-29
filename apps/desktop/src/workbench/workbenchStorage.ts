@@ -21,6 +21,7 @@ function validPreferences(prefs: Preferences, defaults: Preferences) {
     (!prefs.rememberDraftAttachments || prefs.rememberDrafts) &&
     strings(prefs.collapsed) && strings(prefs.pinned) && record(prefs.avatars) && Object.values(prefs.avatars).every(Number.isFinite) &&
     Object.hasOwn(agentNames, prefs.preferred) && ["plan_readonly", "worktree_write"].includes(prefs.policy) &&
+    ["used", "remaining"].includes(prefs.quotaDisplay) &&
     ["diff", "files", "search", "events", "services"].includes(prefs.panel);
 }
 
@@ -80,6 +81,7 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
       sideQuestion: record(side) && isAgentId(side.providerId) ?
         { providerId: side.providerId, model: typeof side.model === "string" ? side.model : undefined } : undefined,
       ...restoreAppearance(state.prefs as Partial<Appearance>),
+      quotaDisplay: (state.prefs.quotaDisplay === "remaining" ? "remaining" : "used") as Preferences["quotaDisplay"],
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
       roomModes: (record(state.prefs.roomModes) ? Object.fromEntries(Object.entries(state.prefs.roomModes)
         .filter(([, mode]) => mode === "single" || mode === "message" || mode === "all")) : {}) as Preferences["roomModes"],

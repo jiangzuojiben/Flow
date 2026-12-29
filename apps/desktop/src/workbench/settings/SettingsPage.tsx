@@ -27,9 +27,9 @@ const pages = [
   { id: "appearance", title: "外观", icon: Palette, group: "", keywords: "主题 浅色 深色 跟随系统 明暗 窗口 缩放 字号 字体 界面字体 聊天字体 代码字体 终端字体 编辑器字号 导航栏 自动换行" },
   { id: "plugins", title: "插件", icon: LayoutGrid, group: "", keywords: "扩展 本机集成 ACP 适配器 接口" },
   { id: "agents", title: "智能体", icon: Bot, group: "智能体", keywords: "打开方式 默认 权限 命令 参数 环境变量 聊天 终端 检测 安装 CLI 自动审批 休眠 模型" },
-  { id: "providers", title: "AI 提供商账户", icon: UserRoundCog, group: "智能体", keywords: "登录 账户 环境变量" },
+  { id: "providers", title: "AI 提供商账户", icon: UserRoundCog, group: "智能体", keywords: "登录 账户 环境变量 自动查询 余额 额度 配额" },
   { id: "bots", title: "机器人", icon: CircleEllipsis, group: "智能体", keywords: "Bots 角色 指令" },
-  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿 附件 Side Question 旁聊 追问 默认智能体 模型 Agent" },
+  { id: "chat", title: "聊天与输入", icon: MessageSquare, group: "智能体", keywords: "发送 热键 快捷键 草稿 附件 预测消息 Tab 建议 补全 Side Question 旁聊 追问 默认智能体 模型 Agent" },
   { id: "teamwork", title: "编排", icon: Network, group: "智能体", keywords: "团队 协作 流水线" },
   { id: "workflows", title: "自动化", icon: CalendarClock, group: "智能体", keywords: "工作流 DAG" },
   { id: "browser", title: "浏览器", icon: Globe, group: "智能体", keywords: "网页 预览" },
@@ -344,6 +344,12 @@ function Preferences({ page, go, projectId }: {
         <select value={prefs.sendWithMod ? "mod" : "enter"} onChange={e => configure({ sendWithMod: e.target.value === "mod" })}>
           <option value="enter">Enter</option><option value="mod">Ctrl + Enter</option>
         </select></label>
+      <ToggleRow title="显示预测消息" value={prefs.showPromptSuggestions}
+        description="根据对话内容预测你的下一条消息。按 Tab 键即可接受。"
+        onChange={showPromptSuggestions => configure({ showPromptSuggestions })}/>
+      {prefs.showPromptSuggestions && <ToggleRow title="使用 Codex 模型预测" value={prefs.sampleCodexSuggestions}
+        description="在支持的 Codex 互动聊天中，回复完成后额外请求一次预测，可能消耗额度。其他情况使用本机建议。"
+        onChange={sampleCodexSuggestions => configure({ sampleCodexSuggestions })}/>}
       <div className="pref-row">
         <div><h3>Side Question 默认智能体与模型</h3>
           <p>只列出支持只读追问的智能体。模型留空时使用该智能体的默认值。</p></div>
@@ -367,6 +373,20 @@ function Preferences({ page, go, projectId }: {
     </>}
     {page === "providers" && <>
       <div className="pref-row"><p>Flow 使用本机 CLI 已登录的账户。可在终端登录，或选择智能体设置独立的环境变量。</p></div>
+      <ToggleRow title="自动查询账户余额和额度" value={prefs.autoRefreshQuotas}
+        description="定期查询支持此功能的账户。剩余额度不超过 10% 或余额耗尽时，在聊天区提醒。关闭后仍可在底栏「本机」手动刷新。"
+        onChange={autoRefreshQuotas => configure({ autoRefreshQuotas })}/>
+      <label className="pref-row">
+        <div>
+          <h3>额度百分比显示方式</h3>
+          <p>切换状态栏与智能体调度面板中各配额窗口的百分比基准，也可在底栏直接点击切换。</p>
+        </div>
+        <select value={prefs.quotaDisplay}
+          onChange={e => configure({ quotaDisplay: e.target.value === "remaining" ? "remaining" : "used" })}>
+          <option value="used">已用比例</option>
+          <option value="remaining">剩余比例</option>
+        </select>
+      </label>
       {installed.map(a => <LinkRow key={a.providerId} name={a.displayName} icon={<AgentIcon id={a.providerId}/>}
         onClick={() => go("agents", a.providerId)}/>)}
       <LinkRow name="打开终端" icon={<SquareTerminal/>} onClick={() => leave(() => report(newTerminal()))}/>
