@@ -24,7 +24,7 @@ const QUICK_REJECT_REASONS = [
 
 export const useTicketReview = create<{
   target?: { wtId: string; ticketId: string };
-  uiTarget?: { projectId: string; ticketId: string; create: boolean };
+  uiTarget?: { projectId: string; ticketId?: string; itemId?: string; create: boolean };
 }>(() => ({}));
 
 export function TicketUiReviews({ ticket, disabled }: { ticket: TeamTicketRecord; disabled?: boolean }) {

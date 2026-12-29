@@ -635,6 +635,12 @@ export type FlowCommand =
       limit?: number;
     }
   | {
+      type: "uiReview.artifact.read";
+      projectId: string;
+      worktreeId?: string;
+      source: UiReviewCaptureSource;
+    }
+  | {
       type: "uiReview.capture";
       projectId: string;
       worktreeId?: string;
@@ -1062,6 +1068,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "uiReview.decide": { item: UiReviewItemRecord };
   "uiReview.image.read": { image: ChatImage; images?: UiReviewFrameImage[] };
   "uiReview.artifacts.scan": { worktreeId: string; artifacts: UiReviewArtifactCandidate[]; truncated: boolean };
+  "uiReview.artifact.read": { image: ChatImage; sourcePath: string };
   "uiReview.capture": { item: UiReviewItemRecord; capturedCount: number };
   "uiReview.seedDemo": { items: UiReviewItemRecord[] };
   "ticket.temp.create": { tempTicket: LocalTempTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };

@@ -641,6 +641,29 @@ describe("local UI reviews", () => {
       sources: [{ relativePath: "valid.png" }],
     })).rejects.toThrow(/工作区/);
 
+    // Safe single-artifact read for workspace thumbnails & lightbox previews
+    expect(await run({
+      type: "uiReview.artifact.read",
+      projectId: pid,
+      worktreeId: wtId,
+      source: { relativePath: "valid.png" },
+    })).toEqual({
+      sourcePath: "valid.png",
+      image: { ...png, name: "valid.png" },
+    });
+    await expect(run({
+      type: "uiReview.artifact.read",
+      projectId: pid,
+      worktreeId: wtId,
+      source: { relativePath: "../secret-outside.png" },
+    })).rejects.toThrow(/工作区/);
+    await expect(run({
+      type: "uiReview.artifact.read",
+      projectId: pid,
+      worktreeId: wtId,
+      source: { relativePath: "fake.png" },
+    })).rejects.toThrow(/格式/);
+
     expect(items()).toHaveLength(beforeCount);
   });
 });

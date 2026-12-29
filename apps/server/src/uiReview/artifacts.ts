@@ -44,6 +44,7 @@ const MAX_SCAN_LIMIT = 200;
 const IMAGE_PATH_PATTERN = /(?:^|[\s"'`(,=:[{])((?:\.[\\/])?[A-Za-z0-9_.\u4e00-\u9fff-]+(?:[\\/][A-Za-z0-9_.\u4e00-\u9fff-]+)*\.(?:png|jpe?g|webp))(?=$|[\s"'`),:;\]}!?])/gi;
 
 type ScanCommand = Extract<FlowCommand, { type: "uiReview.artifacts.scan" }>;
+type ReadArtifactCommand = Extract<FlowCommand, { type: "uiReview.artifact.read" }>;
 type CaptureCommand = Extract<FlowCommand, { type: "uiReview.capture" }>;
 
 function normalizeRelativePath(raw: string): string {
@@ -347,6 +348,34 @@ export async function scanUiReviewArtifacts(
     worktreeId: wt.id,
     artifacts: all.slice(0, limit),
     truncated,
+  };
+}
+
+export async function readUiReviewArtifact(
+  store: FlowSqliteStore,
+  cmd: ReadArtifactCommand
+): Promise<FlowCommandResultMap["uiReview.artifact.read"]> {
+  const { projectId, source } = cmd;
+  if (!store.getProject(projectId)) throw new Error("找不到该项目");
+  const hasPath = source?.relativePath !== undefined;
+  const hasSessionImage = source?.sessionImage !== undefined;
+  if (!source || hasPath === hasSessionImage) {
+    throw new Error("必须且只能指定工作区相对路径或会话图片");
+  }
+  if (hasPath) {
+    const wt = resolveWorktree(store, projectId, cmd.worktreeId);
+    const { image, normalizedPath } = await readSafeWorkspaceImage(wt.path, source.relativePath!);
+    return { image, sourcePath: normalizedPath };
+  }
+  const ref = source.sessionImage!;
+  if (typeof ref.sessionId !== "string" || typeof ref.messageId !== "string" ||
+      !Number.isInteger(ref.imageIndex) || ref.imageIndex < 0) {
+    throw new Error("会话图片引用无效");
+  }
+  const image = store.readSessionImage(projectId, ref.sessionId, ref.messageId, ref.imageIndex);
+  return {
+    image,
+    sourcePath: `session://${ref.sessionId}/${ref.messageId}#${ref.imageIndex}`,
   };
 }
 

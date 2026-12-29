@@ -53,7 +53,7 @@ import { TicketService } from "./tickets/ticketService.js";
 import { EpicAutoRunner } from "./tickets/epicAutoRunner.js";
 import { EpicDeliveryService } from "./tickets/epicDeliveryService.js";
 import { HubClient } from "./hub/hubClient.js";
-import { captureUiReviewArtifacts, scanUiReviewArtifacts } from "./uiReview/artifacts.js";
+import { captureUiReviewArtifacts, readUiReviewArtifact, scanUiReviewArtifacts } from "./uiReview/artifacts.js";
 
 export interface FlowServerOptions {
   dataDir: string;
@@ -1158,6 +1158,8 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return store.readUiReviewImage(cmd) as FlowCommandResultMap[C["type"]];
       case "uiReview.artifacts.scan":
         return await scanUiReviewArtifacts(store, cmd) as FlowCommandResultMap[C["type"]];
+      case "uiReview.artifact.read":
+        return await readUiReviewArtifact(store, cmd) as FlowCommandResultMap[C["type"]];
       case "uiReview.capture":
         return await captureUiReviewArtifacts(store, cmd) as FlowCommandResultMap[C["type"]];
       case "uiReview.seedDemo":
