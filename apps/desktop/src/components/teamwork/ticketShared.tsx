@@ -54,6 +54,41 @@ export function ticketBrief(ticket: TeamTicketRecord) {
   ].filter(Boolean).join("\n");
 }
 
+export interface TicketClaimState {
+  canStart: boolean;
+  canClaim: boolean;
+  waiting: string[];
+  otherOwner: boolean;
+  reason?: string;
+}
+
+export function getTicketClaimState(
+  ticket: TeamTicketRecord,
+  siblings: TeamTicketRecord[],
+  hub: { paired?: boolean; self?: TeamMemberRecord },
+  worktrees: WorktreeRecord[],
+): TicketClaimState {
+  const mine = isAssignedTo(ticket.assignee, hub.self);
+  const localCheckout = worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
+  const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
+  const canStart = ticket.status === "open" || (ticket.status === "in_progress" && mine && !localCheckout);
+  const otherOwner = Boolean(hub.paired && !mine && ticket.assignee);
+  const canClaim = canStart && waiting.length === 0 && !otherOwner;
+  let reason: string | undefined;
+  if (!canStart) {
+    reason = ticket.status === "done"
+      ? "单子已完成"
+      : ticket.status === "in_review"
+        ? "单子待验收"
+        : "单子已在开发中";
+  } else if (otherOwner) {
+    reason = "请由指定负责人开工，或先改派";
+  } else if (waiting.length) {
+    reason = "请先完成前置单 " + waiting.join("、");
+  }
+  return { canStart, canClaim, waiting, otherOwner, reason };
+}
+
 export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecord) {
   const base = worktreeForProject(ticket.projectId, fallbackWt);
   if (!base) throw new Error("找不到该单子所属项目的工作区");
@@ -76,6 +111,76 @@ export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: Worktre
   openChat(worktree.id, session.id);
   const buffers = useBuffers.getState();
   if (!buffers.prompts[session.id]) buffers.setPrompt(session.id, { text, attachments: [] });
+}
+
+export interface BatchClaimResult {
+  claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: { id: string } }>;
+  failed: Array<{ projectId: string; ticketId: string; reason: string }>;
+}
+
+export async function batchClaimTickets(
+  tickets: TeamTicketRecord[],
+  fallbackWt?: WorktreeRecord,
+): Promise<BatchClaimResult> {
+  const byProject = new Map<string, TeamTicketRecord[]>();
+  for (const ticket of tickets) {
+    const group = byProject.get(ticket.projectId);
+    if (group) group.push(ticket);
+    else byProject.set(ticket.projectId, [ticket]);
+  }
+
+  const fallbackDraft = desk().createDraft(flow().snapshot);
+  const fallbackAgent = {
+    providerId: fallbackDraft.providerId,
+    ...(fallbackDraft.providerId === "codex" && fallbackDraft.fast ? { fast: true } : {}),
+  };
+
+  const claimed: BatchClaimResult["claimed"] = [];
+  const failed: BatchClaimResult["failed"] = [];
+
+  for (const [projectId, group] of byProject) {
+    const base = worktreeForProject(projectId, fallbackWt);
+    if (!base) {
+      for (const ticket of group) {
+        failed.push({ projectId, ticketId: ticket.id, reason: "找不到该单子所属项目的工作区" });
+      }
+      continue;
+    }
+    try {
+      const result = await flow().dispatchCommand({
+        type: "ticket.claim.batch",
+        projectId,
+        ticketIds: group.map(t => t.id),
+        baseWorktreeId: base.id,
+        ...fallbackAgent,
+      });
+      claimed.push(...result.claimed);
+      for (const item of result.failed) {
+        failed.push({ projectId, ticketId: item.ticketId, reason: item.reason });
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      for (const ticket of group) {
+        failed.push({ projectId, ticketId: ticket.id, reason });
+      }
+    }
+  }
+
+  const buffers = useBuffers.getState();
+  for (const item of claimed) {
+    if (!item.session || !item.worktree) continue;
+    desk().open(item.worktree.id, { kind: "session", id: item.session.id });
+    if (!buffers.prompts[item.session.id]) {
+      let logs = "";
+      try { logs = await textLogs(item.ticket); } catch { /* ignore attachment read failure */ }
+      const text = ticketBrief(item.ticket) + logs;
+      if (!useBuffers.getState().prompts[item.session.id]) {
+        useBuffers.getState().setPrompt(item.session.id, { text, attachments: [] });
+      }
+    }
+  }
+
+  return { claimed, failed };
 }
 
 export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecord, review = false) {

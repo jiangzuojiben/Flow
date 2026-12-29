@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, BookOpen, CheckSquare, ChevronDown, ChevronRight, Columns3, GitBranch, LoaderCircle,
   Paperclip, Pause, Play, Plus, RefreshCw, Search, Table2, Tickets, X,
@@ -19,9 +19,43 @@ import { EpicDeliveryControls } from "./EpicLandDialog";
 import { TicketDrawer } from "./TicketDrawer";
 import { setTicketStatus } from "./TicketReview";
 import {
-  enterTicket, InlineAssigneeCell, isMineTicket, PRIORITIES, ProjectBadge, startTicket,
-  STATUS_KEYS, STATUS_LABELS, TicketAgentBadge, ticketKey, worktreeForProject,
+  batchClaimTickets, enterTicket, getTicketClaimState, InlineAssigneeCell, isMineTicket, PRIORITIES, ProjectBadge,
+  startTicket, STATUS_KEYS, STATUS_LABELS, TicketAgentBadge, ticketKey, worktreeForProject,
 } from "./ticketShared";
+
+function TriCheckbox({
+  checked,
+  indeterminate,
+  disabled,
+  ariaLabel,
+  title,
+  onChange,
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  disabled?: boolean;
+  ariaLabel: string;
+  title?: string;
+  onChange: () => void;
+}) {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = Boolean(indeterminate && !checked);
+  }, [checked, indeterminate]);
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      className="bitable-checkbox"
+      aria-label={ariaLabel}
+      title={title}
+      checked={checked}
+      disabled={disabled}
+      onClick={e => e.stopPropagation()}
+      onChange={onChange}
+    />
+  );
+}
 
 type ViewMode = "table" | "kanban";
 type ViewPreset = "all" | "mine" | "review" | "temp";
@@ -65,6 +99,8 @@ export function TicketBoard({
   const [syncing, setSyncing] = useState(false);
   const [busyTicketKey, setBusyTicketKey] = useState<string | null>(null);
   const [busyEpicKey, setBusyEpicKey] = useState<string | null>(null);
+  const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
+  const [batchClaiming, setBatchClaiming] = useState(false);
 
   // Collapsible states
   const [collapsedEpics, setCollapsedEpics] = useState<Record<string, boolean>>({});
@@ -251,6 +287,91 @@ export function TicketBoard({
     }
     return map;
   }, [tickets]);
+
+  const claimStateByKey = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof getTicketClaimState>>();
+    for (const t of filteredTickets) {
+      const siblings = siblingsByEpic.get(`${t.projectId}:${t.epicId}`) ?? [t];
+      map.set(ticketKey(t), getTicketClaimState(t, siblings, hub, snap.worktrees));
+    }
+    return map;
+  }, [filteredTickets, siblingsByEpic, hub, snap.worktrees]);
+
+  const visibleClaimableTickets = useMemo(
+    () => filteredTickets.filter(t => claimStateByKey.get(ticketKey(t))?.canClaim),
+    [filteredTickets, claimStateByKey]
+  );
+
+  const visibleClaimableKeySet = useMemo(
+    () => new Set(visibleClaimableTickets.map(ticketKey)),
+    [visibleClaimableTickets]
+  );
+
+  const selectedKeySet = useMemo(
+    () => new Set(selectedKeys.filter(k => visibleClaimableKeySet.has(k))),
+    [selectedKeys, visibleClaimableKeySet]
+  );
+
+  const selectedClaimableTickets = useMemo(
+    () => visibleClaimableTickets.filter(t => selectedKeySet.has(ticketKey(t))),
+    [visibleClaimableTickets, selectedKeySet]
+  );
+
+  const toggleSelectTicket = (key: string) => {
+    if (!visibleClaimableKeySet.has(key)) return;
+    setSelectedKeys(prev => {
+      const cleaned = prev.filter(k => visibleClaimableKeySet.has(k));
+      return cleaned.includes(key) ? cleaned.filter(k => k !== key) : [...cleaned, key];
+    });
+  };
+
+  const toggleSelectTickets = (keys: string[]) => {
+    const valid = keys.filter(k => visibleClaimableKeySet.has(k));
+    if (!valid.length) return;
+    setSelectedKeys(prev => {
+      const cleaned = prev.filter(k => visibleClaimableKeySet.has(k));
+      const allSelected = valid.every(k => cleaned.includes(k));
+      if (allSelected) {
+        const drop = new Set(valid);
+        return cleaned.filter(k => !drop.has(k));
+      }
+      const merged = new Set(cleaned);
+      for (const k of valid) merged.add(k);
+      return [...merged];
+    });
+  };
+
+  const selectAllVisibleClaimable = () => {
+    setSelectedKeys(visibleClaimableTickets.map(ticketKey));
+  };
+
+  const clearBatchSelection = () => {
+    setSelectedKeys([]);
+  };
+
+  const runBatchClaim = async () => {
+    if (batchClaiming || !selectedClaimableTickets.length) return;
+    setBatchClaiming(true);
+    try {
+      const targets = selectedClaimableTickets;
+      const { claimed, failed } = await batchClaimTickets(targets, wt);
+      if (claimed.length) {
+        const claimedKeySet = new Set(claimed.map(c => ticketKey(c.ticket)));
+        setSelectedKeys(prev => prev.filter(k => !claimedKeySet.has(k)));
+      }
+      if (claimed.length && !failed.length) {
+        notice(`已批量认领 ${claimed.length} 张单子（${claimed.map(c => c.ticket.id).join("、")}），已分别准备隔离工作区与会话`);
+      } else if (claimed.length && failed.length) {
+        const firstFail = failed[0];
+        notice(`已批量认领 ${claimed.length} 张单子，${failed.length} 张未能认领（${firstFail.ticketId}：${firstFail.reason}）`);
+      } else if (failed.length) {
+        const firstFail = failed[0];
+        throw new Error(`批量认领失败（${firstFail.ticketId}：${firstFail.reason}）`);
+      }
+    } finally {
+      setBatchClaiming(false);
+    }
+  };
 
   const sortedEpics = useMemo(() => {
     return epics.toSorted((a, b) => {
@@ -565,16 +686,14 @@ export function TicketBoard({
   const renderPrimaryAction = (ticket: TeamTicketRecord, siblings: TeamTicketRecord[]) => {
     const key = ticketKey(ticket);
     const busy = busyTicketKey === key;
-    const mine = isAssignedTo(ticket.assignee, hub.self);
     const localCheckout = snap.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
     const previewWt = resolveTicketPreviewWorktree(ticket, snap);
     const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
     const isPreviewingThis = Boolean(previewWt && activePreview?.sourceWorktreeId === previewWt.id);
     const isPreviewingOther = Boolean(previewWt && activePreview && activePreview.sourceWorktreeId !== previewWt.id);
     const otherSource = isPreviewingOther && activePreview ? previewSourceInfo(snap, activePreview) : undefined;
-    const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
-    const canStart = ticket.status === "open" || (ticket.status === "in_progress" && mine && !localCheckout);
-    const otherOwner = hub.paired && !mine && !!ticket.assignee;
+    const claimState = claimStateByKey.get(key) ?? getTicketClaimState(ticket, siblings, hub, snap.worktrees);
+    const { canStart, waiting, otherOwner } = claimState;
     const canReview = ticket.status === "in_review" || (ticket.uiVerify && ticket.uiVerify.mode !== "none");
 
     return <div className="bitable-actions-cell" onClick={e => e.stopPropagation()}>
@@ -610,7 +729,7 @@ export function TicketBoard({
         <button
           type="button"
           className="bitable-action-btn is-primary"
-          disabled={busy || !!waiting.length || otherOwner}
+          disabled={busy || batchClaiming || !!waiting.length || otherOwner}
           title={otherOwner ? "请由指定负责人开工，或先改派" : waiting.length ? "请先完成前置单 " + waiting.join("、") : undefined}
           onClick={() => report(runTicketAction(ticket, () => startTicket(ticket, wt)))}
         >
@@ -773,6 +892,41 @@ export function TicketBoard({
       </span>
     </div>
 
+    {preset !== "temp" && selectedClaimableTickets.length > 0 && (
+      <div className="ticket-batch-bar" role="region" aria-label="批量认领操作栏">
+        <span className="ticket-batch-count">
+          已选 <strong>{selectedClaimableTickets.length}</strong> 张可认领单子
+        </span>
+        <button
+          type="button"
+          className="primary"
+          disabled={batchClaiming || busyTicketKey !== null}
+          onClick={() => report(runBatchClaim())}
+        >
+          {batchClaiming ? <LoaderCircle size={13} className="animate-spin"/> : <Play size={12}/>}
+          <span>{batchClaiming ? "批量认领中…" : `批量认领开工 (${selectedClaimableTickets.length})`}</span>
+        </button>
+        {selectedClaimableTickets.length < visibleClaimableTickets.length && (
+          <button
+            type="button"
+            className="secondary"
+            disabled={batchClaiming}
+            onClick={selectAllVisibleClaimable}
+          >
+            全选可认领 ({visibleClaimableTickets.length})
+          </button>
+        )}
+        <button
+          type="button"
+          className="feishu-filter-reset"
+          disabled={batchClaiming}
+          onClick={clearBatchSelection}
+        >
+          取消选择
+        </button>
+      </div>
+    )}
+
     {creatingTemp && <TempTicketDialog wt={wt} close={() => setCreatingTemp(false)}/>}
     {selectedTemp && <TempTicketDialog wt={wt} temp={selectedTemp} close={() => setSelectedRef(null)}/>}
     {quickDialogSeed && (
@@ -879,6 +1033,18 @@ export function TicketBoard({
                 <table className="bitable-table">
                   <thead>
                     <tr>
+                      <th className="col-select">
+                        <TriCheckbox
+                          ariaLabel="全选当前可认领单子"
+                          title={visibleClaimableTickets.length
+                            ? `全选当前可见的 ${visibleClaimableTickets.length} 张可认领单子`
+                            : "当前没有可认领的单子"}
+                          checked={visibleClaimableTickets.length > 0 && selectedClaimableTickets.length === visibleClaimableTickets.length}
+                          indeterminate={selectedClaimableTickets.length > 0 && selectedClaimableTickets.length < visibleClaimableTickets.length}
+                          disabled={batchClaiming || visibleClaimableTickets.length === 0}
+                          onChange={() => toggleSelectTickets(visibleClaimableTickets.map(ticketKey))}
+                        />
+                      </th>
                       <th className="col-id">单号</th>
                       <th className="col-title">标题</th>
                       {scope === "all" && <th className="col-project">项目</th>}
@@ -898,12 +1064,26 @@ export function TicketBoard({
                     const collapsed = !!collapsedEpics[eKey];
                     const doneCount = siblings.filter(t => t.status === "done").length;
                     const pct = siblings.length ? Math.round((doneCount / siblings.length) * 100) : 0;
-                    const colSpan = scope === "all" ? 8 : 7;
+                    const colSpan = scope === "all" ? 9 : 8;
+                    const epicClaimableKeys = shown
+                      .filter(t => claimStateByKey.get(ticketKey(t))?.canClaim)
+                      .map(ticketKey);
+                    const epicSelectedCount = epicClaimableKeys.filter(k => selectedKeySet.has(k)).length;
 
                     return <tbody key={eKey} className="bitable-epic-group">
                       <tr className="bitable-group-row">
                         <td colSpan={colSpan}>
                           <div className="bitable-group-bar">
+                            {epicClaimableKeys.length > 0 && (
+                              <TriCheckbox
+                                ariaLabel={`全选 ${epic.id} 可认领单子`}
+                                title={`选择 ${epic.id} 下 ${epicClaimableKeys.length} 张可认领单子`}
+                                checked={epicSelectedCount === epicClaimableKeys.length}
+                                indeterminate={epicSelectedCount > 0 && epicSelectedCount < epicClaimableKeys.length}
+                                disabled={batchClaiming}
+                                onChange={() => toggleSelectTickets(epicClaimableKeys)}
+                              />
+                            )}
                             <button
                               type="button"
                               className="bitable-group-toggle"
@@ -933,15 +1113,18 @@ export function TicketBoard({
                         </td>
                       </tr>
                       {!collapsed && shown.map(ticket => {
-                        const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
+                        const tKey = ticketKey(ticket);
+                        const claimState = claimStateByKey.get(tKey) ?? getTicketClaimState(ticket, siblings, hub, snap.worktrees);
+                        const waiting = claimState.waiting;
                         const checkedCount = ticket.acceptance.filter(i => i.checked).length;
                         const isSelected = activeTicket?.projectId === ticket.projectId && activeTicket?.id === ticket.id;
+                        const isBatchChecked = selectedKeySet.has(tKey);
 
                         return <tr
-                          key={ticketKey(ticket)}
+                          key={tKey}
                           id={`formal-${ticket.projectId}-${ticket.id}`}
                           tabIndex={0}
-                          className={"bitable-row" + (isSelected ? " is-selected" : "")}
+                          className={"bitable-row" + (isSelected ? " is-selected" : "") + (isBatchChecked ? " is-batch-checked" : "")}
                           onClick={() => setSelectedRef({ projectId: ticket.projectId, ticketId: ticket.id })}
                           onKeyDown={e => {
                             if (e.key === "Enter" && e.target === e.currentTarget) {
@@ -949,6 +1132,17 @@ export function TicketBoard({
                             }
                           }}
                         >
+                          <td className="col-select" onClick={e => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              className="bitable-checkbox"
+                              aria-label={`选择认领 ${ticket.id}`}
+                              title={claimState.canClaim ? `勾选以批量认领 ${ticket.id}` : claimState.reason}
+                              checked={isBatchChecked}
+                              disabled={!claimState.canClaim || batchClaiming}
+                              onChange={() => toggleSelectTicket(tKey)}
+                            />
+                          </td>
                           <td className="col-id">
                             <div className="bitable-id-cell">
                               <code>{ticket.id}</code>
@@ -1043,7 +1237,7 @@ export function TicketBoard({
                   {/* Quick inline create footer row */}
                   <tfoot>
                     <tr className="bitable-quick-row">
-                      <td colSpan={scope === "all" ? 8 : 7}>
+                      <td colSpan={scope === "all" ? 9 : 8}>
                         {!inlineOpen ? (
                           <button type="button" className="bitable-quick-trigger" onClick={() => openInlineCreate()}>
                             <Plus size={14}/>
@@ -1177,6 +1371,10 @@ export function TicketBoard({
                       const pa = PRIORITIES.indexOf(a.priority) - PRIORITIES.indexOf(b.priority);
                       return pa !== 0 ? pa : b.updatedAt.localeCompare(a.updatedAt);
                     });
+                  const colClaimableKeys = colTickets
+                    .filter(t => claimStateByKey.get(ticketKey(t))?.canClaim)
+                    .map(ticketKey);
+                  const colSelectedCount = colClaimableKeys.filter(k => selectedKeySet.has(k)).length;
                   const isDropTarget = dropColumn === colStatus;
 
                   return <section
@@ -1214,6 +1412,16 @@ export function TicketBoard({
                     }}
                   >
                     <header className="kanban-col-header">
+                      {colClaimableKeys.length > 0 && (
+                        <TriCheckbox
+                          ariaLabel={`全选${STATUS_LABELS[colStatus]}列可认领单子`}
+                          title={`选择${STATUS_LABELS[colStatus]}列全部 ${colClaimableKeys.length} 张可认领单子`}
+                          checked={colSelectedCount === colClaimableKeys.length}
+                          indeterminate={colSelectedCount > 0 && colSelectedCount < colClaimableKeys.length}
+                          disabled={batchClaiming}
+                          onChange={() => toggleSelectTickets(colClaimableKeys)}
+                        />
+                      )}
                       <span className="kanban-status-dot" data-status={colStatus}/>
                       <strong>{STATUS_LABELS[colStatus]}</strong>
                       <span className="kanban-col-count">{colTickets.length}</span>
@@ -1231,21 +1439,22 @@ export function TicketBoard({
 
                     <div className="kanban-col-cards">
                       {colTickets.map(ticket => {
+                        const tKey = ticketKey(ticket);
                         const siblings = siblingsByEpic.get(`${ticket.projectId}:${ticket.epicId}`) ?? [];
-                        const waiting = ticket.dependsOn.filter(
-                          dep => !siblings.some(s => s.id === dep && s.status === "done")
-                        );
+                        const claimState = claimStateByKey.get(tKey) ?? getTicketClaimState(ticket, siblings, hub, snap.worktrees);
+                        const waiting = claimState.waiting;
                         const checkedCount = ticket.acceptance.filter(i => i.checked).length;
                         const mine = isAssignedTo(ticket.assignee, hub.self);
                         const isSelected =
                           activeTicket?.projectId === ticket.projectId && activeTicket?.id === ticket.id;
+                        const isBatchChecked = selectedKeySet.has(tKey);
 
                         return <article
-                          key={ticketKey(ticket)}
+                          key={tKey}
                           id={`formal-${ticket.projectId}-${ticket.id}`}
                           draggable
                           tabIndex={0}
-                          className={"kanban-card" + (isSelected ? " is-selected" : "")}
+                          className={"kanban-card" + (isSelected ? " is-selected" : "") + (isBatchChecked ? " is-batch-checked" : "")}
                           onDragStart={e => {
                             const ref = { projectId: ticket.projectId, ticketId: ticket.id };
                             draggingRef.current = ref;
@@ -1264,6 +1473,18 @@ export function TicketBoard({
                           }}
                         >
                           <div className="kanban-card-top">
+                            {claimState.canClaim && (
+                              <input
+                                type="checkbox"
+                                className="bitable-checkbox"
+                                aria-label={`选择认领 ${ticket.id}`}
+                                title={`勾选以批量认领 ${ticket.id}`}
+                                checked={isBatchChecked}
+                                disabled={batchClaiming}
+                                onClick={e => e.stopPropagation()}
+                                onChange={() => toggleSelectTicket(tKey)}
+                              />
+                            )}
                             <span className="ticket-priority" data-priority={ticket.priority}>{ticket.priority}</span>
                             <code>{ticket.id}</code>
                             {scope === "all" && <ProjectBadge projectId={ticket.projectId}/>}

@@ -376,7 +376,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         cmd.type === "team.room.send" ? store.getTeamRoom(cmd.roomId)?.worktreeId :
         "sessionId" in cmd && cmd.sessionId ? store.getAgentSession(cmd.sessionId)?.worktreeId : undefined;
       ensureGitIdle(id);
-      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim") &&
+      if (((cmd.type === "ticket.epic.autorun" && cmd.action === "start") || cmd.type === "ticket.claim" || cmd.type === "ticket.claim.batch") &&
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
@@ -1175,6 +1175,8 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.createTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.claim":
         return await tickets.claimTicket(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.claim.batch":
+        return await tickets.claimTicketsBatch(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.update":
         return await tickets.updateTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.delete":

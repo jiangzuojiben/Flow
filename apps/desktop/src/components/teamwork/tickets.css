@@ -131,6 +131,26 @@
 .feishu-filter-reset:hover, .feishu-link-btn:hover { background: #ffffff0f; color: #cae0ff; }
 .feishu-summary-count { font-size: 11px; color: #8c8c8c; font-variant-numeric: tabular-nums; }
 
+/* Batch Claim Action Bar */
+.ticket-batch-bar {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 6px 14px; border-bottom: 1px solid #355078; background: #192434;
+}
+.ticket-batch-count {
+  font-size: 12px; color: #cde2ff; font-variant-numeric: tabular-nums; margin-right: 4px;
+}
+.ticket-batch-count strong { color: #fff; font-weight: 650; }
+.ticket-batch-bar :is(.primary,.secondary) {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px;
+  font-size: 12px; border-radius: 6px;
+}
+
+.bitable-checkbox {
+  width: 14px; height: 14px; margin: 0; accent-color: #6ea6ff; cursor: pointer; flex: none;
+  vertical-align: middle;
+}
+.bitable-checkbox:disabled { cursor: not-allowed; opacity: 0.32; }
+
 /* Main Split Layout (Table/Kanban + Right Side Drawer) */
 .ticket-board-body {
   display: flex; flex: 1; min-width: 0; min-height: 0; position: relative; overflow: hidden;
@@ -164,7 +184,8 @@
   user-select: none;
 }
 .bitable-table thead th:last-child { border-right: 0; }
-.bitable-table .col-id { width: 114px; padding-left: 14px; }
+.bitable-table .col-select { width: 34px; padding-left: 12px; padding-right: 4px; text-align: center; }
+.bitable-table .col-id { width: 114px; padding-left: 10px; }
 .bitable-table .col-title { width: auto; }
 .bitable-table .col-project { width: 112px; }
 .bitable-table .col-priority { width: 78px; }
@@ -323,11 +344,13 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   cursor: pointer; transition: background 60ms;
 }
 .bitable-row:hover { background: #1d2026; }
+.bitable-row.is-batch-checked { background: #1c2635; }
+.bitable-row.is-batch-checked:hover { background: #212e40; }
 .bitable-row.is-selected { background: #222a36; box-shadow: inset 2px 0 0 #70a5f9; }
 .bitable-row td {
   padding: 4px 10px; vertical-align: middle; border-right: 1px solid #1f1f1f; min-width: 0;
 }
-.bitable-row td:first-child { padding-left: 14px; }
+.bitable-row td.col-select { padding-left: 12px; padding-right: 4px; text-align: center; }
 .bitable-row td:last-child { border-right: 0; padding-right: 14px; }
 
 .bitable-id-cell { display: flex; align-items: center; gap: 5px; min-width: 0; }
@@ -469,6 +492,7 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 }
 .kanban-card:hover { border-color: #4b5260; background: #262930; }
 .kanban-card:active { cursor: grabbing; }
+.kanban-card.is-batch-checked { border-color: #5b8ee0; background: #1f2938; }
 .kanban-card.is-selected { border-color: #70a5f9; background: #232b38; box-shadow: 0 0 0 1px #70a5f955; }
 .kanban-card-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .kanban-card-top code { font: 550 11px var(--font-mono); color: #aeb6c2; }

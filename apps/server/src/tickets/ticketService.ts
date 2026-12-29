@@ -796,78 +796,168 @@ export class TicketService {
     return { epics: data.epics, tickets };
   }
 
+  private async prepareTicketClaim(
+    project: ProjectRecord,
+    data: TicketData,
+    current: TeamTicketRecord,
+    base: WorktreeRecord,
+    cmd: Pick<
+      Command<"ticket.claim">,
+      "assignee" | "startChat" | "providerId" | "model" | "effort" | "fast" | "botId"
+    >,
+    preferTicketSpec: boolean,
+  ) {
+    assertDependenciesDone(data, current.dependsOn);
+    if (current.status === "done" || current.status === "in_review") throw new Error("此单已提交验收或完成");
+    const self = this.store.teamHub.self;
+    const assignee = this.remote ? current.assignee || this.name : cmd.assignee?.trim() || this.name;
+    if (this.remote && current.assignee && ![self?.id, self?.handle, "@" + self?.handle, this.name].includes(current.assignee)) {
+      throw new Error(`此单已指派给 ${current.assignee}，请先改派`);
+    }
+    if (!this.remote && current.status === "in_progress" && current.assignee && current.assignee !== assignee) {
+      throw new Error(`${current.id} 已由 ${current.assignee} 认领`);
+    }
+    const checkouts = this.store.listWorktreesForProject(project.id);
+    let worktree = checkouts.find(w => w.id === current.worktreeId && w.status !== "archived" &&
+      existsSync(w.path) && (!project.isGitRepo || !w.isMainCheckout && existsSync(join(w.path, ".git"))));
+    if (worktree && project.isGitRepo) {
+      const info = await this.worktrees.inspectWorkspace(worktree.path);
+      if (!info.isGitRepo || info.defaultBranch !== current.branch) worktree = undefined;
+    }
+    let createdWorktree: WorktreeRecord | undefined;
+    let createdSession: AgentSessionRecord | undefined;
+    try {
+      if (!worktree && project.isGitRepo) {
+        createdWorktree = await this.worktrees.createIsolatedWorktree({
+          project, name: `ticket-${current.id.toLowerCase()}`, parentWorktreeId: base.id,
+          baseRef: base.branch, comment: current.title,
+        });
+        this.store.insertWorktree(createdWorktree);
+        worktree = createdWorktree;
+      }
+      worktree ??= base;
+      let session = current.sessionId ? this.store.getAgentSession(current.sessionId) : undefined;
+      if (session?.worktreeId !== worktree.id) session = undefined;
+      if (!session && cmd.startChat !== false) {
+        const spec = current.agentSpec;
+        const hasSpec = Boolean(spec?.providerId || spec?.botId);
+        const requestedBotId = preferTicketSpec && hasSpec ? spec?.botId : (cmd.botId ?? spec?.botId);
+        const bot = requestedBotId ? this.store.getRoleBot(requestedBotId) : undefined;
+        const targetProvider = preferTicketSpec && hasSpec
+          ? (spec?.providerId ?? bot?.providerId)
+          : (cmd.providerId ?? spec?.providerId ?? bot?.providerId);
+        const providerId = this.provider(targetProvider, preferTicketSpec ? (!targetProvider || hasSpec) : !cmd.providerId);
+        const providerMatched = !targetProvider || providerId === targetProvider;
+        const model = preferTicketSpec && hasSpec
+          ? (providerMatched ? (spec?.model ?? bot?.model) : undefined)
+          : (cmd.model ?? (providerMatched ? (spec?.model ?? bot?.model) : undefined));
+        const effort = preferTicketSpec && hasSpec
+          ? (providerMatched ? spec?.effort : undefined)
+          : (cmd.effort ?? (providerMatched ? spec?.effort : undefined));
+        const fast = providerId === "codex"
+          ? (preferTicketSpec && hasSpec
+              ? (providerMatched ? spec?.fast : undefined)
+              : (cmd.fast ?? (providerMatched ? spec?.fast : undefined)))
+          : undefined;
+        createdSession = (await this.sessions.createSession({
+          worktreeId: worktree.id,
+          providerId,
+          model,
+          effort,
+          ...(fast !== undefined ? { fast } : {}),
+          botId: bot?.id,
+          title: `[${current.id}] ${current.title}`,
+        })).session;
+        session = createdSession;
+      }
+      const ticket: TeamTicketRecord = {
+        ...current, assignee, status: "in_progress", worktreeId: worktree.id, sessionId: session?.id,
+        branch: project.isGitRepo ? worktree.branch : undefined, updatedAt: new Date().toISOString(),
+      };
+      return { ticket, worktree, session, createdWorktree, createdSession };
+    } catch (error) {
+      await this.rollbackWorkspace(project, createdSession, createdWorktree);
+      throw error;
+    }
+  }
+
   claimTicket(cmd: Command<"ticket.claim">) {
     return this.serial(cmd.projectId, async project => {
       const data = await this.loadWithLocalAgents(project);
       const current = findTicket(data, cmd.ticketId);
-      assertDependenciesDone(data, current.dependsOn);
-      if (current.status === "done" || current.status === "in_review") throw new Error("此单已提交验收或完成");
-      const self = this.store.teamHub.self;
-      const assignee = this.remote ? current.assignee || this.name : cmd.assignee?.trim() || this.name;
-      if (this.remote && current.assignee && ![self?.id, self?.handle, "@" + self?.handle, this.name].includes(current.assignee)) {
-        throw new Error(`此单已指派给 ${current.assignee}，请先改派`);
-      }
-      if (!this.remote && current.status === "in_progress" && current.assignee && current.assignee !== assignee) {
-        throw new Error(`${current.id} 已由 ${current.assignee} 认领`);
-      }
       const checkouts = this.store.listWorktreesForProject(project.id);
       const base = checkouts.find(w => cmd.baseWorktreeId ? w.id === cmd.baseWorktreeId : w.isMainCheckout);
       if (!base) throw new Error("找不到当前项目的起始工作区");
-      let worktree = checkouts.find(w => w.id === current.worktreeId && w.status !== "archived" &&
-        existsSync(w.path) && (!project.isGitRepo || !w.isMainCheckout && existsSync(join(w.path, ".git"))));
-      if (worktree && project.isGitRepo) {
-        const info = await this.worktrees.inspectWorkspace(worktree.path);
-        if (!info.isGitRepo || info.defaultBranch !== current.branch) worktree = undefined;
-      }
-      let createdWorktree: WorktreeRecord | undefined;
-      let createdSession: AgentSessionRecord | undefined;
+      const prepared = await this.prepareTicketClaim(project, data, current, base, cmd, false);
       let repoSaved = false;
       try {
-        if (!worktree && project.isGitRepo) {
-          createdWorktree = await this.worktrees.createIsolatedWorktree({
-            project, name: `ticket-${current.id.toLowerCase()}`, parentWorktreeId: base.id,
-            baseRef: base.branch, comment: current.title,
-          });
-          this.store.insertWorktree(createdWorktree);
-          worktree = createdWorktree;
-        }
-        worktree ??= base;
-        let session = current.sessionId ? this.store.getAgentSession(current.sessionId) : undefined;
-        if (session?.worktreeId !== worktree.id) session = undefined;
-        if (!session && cmd.startChat !== false) {
-          const spec = current.agentSpec;
-          const requestedBotId = cmd.botId ?? spec?.botId;
-          const bot = requestedBotId ? this.store.getRoleBot(requestedBotId) : undefined;
-          const targetProvider = cmd.providerId ?? spec?.providerId ?? bot?.providerId;
-          const providerId = this.provider(targetProvider, !cmd.providerId);
-          const providerMatched = !targetProvider || providerId === targetProvider;
-          const model = cmd.model ?? (providerMatched ? (spec?.model ?? bot?.model) : undefined);
-          const effort = cmd.effort ?? (providerMatched ? spec?.effort : undefined);
-          const fast = providerId === "codex" ? (cmd.fast ?? (providerMatched ? spec?.fast : undefined)) : undefined;
-          createdSession = (await this.sessions.createSession({
-            worktreeId: worktree.id,
-            providerId,
-            model,
-            effort,
-            ...(fast !== undefined ? { fast } : {}),
-            botId: bot?.id,
-            title: `[${current.id}] ${current.title}`,
-          })).session;
-          session = createdSession;
-        }
-        const ticket: TeamTicketRecord = {
-          ...current, assignee, status: "in_progress", worktreeId: worktree.id, sessionId: session?.id,
-          branch: project.isGitRepo ? worktree.branch : undefined, updatedAt: new Date().toISOString(),
-        };
-        const nextData = this.withTicket(data, ticket);
+        const nextData = this.withTicket(data, prepared.ticket);
         await this.repository.save(project, data, nextData);
         repoSaved = true;
-        this.store.replaceTickets(project.id, nextData.epics, nextData.tickets, "ticket.claimed", ticket.id);
-        return { ticket, worktree, session };
+        this.store.replaceTickets(project.id, nextData.epics, nextData.tickets, "ticket.claimed", prepared.ticket.id);
+        return { ticket: prepared.ticket, worktree: prepared.worktree, session: prepared.session };
       } catch (error) {
         // A saved claim still references these resources if the SQLite mirror fails.
         if (repoSaved) throw error;
-        await this.rollbackWorkspace(project, createdSession, createdWorktree);
+        await this.rollbackWorkspace(project, prepared.createdSession, prepared.createdWorktree);
+        throw error;
+      }
+    });
+  }
+
+  claimTicketsBatch(cmd: Command<"ticket.claim.batch">) {
+    const ticketIds = [...new Set(cmd.ticketIds.map(id => id.trim()).filter(Boolean))];
+    if (!ticketIds.length) return Promise.reject(new Error("请至少选择一张要认领的单子"));
+    return this.serial(cmd.projectId, async project => {
+      const data = await this.loadWithLocalAgents(project);
+      const checkouts = this.store.listWorktreesForProject(project.id);
+      const base = checkouts.find(w => cmd.baseWorktreeId ? w.id === cmd.baseWorktreeId : w.isMainCheckout);
+      if (!base) throw new Error("找不到当前项目的起始工作区");
+
+      let workingData = data;
+      const claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord }> = [];
+      const failed: Array<{ ticketId: string; reason: string }> = [];
+      const createdResources: Array<{ session?: AgentSessionRecord; worktree?: WorktreeRecord }> = [];
+
+      for (const ticketId of ticketIds) {
+        try {
+          const current = findTicket(workingData, ticketId);
+          const prepared = await this.prepareTicketClaim(project, workingData, current, base, cmd, true);
+          workingData = this.withTicket(workingData, prepared.ticket);
+          if (prepared.createdSession || prepared.createdWorktree) {
+            createdResources.push({ session: prepared.createdSession, worktree: prepared.createdWorktree });
+          }
+          claimed.push({ ticket: prepared.ticket, worktree: prepared.worktree, session: prepared.session });
+        } catch (error) {
+          failed.push({
+            ticketId,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      if (!claimed.length) {
+        return { claimed, failed };
+      }
+
+      let repoSaved = false;
+      try {
+        await this.repository.save(project, data, workingData);
+        repoSaved = true;
+        this.store.replaceTickets(
+          project.id,
+          workingData.epics,
+          workingData.tickets,
+          "ticket.claimed",
+          claimed.length === 1 ? claimed[0].ticket.id : project.id,
+        );
+        return { claimed, failed };
+      } catch (error) {
+        // Saved claims still reference these resources if the SQLite mirror fails.
+        if (repoSaved) throw error;
+        for (const res of [...createdResources].reverse()) {
+          await this.rollbackWorkspace(project, res.session, res.worktree);
+        }
         throw error;
       }
     });

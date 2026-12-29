@@ -711,6 +711,19 @@ export type FlowCommand =
       botId?: string;
     }
   | {
+      type: "ticket.claim.batch";
+      projectId: string;
+      ticketIds: string[];
+      baseWorktreeId?: string;
+      assignee?: string;
+      startChat?: boolean;
+      providerId?: AgentProviderId;
+      model?: string;
+      effort?: string;
+      fast?: boolean;
+      botId?: string;
+    }
+  | {
       type: "ticket.update";
       projectId: string;
       ticketId: string;
@@ -976,6 +989,10 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.epic.land": { delivery: EpicDeliveryState };
   "ticket.epic.policy.set": { policy: EpicLandPolicy };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
+  "ticket.claim.batch": {
+    claimed: Array<{ ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord }>;
+    failed: Array<{ ticketId: string; reason: string }>;
+  };
   "ticket.update": { ticket: TeamTicketRecord };
   "ticket.delete": { deletedId: string };
   "ticket.sync": { syncedEpics: number; syncedTickets: number; remoteSynced: boolean; note: string };
