@@ -17,6 +17,7 @@ const bridge: FlowDesktopBridge = {
   getHostname: () => ipcRenderer.invoke("flow:hostname"),
   getFilePath: file => webUtils.getPathForFile(file),
   keepAwake: (enabled, display) => ipcRenderer.invoke("flow:keep-awake", enabled, display),
+  setCloseGuardState: state => ipcRenderer.send("flow:close-guard-state", state),
   notify: (target, muteFocused) => ipcRenderer.invoke("flow:notify", target, muteFocused),
   onNotificationClick: callback => {
     const handle = (_event: unknown, target: ConversationNotice) => callback(target);

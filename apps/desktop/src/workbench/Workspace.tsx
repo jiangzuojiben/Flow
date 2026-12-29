@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { CircleAlert, FolderOpen, GitBranch, LoaderCircle, Play, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
-import { TerminalShellError, type WorktreeRecord } from "@flow/shared";
+import { TerminalShellError, type AppStateSnapshot, type WorktreeRecord } from "@flow/shared";
 import type { StartupContext } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
@@ -24,6 +24,7 @@ import { useConversationActivity } from "./activity";
 import { useDesktopNotifications } from "./notifications";
 import { NoticeConfirmation } from "./NoticeConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
+import { useDraftStatus } from "./promptDrafts";
 import { useReviewSync } from "./review";
 import { useWorkbenchAppearance } from "./useAppearance";
 import { useSettingsFocus } from "./settings/useSettingsFocus";
@@ -162,6 +163,27 @@ export function MainPreviewBanner({ wt }: { wt: WorktreeRecord }) {
   </section>;
 }
 
+export function countActiveAiTasks(snap: AppStateSnapshot): number {
+  return snap.agentSessions.filter(s => s.status === "running").length
+    + snap.teamRooms.filter(r => r.status === "running").length
+    + snap.teamPipelines.filter(p => p.status === "running").length
+    + snap.workflowRuns.filter(w => w.status === "running").length
+    + (snap.epicAutoRuns?.filter(r => r.status === "running").length ?? 0);
+}
+
+function useCloseGuardSync() {
+  const activeAiTasks = useFlowStore(s => countActiveAiTasks(s.snapshot));
+  const hasUnsavedFiles = useBuffers(s => Object.keys(s.files).length > 0);
+  const hasUnsavedWorkflows = useWorkflowDrafts(s => Object.keys(s.drafts).length > 0);
+  const hasDraftRisk = useDraftStatus(s => !!(s.pending || s.restoring || s.skipped.size || s.failed.size
+    || s.textError || s.indexError || s.cleanupError || s.preferencesError || s.readError));
+  const hasUnsavedChanges = hasUnsavedFiles || hasUnsavedWorkflows || hasDraftRisk;
+
+  useEffect(() => {
+    window.flowDesktop?.setCloseGuardState?.({ activeAiTasks, hasUnsavedChanges });
+  }, [activeAiTasks, hasUnsavedChanges]);
+}
+
 export function Workspace() {
   const settingsOpen = useOverlay(s => s.overlay?.type === "settings");
   const onboardingOpen = useOverlay(s => s.overlay?.type === "onboarding");
@@ -184,6 +206,7 @@ export function Workspace() {
   const rightWidth = Math.min(prefs.rightWidth, Math.max(276, width - (prefs.leftOpen && !compact ? leftWidth : 0) - 360));
   useShortcuts();
   useConversationActivity();
+  useCloseGuardSync();
   useReviewSync(selected);
   useDesktopNotifications();
   useSettingsFocus(fullscreenOverlay);

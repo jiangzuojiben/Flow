@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { configureBrowserTabs } from "./browser.js";
+import { registerCloseGuard, type CloseGuardController } from "./closeGuard.js";
 import { listLocalOrcaProjects } from "./orca.js";
 import { palettes } from "../src/workbench/appearance.js";
 import { registerNotifications } from "./notifications.js";
@@ -25,6 +26,7 @@ import {
 import { registerAppUpdater } from "./updater.js";
 
 let mainWindow: BrowserWindow | null = null;
+let closeGuard: CloseGuardController | null = null;
 let splashWindow: BrowserWindow | null = null;
 let mainWindowLoaded = false;
 let managedServerProcess: ChildProcess | null = null;
@@ -401,7 +403,10 @@ function registerIpcHandlers(): void {
     app.quit();
   });
 
-  registerAppUpdater(() => mainWindow, () => stopManagedServerNow(true));
+  registerAppUpdater(() => mainWindow, async () => {
+    await stopManagedServerNow(true);
+    closeGuard?.allowClose();
+  });
 
   ipcMain.handle("flow:list-orca-projects", event => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
@@ -511,22 +516,15 @@ async function createMainWindow(): Promise<void> {
 
   const win = mainWindow;
   registerNotifications(win);
+  closeGuard = registerCloseGuard(win, { skipConfirm: isWindowTest || isSmokeTest });
   win.webContents.on("render-process-gone", () => keepAwake(false));
-  win.once("closed", () => { keepAwake(false); mainWindowLoaded = false; mainWindow = null; });
+  win.once("closed", () => { keepAwake(false); closeGuard = null; mainWindowLoaded = false; mainWindow = null; });
   configureBrowserTabs(win.webContents, serverUrl, process.env.FLOW_RENDERER_URL);
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     return { action: "deny" };
   });
   win.webContents.on("will-navigate", (event) => event.preventDefault());
-  win.webContents.on("will-prevent-unload", (event) => {
-    // Electron proceeds with the close when the veto is cancelled.
-    if (isWindowTest || isSmokeTest || dialog.showMessageBoxSync(win, {
-      type: "warning", title: "Flow", message: "有更改尚未保存",
-      detail: "继续操作可能丢失未保存的草稿、附件、文件或工作流修改，或中断草稿清理。",
-      buttons: ["取消", "放弃更改"], defaultId: 0, cancelId: 0, noLink: true,
-    }) === 1) event.preventDefault();
-  });
   if (!isSmokeTest && !isWindowTest) {
     win.once("ready-to-show", () => {
       if (state.maximized) win.maximize();
@@ -534,7 +532,8 @@ async function createMainWindow(): Promise<void> {
       updateStartupState({ phase: "ready", progress: 100, stepLabel: "准备就绪" });
       closeSplashWindow();
     });
-    win.on("close", () => {
+    win.on("close", (event) => {
+      if (event.defaultPrevented) return;
       try {
         const { width, height } = win.getNormalBounds();
         writeFileSync(boundsFile, JSON.stringify({ width, height, maximized: win.isMaximized() }));
