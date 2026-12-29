@@ -1,18 +1,21 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, Columns2, Copy, Eye, GitBranch, Link2, PencilLine, Plus, Trash2, UserCheck, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  AtSign, Check, Columns2, Copy, Eye, GitBranch, Link2, MessageSquare, PencilLine, Plus, RotateCcw, Send, Trash2,
+  UserCheck, X,
+} from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import type {
-  TeamTicketRecord, TicketEpicRecord, TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
+  TeamHubStatus, TeamTicketRecord, TicketEpicRecord, TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { copyText, flow, notice, report, show } from "../../workbench/actions";
-import { IconButton } from "../../workbench/ui";
+import { IconButton, relativeTime } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import {
   extractClipboardFiles, TicketFiles, useTicketAttachmentUploader,
 } from "./TicketAttachments";
-import { setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
+import { RejectTicketDialog, setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
 import {
   enterTicket, InlineAssigneeCell, InlineReviewerCell, parseTagsInput, PRIORITIES, ProjectBadge,
   resolveTicketKind, resolveTicketReporter, resolveTicketReviewer, startTicket, STATUS_LABELS,
@@ -20,6 +23,7 @@ import {
 } from "./ticketShared";
 
 const DESCRIPTION_LIMIT = 8000;
+const COMMENT_LIMIT = 4000;
 const USE_CASE_LIMIT = 200;
 const MAX_TAGS = 20;
 const TAG_LIMIT = 32;
@@ -164,6 +168,397 @@ function InlineReporterCell({
   </button>;
 }
 
+interface MentionCandidate {
+  key: string;
+  name: string;
+  handle?: string;
+  insertText: string;
+  online?: boolean;
+  isSelf: boolean;
+  source: "hub" | "participant";
+}
+
+function findMentionTrigger(text: string, cursor: number): { start: number; query: string } | null {
+  const before = text.slice(0, cursor);
+  const match = /(?:^|[\s\n(（[【,:：;；])@([^\s@]{0,32})$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  const start = before.length - query.length - 1;
+  return { start, query };
+}
+
+function buildMentionCandidates(
+  hub: TeamHubStatus,
+  ticket: TeamTicketRecord,
+  epic?: TicketEpicRecord,
+  siblings: TeamTicketRecord[] = [],
+): MentionCandidate[] {
+  const result: MentionCandidate[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const member of hub.members) {
+    const duplicate = hub.members.some(other => other.id !== member.id && other.name === member.name);
+    const insertText = duplicate ? member.handle : member.name;
+    seenKeys.add(member.name.toLowerCase());
+    seenKeys.add(member.handle.toLowerCase());
+    result.push({
+      key: `hub:${member.id}`,
+      name: member.name,
+      handle: member.handle,
+      insertText,
+      online: Boolean(member.online),
+      isSelf: isAssignedTo(member.id, hub.self),
+      source: "hub",
+    });
+  }
+
+  const extras = [
+    hub.self?.name,
+    ticket.assignee,
+    ticket.reviewer,
+    ticket.reporter,
+    epic?.createdBy,
+    ...siblings.flatMap(s => [s.assignee, s.reviewer, s.reporter]),
+    ...(ticket.comments?.map(c => c.author) ?? []),
+  ];
+
+  for (const raw of extras) {
+    const clean = raw?.trim().replace(/^@/, "");
+    if (!clean) continue;
+    const lowered = clean.toLowerCase();
+    if (seenKeys.has(lowered)) continue;
+    if (hub.members.some(m => isAssignedTo(clean, m))) continue;
+    seenKeys.add(lowered);
+    result.push({
+      key: `p:${lowered}`,
+      name: clean,
+      insertText: clean,
+      isSelf: isAssignedTo(clean, hub.self),
+      source: "participant",
+    });
+  }
+
+  result.sort((a, b) => {
+    if (a.source !== b.source) return a.source === "hub" ? -1 : 1;
+    if (Boolean(a.online) !== Boolean(b.online)) return a.online ? -1 : 1;
+    return a.name.localeCompare(b.name, "zh-CN");
+  });
+
+  return result;
+}
+
+function formatCommentTimestamp(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso;
+  return new Date(ms).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
+function renderCommentBody(body: string) {
+  const parts = body.split(/(@[^\s@，。；：、,.!?)）\]】]+)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("@") && part.length > 1
+      ? <span key={idx} className="drawer-comment-mention">{part}</span>
+      : <span key={idx}>{part}</span>
+  );
+}
+
+function TicketComments({
+  ticket,
+  epic,
+  siblings,
+  disabled,
+}: {
+  ticket: TeamTicketRecord;
+  epic?: TicketEpicRecord;
+  siblings: TeamTicketRecord[];
+  disabled?: boolean;
+}) {
+  const hub = useFlowStore(s => s.snapshot.teamHub);
+  const [draft, setDraft] = useState("");
+  const [cursorPos, setCursorPos] = useState(0);
+  const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
+  const [activeMentionIdx, setActiveMentionIdx] = useState(0);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    setDraft("");
+    setCursorPos(0);
+    setMentionDismissedAt(null);
+    setActiveMentionIdx(0);
+    setError("");
+  }, [ticket.projectId, ticket.id]);
+
+  const comments = ticket.comments ?? [];
+  const rejectCount = comments.filter(c => c.kind === "reject").length;
+
+  const allCandidates = useMemo(
+    () => buildMentionCandidates(hub, ticket, epic, siblings),
+    [hub, ticket, epic, siblings],
+  );
+
+  const mention = useMemo(() => findMentionTrigger(draft, cursorPos), [draft, cursorPos]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!mention || mention.start === mentionDismissedAt) return [];
+    const q = mention.query.trim().toLowerCase();
+    if (!q) return allCandidates;
+    return allCandidates.filter(c =>
+      c.name.toLowerCase().includes(q) ||
+      (c.handle && c.handle.toLowerCase().includes(q))
+    );
+  }, [mention, mentionDismissedAt, allCandidates]);
+
+  const showMentionMenu = mentionCandidates.length > 0;
+  const safeMentionIdx = showMentionMenu ? Math.min(activeMentionIdx, mentionCandidates.length - 1) : 0;
+
+  const insertMention = (candidate: MentionCandidate) => {
+    if (!mention) return;
+    const before = draft.slice(0, mention.start);
+    const after = draft.slice(cursorPos);
+    const inserted = `@${candidate.insertText} `;
+    const nextDraft = before + inserted + after;
+    const nextCursor = before.length + inserted.length;
+    setDraft(nextDraft);
+    setCursorPos(nextCursor);
+    setMentionDismissedAt(null);
+    setActiveMentionIdx(0);
+    requestAnimationFrame(() => {
+      const el = inputRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const triggerMentionInsert = () => {
+    const el = inputRef.current;
+    const pos = el?.selectionStart ?? draft.length;
+    const before = draft.slice(0, pos);
+    const after = draft.slice(el?.selectionEnd ?? pos);
+    const needsSpace = before.length > 0 && !/[\s\n(（[【,:：;；]$/.test(before);
+    const inserted = (needsSpace ? " " : "") + "@";
+    const nextDraft = before + inserted + after;
+    const nextCursor = before.length + inserted.length;
+    setDraft(nextDraft);
+    setCursorPos(nextCursor);
+    setMentionDismissedAt(null);
+    setActiveMentionIdx(0);
+    requestAnimationFrame(() => {
+      const target = inputRef.current;
+      if (!target) return;
+      target.focus();
+      target.setSelectionRange(nextCursor, nextCursor);
+    });
+  };
+
+  const charLen = Array.from(draft.trim()).length;
+  const overLimit = charLen > COMMENT_LIMIT;
+
+  const submitComment = async () => {
+    const clean = draft.trim();
+    if (!clean || sending || disabled) return;
+    if (Array.from(clean).length > COMMENT_LIMIT) {
+      setError(`评论内容请控制在 ${COMMENT_LIMIT} 字以内`);
+      return;
+    }
+    setSending(true);
+    setError("");
+    try {
+      await flow().dispatchCommand({
+        type: "ticket.comment.add",
+        projectId: ticket.projectId,
+        ticketId: ticket.id,
+        body: clean,
+        kind: "comment",
+      });
+      setDraft("");
+      setCursorPos(0);
+      setMentionDismissedAt(null);
+      setActiveMentionIdx(0);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      flow().clearError();
+    } finally {
+      setSending(false);
+    }
+  };
+
+  return <section className="drawer-section drawer-comments-section" aria-label="评论讨论区">
+    <div className="drawer-section-head">
+      <span className="drawer-comments-title">
+        <MessageSquare size={12}/>
+        评论讨论 ({comments.length})
+      </span>
+      <div className="drawer-comments-meta">
+        {rejectCount > 0 && (
+          <span className="drawer-reject-summary-pill">
+            <RotateCcw size={10}/>含 {rejectCount} 条打回记录
+          </span>
+        )}
+        {hub.connected && <small className="drawer-hub-live-tag">Hub 实时同步</small>}
+      </div>
+    </div>
+
+    {comments.length > 0 ? (
+      <div className="drawer-comment-list" role="list" aria-label="单子评论列表">
+        {comments.map(comment => {
+          const kind = comment.kind ?? "comment";
+          const isReject = kind === "reject";
+          const isStatusChange = kind === "status_change";
+          const isMine = isAssignedTo(comment.author, hub.self);
+          return <article
+            key={comment.id}
+            role="listitem"
+            className={
+              "drawer-comment-item" +
+              (isReject ? " is-reject" : isStatusChange ? " is-status-change" : "")
+            }
+            data-comment-kind={kind}
+          >
+            <header className="drawer-comment-head">
+              <span className="person-avatar drawer-comment-avatar" data-reject={isReject}>
+                {(comment.author || "?").slice(0, 1).toUpperCase()}
+              </span>
+              <strong className="drawer-comment-author truncate" data-mine={isMine}>
+                {comment.author}{isMine ? " (我)" : ""}
+              </strong>
+              {isReject && (
+                <span className="drawer-comment-badge is-reject">
+                  <RotateCcw size={10}/>打回修改
+                </span>
+              )}
+              {isStatusChange && (
+                <span className="drawer-comment-badge is-status">状态变更</span>
+              )}
+              <time
+                className="drawer-comment-time"
+                dateTime={comment.createdAt}
+                title={formatCommentTimestamp(comment.createdAt)}
+              >
+                {relativeTime(comment.createdAt)}
+              </time>
+            </header>
+            <div className="drawer-comment-body">{renderCommentBody(comment.body)}</div>
+          </article>;
+        })}
+      </div>
+    ) : (
+      <p className="drawer-muted">暂无评论，输入 @ 可快速选择团队成员，Ctrl+Enter 发送</p>
+    )}
+
+    <div className="drawer-comment-composer">
+      {showMentionMenu && (
+        <div className="drawer-mention-menu" role="listbox" aria-label="选择团队成员">
+          <div className="drawer-mention-head">提及团队成员（↑↓ 切换，Enter 选择）</div>
+          {mentionCandidates.map((member, idx) => (
+            <button
+              key={member.key}
+              type="button"
+              role="option"
+              aria-selected={idx === safeMentionIdx}
+              className={"drawer-mention-option" + (idx === safeMentionIdx ? " is-active" : "")}
+              onMouseDown={e => e.preventDefault()}
+              onMouseEnter={() => setActiveMentionIdx(idx)}
+              onClick={() => insertMention(member)}
+            >
+              <span className="person-avatar">{member.name.slice(0, 1).toUpperCase()}</span>
+              <span className="drawer-mention-name truncate">{member.name}</span>
+              {member.handle && <span className="drawer-mention-handle truncate">@{member.handle}</span>}
+              {member.isSelf && <span className="drawer-mention-self">我</span>}
+              {member.source === "hub" && (
+                <span className="hub-dot" data-online={Boolean(member.online)} aria-label={member.online ? "在线" : "离线"}/>
+              )}
+            </button>
+          ))}
+        </div>
+      )}
+
+      <textarea
+        ref={inputRef}
+        aria-label="发表评论"
+        className="drawer-comment-input"
+        rows={3}
+        value={draft}
+        disabled={disabled || sending}
+        placeholder="发表评论，输入 @ 选择团队成员，Ctrl+Enter 快速发送…"
+        onChange={e => {
+          setDraft(e.target.value);
+          setCursorPos(e.target.selectionStart ?? e.target.value.length);
+          setMentionDismissedAt(null);
+          setActiveMentionIdx(0);
+          if (error) setError("");
+        }}
+        onClick={e => setCursorPos(e.currentTarget.selectionStart ?? draft.length)}
+        onKeyUp={e => {
+          if (!["ArrowDown", "ArrowUp", "Enter", "Tab", "Escape"].includes(e.key)) {
+            setCursorPos(e.currentTarget.selectionStart ?? draft.length);
+          }
+        }}
+        onKeyDown={e => {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            void submitComment();
+            return;
+          }
+          if (!showMentionMenu) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setActiveMentionIdx(i => (i + 1) % mentionCandidates.length);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setActiveMentionIdx(i => (i - 1 + mentionCandidates.length) % mentionCandidates.length);
+          } else if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            insertMention(mentionCandidates[safeMentionIdx]);
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (mention) setMentionDismissedAt(mention.start);
+          }
+        }}
+      />
+
+      <div className="drawer-comment-toolbar">
+        <button
+          type="button"
+          className="drawer-mention-trigger"
+          disabled={disabled || sending || allCandidates.length === 0}
+          title={allCandidates.length ? "插入 @ 提及团队成员" : "暂无可提及成员"}
+          aria-label="提及团队成员"
+          onClick={triggerMentionInsert}
+        >
+          <AtSign size={12}/>提及成员
+        </button>
+        {charLen > 0 && (
+          <small className={"drawer-char-count" + (overLimit ? " is-over-limit" : "")}>
+            {charLen}/{COMMENT_LIMIT}
+          </small>
+        )}
+        <span className="spacer"/>
+        <small className="drawer-comment-shortcut">Ctrl+Enter 发送</small>
+        <button
+          type="button"
+          className="primary drawer-comment-send"
+          disabled={disabled || sending || !draft.trim() || overLimit}
+          onClick={() => void submitComment()}
+        >
+          <Send size={12}/>{sending ? "发送中…" : "发送评论"}
+        </button>
+      </div>
+
+      {error && <span role="alert" className="error-text">{error}</span>}
+    </div>
+  </section>;
+}
+
 export function TicketDrawer({
   ticket,
   epic,
@@ -192,6 +587,7 @@ export function TicketDrawer({
   const [newTag, setNewTag] = useState("");
   const [busy, setBusy] = useState(false);
   const [fileDragging, setFileDragging] = useState(false);
+  const [rejecting, setRejecting] = useState(false);
 
   const drawerRef = useRef<HTMLElement>(null);
   const syncedRef = useRef({
@@ -219,6 +615,7 @@ export function TicketDrawer({
       setDescMode(nextBody.trim() ? "preview" : "edit");
       setNewCheck("");
       setNewTag("");
+      setRejecting(false);
     } else {
       setTitle(curr => (curr === prev.title ? ticket.title : curr));
       setBodyText(curr => (curr === prev.body ? nextBody : curr));
@@ -235,7 +632,7 @@ export function TicketDrawer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !document.querySelector(".popup, dialog[open]")) {
+      if (e.key === "Escape" && !document.querySelector(".popup, dialog[open], .drawer-mention-menu")) {
         const tag = (e.target as HTMLElement | null)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
           (e.target as HTMLElement).blur();
@@ -861,6 +1258,8 @@ export function TicketDrawer({
           </div>
         </section>
       )}
+
+      <TicketComments ticket={ticket} epic={epic} siblings={siblings} disabled={busy}/>
     </div>
 
     <footer className="drawer-footer">
@@ -887,7 +1286,7 @@ export function TicketDrawer({
       {ticket.status === "in_review" && (
         <>
           <button type="button" className="secondary" disabled={busy}
-            onClick={() => report(run(() => setTicketStatus(ticket, "in_progress")))}>
+            onClick={() => setRejecting(true)}>
             打回修改
           </button>
           <button type="button" className="primary" disabled={busy}
@@ -916,5 +1315,12 @@ export function TicketDrawer({
         </>
       )}
     </footer>
+
+    {rejecting && (
+      <RejectTicketDialog
+        ticket={ticket}
+        close={() => setRejecting(false)}
+      />
+    )}
   </aside>;
 }

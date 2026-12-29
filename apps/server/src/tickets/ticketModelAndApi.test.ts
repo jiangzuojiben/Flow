@@ -886,4 +886,129 @@ describe("ticket domain validation, AI split protocol, comments and attachments"
       await hub.close();
     }
   });
+
+  it("synchronizes normal comments and reject reasons in real time across two Team Hub clients", async () => {
+    const repo = join(root, "hub-live-repo");
+    mkdirSync(repo, { recursive: true });
+    initGitRepo(repo);
+
+    const hubDir = join(root, "hub-live");
+    const hub = await createFlowHubServer({
+      dataDir: hubDir,
+      port: 0,
+      host: "127.0.0.1",
+      hubName: "Live Comment Hub",
+      pairCode: "LIVE-E14",
+    });
+    const hubUrl = `http://127.0.0.1:${hub.port}`;
+
+    const peerDataDir = join(root, "peer-data");
+    const peerServer = await createFlowServer({ dataDir: peerDataDir, port: 0 });
+    let projAId = "";
+    let projBId = "";
+
+    try {
+      projAId = (await server.executeCommand({ type: "project.import", repoPath: repo })).project.id;
+      projBId = (await peerServer.executeCommand({ type: "project.import", repoPath: repo })).project.id;
+
+      await server.executeCommand({
+        type: "team.hub.pair",
+        pairInput: hubUrl,
+        serverUrl: hubUrl,
+        code: "LIVE-E14",
+        memberName: "Alice",
+      });
+      await peerServer.executeCommand({
+        type: "team.hub.pair",
+        pairInput: hubUrl,
+        serverUrl: hubUrl,
+        code: "LIVE-E14",
+        memberName: "Bob",
+      });
+
+      // Alice creates a ticket and submits it to in_review
+      const { ticket } = await server.executeCommand({
+        type: "ticket.create",
+        projectId: projAId,
+        title: "实时评论与打回同步验证",
+        kind: "feature",
+        priority: "P1",
+        assignee: "Bob",
+        useCase: "验证 Hub 实时同步普通评论与打回记录",
+        acceptance: ["双方实时看到最新评论与状态"],
+      });
+      await server.executeCommand({
+        type: "ticket.update",
+        projectId: projAId,
+        ticketId: ticket.id,
+        status: "in_review",
+      });
+
+      // Bob receives the ticket via real-time Hub WebSocket notification
+      await vi.waitFor(() => {
+        const peerTicket = peerServer.store.getSnapshot().teamTickets.find(
+          t => t.projectId === projBId && t.id === ticket.id,
+        );
+        expect(peerTicket?.status).toBe("in_review");
+      });
+
+      // Bob posts a normal comment mentioning @Alice
+      await peerServer.executeCommand({
+        type: "ticket.comment.add",
+        projectId: projBId,
+        ticketId: ticket.id,
+        kind: "comment",
+        body: "@Alice 已自测完成，请验收",
+      });
+
+      // Alice receives Bob's comment in real time without manual sync
+      await vi.waitFor(() => {
+        const synced = server.store.getSnapshot().teamTickets.find(
+          t => t.projectId === projAId && t.id === ticket.id,
+        );
+        expect(synced?.comments).toHaveLength(1);
+        expect(synced?.comments?.[0]).toMatchObject({
+          author: "Bob",
+          kind: "comment",
+          body: "@Alice 已自测完成，请验收",
+        });
+      });
+
+      // Alice rejects the ticket (switch back to in_progress + append reject comment)
+      await server.executeCommand({
+        type: "ticket.update",
+        projectId: projAId,
+        ticketId: ticket.id,
+        status: "in_progress",
+        expectedStatus: "in_review",
+      });
+      await server.executeCommand({
+        type: "ticket.comment.add",
+        projectId: projAId,
+        ticketId: ticket.id,
+        kind: "reject",
+        body: "缺少异常重试单测，打回修改",
+      });
+
+      // Bob receives both the status rollback and the highlighted reject comment in real time
+      await vi.waitFor(() => {
+        const peerTicket = peerServer.store.getSnapshot().teamTickets.find(
+          t => t.projectId === projBId && t.id === ticket.id,
+        );
+        expect(peerTicket?.status).toBe("in_progress");
+        expect(peerTicket?.comments).toHaveLength(2);
+        expect(peerTicket?.comments?.[1]).toMatchObject({
+          author: "Alice",
+          kind: "reject",
+          body: "缺少异常重试单测，打回修改",
+        });
+      });
+    } finally {
+      await peerServer.executeCommand({ type: "team.hub.disconnect" }).catch(() => {});
+      await server.executeCommand({ type: "team.hub.disconnect" }).catch(() => {});
+      if (projAId) await server.executeCommand({ type: "project.remove", projectId: projAId }).catch(() => {});
+      await peerServer.close();
+      await hub.close();
+    }
+  });
 });
