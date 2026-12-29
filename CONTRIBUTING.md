@@ -45,7 +45,7 @@ PR 合并绑定两项必需检查：
 - **`Flow PR Windows`**（[pr-ci.yml](.github/workflows/pr-ci.yml)）：先由 `detect_changes` 识别改动范围，再按需在 Windows 2025 上并行运行：
   - **纯文档改动**（仅 `.md`、PR 模板、`.github/release.yml`、`LICENSE`）：跳过重量级 Windows 构建与测试，快速通过 `Flow PR Windows`。
   - **严格纯版本递增 PR**（仅修改 4 个 workspace `package.json` 与 `package-lock.json` 中的 `version` 字段，经 `deepStrictEqual` 深层 JSON 校验确认零代码/脚本/依赖改动）：走 ~20 秒快速通道，校验全部 9 处版本一致后即通过 `Flow PR Windows`（任何非版本改动会自动回退全量 CI）。
-  - **常规代码改动**：并行运行「版本同步 + 构建 + 类型检查 + 启停与首屏 UI 冒烟」、「常规单测（`npm run test:unit`）」与「Windows ConPTY 测试（`npm run test:conpty`）」。
+  - **常规代码改动**：并行运行「版本同步 + 构建 + 类型检查 + 启停与首屏 UI 冒烟」、「常规单测 2 分片并行（`--shard=1/2` 与 `2/2`，CI 开启 `--retry=1` 吸收 Windows 负载抖动）」与「Windows ConPTY 测试（`npm run test:conpty`）」。
   - **触及 Electron / 打包 / 依赖 / 首次引导 / CI 发版工作流**：额外并行加跑 `package_and_onboarding`（首次引导向导检查 + `dist:win:nsis` + 打包后 `Flow.exe` 冒烟、`app-update.yml` 与缺 Node 引导页校验）。
 
 冲突、落后于主分支、未解决的评审讨论或任一必需检查未通过都会阻止合并。不要通过跳过测试来消除失败。
@@ -123,7 +123,10 @@ CI 使用 `node scripts/agent-check.mjs --require-first-setup` 验证 [Antigravi
 
 - 保持 Pull requests 为 Collaborators only，项目内受邀 Contributors 统一授予 `Write` 权限。公开阅读及评论仍可用。
 - 合并策略锁定 **Squash and merge**（`PR_TITLE` + `BLANK`），开启 **Automatically delete head branches**、**Always suggest updating pull request branches** 与 **Allow auto-merge**。
-- [PR auto-merge](.github/workflows/pr-auto-merge.yml) 对 `Write`/`Admin` 成员提交的非 Draft 同仓 PR 自动开启 Squash Auto-merge；添加 `no-auto-merge` 标签可显式阻止自动合并。
+- **仓库自动化令牌 `FLOW_BOT_TOKEN`**：配置为仅限 `jiangzuojiben/Flow` 单仓库的 Fine-Grained PAT（`Contents: R/W` + `Pull requests: R/W`），用于以下 3 条工作流以突破默认 `GITHUB_TOKEN` 防递归限制：
+  - [PR auto-merge](.github/workflows/pr-auto-merge.yml)：对 `Write`/`Admin` 成员提交的非 Draft 同仓 PR 自动开启 Squash Auto-merge，且合入后原生触发 `Windows regression` 与 `Auto-ship Release PR`（添加 `no-auto-merge` 标签可显式阻止/关闭自动合并）。
+  - [PR auto-update queue](.github/workflows/pr-auto-update.yml)：轻量 FIFO 合并队列——每当 `main` 有新提交合入，自动为队头 1 个处于 `BEHIND` 且无冲突的自动合并 PR 执行 `update-branch`，避免多 PR 并发互相卡死或同时雪崩重跑。
+  - [Prepare Release PR](.github/workflows/release-prepare.yml)：支持在 GitHub Web UI 零点击直达纯版本快速通道、自动合并与云端 Draft Release 构建。
 - `Flow · PR and Windows checks` 不设豁免，禁止直推、强推与删除 `main`，要求 PR、Squash 合并、解决讨论、同步最新主分支，并绑定 GitHub Actions 的 `Flow PR Windows` 与 `Flow PR Title`。
 - `Flow · Protect release tags` 保护所有 `refs/tags/v*` 标签的不可变性（禁止更新、删除与强推），仅仓库管理员角色可绕过。
 - `Flow · Create release tags` 保护 `refs/tags/v*` 标签的创建，仅允许仓库管理员与 GitHub Actions（`Integration: 15368`，用于在构建与冒烟全部通过后自动打标）绕过。

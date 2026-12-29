@@ -378,7 +378,7 @@ jobs:
     name: Track regression failures
     needs: [target, desktop_core, desktop_editor_git, desktop_collab_workspaces, agents]
     if: "!cancelled() && needs.target.result == 'success' && needs.target.outputs.skip_redundant != 'true' && needs.desktop_core.result != 'cancelled' && needs.desktop_editor_git.result != 'cancelled' && needs.desktop_collab_workspaces.result != 'cancelled' && needs.agents.result != 'cancelled'"
-    runs-on: windows-2025
+    runs-on: ubuntu-latest
     timeout-minutes: 8
     concurrency:
       group: flow-report-${{ needs.target.outputs.sha }}
@@ -508,6 +508,32 @@ jobs:
                 if (!assigned) {
                   core.warning('Owner triage required for #' + current.number);
                   core.summary.addRaw('请负责人分派 #' + current.number, true);
+                }
+              }
+
+              // When main passes all regression suites cleanly, notify older OPEN
+              // regression failure issues so maintainers can confirm & close them.
+              if (IS_PR !== 'true' && !anyJobFailed && !anyTrackedFailure) {
+                const openOlder = issues.filter(i =>
+                  !i.pull_request &&
+                  i.state === 'open' &&
+                  i.user?.login === 'github-actions[bot]' &&
+                  i.body?.startsWith('<!-- flow-regression:') &&
+                  !i.body?.startsWith('<!-- flow-regression:' + SHA + ':')
+                );
+                const recoveryMarker = '<!-- flow-regression-recovered:' + SHA + ' -->';
+                for (const older of openOlder) {
+                  const comments = await github.paginate(api.listComments, {
+                    ...repo, issue_number: older.number, per_page: 100
+                  });
+                  if (comments.some(c => c.body?.includes(recoveryMarker))) continue;
+                  await api.createComment({
+                    ...repo,
+                    issue_number: older.number,
+                    body: recoveryMarker + '\n✅ 后续主干提交 ' + origin +
+                      ' 已全量通过 Windows 回归，请负责人确认此历史回归问题是否已修复并关闭。 · [运行记录](' + run + ')',
+                  });
+                  core.summary.addRaw('已提醒历史回归单 #' + older.number + ' 确认关闭', true);
                 }
               }
             } catch (error) {

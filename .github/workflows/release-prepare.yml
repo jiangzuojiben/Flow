@@ -43,7 +43,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
-          token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+          token: ${{ secrets.FLOW_BOT_TOKEN || secrets.RELEASE_BOT_TOKEN || github.token }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -85,9 +85,9 @@ jobs:
         env:
           TAG: ${{ steps.bump.outputs.tag }}
           BRANCH: ${{ steps.bump.outputs.branch }}
-          HAS_BOT_TOKEN: ${{ secrets.RELEASE_BOT_TOKEN != '' }}
+          HAS_BOT_TOKEN: ${{ secrets.FLOW_BOT_TOKEN != '' || secrets.RELEASE_BOT_TOKEN != '' }}
         with:
-          github-token: ${{ secrets.RELEASE_BOT_TOKEN || github.token }}
+          github-token: ${{ secrets.FLOW_BOT_TOKEN || secrets.RELEASE_BOT_TOKEN || github.token }}
           script: |
             const tag = process.env.TAG;
             const branch = process.env.BRANCH;

@@ -1,0 +1,144 @@
+name: PR auto-update queue
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: flow-pr-auto-update
+  cancel-in-progress: false
+
+jobs:
+  update_next_pr:
+    name: Update oldest behind auto-merge PR
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Advance FIFO auto-merge queue by updating at most one behind PR
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          HAS_BOT_TOKEN: ${{ secrets.FLOW_BOT_TOKEN != '' }}
+        with:
+          github-token: ${{ secrets.FLOW_BOT_TOKEN || github.token }}
+          script: |
+            if (process.env.HAS_BOT_TOKEN !== 'true') {
+              await core.summary
+                .addHeading('PR Auto-Update Queue Skipped')
+                .addRaw('`FLOW_BOT_TOKEN` is not configured; skipping auto update-branch because default `GITHUB_TOKEN` pushes do not trigger PR checks.', true)
+                .write();
+              return;
+            }
+
+            const query = `
+              query($owner: String!, $name: String!) {
+                repository(owner: $owner, name: $name) {
+                  pullRequests(
+                    first: 30,
+                    states: [OPEN],
+                    baseRefName: "main",
+                    orderBy: { field: CREATED_AT, direction: ASC }
+                  ) {
+                    nodes {
+                      number
+                      title
+                      url
+                      isDraft
+                      isCrossRepository
+                      mergeable
+                      mergeStateStatus
+                      headRefOid
+                      headRefName
+                      autoMergeRequest {
+                        enabledAt
+                        mergeMethod
+                      }
+                      labels(first: 20) {
+                        nodes {
+                          name
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            `;
+
+            const data = await github.graphql(query, {
+              owner: context.repo.owner,
+              name: context.repo.repo,
+            });
+            const allOpen = data?.repository?.pullRequests?.nodes || [];
+
+            const queued = allOpen.filter(pr => {
+              if (pr.isDraft || pr.isCrossRepository) return false;
+              if (!pr.autoMergeRequest) return false;
+              const labelNames = (pr.labels?.nodes || []).map(l => l.name);
+              if (labelNames.includes('no-auto-merge')) return false;
+              return true;
+            });
+
+            if (queued.length === 0) {
+              await core.summary
+                .addHeading('PR Auto-Update Queue')
+                .addRaw('No open auto-merge PRs waiting on `main`.', true)
+                .write();
+              return;
+            }
+
+            // Avoid runner stampede: if an auto-merge PR is already up-to-date and
+            // actively running checks or merging, wait for it to land first.
+            const activeFront = queued.find(
+              pr => pr.mergeable === 'MERGEABLE' && ['BLOCKED', 'CLEAN', 'HAS_HOOKS', 'UNSTABLE'].includes(pr.mergeStateStatus)
+            );
+            if (activeFront) {
+              await core.summary
+                .addHeading('PR Auto-Update Queue')
+                .addRaw(`PR #${activeFront.number} (${activeFront.mergeStateStatus}) is already up-to-date with \`main\`; waiting for it to finish before updating later queued PRs.`, true)
+                .write();
+              return;
+            }
+
+            const behind = queued.filter(pr => pr.mergeStateStatus === 'BEHIND' && pr.mergeable === 'MERGEABLE');
+            if (behind.length === 0) {
+              const rows = queued.map(pr => [`#${pr.number}`, pr.mergeable, pr.mergeStateStatus, pr.title]);
+              await core.summary
+                .addHeading('PR Auto-Update Queue')
+                .addRaw('No mergeable `BEHIND` PR ready for automatic branch update.', true)
+                .addTable([['PR', 'Mergeable', 'State', 'Title'], ...rows])
+                .write();
+              return;
+            }
+
+            const target = behind[0];
+            try {
+              await github.rest.pulls.updateBranch({
+                ...context.repo,
+                pull_number: target.number,
+                expected_head_sha: target.headRefOid,
+              });
+              const waiting = behind.slice(1).map(pr => `#${pr.number}`).join(', ') || '(none)';
+              await core.summary
+                .addHeading('PR Auto-Update Queue')
+                .addTable([
+                  ['Updated PR', `#${target.number} — ${target.title}`],
+                  ['Branch', target.headRefName],
+                  ['Remaining BEHIND queue', waiting],
+                ])
+                .write();
+            } catch (err) {
+              // Status 422 usually means head moved concurrently or conflict appeared.
+              if (err.status === 422) {
+                core.warning(`Could not update PR #${target.number} (HTTP 422): ${err.message}`);
+                await core.summary
+                  .addHeading('PR Auto-Update Queue')
+                  .addRaw(`Skipped PR #${target.number} due to concurrent update or conflict: ${err.message}`, true)
+                  .write();
+                return;
+              }
+              throw err;
+            }
