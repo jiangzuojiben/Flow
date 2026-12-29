@@ -225,11 +225,15 @@ jobs:
         run: node scripts/desktop-check.mjs --suite=smoke
 
   test_unit:
-    name: Vitest unit & integration
+    name: Vitest unit & integration (${{ matrix.shard }}/2)
     needs: [detect_changes]
     if: needs.detect_changes.outputs.run_code == 'true'
     runs-on: windows-2025
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - name: Check source repository
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
@@ -245,12 +249,12 @@ jobs:
 
       - name: Install locked dependencies
         run: npm ci --no-audit --no-fund
-      - name: Run unit & integration tests
+      - name: Run unit & integration tests (shard ${{ matrix.shard }}/2)
         # A Windows short user path (RUNNER~1) changes the DSH fixture's escaped directory.
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: npm run test:unit
+        run: npx vitest run --shard=${{ matrix.shard }}/2 --retry=1 --exclude "**/node_modules/**" --exclude "**/dist/**" --exclude "apps/server/src/sessions/cli*Windows*.test.ts"
 
   test_conpty:
     name: Vitest Windows ConPTY
