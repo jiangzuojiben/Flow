@@ -381,6 +381,24 @@
   line-height: 20px;
   user-select: none;
 }
+.live-turn {
+  max-width: 100%; min-height: 24px; color: var(--muted); flex-wrap: wrap;
+  gap: .45em; font-size: .94em;
+}
+.turn-agent { display: inline-flex; align-items: center; gap: .42em; color: var(--body); font-weight: 550; margin-right: .25em; }
+.turn-agent, .live-turn > svg, .turn-elapsed { flex: none; }
+.turn-elapsed { font-size: .93em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.turn-elapsed::before { content: "·"; margin-right: .5em; }
+.turn-phase { min-width: 0; max-width: 100%; }
+.turn-activity, .thinking-detail summary span { min-width: 0; color: var(--muted); }
+.thinking-detail summary { white-space: nowrap; }
+.thinking-detail[open] summary span { display: none; }
+@container (max-width: 340px) {
+  .turn-activity { order: 1; flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-turn .animate-spin, .activity-detail .animate-spin { animation: none; }
+}
 .message-actions { opacity: 0; font-size: 11px; }
 .message:is(:hover,:focus-within,:last-child) .message-actions { opacity: 1; }
 .message-actions .icon-btn { width: 20px; height: 20px; }
@@ -406,6 +424,9 @@
 .fork-origin svg { flex: none; width: 13px; height: 13px; }
 .fork-origin bdi { color: #ddd; min-width: 0; }
 .activity-detail { max-width: 100%; }
+.activity-detail[data-tool-state="running"] > summary { color: var(--muted); }
+.activity-detail summary > svg { flex: none; }
+.tool-running { flex: none; width: 5px; height: 5px; border-radius: 50%; background: var(--link); margin-inline: 2px; }
 .activity-detail summary { cursor: pointer; padding: 2px 0; }
 .activity-detail summary::before { content: "›"; font-size: 15px; }
 .activity-detail[open] > summary::before { transform: rotate(90deg); }

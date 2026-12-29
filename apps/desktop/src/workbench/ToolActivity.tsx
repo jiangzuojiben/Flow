@@ -1,4 +1,4 @@
-import { Check, CircleAlert, FileCode, GitCompare, LoaderCircle, Wrench } from "lucide-react";
+import { Check, CircleAlert, FileCode, GitCompare, ListChecks, Terminal, Wrench } from "lucide-react";
 import type { ToggleEvent } from "react";
 import type { SessionToolEvent, WorktreeRecord } from "@flow/shared";
 import { openFile, showChange } from "./actions";
@@ -9,6 +9,8 @@ const actionNames = { read: "读取", update: "修改", add: "新增", delete: "
 const names: Record<string, string> = {
   shell: "运行命令", file_change: "更改文件", write_file: "写入文件", list_workspace: "浏览工作区",
   todo_list: "任务进度", web_search: "网页搜索", mcp_tool_call: "MCP 工具",
+  webSearch: "网页搜索", mcpToolCall: "MCP 工具", dynamicToolCall: "调用工具", collabAgentToolCall: "智能体协作",
+  read: "读取文件", edit: "编辑文件", execute: "运行命令", search: "搜索", fetch: "获取内容",
   Read: "读取", Write: "写入", Edit: "编辑", MultiEdit: "编辑", Bash: "运行命令",
 };
 type Checkout = Pick<WorktreeRecord, "id" | "path">;
@@ -28,14 +30,20 @@ export function activityState(expanded: Set<string>, messageId: string) {
     };
   };
 }
-type Details = ReturnType<typeof activityState>;
+export type Details = ReturnType<typeof activityState>;
+
+export function toolLabel(tool: SessionToolEvent) {
+  return Object.hasOwn(names, tool.name) ? names[tool.name] : tool.name;
+}
 
 function Tool({ tool, wt, details }: { tool: SessionToolEvent; wt?: Checkout; details: Details }) {
-  const label = names[tool.name] || tool.name;
-  return <details className="activity-detail" {...details("tool:" + tool.id)}>
+  const label = toolLabel(tool);
+  const Icon = tool.name === "todo_list" ? ListChecks : ["shell", "Bash", "execute"].includes(tool.name) ? Terminal :
+    tool.files?.length || ["read", "Read", "edit", "Edit"].includes(tool.name) ? FileCode : Wrench;
+  return <details className="activity-detail" data-tool-state={tool.status} {...details("tool:" + tool.id)}>
     <summary>
-      <Wrench size={13}/><span className="truncate">{label}{tool.summary && label !== tool.summary && " · " + tool.summary}</span>
-      {tool.status === "running" ? <LoaderCircle size={13} className="animate-spin"/> :
+      <Icon size={13}/><span className="truncate" title={tool.summary}>{label}{tool.summary && label !== tool.summary && " · " + tool.summary}</span>
+      {tool.status === "running" ? <span className="tool-running" role="img" aria-label="进行中"/> :
         tool.status === "error" ? <CircleAlert className="danger" size={13}/> : <Check size={13}/>}
     </summary>
     {wt && tool.files?.map(({path, action}, index) => {
@@ -55,12 +63,16 @@ function Tool({ tool, wt, details }: { tool: SessionToolEvent; wt?: Checkout; de
 
 export function ToolActivity({ tools, wt, details }: { tools: SessionToolEvent[]; wt?: Checkout; details: Details }) {
   if (!tools.length) return null;
-  const recent = tools.length > 4 ? tools.slice(-2) : tools;
-  const errors = tools.slice(0, -recent.length).filter(t => t.status === "error").length;
+  // A long-lived plan or command stays visible as newer tools finish.
+  const recent: SessionToolEvent[] = [], earlier: SessionToolEvent[] = [];
+  tools.forEach((tool, i) => {
+    (tools.length <= 4 || i >= tools.length - 2 || tool.status === "running" ? recent : earlier).push(tool);
+  });
+  const errors = earlier.filter(t => t.status === "error").length;
   return <>
     {recent.length < tools.length && <details className="activity-detail earlier-tools" {...details("earlier")}>
       <summary>此前的 {tools.length - recent.length} 个操作{errors > 0 && <span className="danger"> · {errors} 个失败</span>}</summary>
-      {tools.slice(0, -recent.length).map(t => <Tool key={t.id} tool={t} wt={wt} details={details}/>)}
+      {earlier.map(t => <Tool key={t.id} tool={t} wt={wt} details={details}/>)}
     </details>}
     {recent.map(t => <Tool key={t.id} tool={t} wt={wt} details={details}/>)}
   </>;

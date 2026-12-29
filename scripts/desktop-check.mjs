@@ -309,7 +309,7 @@ async function runCoreSuite() {
     await button("发送").click();
     const link = button("查看代码");
     await link.waitFor();
-    await page.locator(".turn-status").filter({ hasText: "正在处理" }).waitFor({ state: "hidden" });
+    await page.locator(".live-turn").waitFor({ state: "hidden" });
     await count(button("忽略"), 0);
     assert.ok(await composer.evaluate(field => document.activeElement === field));
     await link.click();

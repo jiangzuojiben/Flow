@@ -5,6 +5,8 @@ import { serviceAddress } from "../previewAddress";
 // URLs (including potential query tokens) stay out of saved workbench layouts.
 export type Preview = { title?: string; url?: string; service?: LocalService };
 export const usePreviews = create<Record<string, Preview>>(() => ({}));
+/** Ready Electron guests only. Removed on unmount or renderer loss. */
+export const previewGuests = new Map<string, import("electron").WebviewTag>();
 
 export function sameListener(a: LocalService, b: LocalService) {
   return a.worktreeId === b.worktreeId && a.terminalId === b.terminalId &&

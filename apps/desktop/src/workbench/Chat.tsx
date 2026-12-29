@@ -1,9 +1,9 @@
 import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, Columns2, Copy, Forward, GitFork, Hand, LoaderCircle, MessageSquare, MessageSquarePlus,
+  ArrowDown, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
-import { isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
+import { formatTurnDuration, isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
   type RoleBotRecord, type SessionMessageRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/teamwork/ticketShared";
@@ -19,6 +19,7 @@ import { ChatForks, ForkAction, ForkOrigin } from "./ChatFork";
 import { SelectionReply } from "./SelectionReply";
 import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
 import { activityState, ToolActivity } from "./ToolActivity";
+import { Thinking, TurnStatus } from "./TurnStatus";
 import { checkLimits, imageSource } from "./attachments";
 import { openDispatch, useDismissOnNotice } from "./notifications";
 
@@ -157,7 +158,6 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
 }) {
   const user = message.role === "user";
   const rewind = useContext(RewindContext);
-  const pending = useFlowStore(s => message.status === "streaming" && s.snapshot.agentApprovals?.find(a => a.sessionId === message.sessionId));
   if (message.role === "system") return <p data-message={message.id} className={"room-note" + (highlighted ? " found" : "")}>{message.content}</p>;
   const details = activityState(memory.expanded, message.id);
   return <article className={`message ${user ? "from-user" : "from-agent"} ${highlighted ? "found" : ""}`}
@@ -165,9 +165,8 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
     {!user && message.author && <div className="room-author">
       <Avatar bot={message.author.bot} size={22}/>{message.author.name}
     </div>}
-    {message.thinking && <details className="activity-detail" {...details("thinking")}>
-      <summary>思考过程</summary><pre>{message.thinking}</pre>
-    </details>}
+    {message.status === "streaming" && <TurnStatus message={message}/>}
+    <Thinking message={message} details={details}/>
     <ToolActivity wt={wt} tools={message.toolEvents} details={details}/>
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
@@ -176,13 +175,12 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
         <Reply content={message.content} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
       </Suspense>}
     </div>}
-    {message.status === "streaming" && <div className="turn-status">{pending ?
-      <><Hand size={14}/>{pending.questions ? "等待回答" : "等待你的审批"}</> : <><LoaderCircle className="animate-spin" size={14}/>正在处理…</>}</div>}
     {message.status === "aborted" && <div className="turn-status">已停止</div>}
-    <div className="message-actions">
+    {(message.status !== "streaming" || !!message.content) && <div className="message-actions">
       {message.source === "cli_imported" && <span>来自 CLI</span>}
       <time>{new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
-      <IconButton label="复制消息" onClick={() => copyText(message.content)}><Copy/></IconButton>
+      {message.durationMs !== undefined && <span>用时 {formatTurnDuration(message.durationMs)}</span>}
+      {!!message.content && <IconButton label="复制消息" onClick={() => copyText(message.content)}><Copy/></IconButton>}
       {message.status === "completed" && message.content.trim() && <IconButton label="交接给智能体"
         className="message-handoff" onClick={() => show({ type: "handoff", source: { id: message.sessionId, messageId: message.id } })}>
         <Forward/>交接
@@ -190,7 +188,7 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
       {!user && <ForkAction message={message}/>}
       {user && wt && <IconButton label="再次编辑" onClick={() => report(editAgain(message))}><RefreshCw/></IconButton>}
       {rewind && isRewindPoint(message) && <IconButton label="回退到此处" onClick={() => rewind(message)}><RotateCcw/></IconButton>}
-    </div>
+    </div>}
     {!user && <ForkOrigin message={message}/>}
   </article>;
 });
