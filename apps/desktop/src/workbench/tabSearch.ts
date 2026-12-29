@@ -2,7 +2,7 @@ import type { AppStateSnapshot, WorktreeRecord } from "@flow/shared";
 import { previewAddress } from "./browserPreview";
 import type { Preview } from "./previews";
 import { fileLink } from "./fileLink";
-import { fileQuery, matchingFiles } from "./fileSearch";
+import { fileLocation, matchingFiles, matchingTargets, workspaceFileQuery } from "./fileSearch";
 import { tabName, type Group, type Layout } from "./tabs";
 
 type Checkout = Pick<WorktreeRecord, "id" | "path" | "branch">;
@@ -23,8 +23,8 @@ export function originPane(origin: TabOrigin, wt?: Checkout, layout?: Layout) {
 }
 
 export type TabSearchRow = { key: string; title: string; detail: string } & (
-  | { kind: "tab"; id: string; line?: number }
-  | { kind: "file"; path: string; line?: number }
+  | { kind: "tab"; id: string; line?: number; column?: number }
+  | { kind: "file"; path: string; line?: number; column?: number }
   | { kind: "create"; path: string }
   | { kind: "url"; url: string }
 );
@@ -51,18 +51,7 @@ function hostQuery(input: string) {
   if (/^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/.test(host)) return "domain";
 }
 
-function workspacePath(input: string, root: string) {
-  const value = input.replaceAll("\\", "/");
-  if (/^(?:[a-z]:)?\//i.test(value)) return fileLink(value, root);
-  const { name, line } = fileQuery(value.replace(/#L(\d+)$/i, "#$1"));
-  const path = name.replace(/^(?:\.\/)+/, "");
-  if (!path || /[<>:"|?*\x00-\x1f]/.test(path) || /^(?:~\/|\/)/.test(path)) return;
-  if (path.split("/").some(p => p === ".." || /^\.git[. ]*$/i.test(p))) return;
-  return { path, line };
-}
-
 const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
-const withLine = (path: string, line?: number) => line ? path + ":" + line : path;
 
 function tabRank(q: string, name: string | undefined, title: string, path?: string, address?: string) {
   const label = title.toLowerCase();
@@ -90,7 +79,7 @@ export function searchTabEntries(query: string, context: SearchInput): { rows: T
     } catch (e) { message = e instanceof TypeError ? "请输入正确的网址" : (e as Error).message; }
   }
   // A dotted filename with :line can also parse as a domain and port. Keep both choices until the list settles.
-  const file = !explicit && host !== "address" ? workspacePath(input, root) : undefined;
+  const file = !explicit && host !== "address" ? workspaceFileQuery(input, root, paths) : undefined;
   const q = input.toLowerCase();
   const name = file?.path.toLowerCase();
   const windows = /^[a-z]:[\\/]/i.test(root);
@@ -102,7 +91,10 @@ export function searchTabEntries(query: string, context: SearchInput): { rows: T
     const preview = tab.kind === "browser" ? previews[tab.id] : undefined;
     const title = preview?.title || tabName(tab, snapshot);
     const path = tab.kind === "file" || tab.kind === "diff" ? tab.path.replaceAll("\\", "/") : undefined;
+    if (file?.line && tab.kind !== "file") return;
     const line = tab.kind === "file" ? file?.line : undefined;
+    const column = tab.kind === "file" ? file?.column : undefined;
+    if (file?.absolute && (!path || pathKey(path) !== pathKey(file.path))) return;
     const sameUrl = !!url && preview?.url === url;
     if (sameUrl) openUrl = true;
     if (tab.kind === "file" && path) openPaths.add(pathKey(path));
@@ -110,16 +102,24 @@ export function searchTabEntries(query: string, context: SearchInput): { rows: T
     const rank = sameUrl ? 0 : tabRank(q, name, title, path, explicit ? undefined : address);
     if (rank < 0) return;
     const location = "窗格 " + (pane + 1) + " · 标签 " + (position + 1);
-    const detail = [location, path ? withLine(path, line) : address].filter(Boolean).join(" · ");
-    matches.push({ rank, local: pane === index, row: { kind: "tab", key: "tab:" + tab.id, id: tab.id, title, detail, line } });
+    const detail = [location, path ? fileLocation(path, line, column) : address].filter(Boolean).join(" · ");
+    matches.push({ rank, local: pane === index, row: { kind: "tab", key: "tab:" + tab.id, id: tab.id, title, detail, line, column } });
   }));
-  const rows = matches.sort((a, b) => a.rank - b.rank || Number(b.local) - Number(a.local)).map(m => m.row);
-  const files = name ? matchingFiles(paths, name, 8 + openPaths.size).filter(path => !openPaths.has(pathKey(path))).slice(0, 8) : [];
+  matches.sort((a, b) => a.rank - b.rank || Number(b.local) - Number(a.local));
+  const rows: TabSearchRow[] = [];
+  for (const match of matches) if (!file?.line || match.rank <= 1) rows.push(match.row);
+  const candidates = file ? matchingTargets(paths, file, 8 + openPaths.size) : [];
+  const files = candidates.filter(path => !openPaths.has(pathKey(path))).slice(0, 8);
   const exact = (path: string) => path.toLowerCase() === name || basename(path).toLowerCase() === name;
   const addFile = (path: string) => rows.push({
-    kind: "file", key: "file:" + path, title: basename(path), path, detail: withLine(path, file?.line), line: file?.line,
+    kind: "file", key: "file:" + path, title: basename(path), path, detail: fileLocation(path, file?.line, file?.column),
+    line: file?.line, column: file?.column,
   });
   files.filter(exact).forEach(addFile);
+  // A fuzzy tab match must not steal a line jump to an exact file in the listing.
+  if (file?.line && !loading) {
+    for (const match of matches) if (match.rank > 1) rows.push(match.row);
+  }
   if (url && !openUrl) {
     if (!context.canPreview) message = "请使用新版 Flow 桌面窗口预览网址";
     else if (file && (error || truncated)) message = "文件清单不完整，预览网址请加上 http:// 或 https://";

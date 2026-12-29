@@ -169,14 +169,18 @@ export function showChange(wtId: string, path: string) {
   desk().showPanel("diff", false);
 }
 
-export function openFileInPane(origin: TabOrigin, path: string, line?: number) {
+export function openFileAt(wtId: string, path: string, line?: number, column?: number) {
+  openFile(wtId, path, line, column ? { column, length: 0 } : undefined);
+}
+
+export function openFileInPane(origin: TabOrigin, path: string, line?: number, column?: number) {
   const { wt, layout } = selected();
   const pane = originPane(origin, wt, layout);
   if (pane < 0 || !layout) return false;
   // The source pane may have lost focus while a create request was in flight.
   // openFile still activates an existing tab in its original pane.
   if (layout.focused !== pane) desk().update(origin.wtId, l => ({ ...l, focused: pane }));
-  openFile(origin.wtId, path, line);
+  openFileAt(origin.wtId, path, line, column);
   return true;
 }
 

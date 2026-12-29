@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } fro
 import { ArrowRightLeft, FilePlus, FileText, Globe, Plus, Search } from "lucide-react";
 import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
-import { desk, fail, newBrowser, newFile, openFile, openFileInPane, selected } from "./actions";
+import { desk, fail, newBrowser, newFile, openFileAt, openFileInPane, selected } from "./actions";
 import { usePreviews } from "./previews";
 import { useDesk } from "./desk";
 import { originPane, searchTabEntries, tabOrigin, type TabSearchRow } from "./tabSearch";
@@ -48,7 +48,7 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
 
   const choose = (row: TabSearchRow) => {
     if (row.kind === "file") {
-      openFileInPane(origin, row.path, row.line);
+      openFileInPane(origin, row.path, row.line, row.column);
       return close();
     }
     const current = selected();
@@ -56,7 +56,7 @@ function TabSearch({ wt, index, children, close }: Props & { close: () => void }
     if (target < 0 || !current.layout) return close();
     if (row.kind === "tab") {
       const tab = current.layout.groups.flatMap(g => g.tabs).find(t => t.id === row.id);
-      if (tab?.kind === "file" && row.line) openFile(wt.id, tab.path, row.line);
+      if (tab?.kind === "file" && row.line) openFileAt(wt.id, tab.path, row.line, row.column);
       else if (tab) desk().open(wt.id, tab);
     } else if (row.kind === "create") newFile(false, target, row.path);
     else {

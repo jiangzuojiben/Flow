@@ -1,15 +1,15 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AGENT_CATALOG, agentSurface, canLaunch, defaultWorkspaceStage, type MessageMatch } from "@flow/shared";
 import { CornerDownLeft, FileText, FolderOpen, GitBranch, Globe, House, Kanban, MessageSquare, MessagesSquare, Plus, Search as SearchIcon, Settings, SquareTerminal, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
-import { addProject, botChat, createRoom, createWorktree, desk, flow, newAgent, newBrowser, newChat, newTerminal, openChat, openFile, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
+import { addProject, botChat, createRoom, createWorktree, desk, flow, newAgent, newBrowser, newChat, newTerminal, openChat, openFileAt, openRoom, report, show, useMessageTarget, type Overlay } from "./actions";
 import { agentPreferences, useDesk } from "./desk";
 import { shortcutLabel } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { worktreeName } from "./tabs";
 import { stageLabels } from "./workspaceList";
-import { matchingFiles, useFiles } from "./useFiles";
-import { fileQuery } from "./fileSearch";
+import { useFiles } from "./useFiles";
+import { fileLocation, matchingFiles, matchingTargets, recentFilePaths, workspaceFileQuery } from "./fileSearch";
 import { AgentIcon, Avatar, Modal } from "./ui";
 
 type SearchScope = Extract<Overlay, { type: "search" }>["scope"];
@@ -17,7 +17,7 @@ const scopes = [
   ["", "全部"], ["workspace", "工作区"], ["bots", "Bots"], ["chats", "会话"], ["files", "文件"], ["markdown", "Markdown"],
 ] as const;
 
-type Row = { label: string; hint: string; icon: ReactNode; run: () => void; keywords?: string; match?: boolean };
+type Row = { label: string; hint: string; icon: ReactNode; run: () => void; keywords?: string; match?: boolean; file?: string; recent?: boolean };
 
 function useMessageMatches(query: string) {
   const [state, set] = useState({ query: "", matches: [] as MessageMatch[], error: "" });
@@ -45,6 +45,7 @@ export function Search({ scope: start, initialQuery = "" }: { scope?: SearchScop
   const [scope, setScope] = useState<SearchScope>(start);
   const [query, setQuery] = useState(initialQuery);
   const [index, setIndex] = useState(0);
+  const [chosenFile, setChosenFile] = useState<string>();
   const snap = useFlowStore(s => s.snapshot);
   const overrides = useDesk(s => s.prefs.shortcuts);
   const selected = useFlowStore(s => s.selectedWorktreeId);
@@ -53,6 +54,17 @@ export function Search({ scope: start, initialQuery = "" }: { scope?: SearchScop
   const q = query.trim().toLowerCase();
   const fileScope = scope === "files" || scope === "markdown";
   const files = useFiles((fileScope || !scope && q) && selected ? selected : undefined);
+  const root = snap.worktrees.find(w => w.id === selected)?.path;
+  const layout = useDesk(s => selected ? s.layouts[selected] : undefined);
+  const fileResults = useMemo(() => {
+    if (!root || !fileScope && (scope || !query.trim())) return;
+    const paths = scope === "markdown" ? files.paths.filter(p => /\.(md|markdown)$/i.test(p)) : files.paths;
+    const recent = recentFilePaths(layout);
+    const target = workspaceFileQuery(query, root, paths);
+    const matches = !query.trim() ? matchingFiles(paths, "", 100, recent) :
+      target ? matchingTargets(paths, target, 100, recent) : [];
+    return { matches, target, recent: new Set(recent) };
+  }, [root, fileScope, scope, query, files.paths, layout]);
   const history = useMessageMatches(!scope || scope === "chats" ? q : "");
   const rows: Row[] = [];
   if (!scope || scope === "workspace") {
@@ -144,29 +156,34 @@ export function Search({ scope: start, initialQuery = "" }: { scope?: SearchScop
       },
     });
   }
-  if (selected && (fileScope || (!scope && q))) {
-    const paths = scope === "markdown" ? files.paths.filter(p => /\.(md|markdown)$/i.test(p)) : files.paths;
-    const { name, line } = fileQuery(q);
-    for (const path of matchingFiles(paths, name, 100)) filtered.push({
-      label: path.split("/").pop()!, hint: path + (line ? ":" + line : ""), icon: <FileText/>, run: () => openFile(selected, path, line),
-    });
+  if (selected && fileResults) {
+    const { line, column } = fileResults.target ?? {};
+    const fileRows = fileResults.matches.map(path => ({
+      label: path.split("/").pop()!, hint: fileLocation(path, line, column), icon: <FileText/>,
+      file: path, recent: !q && fileResults.recent.has(path), run: () => openFileAt(selected, path, line, column),
+    }));
+    if (line || fileResults.target?.absolute) filtered.unshift(...fileRows);
+    else filtered.push(...fileRows);
   }
-  const current = Math.max(0, Math.min(index, filtered.length - 1));
+  // A delayed history response can insert rows above a keyboard-selected file.
+  const current = chosenFile ? filtered.findIndex(row => row.file === chosenFile) : Math.min(index, filtered.length - 1);
+  const select = (i: number) => { setIndex(i); setChosenFile(filtered[i]?.file); };
+  const resetSelection = () => { setIndex(0); setChosenFile(undefined); };
   const choose = (row: Row | undefined) => {
     if (!row) return;
     show(null);
     row.run();
   };
-  const switchScope = (next: SearchScope) => { setScope(next); setIndex(0); input.current?.focus(); };
+  const switchScope = (next: SearchScope) => { setScope(next); resetSelection(); input.current?.focus(); };
   useEffect(() => {
     list.current?.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
-  }, [current, scope]);
+  }, [current, scope, query]);
   return <Modal title="搜索" close={() => show(null)} width={560} search>
     <div className="search-field">
       <SearchIcon size={18}/><input ref={input} data-autofocus role="combobox" aria-controls="search-list" aria-expanded
-        aria-activedescendant={"result-" + current} aria-label="搜索内容"
-        value={query} maxLength={256} placeholder={fileScope ? "按名称搜索当前工作区的文件…" : "搜索 Bots、工作区、会话与消息…"}
-        onChange={e => { setQuery(e.target.value); setIndex(0); }}
+        aria-activedescendant={current >= 0 ? "result-" + current : undefined} aria-label="搜索内容"
+        value={query} maxLength={fileScope ? 2048 : 256} placeholder={fileScope ? "搜索文件或粘贴路径，如 src/app.ts:12:5" : "搜索 Bots、工作区、会话与消息…"}
+        onChange={e => { setQuery(e.target.value); resetSelection(); }}
         onKeyDown={e => {
           if (inputMethodActive(e.nativeEvent)) return;
           if (e.key === "Tab") {
@@ -177,7 +194,8 @@ export function Search({ scope: start, initialQuery = "" }: { scope?: SearchScop
           if (!filtered.length) return;
           if (e.key === "ArrowDown" || e.key === "ArrowUp") {
             e.preventDefault();
-            setIndex((current + (e.key === "ArrowDown" ? 1 : -1) + filtered.length) % filtered.length);
+            const down = e.key === "ArrowDown";
+            select(current < 0 ? (down ? 0 : filtered.length - 1) : (current + (down ? 1 : -1) + filtered.length) % filtered.length);
           }
           if (e.key === "Enter") { e.preventDefault(); choose(filtered[current]); }
         }}/>
@@ -187,15 +205,19 @@ export function Search({ scope: start, initialQuery = "" }: { scope?: SearchScop
       <button key={key} aria-pressed={(scope ?? "") === key} onClick={() => switchScope(key || undefined)}>{name}</button>)}</div>
     <div className="search-results" role="listbox" id="search-list" ref={list}>
       {filtered.map((item, i) => <button type="button" key={i} id={"result-" + i} role="option" aria-selected={i === current}
-        className="menu-row" onMouseMove={() => setIndex(i)} onClick={() => choose(item)}>
+        className="menu-row" title={item.file ? item.hint : undefined} onMouseMove={() => select(i)} onClick={() => choose(item)}>
         {item.icon}<span className="truncate">{item.match ? <Highlight preview={item.label} query={q}/> : item.label}</span>
-        <small className="truncate">{item.hint}</small>
+        {item.recent && <small>最近</small>}
+        <small className="truncate" dir={item.file ? "rtl" : undefined}><bdi>{item.hint}</bdi></small>
         {i === current && <CornerDownLeft size={13}/>}
       </button>)}
       {!filtered.length && <div className="empty-note">{history.loading ? "正在查找历史消息…" :
         fileScope && selected && files.loading ? "正在读取文件…" :
-        history.error || files.error || (fileScope && !selected ? "请先添加项目" : "没有匹配的结果")}</div>}
+        history.error || files.error || (fileScope && !selected ? "请先添加项目" :
+          fileScope && q && !fileResults?.target ? "请输入当前工作区内的文件路径" : "没有匹配的结果")}</div>}
     </div>
-    <div className="search-foot">↑ ↓ 选择　 Enter 打开　 Tab 切换范围</div>
+    <div className="search-foot">↑ ↓ 选择　 Enter 打开　 Tab 切换范围
+      {fileScope && files.truncated && <span role="status">　仅显示部分工作区文件</span>}
+    </div>
   </Modal>;
 }
