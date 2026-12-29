@@ -104,6 +104,8 @@ process.on("SIGTERM", () => {
 });
 
 try {
+  console.log("[dev] Building Flow CLI and command schema...");
+  await import("./build-cli.mjs");
   console.log("[dev] Building Electron main/preload bridge...");
   await new Promise((res, rej) => {
     const b = spawn(process.execPath, ["apps/desktop/scripts/build-electron.mjs"], {

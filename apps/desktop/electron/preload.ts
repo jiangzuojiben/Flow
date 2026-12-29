@@ -22,6 +22,7 @@ const bridge: FlowDesktopBridge = {
   getWindowZoom: () => webFrame.getZoomFactor(),
   getServerUrl: () => ipcRenderer.invoke("flow:get-server-url"),
   getStartupContext: () => ipcRenderer.invoke("flow:get-startup-context"),
+  cliPath: action => ipcRenderer.invoke("flow:cli-path", action),
   onOpenProjectPath: callback => {
     const handle = (_event: unknown, dirPath: string) => callback(dirPath);
     ipcRenderer.on("flow:open-project-path", handle);

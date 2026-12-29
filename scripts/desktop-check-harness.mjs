@@ -12,9 +12,9 @@ import { createFlowServer } from "../apps/server/dist/server.js";
 import { bindTestPort } from "./test-port.mjs";
 
 // Shared isolated harness for desktop E2E suites: real Electron renderer,
-// private user profile, temporary Git repository, mock-only provider guard,
+// private user profile, temporary Git repository, offline-only provider guard,
 // and isolated local preview HTTP server.
-export async function withDesktopHarness({ failureName = "failure", githubApi } = {}, run) {
+export async function withDesktopHarness({ failureName = "failure", githubApi, offlineAgents = false, cliProfile = false } = {}, run) {
   const output = resolve("output/playwright");
   mkdirSync(output, { recursive: true });
   const dir = mkdtempSync(join(tmpdir(), "flow-window-check-"));
@@ -53,8 +53,19 @@ export async function withDesktopHarness({ failureName = "failure", githubApi } 
   // Fail a settings or tab-selection regression before any installed CLI
   // can be started by the desktop test.
   const createAgentSession = server.sessions.createSession.bind(server.sessions);
+  const win = process.platform === "win32";
+  const offlineAgent = join(dir, win ? "Offline Agent.cmd" : "Offline Agent");
+  if (offlineAgents) {
+    const script = resolve("scripts/fixtures/agent.mjs");
+    writeFileSync(offlineAgent, win
+      ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${process.execPath}" "${script}" %*\r\n`
+      : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
+  }
   server.sessions.createSession = request => {
-    assert.equal(request.providerId, "mock", "Desktop checks must use Flow Mock");
+    if (offlineAgents && request.surface === "chat" && ["codex", "antigravity"].includes(request.providerId)) {
+      const agent = server.store.getSnapshot().installedAgents.find(a => a.providerId === request.providerId);
+      assert.equal(agent.chatBinaryPath || agent.binaryPath, offlineAgent, "Only use the offline RPC fixtures");
+    } else assert.equal(request.providerId, "mock", "Desktop checks must use Flow Mock");
     return createAgentSession(request);
   };
 
@@ -110,9 +121,11 @@ export async function withDesktopHarness({ failureName = "failure", githubApi } 
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.FLOW_RENDERER_URL;
     delete env.FLOW_SMOKE_TEST;
+    if (cliProfile) env.FLOW_ALLOW_MULTI_INSTANCE = "0";
+    const profile = cliProfile ? join(dir, "runtime", "desktop-profile") : join(dir, "profile");
     app = await electron.launch({
       executablePath: electronPath,
-      args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(dir, "profile"),
+      args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + profile,
         "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"],
       env, timeout: 20000,
     });
@@ -165,7 +178,7 @@ export async function withDesktopHarness({ failureName = "failure", githubApi } 
     await run({
       app, page, server, dir, project, notes, reviewPath, previewUrl, output, errors,
       git, until, shot, resize, button, item, press, composer, dialog, tabs, search,
-      snapshot, count, mockOrcaProjects, importProjectViaPath,
+      snapshot, count, mockOrcaProjects, importProjectViaPath, offlineAgent,
       setExpectedConflict: value => { expectedConflict = value; },
     });
     await count(page.getByRole("alert"), 0);

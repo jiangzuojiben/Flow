@@ -145,7 +145,16 @@ jobs:
         run: npm run build
       - id: startup
         timeout-minutes: 5
-        run: node scripts/start-check.mjs
+        run: |
+          node scripts/start-check.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:TEMP = $env:RUNNER_TEMP
+          $env:TMP = $env:RUNNER_TEMP
+          node scripts/flow-cli-runtime-check.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/flow-cli-check.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/flow-cli-desktop-check.mjs
       - name: Set up Windows paths and the offline default CLI
         run: |
           # Use one canonical path for Git, Electron, and offline fixtures (no RUNNER~1 aliases).

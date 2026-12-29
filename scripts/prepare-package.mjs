@@ -183,6 +183,13 @@ const sourcePng = join(root, "apps/desktop/public/flow.png");
 writePngIco(sourcePng, join(buildRoot, "icon.ico"));
 cpSync(sourcePng, join(buildRoot, "icon.png"));
 
+// Keep the CLI outside app.asar so a regular shell can start it without Electron.
+const cliStage = join(buildRoot, "bin");
+mkdirSync(cliStage, { recursive: true });
+cpSync(join(root, "apps/cli/dist/flow.mjs"), join(cliStage, "flow.mjs"));
+if (targetPlatform === "win32") cpSync(join(root, "apps/cli/dist/flow.exe"), join(cliStage, "flow.exe"));
+for (const name of ["flow", "flow.cmd"]) cpSync(join(root, "bin", name), join(cliStage, name));
+
 // 2. Stage backend server (unpacked extraResources/server)
 writeFileSync(
   join(serverStage, "package.json"),
