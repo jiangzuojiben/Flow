@@ -396,6 +396,10 @@ export class CodexCliAdapter implements AgentAdapter {
     onEvent: (event: AgentStreamEvent) => void,
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
+    if (req.providerSessionId && this.settings) {
+      // Both exec resume and app-server may retain the previous turn's overrides.
+      req = { ...req, ...this.settings.resumeModel("codex", req.model, req.effort) };
+    }
     return withImagePaths(req.images, async paths => {
       const plan = req.policy === "plan_readonly" && req.interactiveChat;
       const interactiveWrite = req.policy === "worktree_write" && req.interactiveChat && (req.nativeQuestions || req.sampleSuggestion);
@@ -434,7 +438,7 @@ export class CodexCliAdapter implements AgentAdapter {
         args.push("--effort", req.effort);
       }
     }
-    if (req.fast === true) args.push("-c", "service_tier=fast");
+    if (req.fast !== undefined) args.push("-c", req.fast ? "service_tier=fast" : "service_tier=default");
     if (req.providerSessionId) args.push(req.providerSessionId);
     args.push("-");
 

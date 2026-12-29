@@ -317,7 +317,7 @@ export class AgentSessionService {
       }
       if (params.model !== undefined) {
         patch.model = validModel(params.model);
-        if (patch.model !== current.model) patch.effort = undefined;
+        if (!patch.model || patch.model !== current.model) patch.effort = undefined;
       }
       if (params.effort !== undefined && supportsEffort(current.providerId)) {
         patch.effort = params.effort.trim() || undefined;

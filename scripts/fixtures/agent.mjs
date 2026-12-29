@@ -86,8 +86,12 @@ if (args.includes("--test-credential-error")) {
       case "initialize":
         write({ id, result: {} });
         break;
+      case "model/list":
+        write({ id, result: { data: [{ model: "offline", defaultReasoningEffort: "medium", isDefault: true }] } });
+        break;
       case "thread/start": case "thread/resume":
-        write({ id, result: { thread: { id: threadId }, model: "offline", ...params, sandbox: {
+        write({ id, result: { thread: { id: threadId }, model: "offline",
+          ...(method === "thread/resume" ? { model: "test-pro", reasoningEffort: "high" } : {}), ...params, sandbox: {
           type: args.includes("--test-mismatch") ? "dangerFullAccess" : params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly",
         } } });
         break;
@@ -213,11 +217,11 @@ if (args.includes("--test-credential-error")) {
             { name: "skill:acp-skill" }, { name: "plan", description: "制定计划" }] });
         reply(id, { sessionId, configOptions: [
           { id: "mode", category: "mode", currentValue: "default" },
-          { id: "model", category: "model", currentValue: "offline", options: [
+          { id: "model", category: "model", currentValue: method === "session/load" ? "test-pro" : "offline", options: [
             { value: "offline", name: "本地模型" },
             { group: "more", options: [{ value: "test-pro", name: "Test Pro", description: "private-metadata" }] },
           ] },
-          { id: "thinking_level", category: "thought_level", currentValue: "low",
+          { id: "thinking_level", category: "thought_level", currentValue: method === "session/load" ? "high" : "low",
             options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
         ] });
         break;

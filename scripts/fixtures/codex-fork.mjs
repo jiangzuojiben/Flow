@@ -70,6 +70,7 @@ if (args.includes("exec")) {
       },
     });
     if (method === "initialize") respond({});
+    else if (method === "model/list") respond({ data: [{ model: "offline", isDefault: true }] });
     else if (method === "thread/start" || method === "thread/resume") {
       thread = params.threadId ? load(params.threadId) : fresh();
       const { sandbox, approvalPolicy, approvalsReviewer } = params;
