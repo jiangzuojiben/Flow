@@ -5,6 +5,7 @@ type SearchRequest = {
   match: WorkspaceMatch;
   fields: WorkspaceSearchOptions & { query: string };
   signal: AbortSignal;
+  keepFocus?: boolean;
   fail: () => void;
 };
 

@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { AgentSettingsService } from "../adapters/agentSettings.js";
@@ -10,14 +10,16 @@ import { PtySessionManager } from "./ptyManager.js";
 import { trackRootMemory } from "./terminalProcesses.js";
 
 const ports = vi.hoisted(() => new Map<string, {
+  cwd: string; root: string;
   data: (s: string) => void; exit: (event: { exitCode: number }) => void; writes: string[];
 }>());
 vi.mock("./terminalShells.js", () => ({
   resolveTerminalShell: async () => ({ id: "cmd", file: "offline", args: [] }),
 }));
 vi.mock("node-pty", () => ({
-  spawn(_file: string, _args: string[], { env }: { env: Record<string, string> }) {
-    const port = { data: (_s: string) => {}, exit: (_event: { exitCode: number }) => {}, writes: [] as string[] };
+  spawn(_file: string, _args: string[], { env, cwd }: { cwd: string; env: Record<string, string> }) {
+    const port = { cwd, root: env.FLOW_WORKTREE_PATH, data: (_s: string) => {},
+      exit: (_event: { exitCode: number }) => {}, writes: [] as string[] };
     ports.set(env.FLOW_TERMINAL_ID, port);
     return {
       onData(fn: typeof port.data) { port.data = fn; },
@@ -79,6 +81,23 @@ it("checks project and reverse CLI ownership on the isolated runtime before writ
     const { terminal } = await runtime.executeCommand({ type: "terminal.create", worktreeId: "w" });
     const port = ports.get(terminal.id)!;
     port.data("ready");
+    const cwd = "my dir & echo test";
+    mkdirSync(join(dir, cwd));
+    writeFileSync(join(dir, "file"), "");
+    symlinkSync(join(dir, cwd), join(dir, "alias"), "junction");
+    const create = { type: "terminal.create" as const, worktreeId: "w", cwd };
+    for (const bad of ["", ".", "../outside", ".git", join(dir, cwd), "file", "missing", "alias", "alias/child", "C:rel"]) {
+      await expect(runtime.executeCommand({ ...create, cwd: bad })).rejects.toThrow();
+    }
+    await expect(runtime.executeCommand({ ...create, command: "echo" })).rejects.toThrow();
+    await expect(runtime.executeCommand({ ...create, linkedAgentSessionId: "cli" })).rejects.toThrow();
+    expect(ports.size).toBe(1);
+    const { terminal: child } = await runtime.executeCommand(create);
+    expect(child.cwd).toBe(realpathSync(join(dir, cwd)));
+    const childPort = ports.get(child.id)!;
+    expect(childPort).toMatchObject({ cwd: child.cwd, root: dir, writes: [] });
+    expect(child.id).not.toBe(terminal.id);
+    childPort.exit({ exitCode: 0 });
     const prefill = { type: "terminal.prefill" as const, terminalId: terminal.id,
       createdAt: terminal.createdAt, projectId: "p", worktreeId: "w", text: "echo ok" };
     await expect(runtime.executeCommand({ ...prefill, projectId: "other" })).rejects.toThrow(/目标/);

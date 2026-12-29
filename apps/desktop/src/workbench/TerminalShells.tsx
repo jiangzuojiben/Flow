@@ -8,14 +8,14 @@ import { Action } from "./ui";
 
 // Both surfaces mount on demand. Never persist detected paths or treat the
 // renderer's last scan as permission to run a program.
-export function useTerminalShells() {
+export function useTerminalShells(enabled = true) {
   const connected = useFlowStore(s => s.connected);
   const preferred = useDesk(s => s.prefs.terminalShell);
   const [revision, setRevision] = useState(0);
   const [shells, setShells] = useState<TerminalShellOption[]>();
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(true);
-  const supported = !window.flowDesktop || window.flowDesktop.platform === "win32";
+  const supported = enabled && (!window.flowDesktop || window.flowDesktop.platform === "win32");
   useEffect(() => {
     if (!supported || !connected) return;
     let cancelled = false;

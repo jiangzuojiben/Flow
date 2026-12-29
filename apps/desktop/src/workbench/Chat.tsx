@@ -1,6 +1,6 @@
 import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDown, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
+  ArrowDown, ArrowLeft, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import { formatTurnDuration, isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
@@ -200,6 +200,8 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
   const lastUser = messages.findLast(m => m.role === "user")?.id;
   const previousUser = useRef(lastUser);
   const target = useMessageTarget(s => s.target);
+  const [back, setBack] = useState<NonNullable<typeof target>["back"]>();
+  const server = useFlowStore(s => s.serverUrl);
   const [search, setSearch] = useState({ query: "", index: 0 });
   const { query, index } = search;
   const matches = useMemo(() => {
@@ -213,6 +215,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
     useTimelineWindow(ref, messages, conversation, find, hit);
   const closeFind = () => {
     setFind(false);
+    setBack(undefined);
     const target = ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)") ??
       ref.current?.closest<HTMLElement>(".history-body");
     target?.focus({ preventScroll: true });
@@ -232,6 +235,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
     const at = messages.filter(m => m.content.toLowerCase().includes(target.query.toLowerCase()))
       .findIndex(m => m.id === target.messageId);
     if (at < 0) return;
+    setBack(target.back);
     setSearch({ query: target.query, index: at });
     setFind(true);
     field.current?.focus();
@@ -255,6 +259,11 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
           if (e.key === "Escape") { e.preventDefault(); closeFind(); }
           if (e.key === "Enter") next(e.shiftKey ? -1 : 1);
         }}/>
+      {back?.resume && back.resume.server === server && back.resume.conversationId === messages[0]?.sessionId &&
+        <button type="button" className="find-back" aria-label="返回搜索结果" title="返回搜索结果"
+          onClick={() => { closeFind(); show(back); }}>
+          <ArrowLeft size={13} aria-hidden/><span>返回搜索结果</span>
+        </button>}
       <small>{matches.length ? (index % matches.length + 1) + "/" : ""}{matches.length}</small>
       <IconButton label="上一个" onClick={() => next(-1)}><ArrowUp/></IconButton>
       <IconButton label="下一个" onClick={() => next(1)}><ArrowDown/></IconButton>

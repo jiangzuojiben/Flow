@@ -28,15 +28,24 @@
 - [Flow 全局搜索](../apps/desktop/src/workbench/Search.tsx)原来按数组下标选择结果。若先选中文件，历史消息稍后插入，回车就可能打开另一项。现在会记住所选路径。测试人为延迟消息返回，验证列表变化后回车仍回到有未保存编辑的原标签。
 - [新标签菜单](../apps/desktop/src/workbench/tabSearch.ts)中带位置的查询优先显示可定位的文件，避免误入只读差异页或新建流程。已有标签仍在原窗格内定位。
 
-## 下一轮优化顺序
+## 大型仓库、失败恢复与符号定位
 
-| 优先级 | 问题与建议 | 验收方法 |
+| 场景 | 当前行为 | 验证方法 |
 | --- | --- | --- |
-| P1 | [文件服务](../apps/server/src/git/workspaceFiles.ts)最多返回 20,000 项。当前已提示清单不完整，仍可能漏掉目标。参考 Orca [截断后补查](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/file-actions/quick-open/quick-open-file-list.ts)，优先对精确路径做受工作区边界约束的查询，再增加可取消的服务端搜索。 | 在 50,000 个文件的临时库里定位清单外文件，检查换项目后旧响应不抢焦点，忽略目录和越界链接不能绕过文件服务。 |
-| P1 | 补齐打开失败后的恢复。当前选中后先关闭搜索框，文件被移走或不可读时需要重新输入。参考 Orca [快速打开](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/file-actions/quick-open/QuickOpen.tsx)的错误保留与请求失效处理。 | 列表返回后移走文件，回车后保留查询、选中项和可读错误。按 Esc 后，延迟返回的请求不能再打开标签。 |
-| P2 | 增加以 `#` 开头的符号搜索。先覆盖 TS 和 TSX 的函数、类型与导出，再考虑其他语言。 | 用 `#nextJob` 直达定义，同名项展示路径。验证文件名内的 `#`、`#L4` 行号和输入法组合键仍正常。 |
+| 目录超过首批上限 | 参考 Orca [截断后补查](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/file-actions/quick-open/quick-open-file-list.ts)。Flow 的[工作区索引](../apps/server/src/git/workspaceIndex.ts)在服务端复用候选列表。快速打开与聊天引用可补查，每次读取文件仍需验证路径。 | 对 50,000 个跟踪文件运行下方 `--large` 用例，打开末尾文件并填入聊天草稿，确认没有发送。 |
+| 磁盘上的文件不再可读 | 参考 Orca [快速打开](https://github.com/stablyai/orca/blob/v1.4.326/src/renderer/src/components/file-actions/quick-open/QuickOpen.tsx)。[可读性检查](../apps/desktop/src/workbench/useFileOpen.ts)成功后才打开标签。失败可重试或更新清单。 | 移走候选文件，核对查询、错误及未新增的标签。按 Esc 后再放行延迟请求，确认不会打开旧文件。 |
+| 输入 `#nextJob` | [符号查询](../apps/server/src/git/workspaceSymbols.ts)识别常见 TypeScript 和 TSX 声明。匹配有限，遇到复杂语法时可改搜正文。 | 示例命中 `src/queue.ts:3:17`，同时保留文件中的字面 `#` 和行列后缀。 |
 
-本机用 20,000 条合成路径对 `matchingFiles` 单独计时。路径形式为 `packages/feature-序号/src/components/QueueSettingsPane.tsx`，最近记录取最后 12 项倒序，结果限制 100 项。Node.js 24.13.1 预热 5 次后各测 30 次，空查询、`queue`、`qsp` 的 P95 分别为 1.72、3.51、5.77 毫秒。这些数字只覆盖内存匹配，不包含 Git 枚举、网络传输或渲染。下一轮先测按键到候选可见的总耗时。
+### 桌面响应测量
+
+本机使用临时 Git 仓库，按 `Ctrl+P` 后输入同一文件名 `0000-needle.ts`，关闭再重开。预热 5 次，取后 30 次的中位数和第 95 百分位。计时从输入事件到唯一候选进入 DOM 并有可见尺寸，不包括屏幕绘制、打开文件和编辑器初始化。请求数统计全部 35 次。
+
+| 阶段 | `files.list` 次数 | 输入到候选 P50 | 输入到候选 P95 | 清单外文件 |
+| --- | ---: | ---: | ---: | --- |
+| 原快速打开版本 | 35 | 2,658.2 毫秒 | 2,851.2 毫秒 | 未命中 |
+| 文件索引与重复扫描优化后 | 1 | 2.0 毫秒 | 2.7 毫秒 | 打开和引用均成功 |
+
+第二次测量另有 1 次 `files.find` 补查。当次首轮输入到候选用时 376 毫秒。样本来自同一台 Windows 机器，操作系统文件缓存、查询文本、仓库结构和并发工作均会影响结果。不能据此推算任意仓库的首次打开时间。
 
 ## 回归方法
 
@@ -46,6 +55,10 @@
 npm run typecheck
 npm run build
 node scripts/quick-open-check.mjs
+node scripts/file-catalogue-check.mjs --large
+node scripts/orca-workbench-check.mjs --suite=safety
+node scripts/search-experience-check.mjs
+node scripts/inspector-experience-check.mjs
 node scripts/tab-search-check.mjs --multi-pane
 node scripts/desktop-check.mjs --suite=editor-git
 npx vitest run apps/desktop/src/workbench/fileSearch.test.ts apps/desktop/src/workbench/tabSearch.test.ts apps/desktop/src/workbench/tabs.test.ts apps/desktop/src/workbench/terminalLinks.test.ts

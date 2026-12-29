@@ -103,6 +103,24 @@ export class WorkspaceIndexes {
     return pending;
   }
 
+  /** Shared, sorted index. Callers must revalidate each file on disk before reading. */
+  async indexedPaths(wt: WorktreeRecord, signal?: AbortSignal, refresh = false): Promise<readonly string[]> {
+    signal?.throwIfAborted();
+    const pending = this.load(wt, refresh);
+    if (!signal) return (await pending).paths;
+    // Stop waiting without cancelling a shared load needed by other readers.
+    let cancel: () => void;
+    const aborted = new Promise<never>((_, reject) => {
+      cancel = () => reject(signal.reason);
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    try {
+      return (await Promise.race([pending, aborted])).paths;
+    } finally {
+      signal.removeEventListener("abort", cancel!);
+    }
+  }
+
   async list(wt: WorktreeRecord, refresh = false) {
     const { paths, directories } = await this.load(wt, refresh);
     return { paths: paths.slice(0, LIST_LIMIT), directories: directories.slice(0, LIST_LIMIT),
@@ -111,8 +129,7 @@ export class WorkspaceIndexes {
 
   async find(wt: WorktreeRecord, cmd: Query, signal?: AbortSignal) {
     if (typeof cmd.query !== "string" || cmd.query.length > 2048) throw new Error("文件查询过长");
-    signal?.throwIfAborted();
-    const { paths } = await this.load(wt);
+    const paths = await this.indexedPaths(wt, signal);
     signal?.throwIfAborted();
     const target = workspaceFileQuery(cmd.query, wt.path, paths);
     const limit = cmd.mention ? 10 : 100;

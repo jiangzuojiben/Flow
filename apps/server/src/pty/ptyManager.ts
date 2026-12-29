@@ -86,6 +86,7 @@ export class PtySessionManager {
   createSession(params: {
     worktreeId: string;
     cwd: string;
+    worktreePath?: string;
     title?: string;
     command?: string;
     terminalShell?: TerminalShellLaunch;
@@ -138,7 +139,7 @@ export class PtySessionManager {
         TERM: "xterm-256color",
         COLORTERM: "truecolor",
         FLOW_WORKTREE_ID: params.worktreeId,
-        FLOW_WORKTREE_PATH: params.cwd,
+        FLOW_WORKTREE_PATH: params.worktreePath ?? params.cwd,
         FLOW_TERMINAL_ID: id,
         ...(job && { FLOW_CLI_JOB: id }),
       },

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bell, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp,
-  CircleDot, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, GitBranch, GitMerge, House, Layers,
+  CircleDot, CodeXml, Copy, Crosshair, Ellipsis, FolderClosed, FolderOpen, FolderPlus, GitBranch, GitMerge, House, Layers,
   Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Play, Plus, RefreshCw, RotateCcw,
   Search, Settings, Sparkles, SquareTerminal, TestTubeDiagonal, Trash2, Users, X,
 } from "lucide-react";
@@ -43,6 +43,7 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
       <hr/>
     </>}
     <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加项目</Action>
+    {window.flowDesktop?.setupProject && <Action icon={<FolderPlus/>} onClick={() => show({ type: "projectSetup" })}>新建或克隆项目</Action>}
     {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
     <Action icon={<GitBranch/>} shortcut="newWorkspace" onClick={() => createWorktree()}>新建工作区</Action>
     <Action icon={<Kanban/>} shortcut="workspaceBoard" onClick={() => show({ type: "workspaceBoard" })}>工作区看板</Action>
@@ -334,6 +335,9 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <Action icon={<Pencil/>} onClick={() => show({ type: "editWorktree", wt })}>编辑名称和备注</Action>
         <Action icon={<Pin/>} onClick={() => toggleWorkspacePin(wt.id)}>{pinned ? "取消置顶" : "置顶工作区"}</Action>
         <Action icon={<Copy/>} onClick={() => copyText(wt.path)}>复制路径</Action>
+        {window.flowDesktop?.openEditor && <Action icon={<CodeXml/>} onClick={() => show({
+          type: "externalEditor", target: { projectId: wt.projectId, worktreeId: wt.id, path: wt.path },
+        })}>用外部编辑器打开</Action>}
         {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(wt.path))}>在资源管理器中显示</Action>}
         {!wt.isMainCheckout && <><hr/><Action danger icon={<Trash2/>} shortcut="removeWorkspace"
           onClick={() => removeWorktree(wt)}>移除工作区</Action></>}
@@ -363,6 +367,9 @@ function ProjectHeading({ project, expanded }: { project: ProjectRecord; expande
             项目共享记忆{project.memoryRules?.length ? ` (${project.memoryRules.length})` : ""}
           </Action>
           <Action icon={<Copy/>} onClick={() => copyText(project.repoPath)}>复制路径</Action>
+          {window.flowDesktop?.openEditor && <Action icon={<CodeXml/>} onClick={() => show({
+            type: "externalEditor", target: { projectId: project.id, path: project.repoPath },
+          })}>用外部编辑器打开</Action>}
           {window.flowDesktop && <Action icon={<FolderOpen/>} onClick={() => report(window.flowDesktop!.openInExplorer(project.repoPath))}>打开项目文件夹</Action>}
           <Action icon={<Trash2/>} danger onClick={() => show({
             type: "confirm", title: "移除项目？", accept: "移除项目",
@@ -489,6 +496,7 @@ export function Sidebar() {
           <Popup label="添加项目或工作区" trigger={<Plus/>} align="end">
             <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加本地项目</Action>
             <Action icon={<Pencil/>} onClick={() => show({ type: "import" })}>输入文件夹路径</Action>
+            {window.flowDesktop?.setupProject && <Action icon={<FolderPlus/>} onClick={() => show({ type: "projectSetup" })}>新建或克隆项目</Action>}
             {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
             {snap.projects.length > 0 && <><hr/>{snap.projects.filter(p => p.isGitRepo).map(p =>
               <Action key={p.id} icon={<GitBranch/>} onClick={() => createWorktree(p)}>为 {p.name} 新建工作区</Action>)}</>}

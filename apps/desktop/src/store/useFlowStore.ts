@@ -357,8 +357,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     cmd: C, signal?: AbortSignal
   ): Promise<FlowCommandResultMap[C["type"]]> => {
     const { serverUrl } = get();
-    const panelQuery = cmd.type === "terminal.resources" || cmd.type === "usage.history";
-    const timeout = cmd.type === "files.check" || cmd.type === "files.checkOpen" || panelQuery ? AbortSignal.timeout(10_000) : undefined;
+    const panelQuery = cmd.type === "terminal.resources" || cmd.type === "usage.history" || cmd.type === "messages.search";
+    const timeout = cmd.type === "files.check" || cmd.type === "files.checkOpen" || cmd.type === "files.symbols" || panelQuery
+      ? AbortSignal.timeout(10_000) : undefined;
     const localGitError = cmd.type.startsWith("worktree.history") || cmd.type.startsWith("delivery.") ||
       /^worktree\.(catalog|compare|mergePatch|localChanges|mergeState|stagedPatch|conflictFile|integrate)$/.test(cmd.type);
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
@@ -372,7 +373,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         throw new Error("未收到分叉结果。Codex 可能已创建副本，请先核对会话历史中的最后一轮回答。重新点击分叉会先检查上次请求。");
       const message = "无法连接本地运行时，请稍后重试。";
       if ((localGitError || panelQuery) && !signal?.aborted) throw new Error(message);
-      const localFileError = ["files.list", "files.find", "files.read", "files.search", "files.check", "files.checkOpen"].includes(cmd.type);
+      const localFileError = ["files.list", "files.find", "files.read", "files.search", "files.check", "files.checkOpen", "files.symbols"].includes(cmd.type);
       if (!localFileError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight" && !signal?.aborted) {
         set({ lastError: message, surfaceError: null });
       }

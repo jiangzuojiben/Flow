@@ -68,6 +68,10 @@ export interface WorkspaceSearchOptions {
   excludePattern?: string;
   /** Return each occurrence with editor coordinates. Older callers get one preview per line. */
   includePositions?: boolean;
+  /** Resume a positional search at the first unreturned occurrence. */
+  cursor?: string;
+  /** Literal directory selected in the explorer (may contain glob punctuation). */
+  includeDirectory?: string;
 }
 
 export interface SystemPreflightResult {
@@ -213,6 +217,11 @@ export type FlowCommand =
       refresh?: boolean;
     }
   | {
+      type: "files.symbols";
+      worktreeId: string;
+      query: string;
+    }
+  | {
       type: "files.find";
       worktreeId: string;
       query: string;
@@ -224,6 +233,7 @@ export type FlowCommand =
       type: "files.search";
       worktreeId: string;
       query: string;
+      refresh?: boolean;
     } & WorkspaceSearchOptions)
   | {
       type: "files.create";
@@ -335,6 +345,8 @@ export type FlowCommand =
   | {
       type: "terminal.create";
       worktreeId: string;
+      /** Workspace-relative directory for a new ordinary shell only. */
+      cwd?: string;
       title?: string;
       shell?: TerminalShellId;
       command?: string;
@@ -415,6 +427,9 @@ export type FlowCommand =
   | {
       type: "messages.search";
       query: string;
+      projectId?: string;
+      worktreeId?: string;
+      cursor?: MessageCursor;
     }
   | {
       type: "session.images";
@@ -763,6 +778,12 @@ export type FlowCommand =
       note?: string;
     };
 
+export interface MessageCursor {
+  createdAt: string;
+  messageId: string;
+  kind: "room" | "session";
+}
+
 export interface MessageMatch {
   kind: "room" | "session";
   conversationId: string;
@@ -832,8 +853,12 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "worktree.branches": { branches: string[]; current: string };
   "worktree.switchBranch": { worktree: WorktreeRecord };
   "files.list": { paths: string[]; directories?: string[]; truncated: boolean };
+  "files.symbols": { matches: { name: string; kind: string; path: string; line: number; column: number }[]; truncated: boolean };
   "files.find": { paths: string[]; truncated: boolean };
-  "files.search": { matches: WorkspaceMatch[]; truncated: boolean };
+  "files.search": {
+    matches: WorkspaceMatch[]; truncated: boolean;
+    nextCursor?: string; reason?: "limit" | "timeout" | "listing"; listingTruncated?: boolean;
+  };
   "files.read": { file: WorkspaceFile };
   "files.checkOpen": { readable: true };
   "files.check": { file: WorkspaceFile | null };
@@ -896,7 +921,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
     deliveryError?: string; duplicate?: boolean;
   };
   "session.images": { images: ChatImage[] };
-  "messages.search": { matches: MessageMatch[] };
+  "messages.search": { matches: MessageMatch[]; nextCursor?: MessageCursor };
   "session.abort": { aborted: boolean };
   "session.switchSurface": {
     session: AgentSessionRecord;

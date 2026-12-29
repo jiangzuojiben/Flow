@@ -65,7 +65,17 @@ export interface ReviewSnapshot {
   truncated: boolean;
 }
 
+export type ProjectSetup = {
+  id: string; kind: "folder" | "git" | "clone"; parent: string; name: string; source?: string;
+};
+export type EditorTarget = { projectId: string; worktreeId?: string; path: string };
+export type EditorId = "code" | "cursor" | "zed";
+
 export interface FlowDesktopBridge {
+  setupProject?: (request: ProjectSetup) => Promise<string | null>;
+  onSetupProgress?: (callback: (id: string, status: string) => void) => () => void;
+  cancelSetup?: (id: string) => Promise<void>;
+  openEditor?: (target: EditorTarget, editor: EditorId) => Promise<void>;
   openReviewWindow?: (snapshot: ReviewSnapshot) => Promise<void>;
   readonly isElectron: true;
   readonly platform: string;

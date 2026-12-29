@@ -1,0 +1,5 @@
+.tree-filter .icon-btn { width: 22px; height: 22px; border-radius: 4px; }
+.tree-filter .icon-btn svg { width: 14px; height: 14px; }
+.tree-filter [aria-pressed=true] { background: var(--hover); color: var(--link); }
+.tree-entry:has(.file-row[aria-current=true]) { background: var(--hover); box-shadow: inset 3px 0 var(--link); }
+.tree-entry .file-row:focus-visible { outline: 1px solid var(--link); outline-offset: -1px; }

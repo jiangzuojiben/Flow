@@ -25,6 +25,7 @@ import { searchPosition, trackEdits, verifyLine } from "./searchPosition";
 import { EditorFile, editorFile, readError, type DiskStatus } from "./editorFile";
 import { diskReplacement, fileHistory, historyFields } from "./editorHistory";
 import { ExternalFileChange } from "./ExternalFileChange";
+import { keyboardHit, showKeyboardHit } from "./keyboardHit";
 
 const wrapping = new Compartment();
 const highlighting = new Compartment();
@@ -175,15 +176,18 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
         return { disk: undefined, error: readError(error) };
       }
     };
-    Promise.all([read(), language(tab.path)]).then(([{ disk, error }, syntax]) => {
+    // A missing optional language bundle must not hide a readable document,
+    // including unsaved edits restored from a different tab.
+    Promise.all([read(), language(tab.path).catch(() => null)]).then(([{ disk, error }, syntax]) => {
       if (stale || !host.current) return;
       const doc = draft()?.text ?? disk?.text;
       if (doc === undefined) return setError(error!);
+      if (syntax === null) notice("语法高亮不可用，已按纯文本打开 " + tab.path);
       const cached = recent.get(key);
       recent.delete(key);
       const extensions: Extension[] = [
-          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), fileHistory,
-          indentOnInput(), bracketMatching(), foldGutter(), syntax, theme, highlighting.of(highlights[scheme]),
+          lineNumbers(), highlightActiveLine(), highlightActiveLineGutter(), fileHistory, keyboardHit,
+          indentOnInput(), bracketMatching(), foldGutter(), syntax ?? [], theme, highlighting.of(highlights[scheme]),
           wrapping.of(useDesk.getState().prefs.wrapLines ? EditorView.lineWrapping : []),
           keymap.of([
             ...defaultKeymap, ...historyKeymap, ...searchKeymap.filter(binding => binding.run !== openSearchPanel), indentWithTab,
@@ -280,9 +284,10 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
       return;
     }
     if (preview) { setPreview(false); return; }
-    const apply = (anchor: number, head: number) => {
-      editor.dispatch({ selection: { anchor, head }, effects: EditorView.scrollIntoView(anchor, { y: "center" }) });
-      if (focused) editor.focus();
+    const apply = (anchor: number, head: number, keepFocus = false) => {
+      const scroll = EditorView.scrollIntoView(anchor, { y: "center" });
+      editor.dispatch({ selection: { anchor, head }, effects: keepFocus ? [scroll, showKeyboardHit.of(true)] : scroll });
+      if (focused && !keepFocus) editor.focus();
     };
     if (tab.selection?.search) {
       const request = searchRequests.get(tab.selection);
@@ -303,7 +308,7 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
         const valid = position && await verifyLine(request.fields, position, signal);
         if (!current()) return;
         if (!position || !valid || session.current?.version !== file.version || editor.state.doc !== doc) return request.fail();
-        apply(position.anchor, position.head);
+        apply(position.anchor, position.head, request.keepFocus);
       };
       void locate().catch(() => { if (current()) request.fail(); })
         .finally(() => { if (!pending.signal.aborted) clear(); });

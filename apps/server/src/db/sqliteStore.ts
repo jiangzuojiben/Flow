@@ -1223,27 +1223,49 @@ export class FlowSqliteStore {
     });
   }
 
-  searchMessages(query: string): import("@flow/shared").MessageMatch[] {
-    const needle = query.trim();
-    if (!needle || needle.length > 256) return [];
-    // Literal substring search works with Chinese and treats '%' / '_' as ordinary text.
-    // Return only the area around the match, never whole transcripts or image blobs.
+  searchMessages(query: string) {
+    return this.searchMessagePage({ type: "messages.search", query }).matches;
+  }
+
+  searchMessagePage({ query, projectId, worktreeId, cursor }:
+    Extract<import("@flow/shared").FlowCommand, { type: "messages.search" }>
+  ): import("@flow/shared").FlowCommandResultMap["messages.search"] {
+    const needle = typeof query === "string" && query.trim();
+    if (!needle || needle.length > 256) return { matches: [] };
+    for (const id of [projectId, worktreeId]) {
+      if (id !== undefined && (typeof id !== "string" || !id)) throw new Error("无效的历史消息范围");
+    }
+    if (cursor !== undefined && (!cursor || typeof cursor.createdAt !== "string" ||
+      typeof cursor.messageId !== "string" || !["session", "room"].includes(cursor.kind))) {
+      throw new Error("无效的历史消息游标");
+    }
+    // IDs are unique within each source. Include kind to resolve cross-table ties.
     const rows = this.db.prepare(`
       WITH messages(kind, conversation_id, id, content, created_at) AS (
-        SELECT 'session', session_id, id, content, created_at FROM session_messages
+        SELECT 'session', s.id, m.id, m.content, m.created_at
+          FROM session_messages m JOIN agent_sessions s ON s.id = m.session_id
+          WHERE ($project IS NULL OR s.project_id = $project) AND ($tree IS NULL OR s.worktree_id = $tree)
         UNION ALL
-        SELECT 'room', room_id, id, content, created_at FROM team_room_messages
+        SELECT 'room', r.id, m.id, m.content, m.created_at
+          FROM team_room_messages m JOIN team_rooms r ON r.id = m.room_id
+          WHERE ($project IS NULL OR r.project_id = $project) AND ($tree IS NULL OR r.worktree_id = $tree)
       ), hits AS (
-        SELECT *, instr(lower(content), lower(?)) AS pos FROM messages
+        SELECT *, instr(lower(content), lower($needle)) AS pos FROM messages
+          WHERE $time IS NULL OR created_at < $time OR (created_at = $time AND (id, kind) > ($id, $kind))
       )
-      SELECT kind, conversation_id, id, substr(content, max(pos - 24, 1), 120) AS preview
-        FROM hits WHERE pos > 0 ORDER BY created_at DESC, id LIMIT 40
-    `).all(needle);
-    return rows.map(row => ({
+      SELECT kind, conversation_id, id, created_at, substr(content, max(pos - 24, 1), 120) AS preview
+        FROM hits WHERE pos > 0 ORDER BY created_at DESC, id, kind LIMIT 41
+    `).all({ $needle: needle, $project: projectId ?? null, $tree: worktreeId ?? null,
+      $time: cursor?.createdAt ?? null, $id: cursor?.messageId ?? null, $kind: cursor?.kind ?? null });
+    const matches = rows.slice(0, 40).map((row): import("@flow/shared").MessageMatch => ({
       kind: row.kind === "room" ? "room" : "session",
       conversationId: String(row.conversation_id), messageId: String(row.id),
       preview: String(row.preview).replace(/\s+/g, " ").trim(),
     }));
+    const last = matches[39];
+    return { matches, nextCursor: rows.length > 40 ? {
+      createdAt: String(rows[39].created_at), messageId: last.messageId, kind: last.kind,
+    } : undefined };
   }
 
   listSessionMessages(sessionId: string): import("@flow/shared").SessionMessageRecord[] {

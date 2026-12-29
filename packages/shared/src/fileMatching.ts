@@ -33,7 +33,7 @@ export function workspaceFileQuery(input: string, root: string, paths: readonly 
   return { path, line, column, absolute, windows };
 }
 
-export function matchingTargets(paths: string[], target: NonNullable<ReturnType<typeof workspaceFileQuery>>,
+export function matchingTargets(paths: readonly string[], target: NonNullable<ReturnType<typeof workspaceFileQuery>>,
   limit: number, recent?: string[]) {
   if (!target.absolute) return matchingFiles(paths, target.path, limit, recent);
   const lower = target.path.toLowerCase();
@@ -67,7 +67,7 @@ function cost(path: string, query: string) {
   return score;
 }
 
-export function matchingFiles(paths: string[], query: string, limit = 50, recent: string[] = []) {
+export function matchingFiles(paths: readonly string[], query: string, limit = 50, recent: string[] = []) {
   const q = query.trim().toLowerCase().replaceAll("\\", "/");
   const priority = new Map([...new Set(recent)].map((path, index) => [path, index]));
   if (!q) {
@@ -86,7 +86,7 @@ export function matchingFiles(paths: string[], query: string, limit = 50, recent
     .slice(0, limit).map(result => result.path);
 }
 
-export function fileCandidates(paths: string[], input: string, root: string, recent: string[], markdown = false,
+export function fileCandidates(paths: readonly string[], input: string, root: string, recent: string[], markdown = false,
   mention = false, limit = 100) {
   const target = workspaceFileQuery(input, root, paths);
   if (!target && input.trim()) return [];

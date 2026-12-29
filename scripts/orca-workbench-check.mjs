@@ -1,17 +1,55 @@
-// Run after npm run build. Optional single suite: --suite=safety|review|cleanup|usage.
+// Run after npm run build. Optional single suite: --suite=safety|review|cleanup|usage|language.
 // Use only the harness's temporary Git repositories, offline agent and recorder PTYs.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative } from "node:path";
 import { withDesktopHarness } from "./desktop-check-harness.mjs";
 
 const selected = process.argv.find(arg => arg.startsWith("--suite="))?.slice("--suite=".length);
-const checks = { safety: checkSafety, review: checkReview, cleanup: checkCleanup, usage: checkUsage };
+const checks = { safety: checkSafety, review: checkReview, cleanup: checkCleanup, usage: checkUsage, language: checkLanguage };
 if (selected && !Object.hasOwn(checks, selected)) throw new Error("Unknown suite " + selected);
 for (const [name, run] of Object.entries(checks)) {
   if (selected && name !== selected) continue;
   console.log("Checking workbench " + name);
   await withDesktopHarness({ failureName: "workbench-" + name + "-failure" }, run);
+}
+
+// Load the plain editor, then simulate an unavailable lazy syntax bundle
+// in this disposable Electron window. The local file service stays online.
+async function checkLanguage(ctx) {
+  const { app, page, project, importProjectViaPath, press, dialog, search, until } = ctx;
+  writeFileSync(join(project, "warmup.txt"), "Start with the plain text editor\n");
+  writeFileSync(join(project, "greeting.py"), "print('hello')\n");
+  await importProjectViaPath();
+  const open = async name => {
+    await press("Control+p");
+    await search.fill(name);
+    await dialog.getByRole("option", { selected: true }).filter({ hasText: name.split(":")[0] }).waitFor();
+    await press("Enter");
+    await dialog.waitFor({ state: "hidden" });
+  };
+  await open("warmup.txt");
+  const editor = page.locator(".editor-content .cm-content");
+  await editor.filter({ hasText: "plain text editor" }).waitFor();
+  await app.evaluate(({ BrowserWindow }) => {
+    const { session } = BrowserWindow.getAllWindows()[0].webContents;
+    globalThis.failedScript = "";
+    session.webRequest.onBeforeRequest((details, reply) => {
+      const cancel = details.resourceType === "script" && details.url.startsWith("file:") && details.url.includes("/assets/");
+      if (cancel) globalThis.failedScript = details.url;
+      reply({ cancel });
+    });
+  });
+  try {
+    await open("greeting.py:1:8");
+    await editor.filter({ hasText: "hello" }).waitFor();
+    assert.ok(await app.evaluate(() => Boolean(globalThis.failedScript)));
+    await until(async () => editor.evaluate(el => el.cmTile.root.view.state.selection.main.head === 7),
+      "Missing syntax support must not affect the requested column");
+  } finally {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.session.webRequest.onBeforeRequest(null));
+  }
 }
 
 async function checkSafety(ctx) {
@@ -26,6 +64,7 @@ async function checkSafety(ctx) {
   appendFileSync(readme, "First unstaged change\n");
   const head = git("rev-parse", "HEAD").toString();
   const indexBlob = git("rev-parse", ":README.md").toString();
+  writeFileSync(join(project, "src/my file.ts"), "one\ntwo\nthree\nexport const sample = 1;\n");
   await importProjectViaPath();
   const { session } = await server.executeCommand({
     type: "session.create", providerId: "mock", surface: "chat", title: "交叉验证", worktreeId: snapshot().worktrees[0].id,
@@ -74,6 +113,12 @@ async function checkSafety(ctx) {
   await mentions.getByRole("option").filter({ hasText: "src/queue.ts" }).first().waitFor();
   await press("Enter");
   assert.equal((await input()).trim(), "核对 @src/queue.ts");
+  await composer.fill("查看 @src/my file.ts:4:9");
+  await mentions.getByRole("option").filter({ hasText: "src/my file.ts" }).waitFor();
+  await press("Enter");
+  assert.equal((await input()).trim(), '查看 @"src/my file.ts":4:9');
+  await composer.fill("邮箱 demo@example.invalid");
+  await mentions.waitFor({ state: "hidden" });
   await composer.fill("输入法组合");
   await composer.evaluate(el => {
     el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
@@ -156,6 +201,49 @@ async function checkSafety(ctx) {
   assert.equal(await message.inputValue(), draft);
   await press("Escape");
   setExpectedConflict(false);
+  await dialog.waitFor({ state: "hidden" });
+
+  // The stale commit must have retained this draft. Completing it later
+  // clears just this worktree, even when a sibling now has a staged file.
+  const main = snapshot().worktrees.find(w => w.isMainCheckout);
+  const { worktree: sibling } = await server.executeCommand({
+    type: "worktree.create", projectId: main.projectId, name: "another-draft",
+  });
+  const location = relative(ctx.dir, sibling.path);
+  assert(location && !location.startsWith("..") && !isAbsolute(location));
+  const otherGit = (...args) => execFileSync("git", args, { cwd: sibling.path, windowsHide: true, stdio: "pipe", encoding: "utf8" });
+  const otherHead = otherGit("rev-parse", "HEAD");
+  writeFileSync(join(sibling.path, "second.md"), "An isolated staged file\n");
+  otherGit("add", "second.md");
+  const visit = async (tree, staged) => {
+    const row = page.locator('.wt-top[data-worktree="' + tree.id + '"]');
+    await row.click();
+    await until(async () => await row.getAttribute("aria-current") === "page", "Worktree did not activate");
+    if (!await button("暂存与提交").isVisible()) await press("Control+Shift+g");
+    await button("暂存与提交").click();
+    await dialog.getByText("已暂存 · " + staged, { exact: true }).waitFor({ timeout: 15000 });
+    return message.inputValue();
+  };
+  const close = async () => {
+    await press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+  };
+  const otherDraft = "另一工作树的提交";
+  assert.equal(await visit(sibling, 1), "");
+  await message.fill(otherDraft);
+  await close();
+  assert.equal(await visit(main, 1), draft);
+  await dialog.getByRole("button", { name: /提交到本地/ }).click();
+  await dialog.waitFor({ state: "hidden", timeout: 15000 });
+  assert.equal(git("log", "-1", "--format=%s").toString().trim(), draft);
+  assert.equal(await visit(main, 0), "");
+  await close();
+  assert.equal(await visit(sibling, 1), otherDraft);
+  assert.equal(otherGit("rev-parse", "HEAD"), otherHead);
+  await message.fill("");
+  await close();
+  assert.equal(await visit(sibling, 1), "");
+  await close();
   assert.deepEqual(sent, []);
   console.log("Workspace cross-surface safety checks passed");
 }

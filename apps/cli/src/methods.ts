@@ -34,6 +34,7 @@ export const methodSummary: Record<Method, string> = {
   "worktree.preview.start": "在主目录预览工作树",
   "worktree.preview.refresh": "刷新主目录预览",
   "worktree.preview.stop": "退出预览并恢复原来的主目录",
+  "files.symbols": "查找工作区 TypeScript 定义",
   "files.find": "按名称或路径查找工作区文件",
   "files.list": "列出项目文件",
   "files.search": "搜索文件内容",

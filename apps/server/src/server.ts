@@ -23,11 +23,13 @@ import type { GithubApi } from "./delivery/githubApi.js";
 import { inspectTree, staleIntegration } from "./git/integrationStatus.js";
 import { readHistory, readHistoryDiff, readHistoryPatch } from "./git/history.js";
 import { changeStage, commitIndex, readIndex } from "./git/indexActions.js";
+import { searchSymbols } from "./git/workspaceSymbols.js";
 import { WorkspaceIndexes } from "./git/workspaceIndex.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
 import { checkWorkspaceMedia, serveWorkspaceMedia } from "./git/workspaceMedia.js";
 import { createDirectory, renameEntry } from "./git/workspaceTree.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
+import { terminalDirectory } from "./pty/terminalDirectory.js";
 import { detectTerminalShells, resolveTerminalShell } from "./pty/terminalShells.js";
 import { CliWriters } from "./pty/cliWriters.js";
 import { createServiceScanner } from "./services/localServices.js";
@@ -595,6 +597,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return { worktree } as FlowCommandResultMap[C["type"]];
       }
 
+      case "files.symbols":
       case "files.find":
       case "files.list":
       case "files.create":
@@ -607,10 +610,12 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "files.save": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区");
+        if (cmd.type === "files.symbols") return await searchSymbols(indexes, wt, cmd.query, signal) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.find") return await indexes.find(wt, cmd, signal) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.list" && cmd.indexed) return await indexes.list(wt, cmd.refresh === true) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.list") return await listFiles(wt, cmd.includeDirectories === true) as FlowCommandResultMap[C["type"]];
-        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal) as FlowCommandResultMap[C["type"]];
+        if (cmd.type === "files.search") return await searchFiles(wt, cmd.query, cmd, signal,
+          cmd.includePositions ? () => indexes.indexedPaths(wt, signal, cmd.refresh === true) : undefined) as FlowCommandResultMap[C["type"]];
         if (cmd.type === "files.mkdir") {
           const result = await createDirectory(wt.path, cmd.path);
           indexes.invalidate(wt.id);
@@ -932,11 +937,18 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         if (!wt) {
           throw new Error(`Worktree not found: ${cmd.worktreeId}`);
         }
+        const cwd = cmd.cwd === undefined ? wt.path : await terminalDirectory(wt.path, cmd);
+        if (cmd.cwd !== undefined) {
+          ensureGitIdle(wt.id);
+          const current = store.getWorktree(wt.id);
+          if (closing || current?.path !== wt.path || current.projectId !== wt.projectId || current.branch !== wt.branch)
+            throw new Error("工作区已变更，请重新选择目录。");
+        }
         try {
           const terminal = ptys.createSession({
             worktreeId: wt.id,
-            cwd: wt.path,
-            title: cmd.title ?? (shell && "终端 · " + terminalShellNames[shell.id]),
+            cwd, worktreePath: wt.path,
+            title: cmd.cwd !== undefined ? "终端 · " + cmd.cwd : cmd.title ?? (shell && "终端 · " + terminalShellNames[shell.id]),
             terminalShell: shell,
             command: cmd.command,
             cols: cmd.cols,
@@ -1027,7 +1039,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return (await sessions.manageQueue(cmd.sessionId, cmd.operation)) as FlowCommandResultMap[C["type"]];
       }
       case "messages.search": {
-        return { matches: store.searchMessages(cmd.query) } as FlowCommandResultMap[C["type"]];
+        return store.searchMessagePage(cmd) as FlowCommandResultMap[C["type"]];
       }
       case "session.images": {
         return { images: store.getMessageImages(cmd.messageId) } as FlowCommandResultMap[C["type"]];
@@ -1356,7 +1368,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
-        const controller = cmd.type === "files.find" || cmd.type === "files.search" || cmd.type === "session.sideQuestion" ? new AbortController() : undefined;
+        const controller = cmd.type === "files.symbols" || cmd.type === "files.find" || cmd.type === "files.search" || cmd.type === "session.sideQuestion" ? new AbortController() : undefined;
         if (controller) res.once("close", () => controller.abort());
         // Side answers belong only to this request, never the shared WS feed.
         if (cmd.type === "session.sideQuestion" && req.headers.accept === "application/x-ndjson") {

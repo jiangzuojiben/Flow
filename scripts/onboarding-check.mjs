@@ -40,7 +40,7 @@ function makeTempRepo(root, name = "SampleRepo") {
   return repo;
 }
 
-async function testOnboardingWizardFlow() {
+async function testOnboardingWizardFlow(quick = false) {
   const dir = mkdtempSync(join(tmpdir(), "flow-onboarding-check-"));
   const repo = makeTempRepo(dir, "DemoApp");
   const profileDir = join(dir, "profile");
@@ -77,6 +77,34 @@ async function testOnboardingWizardFlow() {
 
     // Step 1: Welcome & Preflight
     await wizard.getByText("欢迎使用 Flow").waitFor();
+    await wizard.getByRole("button", { name: "试用 Flow Mock" }).waitFor();
+    if (quick) {
+      const create = server.sessions.createSession.bind(server.sessions);
+      server.sessions.createSession = request => {
+        assert.equal(request.providerId, "mock", "Only the offline example may start in this profile");
+        return create(request);
+      };
+      const example = await wizard.getByLabel("离线示例任务").inputValue();
+      assert.ok(example.trim().length > 0);
+      await wizard.getByRole("button", { name: "试用 Flow Mock" }).click();
+      await wizard.getByPlaceholder("输入 Git 仓库或文件夹的绝对路径").fill(repo);
+      await wizard.getByRole("button", { name: "添加路径" }).click();
+      await wizard.waitFor({ state: "hidden" });
+      const composer = page.getByRole("textbox", { name: "聊天输入框" });
+      await composer.waitFor();
+      assert.equal(await composer.evaluate(el => (el.value ?? el.innerText).trim()), example);
+      assert.equal(server.store.getSnapshot().agentSessions.length, 0);
+      await page.getByRole("button", { name: "权限 · 只读规划" }).waitFor();
+      await composer.press("Enter");
+      await page.locator(".message.from-agent").filter({ hasText: "本轮使用只读规划模式" })
+        .filter({ hasText: "README.md" }).waitFor({ timeout: 15000 });
+      const [session] = server.store.getSnapshot().agentSessions;
+      assert.equal(session.policy, "plan_readonly");
+      assert.deepEqual(errors, []);
+      console.log("[onboarding-check] Quick start opened an unsent draft in two clicks and the local read-only reply listed the fixture.");
+      return;
+    }
+    await wizard.getByRole("button", { name: "完整设置" }).click();
     await wizard.getByText("本地运行时").waitFor();
     await wizard.getByText("Git 环境").waitFor();
     await wizard.getByRole("button", { name: "开始配置" }).click();
@@ -213,6 +241,7 @@ async function testSplashPortConflictAndRetry() {
   }
 }
 
+await testOnboardingWizardFlow(true);
 await testOnboardingWizardFlow();
 await testSplashPortConflictAndRetry();
 console.log("All Flow startup & onboarding checks passed!");

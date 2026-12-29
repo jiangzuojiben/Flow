@@ -3,6 +3,14 @@ import type { AppUpdateState, ConversationNotice, FlowDesktopBridge, PreviewShor
 
 const bridge: FlowDesktopBridge = {
   openReviewWindow: snapshot => ipcRenderer.invoke("flow:review-window", snapshot),
+  setupProject: request => ipcRenderer.invoke("flow:setup-project", request),
+  onSetupProgress: callback => {
+    const handle = (_event: unknown, id: string, status: string) => callback(id, status);
+    ipcRenderer.on("flow:setup-progress", handle);
+    return () => { ipcRenderer.off("flow:setup-progress", handle); };
+  },
+  cancelSetup: id => ipcRenderer.invoke("flow:cancel-setup", id),
+  openEditor: (target, editor) => ipcRenderer.invoke("flow:open-editor", target, editor),
   isElectron: true,
   platform: process.platform,
   electronVersion: process.versions.electron,

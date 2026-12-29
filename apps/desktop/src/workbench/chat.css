@@ -486,7 +486,16 @@
 .timeline-wrap .jump { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); background: var(--button); border: 1px solid var(--border); border-radius: 50%; height: 30px; width: 30px; }
 .inline-find { position: absolute; right: 8px; top: 26px; padding: 4px 6px; border: 1px solid var(--border); box-shadow: var(--shadow); display: flex; align-items: center; background: var(--field); border-radius: 6px; z-index: 2; max-width: calc(100% - 16px); }
 .inline-find input { min-width: 0; flex: 1; font-size: 13px; padding: 0 6px; outline: none; }
-.inline-find small { font-size: 11px; color: var(--subtle); }
+.inline-find small { font-size: 11px; color: var(--subtle); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.inline-find .find-back {
+  flex: none; display: inline-flex; align-items: center; gap: 4px;
+  color: var(--link); font-size: 12px; margin-right: 8px; padding: 4px; border-radius: 4px;
+}
+.inline-find .find-back:hover { background: var(--hover); }
+@container (max-width: 420px) {
+  .inline-find .find-back { margin-right: 4px; }
+  .inline-find .find-back span { display: none; }
+}
 .terminal-body { flex: 1; min-height: 0; padding: 29px 9px 5px; }
 .terminal-body:has(+ .terminal-ended button) { overflow: clip; }
 .terminal-body .xterm { height: 100%; }

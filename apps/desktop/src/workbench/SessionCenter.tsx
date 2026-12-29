@@ -11,6 +11,7 @@ import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { matchShortcut } from "./keybindings";
 import { openFromList } from "./notifications";
+import { searchRanges } from "./searchRanges";
 import { SessionHistory } from "./SessionHistory";
 import { filterSessions, sessionFilters, sessionRows, type SessionFilter, type SessionRow } from "./sessionRows";
 import { setTabAppearance } from "./tabAppearance";
@@ -113,7 +114,8 @@ const SessionItem = memo(function SessionItem({ row, current, connected, beside,
   </article>;
 });
 
-export default function SessionCenter({ provider, worktreeId, Editor }: {
+export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
+  saved?: Extract<Overlay, { type: "sessionCenter" }>["saved"];
   provider?: AgentProviderId;
   worktreeId?: string;
   Editor: ComponentType<Extract<Detail, { type: "rename" }> & { dismiss: () => void }>;
@@ -129,11 +131,11 @@ export default function SessionCenter({ provider, worktreeId, Editor }: {
   const beside = (row: SessionRow) => workspace && current && row.wt.id === wtId && row.tab.id !== current ? current : undefined;
   const unread = useActivity(s => s.unread);
   const prompts = useBuffers(s => s.prompts);
-  const [query, setQuery] = useState("");
-  const [scope, setScope] = useState(worktreeId ? "wt:" + worktreeId : "");
-  const [agent, setAgent] = useState<string>(provider ?? "");
-  const [surface, setSurface] = useState("");
-  const [filter, setFilter] = useState<SessionFilter>("all");
+  const [query, setQuery] = useState(saved?.query ?? "");
+  const [scope, setScope] = useState(saved?.scope ?? (worktreeId ? "wt:" + worktreeId : ""));
+  const [agent, setAgent] = useState<string>(saved?.agent ?? provider ?? "");
+  const [surface, setSurface] = useState(saved?.surface ?? "");
+  const [filter, setFilter] = useState<SessionFilter>(saved?.filter ?? "all");
   const [detail, inspect] = useState<Detail>();
   const [copyStatus, setCopyStatus] = useState("");
   useEffect(() => {
@@ -166,14 +168,7 @@ export default function SessionCenter({ provider, worktreeId, Editor }: {
   // Refresh relative timestamps once a minute even without new events.
   const rows = useMemo(() => sessionRows(snapshot, layouts, unread, prompts), [snapshot, layouts, unread, prompts, minute]);
   const byId = useMemo(() => new Map(rows.map(r => [r.tab.id, r])), [rows]);
-  const scopeOptions = useMemo(() => {
-    const names = new Map<string, number>();
-    for (const p of snapshot.projects) names.set(p.name, (names.get(p.name) ?? 0) + 1);
-    const projects = new Map(snapshot.projects.map(p => [p.id, names.get(p.name) === 1 ? p.name : p.name + " · " + p.repoPath]));
-    const trees = new Map(snapshot.worktrees.filter(w => projects.has(w.projectId))
-      .map(w => [w.id, projects.get(w.projectId) + " / " + worktreeName(w)]));
-    return { projects, trees };
-  }, [snapshot.projects, snapshot.worktrees]);
+  const scopeOptions = useMemo(() => searchRanges(snapshot), [snapshot.projects, snapshot.worktrees]);
   const projectId = scopeOptions.projects.has(scope) ? scope : "";
   const tree = scope.startsWith("wt:") && scopeOptions.trees.has(scope.slice(3)) ? scope.slice(3) : "";
   const family = scope.startsWith("fork:") ? byId.get(scope.slice(5)) : undefined;
@@ -197,12 +192,18 @@ export default function SessionCenter({ provider, worktreeId, Editor }: {
     setScope("fork:" + id);
   }, [reset]);
   useEffect(() => { list.current?.scrollTo(0, 0); }, [query, agent, scope, surface, filter]);
+  const searchHistory = (all: boolean) => {
+    if (!all && expired) return;
+    const range = family ? "wt:" + family.wt.id : scope;
+    show({ type: "search", scope: "chats", query, range: all ? "" : range,
+      center: { type: "sessionCenter", provider, worktreeId, saved: { query, scope, agent, surface, filter } } });
+  };
   const onKey = (e: KeyboardEvent) => {
     if (inputMethodActive(e.nativeEvent) || e.defaultPrevented || (e.target as Element).closest(".popup")) return;
     const action = matchShortcut(e.nativeEvent, "global", shortcuts);
     if (action === "search") {
       e.preventDefault();
-      return show({ type: "search", scope: "chats", query });
+      return searchHistory(false);
     }
     if (action === "sessionCenter" || action === "find") {
       e.preventDefault();
@@ -279,7 +280,10 @@ export default function SessionCenter({ provider, worktreeId, Editor }: {
         <span role="status">{copyStatus || (connected ? results.length + " 个会话" : "正在重连…")}</span>
         <span>↑ ↓ 选择　Enter 打开{results.some(r => r.tab.kind !== "room") && "　F2 重命名"}{results.some(beside) && "　Alt Enter 并排"}</span>
         <div className="spacer"/>
-        <button type="button" onClick={() => show({ type: "search", scope: "chats", query })}><History size={13}/>搜索全部历史消息</button>
+        <button type="button" disabled={expired} title="按项目或工作区搜索" onClick={() => searchHistory(false)}>
+          <History size={13}/>在当前范围搜历史
+        </button>
+        <button type="button" aria-label="搜索全部历史消息" onClick={() => searchHistory(true)}>搜全部</button>
       </footer>
     </div>
   </Modal>

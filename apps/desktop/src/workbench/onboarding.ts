@@ -15,7 +15,8 @@ export const onboardingStepMeta: Record<OnboardingStep, { title: string; shortTi
   ready: { title: "准备就绪", shortTitle: "完成" },
 };
 
-export function onboardingSteps(platform?: string): OnboardingStep[] {
+export function onboardingSteps(platform?: string, full = false): OnboardingStep[] {
+  if (!full) return ["welcome", "project"];
   const isWindows = !platform || platform === "win32";
   return isWindows
     ? ["welcome", "appearance", "agents", "terminal", "project", "ready"]

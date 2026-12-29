@@ -74,7 +74,7 @@ await withDesktopHarness({ failureName: "sessions-failure" }, async ctx => {
   await button("搜索全部历史消息", center).click();
   assert.equal(await page.getByLabel("搜索内容", { exact: true }).inputValue(), "切换");
   await press("Escape");
-  await button("会话中心").click();
+  assert.equal(await search.inputValue(), "切换");
   await search.fill("Flow @qa");
   await count(center.locator(".session-item"), 1);
   // A split across worktrees is impossible. Alt+Enter must not navigate instead.

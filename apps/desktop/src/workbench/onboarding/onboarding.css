@@ -769,3 +769,7 @@
     grid-template-columns: 1fr;
   }
 }
+
+.onboarding-window button.choice-card { text-align: left; color: var(--text); white-space: normal; }
+.onboarding-window button.choice-card:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.onboarding-panel > p:not(.error-text) { color: var(--secondary); line-height: 1.6; }
