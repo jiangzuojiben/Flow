@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, Columns2, MessageSquarePlus, Rows2 } from "lucide-react";
-import { reviewLocation, type ReviewNote, type ReviewSource } from "@flow/shared";
+import { reviewLocation, type InlineComment, type ReviewNote, type ReviewSource } from "@flow/shared";
 import { parsePatch, type PatchLine, type Side } from "../patchRows";
 import { IconButton, Modal } from "../ui";
 import { flow, show } from "../actions";
@@ -9,6 +9,7 @@ import { useNoticeEditor } from "../notifications";
 import { messageOf } from "./shared";
 
 export type Diff = { patch: string; truncated: boolean };
+export type PullNotes = { comments: InlineComment[]; cite: (line: ReviewSource) => void; annotate: (line: ReviewSource) => void };
 export type NoteTarget = { id: string; notes: ReviewNote[]; update: (notes: ReviewNote[]) => void };
 
 function NewNote({ owner, source, close }: { owner: NoteTarget; source: ReviewSource; close: () => void }) {
@@ -77,12 +78,15 @@ export function BranchNotes({ owner }: { owner: NoteTarget }) {
   </div>;
 }
 
-export function ReviewPatch({ path, diff, owner }: { path: string; diff: Diff; owner?: NoteTarget }) {
+export function ReviewPatch({ path, diff, owner, pull }: {
+  path: string; diff: Diff; owner?: NoteTarget; pull?: PullNotes;
+}) {
   const [parallel, setParallel] = useState(false);
   const [source, setSource] = useState<ReviewSource>();
   const ref = useRef<HTMLDivElement>(null);
   const { rows, truncated } = useMemo(() => parsePatch(diff.patch, parallel), [diff.patch, parallel]);
   const noted = new Set(owner?.notes.filter(n => n.path === path).map(n => (n.side || "after") + n.from));
+  for (const c of pull?.comments ?? []) if (c.path === path) noted.add(c.side + c.line);
   const jump = (dir: number) => {
     const scroller = ref.current;
     if (!scroller) return;
@@ -94,11 +98,14 @@ export function ReviewPatch({ path, diff, owner }: { path: string; diff: Diff; o
     if (!line) return <div className="mi-code-blank"/>;
     const n = line[side]!;
     const commented = noted.has(side + n);
+    const cite = pull && line.kind === "context";
+    const pick = pull ? cite ? pull.cite : pull.annotate : setSource;
     return <div className={"mi-code-line " + line.kind}>
-      {owner && <button className={commented ? "mi-comment noted" : "mi-comment"}
-        aria-label={"批注" + (side === "before" ? "修改前" : "修改后") + "第 " + n + " 行"}
-        title={commented ? "该行已有批注，继续添加" : "添加评审批注"}
-        onClick={() => setSource({ path, side, from: n, to: n, excerpt: line.text.slice(0, 4000) })}>
+      {(owner || pull) && <button className={commented ? "mi-comment noted" : "mi-comment"}
+        aria-label={(cite ? "引用" : "批注") + (side === "before" ? "修改前" : "修改后") + "第 " + n + " 行"}
+        title={cite ? "在 PR 评审草稿中引用路径和行号" : pull ? commented ? "编辑行内批注" : "添加行内批注或引用至总评" :
+          commented ? "该行已有批注，继续添加" : "添加评审批注"}
+        onClick={() => pick({ path, side, from: n, to: n, excerpt: line.text.slice(0, 4000) })}>
         {commented ? <MessageSquarePlus size={12}/> : "+"}
       </button>}
       {(!parallel || side === "before") && <span className="mi-line-number">{line.before}</span>}

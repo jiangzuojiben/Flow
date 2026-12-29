@@ -11,6 +11,7 @@ export interface DispatchDraft {
   origin?: string;
   splitSource?: Extract<Overlay, { type: "ticketSplit" }>;
   mergeSource?: Extract<Overlay, { type: "integration" }>;
+  deliverySource?: Extract<Overlay, { type: "delivery" }>;
   starting?: boolean;
   error?: string;
 }

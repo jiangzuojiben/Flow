@@ -107,7 +107,7 @@ export async function verifyCheckout(wt: WorktreeRecord, preview: MergePreview) 
 export async function verifyCheckoutPaths(wt: WorktreeRecord, changes: string[] | "remove") {
   const [tracked, ignored, sparse] = await Promise.all([
     localGit(wt, ["ls-files", "-v", "-z"]),
-    localGit(wt, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]),
+    changes.length ? localGit(wt, ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]) : "",
     localGit(wt, ["config", "--bool", "--get", "core.sparseCheckout"], true),
   ]);
   if (sparse.trim() === "true" || tracked.split("\0").some(row => /^[a-zS] /.test(row)))

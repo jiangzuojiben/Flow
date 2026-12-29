@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Activity, Coffee, GitBranch, GitFork, GitMerge, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, WifiOff } from "lucide-react";
+import { Activity, Coffee, GitBranch, GitFork, GitMerge, Hand, MessagesSquare, Plug, RefreshCw, Settings, SquareTerminal, TestTubeDiagonal, WifiOff } from "lucide-react";
+import { useTestActivity } from "./delivery/testFeed";
 import { dispatchActive, dispatchCounts, dispatchLabels, operationNames } from "@flow/shared";
 import { openDispatch } from "./notifications";
 import { useFlowStore } from "../store/useFlowStore";
@@ -13,6 +14,7 @@ export function StatusBar() {
   const snap = useFlowStore(s => s.snapshot);
   const diff = useFlowStore(s => s.activeDiff);
   const connected = useFlowStore(s => s.connected);
+  const activeTests = useTestActivity(connected);
   const current = useFlowStore(s => s.selectedWorktreeId);
   const activeDispatches = snap.dispatches?.filter(r => dispatchActive(r.state)) ?? [];
   const progress = dispatchCounts({ tasks: activeDispatches.flatMap(r => r.tasks) });
@@ -85,6 +87,10 @@ export function StatusBar() {
     <IconButton label="刷新工作区变更" onClick={() => void flow().refreshDiff()}><RefreshCw/></IconButton>
     <div className="spacer"/>
     <UpdateBadge/>
+    {activeTests.length > 0 && <button className="status-item" title={activeTests.map(t => t.branch + " · " + t.passed + "/" + t.total).join("\n")}
+      onClick={() => show({ type: "delivery", worktreeId: activeTests.find(t => t.worktreeId === current)?.worktreeId ?? activeTests[0].worktreeId })}>
+      <TestTubeDiagonal/>测试中 {activeTests.length}
+    </button>}
     {!!snap.agentApprovals?.length && <button className="status-item" title="查看智能体提问和工具审批"
       onClick={() => flow().setActiveNav("inbox")}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
     {current && <IconButton label="浮动终端" shortcut="floating" className="icon-btn floating-toggle"

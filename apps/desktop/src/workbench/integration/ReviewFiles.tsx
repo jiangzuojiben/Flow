@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { Check, CheckCircle2, ChevronRight, Circle, FileDiff, GitCommitHorizontal, TriangleAlert } from "lucide-react";
-import type { ChangedFileEntry, MergePreview, WorktreeDiffSnapshot } from "@flow/shared";
+import type { ChangedFileEntry, GitComparison, MergePreview, WorktreeDiffSnapshot } from "@flow/shared";
 import { flow } from "../actions";
 import { sectionFor } from "../patchRows";
-import { ReviewPatch, type NoteTarget } from "./ReviewPatch";
+import { ReviewPatch, type NoteTarget, type PullNotes } from "./ReviewPatch";
 import { Pending, short, useRead } from "./shared";
 
 export type ReviewRange = "incoming" | "result" | "local" | "commit";
@@ -21,15 +21,16 @@ function remember(key: string, paths: Set<string>) {
 
 interface Props {
   worktreeId: string;
-  preview: MergePreview;
+  preview: Pick<MergePreview, "revision" | "overlaps" | "conflicts" | "source">;
   range: ReviewRange;
   owner?: NoteTarget;
   local?: WorktreeDiffSnapshot;
   commit?: { headCommit: string; baseCommit: string | null };
+  pull?: PullNotes & { scope: GitComparison; headCommit: string; baseCommit: string | null };
   files: (ChangedFileEntry & { binary?: boolean })[];
 }
 
-export function ReviewFiles({ worktreeId, preview: p, range, files, owner, local, commit }: Props) {
+export function ReviewFiles({ worktreeId, preview: p, range, files, owner, local, commit, pull }: Props) {
   const key = (local?.capturedAt ?? commit?.headCommit ?? p.revision) + range;
   const [seen, setSeen] = useState(() => readPaths.get(key) ?? new Set<string>());
   const [filter, filterBy] = useState<"all" | "unread" | "shared">("all");
@@ -40,6 +41,8 @@ export function ReviewFiles({ worktreeId, preview: p, range, files, owner, local
     filter === "unread" ? !seen.has(f.path) : overlaps.has(f.path) || conflicts.has(f.path));
   const path = visible.find(f => f.path === chosen)?.path ?? visible[0]?.path;
   const diff = useRead(path, async () => {
+    if (pull) return flow().dispatchCommand({ type: "worktree.historyPatch", worktreeId,
+      scope: pull.scope, headCommit: pull.headCommit, baseCommit: pull.baseCommit, path });
     if (range === "local" && local)
       return { patch: sectionFor(local.unifiedDiff, path), truncated: !!local.truncated };
     if (range === "commit" && commit) return flow().dispatchCommand({ type: "worktree.historyPatch", worktreeId,
@@ -98,10 +101,10 @@ export function ReviewFiles({ worktreeId, preview: p, range, files, owner, local
     <div className="mi-diff-area">
       {!path ? <div className="mi-empty"><Check size={20}/>已看完当前范围
         <button className="mi-link" onClick={() => filterBy("all")}>查看全部</button></div> :
-        diff.data ? <ReviewPatch key={path} path={path} diff={diff.data} owner={owner}/> :
+        diff.data ? <ReviewPatch key={path} path={path} diff={diff.data} owner={owner} pull={pull}/> :
           <Pending error={diff.error} label="正在读取差异…"/>}
       {path && <div className="mi-review-actions">
-        <span className="mi-muted truncate">{owner ? "点行号旁的 ＋ 添加批注" : range === "result" ? "相对目标提交的净变化" : "只读预览"}</span>
+        <span className="mi-muted truncate">{pull ? "＋ 批注变更行，或引用至总评" : owner ? "点行号旁的 ＋ 添加批注" : range === "result" ? "相对目标提交的净变化" : "只读预览"}</span>
         <div className="spacer"/>
         <button className="mi-link" onClick={() => next()} disabled={!visible.some(f => f.path !== path && !seen.has(f.path))}>
           下一未读<ChevronRight size={13}/></button>
@@ -113,7 +116,7 @@ export function ReviewFiles({ worktreeId, preview: p, range, files, owner, local
   </div>;
 }
 
-export function CommitReview({ preview, worktreeId }: Pick<Props, "preview" | "worktreeId">) {
+export function CommitReview({ preview, worktreeId }: { preview: MergePreview; worktreeId: string }) {
   const [sha, set] = useState<string>();
   const detail = useRead(sha, () => flow().dispatchCommand({ type: "worktree.historyDiff", worktreeId,
     scope: { kind: "commit", sha: sha! } }));

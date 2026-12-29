@@ -18,7 +18,7 @@ export interface GitHistoryPage {
 
 export type GitComparison =
   // A null ref uses the immutable starting commit of an isolated worktree.
-  | { kind: "branch"; baseRef: string | null }
+  | { kind: "branch"; baseRef: string | null; expected?: { head: string; target: string } }
   | { kind: "commit"; sha: string };
 
 export interface GitHistoryDiff {

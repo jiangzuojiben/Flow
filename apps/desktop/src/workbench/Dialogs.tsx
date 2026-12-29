@@ -25,6 +25,7 @@ import { useNoticeEditor } from "./notifications";
 const SettingsPage = lazy(() => import("./settings/SettingsPage").then(m => ({ default: m.SettingsPage })));
 const WorkspaceBoard = lazy(() => import("./WorkspaceBoard"));
 const IntegrationDesk = lazy(() => import("./integration/IntegrationDesk"));
+const DeliveryDesk = lazy(() => import("./delivery/DeliveryDesk"));
 const SessionCenter = lazy(() => import("./SessionCenter"));
 const Handoff = lazy(() => import("./HandoffDialog"));
 const OnboardingWizard = lazy(() => import("./onboarding/OnboardingWizard").then(m => ({ default: m.OnboardingWizard })));
@@ -412,6 +413,9 @@ export function Dialogs() {
     case "workspaceBoard": return <Suspense fallback={null}><WorkspaceBoard Editor={WorktreeForm}/></Suspense>;
     case "integration": return <Suspense fallback={null}>
       <IntegrationDesk key={overlay.worktreeId} entry={overlay} Editor={WorktreeForm}/>
+    </Suspense>;
+    case "delivery": return <Suspense fallback={null}>
+      <DeliveryDesk key={overlay.worktreeId} entry={overlay}/>
     </Suspense>;
     case "sessionCenter": return <Suspense fallback={null}><SessionCenter {...overlay} Editor={Rename}/></Suspense>;
     case "handoff": return <Suspense fallback={null}><Handoff source={overlay.source}/></Suspense>;

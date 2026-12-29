@@ -133,6 +133,7 @@ export function DispatchComposer({ draft }: { draft: DispatchDraft }) {
           <div className="spacer"/>
           {draft.splitSource && <button className="dispatch-subtle" onClick={() => show(draft.splitSource!)}>返回原拆单</button>}
           {draft.mergeSource && <button className="dispatch-subtle" onClick={() => show(draft.mergeSource!)}>返回合并</button>}
+          {draft.deliverySource && <button className="dispatch-subtle" onClick={() => show(draft.deliverySource!)}>返回测试与 PR</button>}
           <button className="dispatch-subtle" disabled={!source}
             onClick={() => source && show({ type: "ticketSplit", wt: source, initialPrompt: plan.goal, providerId: plan.tasks[0]?.providerId })}>
             <ListTree size={14}/>AI 拆单

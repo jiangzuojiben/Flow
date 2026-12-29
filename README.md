@@ -190,6 +190,22 @@ Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持�
 6. **处理冲突。** 按区块保留当前、采用传入或保留两者，也能直接编辑结果。点「保存并暂存」只处理当前文件。普通 UTF-8 文件上限为 1 MiB。二进制、链接、复杂的删除和重命名、外部 Git 操作请在目标终端核对，返回后刷新。重启后可继续本次合并，未保存的编辑不会随重启保留。只有同一次 Flow 合并且文件、暂存区仍与记录一致时，才提供安全中止。
 7. **收尾。** 默认保留来源工作树和分支。目标完整包含来源的提交历史后，可单独选择「移除工作树并保留分支」。这会删除来源目录和关联会话。未完成单子、未处理批注、下游工作树或被 Git 忽略的文件等会阻止移除。保留的本地分支可以重新检出到独立工作树，已移除的聊天不会恢复。
 
+### 自动化测试、PR 和合并验收
+
+在「团队协作 → 任务分派 → 结果汇总」选择「测试本批分支」。从工作区菜单、分支菜单、「源代码管理」或「工作树与合并」也可以打开「测试与 PR」。在窄窗口中，点击顶部任务名或分支名打开完整列表，搜索任务、筛选测试和 CI 状态、复制本批记录。本地测试和本地合并验收可离线使用。
+
+1. **安排测试。** Flow 根据仓库根目录的 `package.json` 和锁文件列出常用命令。可手动修改，每行一步，最多 12 步。先在独立工作树准备好项目依赖。选择「批量测试」后核对各分支的路径、提交、脚本内容和超时。只有确认后才会执行。批量时默认跳过主工作树和未提交改动，可手动勾选。也可以只选上次失败的独立分支执行当前方案。
+2. **逐分支验证。** 最多同时跑 3 棵工作树，同一棵按顺序执行，失败即停。关闭面板后可从底栏查看进度。展开步骤查看用时、退出码与输出，或停止、重跑。切换提交、存在未提交改动或执行期间版本发生变化时，旧结果不能证明当前提交已通过。只运行内置 Git 空白检查时，项目测试仍显示待核对。自定义命令按退出码判断，需自行确认覆盖范围。点「分析失败」或「分析 CI」可以拟定两项只读分析与一项汇总，确认任务前可编辑，默认不附带原始日志或讨论正文。
+3. **连接 GitHub。** 仅支持同一 GitHub.com 仓库的分支，使用单一 `origin`。本机需要安装 GitHub CLI 并用 `gh auth login` 登录。选择目标分支，点「读取 GitHub」或「跟踪本批 PR」。批量读取限定在同一个仓库和目标分支。Flow 用 `gh` 的当前账号读取和评审，推送使用本机 Git 凭据。未同步时先确认「推送来源分支」，Flow 不强制推送、不推送到默认分支。跨仓库 PR、地址重写、额外推送地址等情况请在 GitHub 或终端核对。
+4. **创建与评审。** 标题取自最近提交，说明优先使用仓库 PR 模板，可插入匹配的测试摘要。默认创建草稿。检查内容和目标后确认，准备好再转为正式评审。选择「评审改动」可核对本地 Git 中与 PR 一致的提交，逐文件对照、标记已阅。点变更行的 ＋ 写行内批注，或选择「引用至总评」只带入路径与行号。回到评审后可修改或移除批注。每次最多提交 20 条，Flow 会核对文件、行号和新增或删除方向，再随总评一次发布。预览代码不会自动附上。若 GitHub 与本地对重命名或差异的识别不一致，请在 GitHub 核对。可以评论、批准、请求修改，也能按 GitHub 权限回复或解决讨论。自己的 PR 只能评论。每次远端操作都会再次确认。
+5. **跟进 CI。** 检查按失败、进行中和已完成排列，可筛选必需项。选择「查看步骤」按需读取运行步骤和注释。原始记录在 GitHub 中查看。「重跑失败项」只针对所选 GitHub Actions 工作流的失败任务及其依赖任务，可能消耗额度。面板可见时，活跃检查约每 30 秒刷新，稳定的开放 PR 约每 5 分钟刷新。读取失败后可手动刷新，断开或关闭面板会停止跟踪。
+6. **验收与合并。** 「合并验收」分别核对来源工作树、测试版本、分支提交、PR 状态、评审、检查和仓库规则。失败、冲突、未解决讨论、数据不完整或保护规则未满足时不能直接合并。缺少本地测试、没有 CI 或未看到当前提交的批准会提示核对。提交前重新检查状态，按仓库支持的方式合并，优先压缩合并。队列和已启用自动合并的 PR 请在 GitHub 处理。合并后可跟踪合并提交上的回归检查，Flow 不自动同步本地目标或删除工作树。
+7. **本地验收。** 从「工作树与合并」完成快进或创建合并提交后，在已合入的来源分支点「验证合并结果」。对实际目标提交运行测试，单独生成本地验收报告。各分支的报告和整批验证记录都能复制，分享前请核对仓库信息。
+
+**评审草稿**　PR 和评审草稿仅在当前窗口保留。同一账号评审同一 PR 时，若来源或目标分支已更新，可展开「旧版本评审草稿」复制原意见。行号和批准结论不会自动套用到新版本。确认发布后内容会发送到 GitHub，可能通知成员或触发工作流。
+
+**运行与数据边界**　测试命令以当前用户权限运行，可以写文件、调用其他程序和访问网络。仅在可信项目执行，先核对脚本、依赖及钩子。测试步骤、命令和输出保存在本机，每棵工作树保留最近 8 次，每步的标准输出和标准错误各保留末尾 10,000 个字符。敏感信息过滤不能保证覆盖所有凭据，请勿将密钥直接写入命令。运行时退出会停止测试，重启后不会自动重跑。
+
 ### 团队评审
 
 实现与评审任务需要有提交记录的 Git 仓库。Flow 在独立工作树中执行任务，只有具备工作区写入权限的 Bot 可以担任实现者。服务中断后，评审会显示为未完成，检查工作树后可重新发起。
@@ -252,9 +268,12 @@ node scripts/workspace-board-check.mjs
 node scripts/session-center-check.mjs
 node scripts/dispatch-check.mjs
 node scripts/integration-check.mjs
+node scripts/delivery-check.mjs
 ```
 
 桌面检查会创建临时 Git 仓库、本地网页、独立端口和 Electron 配置目录，在真实窗口中通过 Playwright 驱动操作。聊天测试使用本地 Mock，CLI 适配器测试使用离线进程。截图保存在 `output/playwright/`。
+
+先运行 `npm run build`，再运行 `node scripts/delivery-check.mjs`，验证三棵临时工作树的并行测试、失败分析、PR 创建与评审、讨论处理、CI 重跑、拒绝旧版本操作和合并后回归。GitHub 请求使用进程内模拟，无需凭据，也不会写入远端。推送测试只使用临时裸仓库。
 
 在装有 PowerShell、CMD 和 Git for Windows 的电脑上，构建后运行 `node scripts/terminal-shell-check.mjs` 可验证三种 Shell 的启动、默认值持久化、单次选择和失效恢复。
 
@@ -273,3 +292,5 @@ node scripts/integration-check.mjs
 多智能体分派参考本机 Orca 1.4.323 的编排命令、[按分派分组的工作进度面板](https://github.com/stablyai/orca/blob/v1.4.323/src/renderer/src/components/bots/ChatWorkersActivity.tsx)和[任务结果结构](https://github.com/stablyai/orca/blob/v1.4.323/src/cli/orchestration/workers/worker-view-results.ts)。调度和记录由 Flow 本地服务负责。
 
 工作树、差异评审与冲突处理参考本机 Orca 1.4.323 的工作树命令与桌面端，以及该版本源码中的[合并状态识别](https://github.com/stablyai/orca/blob/v1.4.323/src/main/git/source-control/mutations/git-conflict-operation.ts)、[冲突评审](https://github.com/stablyai/orca/blob/v1.4.323/src/renderer/src/components/editor/conflict-review/EditorConflictReviewSurface.tsx)、[冲突提示](https://github.com/stablyai/orca/blob/v1.4.323/src/shared/source-control/recovery/source-control-conflict-prompts.ts)和[已合入分支校验](https://github.com/stablyai/orca/blob/v1.4.323/src/main/git/worktrees/removal/verified-merged-branch-guard.ts)。Flow 使用本机 Git 的 [merge-tree 预检](https://git-scm.com/docs/git-merge-tree)和[本地合并](https://git-scm.com/docs/git-merge)，需要支持 `merge-tree --write-tree` 的 Git 才能预检分叉分支。
+
+测试与 PR 的交互参考本机 Orca 1.4.323、同版本的[评审提交条件](https://github.com/stablyai/orca/blob/v1.4.323/src/shared/github/pull-requests/pr-review-submission.ts)、[低频刷新策略](https://github.com/stablyai/orca/blob/v1.4.323/src/shared/github/pull-requests/refresh/pr-quiet-refresh.ts)、[失败检查分析](https://github.com/stablyai/orca/blob/v1.4.323/src/shared/source-control/checks/pr-checks-fix-prompt.ts)和[合并条件识别](https://github.com/stablyai/orca/blob/v1.4.323/src/shared/github/pull-requests/merge/pull-request-merge-state.ts)。远端操作通过 [GitHub CLI](https://cli.github.com/manual/gh_api) 调用 [GitHub GraphQL](https://docs.github.com/en/graphql/overview/public-schema)、[提交评审与行内批注](https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request)、[重跑失败任务](https://docs.github.com/en/rest/actions/workflow-runs#re-run-failed-jobs-from-a-workflow-run)和[合并 PR](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request)接口。

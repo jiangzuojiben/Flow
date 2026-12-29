@@ -73,8 +73,9 @@ export function startWindowsShell(
   cwd: string,
   command: string,
   attach: (child: ChildProcess) => () => boolean = attachWindowsJob,
+  env?: NodeJS.ProcessEnv,
 ) {
-  const child = spawn(process.execPath, [launcher], { cwd, windowsHide: true, stdio: "pipe" });
+  const child = spawn(process.execPath, [launcher], { cwd, env, windowsHide: true, stdio: "pipe" });
   let stop: () => boolean;
   try {
     stop = attach(child);

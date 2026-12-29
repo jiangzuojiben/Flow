@@ -50,6 +50,24 @@ async function prepare() {
 }
 
 describe("read-only Git history", () => {
+  it("anchors PR review to the displayed head and local or origin target, rechecking on every file", async () => {
+    const { dir, git, diff, patch, commit } = await prepare();
+    const target = commit("base");
+    git("switch", "-c", "dev");
+    writeFileSync(join(dir, "feature"), "expected change");
+    const head = commit("feature");
+    const scope = { kind: "branch", baseRef: "refs/heads/main", expected: { head, target } } as const;
+    const range = await diff(scope);
+    expect(range).toMatchObject({ headCommit: head, baseCommit: target });
+    git("branch", "-f", "main", head);
+    await expect(patch(scope, range, "feature")).rejects.toThrow(/目标分支版本/);
+    git("update-ref", "refs/remotes/origin/main", target);
+    expect((await patch(scope, range, "feature")).patch).toContain("+expected change");
+    commit("new source");
+    await expect(patch(scope, range, "feature")).rejects.toThrow(/本地提交/);
+    await expect(diff({ ...scope, expected: { head, target: "HEAD" } })).rejects.toThrow(/已变化/);
+  }, 30000);
+
   it("compares committed trees from the merge base, keeping partial stages, untracked files and the index intact", async () => {
     const { dir, git, history, diff, patch, commit, server, mainWorktree } = await prepare();
     const path = "示例 [1].md";
