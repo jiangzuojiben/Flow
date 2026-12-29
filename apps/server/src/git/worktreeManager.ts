@@ -23,6 +23,14 @@ interface DeliveryCheckout {
   dirty: boolean;
 }
 
+export interface DeliveryRefTarget {
+  ref: string;
+  branch: string;
+  head: string;
+  tree: string;
+  commonDir: string;
+}
+
 export class DeliveryConflictError extends Error {
   constructor(reason: string, readonly files: string[]) {
     super(reason);
@@ -806,7 +814,111 @@ export class GitWorktreeManager {
     return { gitDir, commonDir: realpathSync.native(commonDir), head, tree, dirty: lines.some(line => !line.startsWith("# ")) };
   }
 
-  async previewDelivery(base: WorktreeRecord, source: WorktreeRecord, target: DeliveryCheckout, from: DeliveryCheckout) {
+  async deliveryRef(repoPath: string, branch: string): Promise<DeliveryRefTarget> {
+    if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_INDEX_FILE || process.env.GIT_COMMON_DIR) {
+      throw new Error("当前环境指定了外部 Git 目录或暂存区，无法安全预检。");
+    }
+    const trimmed = branch.trim();
+    if (!trimmed || trimmed.startsWith("-") || trimmed === "flow-tickets") {
+      throw new Error(`无效的目标基准分支：${branch}`);
+    }
+    const ref = `refs/heads/${trimmed}`;
+    let verifiedSha: string;
+    try {
+      const verified = await runGit(repoPath, ["--no-optional-locks", "show-ref", "--verify", "--", ref]);
+      verifiedSha = verified.stdout.trim().split(/\s+/)[0] ?? "";
+    } catch {
+      throw new Error(`找不到目标分支引用 ${ref}，请确认本地分支存在。`);
+    }
+    if (!verifiedSha) {
+      throw new Error(`找不到目标分支引用 ${ref}，请确认本地分支存在。`);
+    }
+    const info = await runGit(repoPath, [
+      "--no-optional-locks",
+      "rev-parse",
+      "--path-format=absolute",
+      "--git-common-dir",
+      `${verifiedSha}^{commit}`,
+      `${verifiedSha}^{tree}`,
+    ]);
+    const [commonDir, head, tree] = info.stdout.trimEnd().split(/\r?\n/);
+    if (!commonDir || !head || !tree || head !== verifiedSha) {
+      throw new Error(`无法解析目标分支引用 ${ref} 的提交或文件树。`);
+    }
+    return {
+      ref,
+      branch: trimmed,
+      head,
+      tree,
+      commonDir: realpathSync.native(commonDir),
+    };
+  }
+
+  async hasCommitsSinceBase(
+    repoPath: string,
+    baseCommit: string,
+    sourceHead: string,
+    sourceTree: string,
+  ): Promise<boolean> {
+    if (!baseCommit || baseCommit === "UNBORN" || baseCommit === "NONE" || baseCommit === sourceHead) {
+      return false;
+    }
+    try {
+      const countOut = await runGit(repoPath, [
+        "--no-optional-locks",
+        "rev-list",
+        "--count",
+        `${baseCommit}..${sourceHead}`,
+      ]);
+      const count = Number(countOut.stdout.trim());
+      if (!Number.isFinite(count) || count <= 0) return false;
+      const baseTreeOut = await runGit(repoPath, [
+        "--no-optional-locks",
+        "rev-parse",
+        `${baseCommit}^{tree}`,
+      ]);
+      return baseTreeOut.stdout.trim() !== sourceTree;
+    } catch {
+      return false;
+    }
+  }
+
+  async arePatchesAbsorbed(repoPath: string, targetHead: string, sourceHead: string): Promise<boolean> {
+    try {
+      await runGit(repoPath, ["--no-optional-locks", "merge-base", "--is-ancestor", sourceHead, targetHead]);
+      return true;
+    } catch (error) {
+      if ((error as { code?: number }).code !== 1) throw error;
+    }
+    const mergesOut = await runGit(repoPath, [
+      "--no-optional-locks",
+      "rev-list",
+      "--merges",
+      "--count",
+      `${targetHead}..${sourceHead}`,
+    ]);
+    if (Number(mergesOut.stdout.trim()) > 0) return false;
+
+    const cherryOut = await runGit(repoPath, [
+      "--no-optional-locks",
+      "cherry",
+      targetHead,
+      sourceHead,
+    ]);
+    const lines = cherryOut.stdout
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean);
+    if (!lines.length) return false;
+    return lines.every(line => line.startsWith("- "));
+  }
+
+  async previewDelivery(
+    base: Pick<WorktreeRecord, "path">,
+    source: WorktreeRecord,
+    target: Pick<DeliveryCheckout, "head" | "tree" | "commonDir">,
+    from: DeliveryCheckout,
+  ) {
     if (target.commonDir !== from.commonDir) throw new Error("母单工作树与基准工作区不属于同一仓库。");
     // Even merge-tree writes objects. Keep preview blobs, synthetic commit and
     // conflict trees out of the real object database and never create a ref.

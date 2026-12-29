@@ -300,8 +300,8 @@ describe("Epic delivery", () => {
     git(main, "config", "status.showUntrackedFiles", "no");
     writeFileSync(join(main, "local.txt"), "private");
     const before = [snapshot(main), snapshot(source)];
-    expect(await service.inspect(target)).toMatchObject({ status: "base_dirty", reason: expect.stringContaining("未提交") });
-    expect(await service.land({ ...target, cleanupWorktree: true })).toMatchObject({ status: "base_dirty" });
+    expect(await service.inspect(target)).toMatchObject({ status: "ready" });
+    expect(await service.land({ ...target, cleanupWorktree: true })).toMatchObject({ status: "base_dirty", reason: expect.stringContaining("未提交") });
     expect([snapshot(main), snapshot(source)]).toEqual(before);
     git(main, "add", "-A");
     expect(await service.land(target)).toMatchObject({ status: "base_dirty" });

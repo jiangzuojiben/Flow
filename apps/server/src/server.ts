@@ -1215,6 +1215,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "ticket.epic.land": {
         return { delivery: await trackLanding(cmd.projectId, delivery.land(cmd)) } as FlowCommandResultMap[C["type"]];
       }
+      case "ticket.epic.cleanup": {
+        return { delivery: await trackLanding(cmd.projectId, delivery.cleanupEpic(cmd)) } as FlowCommandResultMap[C["type"]];
+      }
       case "ticket.epic.autorun": {
         const autoRun = cmd.action === "stop"
           ? epicRunner.stop(cmd.projectId, cmd.epicId)

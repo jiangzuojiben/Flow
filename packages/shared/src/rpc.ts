@@ -773,6 +773,11 @@ export type FlowCommand =
       cleanupWorktree?: boolean;
     }
   | {
+      type: "ticket.epic.cleanup";
+      projectId: string;
+      epicId: string;
+    }
+  | {
       type: "ticket.epic.policy.set";
       projectId: string;
       epicId: string;
@@ -1095,6 +1100,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
   "ticket.epic.land": { delivery: EpicDeliveryState };
+  "ticket.epic.cleanup": { delivery: EpicDeliveryState };
   "ticket.epic.policy.set": { policy: EpicLandPolicy };
   "ticket.claim": { ticket: TeamTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.claim.batch": {

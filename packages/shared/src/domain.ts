@@ -800,6 +800,8 @@ export interface EpicLandPolicy {
 export type EpicDeliveryStatus =
   | "unavailable" | "no_changes" | "ready" | "base_dirty" | "conflict" | "blocked" | "landed";
 
+export type EpicLandedSource = "local" | "squash_equivalent" | "patch_equivalent";
+
 export interface EpicDeliveryState {
   projectId: string;
   epicId: string;
@@ -816,6 +818,7 @@ export interface EpicDeliveryState {
   conflictFiles: string[];
   landedCommit?: string;
   landedAt?: string;
+  landedSource?: EpicLandedSource;
   mode?: EpicLandPolicy["mode"];
   cleanedUp?: boolean;
   cleanupError?: string;
