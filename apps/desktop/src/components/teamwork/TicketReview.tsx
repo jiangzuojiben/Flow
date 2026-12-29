@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { GalleryHorizontal, GitMerge, Play, Plus, RefreshCw, RotateCcw } from "lucide-react";
+import { GalleryHorizontal, GitMerge, Play, Plus, RefreshCw, RotateCcw, UserCheck } from "lucide-react";
 import { create } from "zustand";
 import type { TeamTicketRecord, TicketStatus, WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
@@ -9,6 +9,8 @@ import {
   resolveTicketPreviewWorktree, startMainPreview, stopMainPreview,
 } from "../../workbench/mainPreview";
 import { worktreeName } from "../../workbench/tabs";
+import { isAssignedTo } from "./TeamHubDialog";
+import { resolveTicketReviewer, TicketKindBadge } from "./ticketShared";
 
 export const useTicketReview = create<{
   target?: { wtId: string; ticketId: string };
@@ -85,6 +87,12 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
     openDiff(wt.id, firstChange);
   }, [ticket, target, firstChange, wt.id]);
   if (!ticket) return null;
+  const epic = snap.ticketEpics.find(e => e.projectId === ticket.projectId && e.id === ticket.epicId);
+  const reviewer = resolveTicketReviewer(ticket, epic);
+  const isMyReview = isAssignedTo(reviewer, snap.teamHub.self);
+  const reviewerTitle = reviewer
+    ? (ticket.reviewer?.trim() ? `当前验收人：${reviewer}` : `当前验收人：${reviewer}（默认回退提单人/开单人）`)
+    : "当前未指定验收人";
   const previewWt = resolveTicketPreviewWorktree(ticket, snap, wt);
   const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
   const isPreviewingThis = Boolean(previewWt && activePreview?.sourceWorktreeId === previewWt.id);
@@ -107,9 +115,14 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
   };
   return <section aria-label="单子对比验收栏" className="ticket-review native-inset">
     <div className="ticket-row">
+      <TicketKindBadge kind={ticket.kind} compact/>
       <span className="ticket-priority" data-priority={ticket.priority}>{ticket.priority}</span>
       <code>{ticket.id}</code>
       <strong>{ticket.title}</strong>
+      <span className="ticket-review-reviewer" data-mine={isMyReview} title={reviewerTitle}>
+        <UserCheck size={12}/>
+        <span>验收人：{reviewer || "未指定"}{isMyReview ? "（我）" : ""}</span>
+      </span>
       <span className="spacer"/>
       {previewWt && (
         isPreviewingThis && activePreview ? <>
