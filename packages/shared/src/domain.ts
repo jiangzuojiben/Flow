@@ -842,6 +842,132 @@ export interface TicketGitStatusSnapshot {
 
 export type EpicGitPushStrategy = "direct_main" | "cherry_pick_pr" | "worktree_pr";
 
+export type EpicPullRequestState = "OPEN" | "MERGED" | "CLOSED";
+
+export interface EpicPullRequestRecord {
+  number: number;
+  url: string;
+  state: EpicPullRequestState;
+  title?: string;
+  draft?: boolean;
+  headBranch?: string;
+  baseBranch?: string;
+  headSha?: string;
+  createdAt?: string;
+}
+
+export interface EpicPrCommitSummary {
+  sha?: string;
+  subject: string;
+}
+
+const EPIC_PR_TITLE_MAX_LEN = 256;
+const EPIC_PR_BODY_MAX_LEN = 60_000;
+const CONVENTIONAL_PREFIX_RE = /^(?:feat|fix|chore|docs|refactor|test|perf|ci|build|style)(?:\([^)\r\n]+\))?!?:\s*/i;
+
+export function sanitizePrSingleLine(text: string): string {
+  return text
+    .replace(/\0/g, "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function sanitizePrMultiline(text: string): string {
+  return text
+    .replace(/\0/g, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+/g, "")
+    .trim();
+}
+
+export function inferEpicCommitType(tickets: ReadonlyArray<Pick<TeamTicketRecord, "kind">>): "fix" | "feat" {
+  return tickets.length > 0 && tickets.every(t => t.kind === "bug") ? "fix" : "feat";
+}
+
+export function buildEpicPrTitle(
+  epic: Pick<TicketEpicRecord, "id" | "title">,
+  tickets: ReadonlyArray<Pick<TeamTicketRecord, "kind">>,
+  scope = "tickets",
+): string {
+  const type = inferEpicCommitType(tickets);
+  const cleanScope = sanitizePrSingleLine(scope).replace(/[():\s]/g, "") || "tickets";
+  const cleanId = sanitizePrSingleLine(epic.id);
+  const rawTitle = sanitizePrSingleLine(epic.title);
+  const stripped = rawTitle.replace(CONVENTIONAL_PREFIX_RE, "").trim() || rawTitle;
+  const suffix = cleanId && !stripped.endsWith(`(${cleanId})`) ? ` (${cleanId})` : "";
+  const prefix = `${type}(${cleanScope}): `;
+  const maxSubjectLen = Math.max(1, EPIC_PR_TITLE_MAX_LEN - prefix.length - suffix.length);
+  const baseSubject = stripped || cleanId || "update";
+  const finalSubject = baseSubject.length > maxSubjectLen
+    ? `${baseSubject.slice(0, Math.max(1, maxSubjectLen - 1)).trimEnd()}…`
+    : baseSubject;
+  return `${prefix}${finalSubject}${suffix}`.slice(0, EPIC_PR_TITLE_MAX_LEN);
+}
+
+export function buildEpicPrBody(
+  epic: Pick<TicketEpicRecord, "id" | "title" | "summary">,
+  tickets: ReadonlyArray<Pick<TeamTicketRecord, "id" | "title" | "kind" | "priority" | "useCase" | "status">>,
+  commits?: ReadonlyArray<EpicPrCommitSummary>,
+): string {
+  const lines: string[] = [];
+  const cleanId = sanitizePrSingleLine(epic.id);
+  const cleanTitle = sanitizePrSingleLine(epic.title);
+  const cleanSummary = sanitizePrMultiline(epic.summary ?? "");
+
+  lines.push("## 母单概要");
+  lines.push(`- **母单**：${[cleanId, cleanTitle].filter(Boolean).join(" · ") || "未命名母单"}`);
+  if (cleanSummary) {
+    lines.push(`- **说明**：${cleanSummary.replace(/\n+/g, " ")}`);
+  }
+
+  if (tickets.length > 0) {
+    lines.push("", "## 子单清单");
+    for (const ticket of tickets) {
+      const done = ticket.status === "done" ? "x" : " ";
+      const kind = ticket.kind ?? DEFAULT_FORMAL_TICKET_KIND;
+      const tId = sanitizePrSingleLine(ticket.id);
+      const tTitle = sanitizePrSingleLine(ticket.title);
+      const tUseCase = sanitizePrSingleLine(ticket.useCase ?? "");
+      lines.push(`- [${done}] \`${tId}\` [${kind} · ${ticket.priority}] ${tTitle}`);
+      if (tUseCase) {
+        lines.push(`  - 用例：${tUseCase}`);
+      }
+    }
+  }
+
+  const cleanCommits = (commits ?? [])
+    .map(c => ({
+      sha: c.sha ? sanitizePrSingleLine(c.sha).slice(0, 12) : "",
+      subject: sanitizePrSingleLine(c.subject),
+    }))
+    .filter(c => c.subject.length > 0);
+  if (cleanCommits.length > 0) {
+    lines.push("", "## 提交摘要");
+    for (const commit of cleanCommits) {
+      lines.push(commit.sha ? `- \`${commit.sha}\` ${commit.subject}` : `- ${commit.subject}`);
+    }
+  }
+
+  const body = lines.join("\n").trim();
+  return body.length > EPIC_PR_BODY_MAX_LEN
+    ? `${body.slice(0, EPIC_PR_BODY_MAX_LEN - 1).trimEnd()}…`
+    : body;
+}
+
+export function buildEpicPrDraft(
+  epic: Pick<TicketEpicRecord, "id" | "title" | "summary">,
+  tickets: ReadonlyArray<Pick<TeamTicketRecord, "id" | "title" | "kind" | "priority" | "useCase" | "status">>,
+  commits?: ReadonlyArray<EpicPrCommitSummary>,
+  scope = "tickets",
+): { title: string; body: string } {
+  return {
+    title: buildEpicPrTitle(epic, tickets, scope),
+    body: buildEpicPrBody(epic, tickets, commits),
+  };
+}
+
 export interface EpicGitStatusSnapshot {
   projectId: string;
   epicId: string;
@@ -866,6 +992,11 @@ export interface EpicGitStatusSnapshot {
   verifyCommands: string[];
   conflictFiles: string[];
   compareUrl?: string;
+  githubRepo?: string;
+  pullRequest?: EpicPullRequestRecord;
+  suggestedPrTitle?: string;
+  suggestedPrBody?: string;
+  prCheckError?: string;
   latestDelivery?: TicketGitDeliveryRecord;
   upToDateWithDelivery: boolean;
   canPush: boolean;
@@ -950,6 +1081,7 @@ export interface EpicDeliveryState {
   cleanedUp?: boolean;
   cleanupError?: string;
   gitDelivery?: TicketGitDeliveryRecord;
+  pullRequest?: EpicPullRequestRecord;
   train?: MergeTrainEntry;
   gateId?: string;
   aiConflictSessionId?: string;

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { agentPolicy, canLaunch, chooseAgent, isManagedEpicBranch } from "@flow/shared";
+import { agentPolicy, buildEpicPrDraft, canLaunch, chooseAgent, isManagedEpicBranch } from "@flow/shared";
 import type {
   AgentProviderId,
   EpicAutoRunRecord,
@@ -9,6 +9,8 @@ import type {
   EpicGitPushStrategy,
   EpicGitStatusSnapshot,
   EpicLandPolicy,
+  EpicPrCommitSummary,
+  EpicPullRequestRecord,
   FlowCommand,
   MergeTrainEntry,
   MergeTrainPhase,
@@ -20,6 +22,9 @@ import type {
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
+import { githubRepo } from "../delivery/context.js";
+import { githubApi as defaultGithubApi, type GithubApi } from "../delivery/githubApi.js";
+import { createPullRequest, findPullRequestForBranch, validatePullRequestDraft } from "../delivery/publish.js";
 import { DeliveryConflictError, type GitWorktreeManager } from "../git/worktreeManager.js";
 import { runGit } from "../git/runGit.js";
 import {
@@ -75,6 +80,10 @@ export interface InspectEpicGitOptions extends Target {
 export interface PushEpicGitOptions extends InspectEpicGitOptions {
   revision?: string;
   pushedBy: string;
+  createPr?: boolean;
+  prTitle?: string;
+  prBody?: string;
+  prDraft?: boolean;
 }
 type AutoDelivery = {
   run: EpicAutoRunRecord;
@@ -215,10 +224,14 @@ function linkAbortSignals(a?: AbortSignal, b?: AbortSignal): { signal: AbortSign
   };
 }
 
+const PR_LOOKUP_CACHE_TTL_MS = 30_000;
+
 export class EpicDeliveryService {
   private readonly trainByProject = new Map<string, TrainSlot[]>();
   private readonly closingController = new AbortController();
   private readonly runVerifyCommand: typeof runCommand;
+  private readonly githubApi: GithubApi;
+  private readonly prLookupCache = new Map<string, { checkedAt: number; pr?: EpicPullRequestRecord }>();
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -232,9 +245,11 @@ export class EpicDeliveryService {
       sessions?: DeliverySessions;
       adapters?: AgentAdapterRegistry;
       runVerifyCommand?: typeof runCommand;
+      githubApi?: GithubApi;
     } = {},
   ) {
     this.runVerifyCommand = hooks.runVerifyCommand ?? runCommand;
+    this.githubApi = hooks.githubApi ?? defaultGithubApi;
   }
 
   close(): void {
@@ -309,8 +324,11 @@ export class EpicDeliveryService {
     const previous: EpicDeliveryState | undefined = last("ticket.epic.landed")?.delivery;
     const rebase: RebaseResult | undefined = last("ticket.epic.rebase");
     const pushed: PushedReceipt | undefined = last("ticket.epic.pushed");
+    const prEvent: { pullRequest?: EpicPullRequestRecord | null } | undefined = last("ticket.epic.pr");
+    const pullRequest: EpicPullRequestRecord | undefined =
+      prEvent?.pullRequest && prEvent.pullRequest.state !== "CLOSED" ? prEvent.pullRequest : undefined;
     const remoteVerifyFailed: RemoteVerifyFailure | undefined = last("ticket.epic.git.verify_failed");
-    return { snapshot, project, epic, key, policy, previous, rebase, pushed, remoteVerifyFailed };
+    return { snapshot, project, epic, key, policy, previous, rebase, pushed, pullRequest, remoteVerifyFailed };
   }
 
   setPolicy(cmd: Extract<FlowCommand, { type: "ticket.epic.policy.set" }>) {
@@ -338,8 +356,8 @@ export class EpicDeliveryService {
   inspect(target: Target) {
     const activeTrain = this.getTrainEntry(target);
     if (activeTrain) {
-      const { policy, pushed } = this.context(target);
-      return Promise.resolve<EpicDeliveryState>(this.withGitDelivery({
+      const { policy, pushed, pullRequest } = this.context(target);
+      return Promise.resolve<EpicDeliveryState>(this.withDeliveryReceipts({
         projectId: target.projectId,
         epicId: target.epicId,
         policy,
@@ -350,13 +368,147 @@ export class EpicDeliveryService {
         baseBranch: activeTrain.baseBranch,
         conflictFiles: activeTrain.conflictFiles ?? [],
         train: activeTrain,
-      }, pushed));
+      }, pushed, pullRequest));
     }
     return this.evaluate(target);
   }
 
-  private withGitDelivery(state: EpicDeliveryState, pushed?: PushedReceipt): EpicDeliveryState {
-    return pushed?.delivery ? { ...state, gitDelivery: pushed.delivery } : state;
+  private withDeliveryReceipts(
+    state: EpicDeliveryState,
+    pushed?: PushedReceipt,
+    pullRequest?: EpicPullRequestRecord,
+  ): EpicDeliveryState {
+    const activePr = pullRequest && pullRequest.state !== "CLOSED" ? pullRequest : undefined;
+    return {
+      ...state,
+      ...(pushed?.delivery ? { gitDelivery: pushed.delivery } : {}),
+      ...(activePr ? { pullRequest: activePr } : {}),
+    };
+  }
+
+  private samePullRequest(a?: EpicPullRequestRecord | null, b?: EpicPullRequestRecord | null): boolean {
+    if (!a && !b) return true;
+    if (!a || !b) return false;
+    return (
+      a.number === b.number &&
+      a.url === b.url &&
+      a.state === b.state &&
+      a.title === b.title &&
+      Boolean(a.draft) === Boolean(b.draft) &&
+      a.headBranch === b.headBranch &&
+      a.baseBranch === b.baseBranch &&
+      a.headSha === b.headSha
+    );
+  }
+
+  private persistPullRequest(
+    key: string,
+    projectId: string,
+    epicId: string,
+    next: EpicPullRequestRecord | null,
+    current?: EpicPullRequestRecord,
+  ): void {
+    const normalized = next && next.state !== "CLOSED" ? next : null;
+    if (this.samePullRequest(normalized, current)) return;
+    this.store.appendEvent("ticket.epic.pr", key, {
+      projectId,
+      epicId,
+      pullRequest: normalized,
+    });
+  }
+
+  private async resolveGithubRepoName(
+    cwd: string,
+    remoteName?: string,
+    remoteUrl?: string,
+  ): Promise<string | undefined> {
+    if (remoteUrl) {
+      const direct = githubRepo(remoteUrl);
+      if (direct) return direct;
+    }
+    if (!remoteName) return undefined;
+    try {
+      const raw = (await runGit(cwd, ["config", "--get", `remote.${remoteName}.url`])).stdout.trim();
+      return githubRepo(raw);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async detectExistingPullRequest(params: {
+    repo: string;
+    head: string;
+    base: string;
+    expectedHeadSha?: string;
+    key: string;
+    projectId: string;
+    epicId: string;
+    persistedPr?: EpicPullRequestRecord;
+    useCache?: boolean;
+  }): Promise<{ pullRequest?: EpicPullRequestRecord; error?: string }> {
+    const { repo, head, base, expectedHeadSha, key, projectId, epicId, persistedPr, useCache } = params;
+    const cacheKey = `${repo}\0${head}\0${base}\0${expectedHeadSha ?? ""}`;
+    if (useCache) {
+      const cached = this.prLookupCache.get(cacheKey);
+      if (cached && Date.now() - cached.checkedAt < PR_LOOKUP_CACHE_TTL_MS) {
+        return { pullRequest: cached.pr ?? (persistedPr && persistedPr.headBranch === head && persistedPr.baseBranch === base ? persistedPr : undefined) };
+      }
+    }
+    try {
+      const found = await findPullRequestForBranch(this.githubApi, { repo, head, base, expectedHeadSha });
+      this.prLookupCache.set(cacheKey, { checkedAt: Date.now(), pr: found });
+      if (found && found.state !== "CLOSED") {
+        this.persistPullRequest(key, projectId, epicId, found, persistedPr);
+        return { pullRequest: found };
+      }
+      if (persistedPr && persistedPr.headBranch === head && persistedPr.baseBranch === base) {
+        this.persistPullRequest(key, projectId, epicId, null, persistedPr);
+      }
+      return { pullRequest: undefined };
+    } catch (error) {
+      const preserved =
+        persistedPr && persistedPr.headBranch === head && persistedPr.baseBranch === base
+          ? persistedPr
+          : undefined;
+      return { pullRequest: preserved, error: message(error) };
+    }
+  }
+
+  private async collectEpicCommits(
+    cwd: string,
+    baseRef?: string,
+    headRef?: string,
+  ): Promise<EpicPrCommitSummary[]> {
+    if (!headRef || headRef === "UNBORN" || headRef === "NONE") return [];
+    const args = [
+      "--no-optional-locks",
+      "log",
+      "--no-show-signature",
+      "--reverse",
+      "--format=%h%x09%s",
+      "-n",
+      "50",
+    ];
+    if (baseRef && baseRef !== "UNBORN" && baseRef !== "NONE" && baseRef !== headRef) {
+      args.push(`${baseRef}..${headRef}`);
+    } else {
+      args.push("-n", "10", headRef);
+    }
+    try {
+      const { stdout } = await runGit(cwd, args);
+      return stdout
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean)
+        .map(line => {
+          const tab = line.indexOf("\t");
+          if (tab < 0) return { subject: line };
+          return { sha: line.slice(0, tab).trim(), subject: line.slice(tab + 1).trim() };
+        })
+        .filter(item => item.subject.length > 0);
+    } catch {
+      return [];
+    }
   }
 
   getPolicy(target: Target) {
@@ -527,7 +679,7 @@ export class EpicDeliveryService {
     epicId,
     forceRemoteMerged = false,
   }: Target & { forceRemoteMerged?: boolean }): Promise<EpicDeliveryState> {
-    const { snapshot, project, key, policy, previous, pushed } = this.context({ projectId, epicId });
+    const { snapshot, project, key, policy, previous, pushed, pullRequest } = this.context({ projectId, epicId });
     if (!project.isGitRepo) throw new Error("当前项目不是 Git 仓库。");
     const { run, tickets, ids, checkouts, candidates } = this.resolveContextSource(projectId, epicId, snapshot);
     if (candidates.length > 1) {
@@ -537,7 +689,7 @@ export class EpicDeliveryService {
     if (!source) {
       if (previous?.worktreeId && ids.has(previous.worktreeId) && previous.landedCommit && previous.baseBranch &&
           await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
-        return this.withGitDelivery({ ...previous, policy, cleanedUp: true, cleanupError: undefined }, pushed);
+        return this.withDeliveryReceipts({ ...previous, policy, cleanedUp: true, cleanupError: undefined }, pushed, pullRequest);
       }
       throw new Error("找不到母单关联的可清理隔离工作树。");
     }
@@ -609,7 +761,7 @@ export class EpicDeliveryService {
       }
 
       await this.cleanup(project, source, from.head, { requireEpicPrefix: true });
-      const delivery: EpicDeliveryState = this.withGitDelivery({
+      const delivery: EpicDeliveryState = this.withDeliveryReceipts({
         ...(landed ?? state),
         policy,
         status: "landed",
@@ -626,7 +778,7 @@ export class EpicDeliveryService {
         cleanedUp: true,
         cleanupError: undefined,
         reason: landed?.reason ?? "已确认通过远端 PR 合入，隔离工作树与托管分支已强制归档清理（未改动主干代码）。",
-      }, pushed);
+      }, pushed, pullRequest);
       this.store.appendEvent("ticket.epic.landed", key, { projectId, epicId, delivery });
       return delivery;
     } finally {
@@ -724,7 +876,7 @@ export class EpicDeliveryService {
     slot?: TrainSlot,
     trainSignal?: AbortSignal,
   ): Promise<EpicDeliveryState> {
-    const { snapshot, project, epic, key, policy, previous, rebase, pushed } = this.context({ projectId, epicId });
+    const { snapshot, project, epic, key, policy, previous, rebase, pushed, pullRequest } = this.context({ projectId, epicId });
     const effectivePolicy = validatePolicy({
       ...policy,
       ...(land?.mode !== undefined && { mode: land.mode }),
@@ -733,9 +885,10 @@ export class EpicDeliveryService {
     });
     const { mode, cleanupWorktree } = effectivePolicy;
     const autoResolveConflicts = Boolean(effectivePolicy.autoResolveConflicts);
-    const state: EpicDeliveryState = this.withGitDelivery(
+    const state: EpicDeliveryState = this.withDeliveryReceipts(
       { projectId, epicId, policy, status: "unavailable", conflictFiles: [] },
-      pushed
+      pushed,
+      pullRequest,
     );
     if (!project.isGitRepo) return { ...state, reason: "当前项目不是 Git 仓库。" };
     const { run, tickets, ids, checkouts, candidates } = this.resolveContextSource(projectId, epicId, snapshot);
@@ -747,7 +900,7 @@ export class EpicDeliveryService {
       if (previous?.worktreeId && ids.has(previous.worktreeId) && previous.landedCommit && previous.baseBranch) {
         try {
           if (await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
-            return this.withGitDelivery({ ...previous, policy }, pushed);
+            return this.withDeliveryReceipts({ ...previous, policy }, pushed, pullRequest);
           }
         } catch (error) {
           return { ...state, reason: message(error) };
@@ -845,7 +998,7 @@ export class EpicDeliveryService {
       }
       if (!from.dirty && previous?.worktreeId === source.id && previous.headCommit === from.head &&
           previous.landedCommit && await this.contains(project.repoPath, previous.landedCommit, target.head)) {
-        return this.withGitDelivery({ ...previous, policy }, pushed);
+        return this.withDeliveryReceipts({ ...previous, policy }, pushed, pullRequest);
       }
       const hasCommitsSinceBase = await this.hasCommitsForEquivalence(source, target.head, from);
       if (hasCommitsSinceBase && typeof this.worktrees.arePatchesAbsorbed === "function" &&
@@ -914,7 +1067,41 @@ export class EpicDeliveryService {
       ) {
         throw new Error("基准分支历史已改写，请先核对母单分叉点。");
       }
-      if (!land || !base || !targetCheckout) return { ...state, status: "ready" };
+      if (!land || !base || !targetCheckout) {
+        let detectedPr = pullRequest;
+        if (!land && !auto) {
+          try {
+            const gitPolicy = resolveProjectGitPolicy(project);
+            const { selectedRemoteInfo } = await selectProjectRemote(source.path, gitPolicy);
+            const ghRepo = await this.resolveGithubRepoName(
+              source.path,
+              selectedRemoteInfo?.name,
+              selectedRemoteInfo?.url,
+            );
+            if (ghRepo) {
+              const prBase = project.defaultBranch || baseBranch;
+              const prHead = pushed?.delivery?.branch ?? suggestEpicPrBranch(epicId, gitPolicy, source.branch, prBase);
+              if (prHead && prBase && prHead !== prBase) {
+                const lookup = await this.detectExistingPullRequest({
+                  repo: ghRepo,
+                  head: prHead,
+                  base: prBase,
+                  expectedHeadSha: from.head,
+                  key,
+                  projectId,
+                  epicId,
+                  persistedPr: pullRequest,
+                  useCache: true,
+                });
+                detectedPr = lookup.pullRequest;
+              }
+            }
+          } catch {
+            // Non-blocking remote PR check during board preflight
+          }
+        }
+        return this.withDeliveryReceipts({ ...state, status: "ready" }, pushed, detectedPr);
+      }
 
       let landFrom = from;
       let landPreview = preview;
@@ -1023,7 +1210,7 @@ export class EpicDeliveryService {
         `[${epic.id}] ${epic.title}`,
         { beforeMerge, rebaseAndVerify },
       );
-      const delivery: EpicDeliveryState = this.withGitDelivery({
+      const delivery: EpicDeliveryState = this.withDeliveryReceipts({
         ...state,
         status: "landed",
         mode,
@@ -1034,7 +1221,7 @@ export class EpicDeliveryService {
         landedSource: "local",
         cleanedUp: false,
         ...(aiConflictSessionId ? { aiConflictSessionId } : {}),
-      }, pushed);
+      }, pushed, pullRequest);
       if (cleanupWorktree) {
         this.updateSlot(slot, { phase: "cleanup" });
         try {
@@ -1852,10 +2039,12 @@ export class EpicDeliveryService {
     landedBaseBranch?: string;
     landedDelivery?: EpicDeliveryState;
     selectedRemoteUrl?: string;
+    githubRepoName?: string;
+    persistedPr?: EpicPullRequestRecord;
     remoteVerifyFailed?: RemoteVerifyFailure;
   }> {
     const { projectId, epicId } = options;
-    const { snapshot, project, key, policy, previous, pushed, remoteVerifyFailed } = this.context({ projectId, epicId });
+    const { snapshot, project, epic, key, policy, previous, pushed, pullRequest, remoteVerifyFailed } = this.context({ projectId, epicId });
     if (!project.isGitRepo) {
       throw new Error("普通文件夹项目不支持 Git 上传。");
     }
@@ -2102,6 +2291,7 @@ export class EpicDeliveryService {
       let remoteBranchExists = false;
       let ahead = 1;
       let behind = 0;
+      let landedSpec: Awaited<ReturnType<typeof resolveLandedCommitSpec>> | undefined;
 
       if (selectedRemoteInfo) {
         const remoteDefault = await fetchRemoteBranch(project.repoPath, selectedRemoteInfo.name, defaultBranch);
@@ -2111,22 +2301,22 @@ export class EpicDeliveryService {
           blockReason ??= `远端仓库尚无默认分支 "${defaultBranch}"，请先推送默认分支后再抽干净分支提 PR。`;
         } else {
           remoteDefaultCommit = remoteDefault.commit;
-          const spec = await resolveLandedCommitSpec(
+          landedSpec = await resolveLandedCommitSpec(
             project.repoPath,
             landedCommit,
             landedDelivery.mode,
             landedDelivery.baseCommit
           );
-          if (spec.kind === "range" && spec.startBase) {
-            ahead = Math.max(1, await countRevList(project.repoPath, [`${spec.startBase}..${spec.tipCommit}`]));
+          if (landedSpec.kind === "range" && landedSpec.startBase) {
+            ahead = Math.max(1, await countRevList(project.repoPath, [`${landedSpec.startBase}..${landedSpec.tipCommit}`]));
           }
-          if (spec.startBase) {
+          if (landedSpec.startBase) {
             try {
               const preview = await previewMergeAgainstCommit({
                 repoPath: project.repoPath,
                 baseCommit: remoteDefault.commit,
-                headCommit: spec.tipCommit,
-                mergeBase: spec.startBase,
+                headCommit: landedSpec.tipCommit,
+                mergeBase: landedSpec.startBase,
               });
               if (preview.empty) {
                 blockReason ??= "远端默认分支已包含该母单的全部代码变更，无需重复创建 PR 分支。";
@@ -2151,6 +2341,36 @@ export class EpicDeliveryService {
             behind = 1;
           }
         }
+      }
+
+      const commits = await this.collectEpicCommits(
+        project.repoPath,
+        landedSpec?.startBase ?? landedDelivery.baseCommit,
+        landedSpec?.tipCommit ?? landedCommit,
+      );
+      const prDraft = buildEpicPrDraft(epic, tickets, commits);
+      const githubRepoName = selectedRemoteInfo
+        ? await this.resolveGithubRepoName(project.repoPath, selectedRemoteInfo.name, selectedRemoteInfo.url)
+        : undefined;
+      let detectedPr =
+        pullRequest && pullRequest.headBranch === targetBranch && pullRequest.baseBranch === defaultBranch
+          ? pullRequest
+          : undefined;
+      let prCheckError: string | undefined;
+      if (githubRepoName && targetBranch !== defaultBranch) {
+        const lookup = await this.detectExistingPullRequest({
+          repo: githubRepoName,
+          head: targetBranch,
+          base: defaultBranch,
+          expectedHeadSha: remoteTargetCommit,
+          key,
+          projectId,
+          epicId,
+          persistedPr: pullRequest,
+          useCache: false,
+        });
+        detectedPr = lookup.pullRequest;
+        prCheckError = lookup.error;
       }
 
       const compareUrl =
@@ -2197,6 +2417,11 @@ export class EpicDeliveryService {
           verifyCommands: [],
           conflictFiles,
           ...(compareUrl ? { compareUrl } : {}),
+          ...(githubRepoName ? { githubRepo: githubRepoName } : {}),
+          ...(detectedPr ? { pullRequest: detectedPr } : {}),
+          suggestedPrTitle: prDraft.title,
+          suggestedPrBody: prDraft.body,
+          ...(prCheckError ? { prCheckError } : {}),
           ...(latestDelivery ? { latestDelivery } : {}),
           upToDateWithDelivery,
           canPush: !blockReason,
@@ -2208,6 +2433,8 @@ export class EpicDeliveryService {
         landedBaseBranch,
         landedDelivery,
         selectedRemoteUrl: selectedRemoteInfo?.url,
+        githubRepoName,
+        persistedPr: detectedPr ?? pullRequest,
       };
     }
 
@@ -2293,6 +2520,36 @@ export class EpicDeliveryService {
       }
     }
 
+    const commits = await this.collectEpicCommits(
+      activeSource.path,
+      remoteDefaultCommit ?? activeSource.baseCommit,
+      sourceCheckout?.head,
+    );
+    const prDraft = buildEpicPrDraft(epic, tickets, commits);
+    const githubRepoName = selectedRemoteInfo
+      ? await this.resolveGithubRepoName(activeSource.path, selectedRemoteInfo.name, selectedRemoteInfo.url)
+      : undefined;
+    let detectedPr =
+      pullRequest && pullRequest.headBranch === targetBranch && pullRequest.baseBranch === defaultBranch
+        ? pullRequest
+        : undefined;
+    let prCheckError: string | undefined;
+    if (githubRepoName && targetBranch !== defaultBranch) {
+      const lookup = await this.detectExistingPullRequest({
+        repo: githubRepoName,
+        head: targetBranch,
+        base: defaultBranch,
+        expectedHeadSha: remoteTargetCommit ?? sourceCheckout?.head,
+        key,
+        projectId,
+        epicId,
+        persistedPr: pullRequest,
+        useCache: false,
+      });
+      detectedPr = lookup.pullRequest;
+      prCheckError = lookup.error;
+    }
+
     const compareUrl =
       selectedRemoteInfo && targetBranch !== defaultBranch
         ? buildCompareUrl(selectedRemoteInfo.url, defaultBranch, targetBranch)
@@ -2342,6 +2599,11 @@ export class EpicDeliveryService {
         verifyCommands,
         conflictFiles,
         ...(compareUrl ? { compareUrl } : {}),
+        ...(githubRepoName ? { githubRepo: githubRepoName } : {}),
+        ...(detectedPr ? { pullRequest: detectedPr } : {}),
+        suggestedPrTitle: prDraft.title,
+        suggestedPrBody: prDraft.body,
+        ...(prCheckError ? { prCheckError } : {}),
         ...(latestDelivery ? { latestDelivery } : {}),
         upToDateWithDelivery,
         canPush: !blockReason,
@@ -2353,6 +2615,8 @@ export class EpicDeliveryService {
       sourceCheckout,
       mainWorktree,
       selectedRemoteUrl: selectedRemoteInfo?.url,
+      githubRepoName,
+      persistedPr: detectedPr ?? pullRequest,
       remoteVerifyFailed,
     };
   }
@@ -2360,6 +2624,7 @@ export class EpicDeliveryService {
   async pushGit(options: PushEpicGitOptions): Promise<{
     delivery: EpicDeliveryState;
     gitDelivery: TicketGitDeliveryRecord;
+    pullRequest?: EpicPullRequestRecord;
     strategy: EpicGitPushStrategy;
     rebased: boolean;
   }> {
@@ -2383,12 +2648,25 @@ export class EpicDeliveryService {
     }
 
     let gitDelivery: TicketGitDeliveryRecord;
+    let pullRequest: EpicPullRequestRecord | undefined;
     let strategy: EpicGitPushStrategy;
     let rebased = false;
 
     try {
       const inspected = await this.inspectGitPushInternal(options);
-      const { snapshot: preflight, project, key, source, sourceCheckout, landedBaseBranch, landedDelivery, selectedRemoteUrl, remoteVerifyFailed } = inspected;
+      const {
+        snapshot: preflight,
+        project,
+        key,
+        source,
+        sourceCheckout,
+        landedBaseBranch,
+        landedDelivery,
+        selectedRemoteUrl,
+        githubRepoName,
+        persistedPr,
+        remoteVerifyFailed,
+      } = inspected;
       strategy = preflight.strategy;
 
       if (options.revision !== undefined && preflight.revision !== options.revision) {
@@ -2404,7 +2682,23 @@ export class EpicDeliveryService {
         throw new Error(preflight.blockReason || "当前不满足母单 Git 上传条件，请先处理阻塞项。");
       }
 
+      let validatedPr: { title: string; body: string; draft: boolean } | undefined;
+      if (options.createPr) {
+        if (strategy === "direct_main") {
+          throw new Error("直推默认分支模式不支持创建 PR。");
+        }
+        if (!githubRepoName) {
+          throw new Error("仅支持对 GitHub.com 仓库自动创建 PR，请先推送分支后使用对比链接手动创建。");
+        }
+        validatedPr = validatePullRequestDraft(
+          options.prTitle !== undefined ? options.prTitle : (preflight.suggestedPrTitle ?? ""),
+          options.prBody !== undefined ? options.prBody : (preflight.suggestedPrBody ?? ""),
+          Boolean(options.prDraft),
+        );
+      }
+
       let pushedSourceHead: string | undefined;
+      let didPush = false;
 
       if (strategy === "direct_main") {
         if (!preflight.landedCommit || !preflight.headCommit || !landedBaseBranch) {
@@ -2420,22 +2714,28 @@ export class EpicDeliveryService {
           landedCommit: preflight.landedCommit,
           pushedBy: options.pushedBy,
         });
+        didPush = true;
       } else if (strategy === "cherry_pick_pr") {
         if (!preflight.landedCommit || !preflight.remoteDefaultCommit) {
           throw new Error("缺少已合入提交或远端默认分支基准，无法抽干净分支提 PR。");
         }
-        gitDelivery = await pushLandedCommitAsPrBranch({
-          repoPath: project.repoPath,
-          remoteName: preflight.selectedRemote,
-          remoteUrl: selectedRemoteUrl ?? "",
-          defaultBranch: preflight.defaultBranch,
-          remoteBaseCommit: preflight.remoteDefaultCommit,
-          targetBranch: preflight.targetBranch,
-          landedCommit: preflight.landedCommit,
-          deliveryMode: landedDelivery?.mode,
-          baseCommit: landedDelivery?.baseCommit,
-          pushedBy: options.pushedBy,
-        });
+        if (options.createPr && preflight.upToDateWithDelivery && preflight.latestDelivery) {
+          gitDelivery = preflight.latestDelivery;
+        } else {
+          gitDelivery = await pushLandedCommitAsPrBranch({
+            repoPath: project.repoPath,
+            remoteName: preflight.selectedRemote,
+            remoteUrl: selectedRemoteUrl ?? "",
+            defaultBranch: preflight.defaultBranch,
+            remoteBaseCommit: preflight.remoteDefaultCommit,
+            targetBranch: preflight.targetBranch,
+            landedCommit: preflight.landedCommit,
+            deliveryMode: landedDelivery?.mode,
+            baseCommit: landedDelivery?.baseCommit,
+            pushedBy: options.pushedBy,
+          });
+          didPush = true;
+        }
       } else {
         // worktree_pr: rebase isolated worktree onto latest origin/<defaultBranch> + verify + push feature branch (never touching local main)
         if (!source || !sourceCheckout) {
@@ -2478,36 +2778,80 @@ export class EpicDeliveryService {
         }
 
         pushedSourceHead = current.head;
-        const refspec =
-          preflight.targetBranch === source.branch
-            ? `refs/heads/${source.branch}:refs/heads/${preflight.targetBranch}`
-            : `HEAD:refs/heads/${preflight.targetBranch}`;
-        await pushRefNonForce(source.path, preflight.selectedRemote, refspec, {
-          setUpstream: preflight.targetBranch === source.branch,
-        });
+        const alreadySynced = Boolean(
+          options.createPr &&
+            !rebased &&
+            !needsVerifyRetry &&
+            preflight.remoteBranchExists &&
+            preflight.ahead === 0 &&
+            preflight.behind === 0
+        );
+        if (!alreadySynced) {
+          const refspec =
+            preflight.targetBranch === source.branch
+              ? `refs/heads/${source.branch}:refs/heads/${preflight.targetBranch}`
+              : `HEAD:refs/heads/${preflight.targetBranch}`;
+          await pushRefNonForce(source.path, preflight.selectedRemote, refspec, {
+            setUpstream: preflight.targetBranch === source.branch,
+          });
+          didPush = true;
+        }
 
         const compareUrl =
           preflight.targetBranch !== preflight.defaultBranch
             ? buildCompareUrl(selectedRemoteUrl ?? "", preflight.defaultBranch, preflight.targetBranch)
             : undefined;
-        gitDelivery = {
-          remote: preflight.selectedRemote,
-          branch: preflight.targetBranch,
-          commitSha: current.head,
-          pushedAt: new Date().toISOString(),
-          pushedBy: options.pushedBy.trim() || "local",
-          ...(compareUrl ? { compareUrl } : {}),
-        };
+        gitDelivery =
+          alreadySynced && preflight.upToDateWithDelivery && preflight.latestDelivery
+            ? preflight.latestDelivery
+            : {
+                remote: preflight.selectedRemote,
+                branch: preflight.targetBranch,
+                commitSha: current.head,
+                pushedAt: new Date().toISOString(),
+                pushedBy: options.pushedBy.trim() || "local",
+                ...(compareUrl ? { compareUrl } : {}),
+              };
+        if (!preflight.upToDateWithDelivery) didPush = true;
       }
 
-      this.store.appendEvent("ticket.epic.pushed", key, {
-        projectId: options.projectId,
-        epicId: options.epicId,
-        delivery: gitDelivery,
-        strategy,
-        ...(preflight.landedCommit ? { landedCommit: preflight.landedCommit } : {}),
-        ...(pushedSourceHead ? { sourceHead: pushedSourceHead } : {}),
-      });
+      if (didPush) {
+        this.store.appendEvent("ticket.epic.pushed", key, {
+          projectId: options.projectId,
+          epicId: options.epicId,
+          delivery: gitDelivery,
+          strategy,
+          ...(preflight.landedCommit ? { landedCommit: preflight.landedCommit } : {}),
+          ...(pushedSourceHead ? { sourceHead: pushedSourceHead } : {}),
+        });
+      }
+
+      if (options.createPr && validatedPr && githubRepoName) {
+        const existingOpen = await findPullRequestForBranch(this.githubApi, {
+          repo: githubRepoName,
+          head: preflight.targetBranch,
+          base: preflight.defaultBranch,
+          expectedHeadSha: gitDelivery.commitSha,
+        });
+        if (existingOpen && existingOpen.state === "OPEN") {
+          pullRequest = existingOpen;
+        } else {
+          pullRequest = await createPullRequest(this.githubApi, {
+            repo: githubRepoName,
+            head: preflight.targetBranch,
+            base: preflight.defaultBranch,
+            title: validatedPr.title,
+            body: validatedPr.body,
+            draft: validatedPr.draft,
+            expectedHeadSha: gitDelivery.commitSha,
+          });
+        }
+        this.persistPullRequest(key, options.projectId, options.epicId, pullRequest, persistedPr);
+        this.prLookupCache.set(
+          `${githubRepoName}\0${preflight.targetBranch}\0${preflight.defaultBranch}\0${gitDelivery.commitSha}`,
+          { checkedAt: Date.now(), pr: pullRequest },
+        );
+      }
     } finally {
       if (lockId) {
         this.operations.delete(lockId);
@@ -2516,7 +2860,7 @@ export class EpicDeliveryService {
     }
 
     const delivery = await this.inspect({ projectId: options.projectId, epicId: options.epicId });
-    return { delivery, gitDelivery, strategy, rebased };
+    return { delivery, gitDelivery, ...(pullRequest ? { pullRequest } : {}), strategy, rebased };
   }
 
   private async rebaseOntoCommit(

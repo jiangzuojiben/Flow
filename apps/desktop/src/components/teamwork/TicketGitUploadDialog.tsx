@@ -120,9 +120,11 @@ export function TicketGitDeliveryBadge({
 export function TicketGitDeliveryCard({
   delivery,
   policyMode,
+  hidePrCta = false,
 }: {
   delivery: TicketGitDeliveryRecord;
   policyMode?: GitUploadMode;
+  hidePrCta?: boolean;
 }) {
   const sha = shortSha(delivery.commitSha);
   const rel = relativeTime(delivery.pushedAt);
@@ -174,7 +176,7 @@ export function TicketGitDeliveryCard({
           <span className="truncate">{delivery.pushedBy}</span>
         </div>
       </div>
-      {delivery.compareUrl && (
+      {delivery.compareUrl && !hidePrCta && (
         <div className="ticket-git-receipt-links">
           <a
             className="ticket-git-pr-link"
