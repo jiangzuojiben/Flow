@@ -64,6 +64,8 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .rail::after { content: ""; position: absolute; width: 1px; background: var(--line); right: 0; bottom: 0; top: 2px; }
 .rail .icon-btn { width: 28px; height: 28px; border-radius: 8px; color: var(--subtle); }
 .rail .icon-btn:is(:hover,[aria-pressed=true],[aria-expanded=true]) { color: var(--text); background: var(--active); }
+.rail .icon-btn.is-unavailable { cursor: default; opacity: 0.38; }
+.rail .icon-btn.is-unavailable:hover { color: var(--subtle); background: transparent; }
 .rail .icon-btn > svg { width: 15px; height: 15px; }
 .unread, .running-dot, .modified, .message-dot {
   width: 7px;
@@ -167,7 +169,56 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .project-id { flex: none; width: 16px; height: 16px; display: grid; place-items: center; color: #e3ddff; font-size: 10px; border-radius: 4px; font-weight: 600; }
 .worktrees { margin-top: 5px; display: grid; gap: 2px; }
 .wt-card { padding: 4px 9px 4px 11px; border-radius: 10px; min-width: 0; min-height: 54px; cursor: pointer; }
-.wt-card.selected { --row-bg: var(--active); }
+.wt-card.selected {
+  --row-bg: var(--active);
+  box-shadow: inset 2.5px 0 0 var(--accent);
+}
+.wt-card.reveal-highlight,
+.hidden-projects.reveal-highlight {
+  position: relative;
+  isolation: isolate;
+  overflow: visible;
+}
+.wt-card.reveal-highlight::before,
+.hidden-projects.reveal-highlight::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  pointer-events: none;
+  border-radius: inherit;
+  border: 1.5px solid color-mix(in srgb, var(--accent) 78%, transparent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--accent) 36%, transparent),
+    0 0 14px color-mix(in srgb, var(--accent) 40%, transparent);
+  animation: flow-reveal-glow 1.5s ease-out forwards;
+}
+@keyframes flow-reveal-glow {
+  0% {
+    opacity: 1;
+    transform: scale(0.992);
+  }
+  24% {
+    opacity: 0.78;
+    transform: scale(1);
+  }
+  60% {
+    opacity: 0.3;
+    transform: scale(1.006);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.006);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wt-card.reveal-highlight::before,
+  .hidden-projects.reveal-highlight::before {
+    animation: none;
+    opacity: 1;
+    transform: none;
+  }
+}
 .wt-card:has(:is(.wt-top, .wt-comment):focus-visible) { outline: 1px solid var(--border-strong); outline-offset: -1px; }
 .wt-top:focus-visible, .wt-comment:focus-visible { outline: 0; }
 .wt-top { height: 24px; gap: 8px; font-weight: 470; }

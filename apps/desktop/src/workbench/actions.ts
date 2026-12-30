@@ -62,6 +62,17 @@ export type Overlay =
       acceptLabel: string;
       runForce?: () => Promise<void>;
     }
+  | {
+      type: "closeSession";
+      wtId: string;
+      tab: Extract<Tab, { kind: "session" }>;
+      title: string;
+      pinned: boolean;
+      running: boolean;
+      isCli: boolean;
+      onCloseTab: (dontAskAgain: boolean) => void;
+      onDeleteSession: () => Promise<void>;
+    }
   | { type: "confirm"; title: string; message: string; accept: string; run: () => void | Promise<void>; neutral?: boolean;
       alternate?: { label: string; run: () => void } };
 export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));
@@ -552,7 +563,29 @@ function untouchedPlaceholder(tab: Tab) {
     !useBuffers.getState().prompts[tab.id];
 }
 
-export function closeTab(wtId: string, tab: Tab) {
+async function deleteSessionRecord(sessionId: string) {
+  const current = flow().snapshot.agentSessions.find(s => s.id === sessionId);
+  if (current?.status === "running") {
+    await flow().dispatchCommand({ type: "session.abort", sessionId });
+  }
+  const deadline = Date.now() + 3_000;
+  for (;;) {
+    try {
+      await flow().dispatchCommand({ type: "session.delete", sessionId });
+      useBuffers.getState().setPrompt(sessionId, blankPrompt);
+      return;
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (Date.now() < deadline && /请先停止运行|正在返回聊天/.test(msg)) {
+        await new Promise(resolve => setTimeout(resolve, 120));
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+export function closeTab(wtId: string, tab: Tab, options?: { skipConfirm?: boolean }) {
   const buffers = useBuffers.getState();
   const fileKey = wtId + ":" + tab.id;
   const hide = () => {
@@ -568,22 +601,60 @@ export function closeTab(wtId: string, tab: Tab) {
       hide();
       if (flow().selectedWorktreeId === wtId) void flow().refreshDiff();
     };
-    if (flow().snapshot.terminals.find(t => t.id === tab.id)?.status !== "running") return report(close());
+    if (options?.skipConfirm || flow().snapshot.terminals.find(t => t.id === tab.id)?.status !== "running") return report(close());
     return show({
       type: "confirm", title: "关闭终端？", message: "终端和其中运行的进程将停止。", accept: "关闭终端", run: close,
     });
   }
   if (tab.kind === "file" && buffers.files[fileKey]) {
+    if (options?.skipConfirm) {
+      buffers.setFile(fileKey, undefined);
+      return hide();
+    }
     return show({
       type: "confirm", title: "放弃未保存的更改？", message: tab.path, accept: "放弃更改",
       run: () => { buffers.setFile(fileKey, undefined); hide(); },
     });
   }
-  hide();
   if (tab.kind === "session") {
-    const s = flow().snapshot.agentSessions.find(s => s.id === tab.id);
-    if (s?.surface === "cli" || s?.status === "running") notice("会话仍在后台运行，可在搜索中重新打开。");
+    const s = flow().snapshot.agentSessions.find(item => item.id === tab.id);
+    const finishHide = (dontAskAgain = false) => {
+      if (dontAskAgain) desk().configure({ confirmSessionClose: false });
+      hide();
+      if (s?.surface === "cli" || s?.status === "running") notice("会话仍在后台运行，可在搜索或会话历史中重新打开。");
+    };
+    const shouldConfirm = !options?.skipConfirm && !!s &&
+      (desk().prefs.confirmSessionClose || Boolean(tab.pinned) || s.status === "running" || s.surface === "cli");
+    if (shouldConfirm && s) {
+      return show({
+        type: "closeSession",
+        wtId,
+        tab,
+        title: tabName(tab, flow().snapshot),
+        pinned: Boolean(tab.pinned),
+        running: s.status === "running",
+        isCli: s.surface === "cli",
+        onCloseTab: finishHide,
+        onDeleteSession: async () => {
+          await deleteSessionRecord(tab.id);
+          hide();
+        },
+      });
+    }
+    finishHide(false);
+    return;
   }
+  if (tab.pinned && !options?.skipConfirm && !untouchedPlaceholder(tab)) {
+    return show({
+      type: "confirm",
+      title: "关闭已置顶标签页？",
+      message: `“${tabName(tab, flow().snapshot)}”已置顶，确定要关闭它吗？`,
+      accept: "关闭标签页",
+      neutral: true,
+      run: hide,
+    });
+  }
+  hide();
 }
 
 export function deleteChat(tab: Tab) {
@@ -591,8 +662,7 @@ export function deleteChat(tab: Tab) {
   show({
     type: "confirm", title: "删除会话？", message: `“${tabName(tab, flow().snapshot)}”的 Flow 聊天记录将被删除，关联终端也会关闭。`,
     accept: "删除会话", run: async () => {
-      await flow().dispatchCommand({ type: "session.delete", sessionId: tab.id });
-      useBuffers.getState().setPrompt(tab.id, blankPrompt);
+      await deleteSessionRecord(tab.id);
     },
   });
 }

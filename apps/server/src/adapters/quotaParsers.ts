@@ -69,10 +69,41 @@ export function parseQuota(providerId: QuotaProvider, input: unknown, hint?: str
           add(group ? group + " · " + name : name, win.used_percent, win.reset_at, win.reset_after_seconds);
         }
       }
+      function rpcWindows(raw: unknown, group?: string) {
+        const limits = record(raw);
+        for (const key of ["primary", "secondary"]) {
+          const win = record(limits[key]);
+          const mins = numeric(win.windowDurationMins ?? win.window_duration_mins);
+          const secs = numeric(win.limit_window_seconds) ?? (mins && mins > 0 ? mins * 60 : 0);
+          const name = duration(secs, key === "primary" ? "主窗口" : "次窗口");
+          add(group ? group + " · " + name : name, win.usedPercent ?? win.used_percent,
+            win.resetsAt ?? win.reset_at, win.reset_after_seconds);
+        }
+      }
+      const rpc = record(data.rateLimits);
+      plan = label(rpc.planType) ?? label(rpc.plan_type) ?? plan;
+      if (Object.keys(rpc).length) {
+        rpcWindows(rpc);
+        const primaryLimitId = text(rpc.limitId);
+        const byLimit = record(data.rateLimitsByLimitId);
+        for (const [key, item] of Object.entries(byLimit)) {
+          const entry = record(item);
+          const entryId = text(entry.limitId) ?? key;
+          if (primaryLimitId && entryId === primaryLimitId) continue;
+          rpcWindows(entry, label(entry.limitName) ?? label(entry.limitId) ?? label(key));
+        }
+      }
       windows(data.rate_limit);
       windows(data.code_review_rate_limit, "代码审查");
       for (const extra of rows(data.additional_rate_limits)) {
         windows(extra.rate_limit, label(extra.limit_name) ?? label(extra.metered_feature) ?? "附加额度");
+      }
+      if (!buckets.length) {
+        const individual = record(record(data.spend_control).individual_limit ?? rpc.individualLimit);
+        const remaining = numeric(individual.remaining_percent ?? individual.remainingPercent);
+        if (remaining !== undefined) {
+          add("月度额度", 100 - remaining, individual.reset_at ?? individual.resetsAt);
+        }
       }
       break;
     }

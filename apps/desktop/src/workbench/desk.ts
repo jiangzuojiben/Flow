@@ -14,8 +14,14 @@ import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, 
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
 
 export type Panel = "files" | "search" | "diff" | "events" | "services";
+export type SidebarBody = "workspaces" | "activity";
+export type ActivityStatusFilter = "all" | "attention" | "done" | "failed";
 export type Preferences = Appearance & {
   leftOpen: boolean;
+  sidebarBody: SidebarBody;
+  activityUnreadOnly: boolean;
+  activityStatusFilter: ActivityStatusFilter;
+  confirmSessionClose: boolean;
   leftWidth: number;
   rightWidth: number;
   rightOpen: boolean;
@@ -58,7 +64,8 @@ export type Preferences = Appearance & {
 };
 
 export const defaults: Preferences = {
-  leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
+  leftOpen: true, sidebarBody: "workspaces", activityUnreadOnly: false, activityStatusFilter: "all", confirmSessionClose: true,
+  leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, roomModes: {}, avatars: {}, preferred: "codex", policy: "worktree_write",
   followUp: [], hiddenProjectIds: [], mutedUntil: {},
   ...restoreAppearance(),

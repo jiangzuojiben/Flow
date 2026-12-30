@@ -5,6 +5,7 @@ import { navigateDispatch } from "../components/teamwork/dispatchDesk";
 import type { ConversationNotice } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, notice, openChat, openRoom, selected, show, useOverlay } from "./actions";
+import { openActivitySidebar } from "./activity";
 import { useBuffers } from "./desk";
 import { isLiveNotice, noticeCollector } from "./notificationEvents";
 import { retainPendingDrafts } from "./pendingDrafts";
@@ -106,7 +107,7 @@ export function openNotice(target: Destination, confirmed?: Confirmation, fromLi
     flow().selectWorktree(worktreeId);
     const floating = desk().layouts[worktreeId]?.floating;
     if (floating?.visible) desk().update(worktreeId, l => ({ ...l, floating: { ...floating, visible: false } }));
-    flow().setActiveNav("inbox");
+    openActivitySidebar();
   } else if (kind === "dispatch") {
     navigateDispatch(snapshot.dispatches!.find(r => r.id === id)!, true);
   } else if (kind === "room") {
@@ -149,7 +150,7 @@ export function useDesktopNotifications() {
       }
       if (target && !isLiveNotice(snapshot, target)) {
         useNoticeTarget.setState({ target: undefined });
-        if (target.kind === "gate" && flow().activeNav === "inbox" ||
+        if (target.kind === "gate" && (flow().activeNav === "inbox" || desk().prefs.sidebarBody === "activity") ||
             "sessionId" in target && flow().activeNav === "workspace" && selected().tab?.id === target.sessionId) {
           notice(expiredNotice(target));
         }

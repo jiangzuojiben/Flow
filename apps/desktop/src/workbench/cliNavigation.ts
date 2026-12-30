@@ -91,7 +91,7 @@ export async function navigate(worktreeId: string, request: DesktopNavigation): 
     return result(tab.id);
   }
   if (request.action === "browser.close") {
-    closeTab(worktreeId, tab);
+    closeTab(worktreeId, tab, { skipConfirm: true });
     return { worktreeId, tabId: tab.id };
   }
   const guest = previewGuests.get(tab.id);

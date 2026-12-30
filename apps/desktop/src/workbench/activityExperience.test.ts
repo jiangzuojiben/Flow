@@ -5,11 +5,12 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AppStateSnapshot } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useOverlay } from "./actions";
-import { markRead, useActivity, useConversationActivity } from "./activity";
+import { markRead, openWorkspacesSidebar, useActivity, useConversationActivity } from "./activity";
 import { useBuffers, useDesk } from "./desk";
 import { openFromList, useDesktopNotifications, useNoticeTarget } from "./notifications";
+import { clearRevealHighlight } from "./revealHighlight";
 import SessionCenter from "./SessionCenter";
-import { Sidebar } from "./Sidebar";
+import { Rail, Sidebar } from "./Sidebar";
 import { emptyLayout, openTab } from "./tabs";
 import WorkspaceBoard from "./WorkspaceBoard";
 
@@ -55,6 +56,7 @@ afterEach(() => {
   useNoticeTarget.setState(useNoticeTarget.getInitialState(), true);
   useOverlay.setState(useOverlay.getInitialState(), true);
   useBuffers.setState(useBuffers.getInitialState(), true);
+  clearRevealHighlight();
 });
 
 it("keeps follow-up independent of visits and unread, and mutes only ordinary notifications until expiry", () => {
@@ -123,7 +125,10 @@ it("keeps hidden drafts and approval access while new projects appear", () => {
   click("在侧栏隐藏项目");
   expect(screen.queryByLabelText("a 的项目操作")).toBeNull();
   click("1 项待处理");
-  expect(useFlowStore.getState().activeNav).toBe("inbox");
+  expect(useFlowStore.getState().activeNav).toBe("workspace");
+  expect(useDesk.getState().prefs.sidebarBody).toBe("activity");
+  expect(screen.getByLabelText("活动收件箱")).toBeTruthy();
+  act(() => openWorkspacesSidebar());
   update(mock(["a", "b", "c"]));
   expect(screen.getByLabelText("b 的项目操作")).toBeTruthy();
   expect(screen.getByLabelText("c 的项目操作")).toBeTruthy();
@@ -203,4 +208,70 @@ it("restores board filters only when opted in, forgets text and clears expired p
   expect(document.querySelectorAll(".wb-card")).toHaveLength(1);
   click("恢复上次筛选");
   expect(useDesk.getState().prefs.savedBoard).toBeUndefined();
+});
+
+it("toggles Orca-style sidebar Activity Inbox from the rail and supports filters, search, and bulk actions", () => {
+  update({
+    agentApprovals: [approval],
+    recentEvents: [event(1, "session.turn.completed", "sa")],
+  });
+  render(createElement("div", null, createElement(Rail), createElement(Sidebar)));
+
+  const activityBtn = () => screen.getByRole("button", { name: /^活动/ });
+  fireEvent.click(activityBtn());
+  expect(useFlowStore.getState().activeNav).toBe("workspace");
+  expect(useDesk.getState().prefs.sidebarBody).toBe("activity");
+  expect(useDesk.getState().prefs.leftOpen).toBe(true);
+  expect(screen.getByLabelText("活动收件箱")).toBeTruthy();
+  expect(screen.getByText("审核")).toBeTruthy();
+
+  // Re-clicking active Activity rail button collapses the sidebar
+  fireEvent.click(activityBtn());
+  expect(useDesk.getState().prefs.leftOpen).toBe(false);
+  fireEvent.click(activityBtn());
+  expect(useDesk.getState().prefs.leftOpen).toBe(true);
+
+  // Unread-only toggle keeps opened row visible until toggled off
+  fireEvent.click(screen.getByRole("button", { name: "仅看未读" }));
+  expect(useDesk.getState().prefs.activityUnreadOnly).toBe(true);
+  const unreadRow = document.querySelector('[data-activity-key="session:sa"]')!;
+  expect(unreadRow).toBeTruthy();
+  fireEvent.click(within(unreadRow as HTMLElement).getByRole("button", { name: /同名会话/ }));
+  expect(useActivity.getState().unread).not.toContain("sa");
+  expect(document.querySelector('[data-activity-key="session:sa"]')).toBeTruthy();
+
+  // Search filters list and bulk clear dismisses read news
+  fireEvent.click(screen.getByRole("button", { name: "仅看未读" }));
+  fireEvent.click(screen.getByLabelText("选择活动条目"));
+  expect(screen.getByText(/已选 \d+ 项/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "清除" }));
+  expect(document.querySelector('[data-activity-key="session:sa"]')).toBeNull();
+  // Pending approval to-do stays visible after bulk clear
+  expect(document.querySelector('[data-activity-key="approval:request"]')).toBeTruthy();
+});
+
+it("highlights the active worktree card with a timed pulse on Reveal Current and disables when none selected", () => {
+  vi.useFakeTimers();
+  render(createElement("div", null, createElement(Rail), createElement(Sidebar)));
+  // Start in Activity sidebar, then click Reveal Current -> returns to Workspaces and flashes card
+  fireEvent.click(screen.getByRole("button", { name: /^活动/ }));
+  expect(useDesk.getState().prefs.sidebarBody).toBe("activity");
+
+  const revealBtn = screen.getByLabelText("显示当前项");
+  expect(revealBtn.getAttribute("aria-disabled")).toBeNull();
+  fireEvent.click(revealBtn);
+  act(() => vi.advanceTimersByTime(50));
+  expect(useDesk.getState().prefs.sidebarBody).toBe("workspaces");
+  const card = document.getElementById("wt-wb");
+  expect(card?.dataset.revealHighlight).toBe("true");
+  expect(card?.classList.contains("reveal-highlight")).toBe(true);
+
+  act(() => vi.advanceTimersByTime(1550));
+  expect(document.getElementById("wt-wb")?.dataset.revealHighlight).toBeUndefined();
+
+  // When no worktree is selected, Reveal Current is marked unavailable with a reason
+  act(() => useFlowStore.setState({ selectedWorktreeId: null }));
+  const disabledBtn = screen.getByLabelText(/显示当前项 · 当前没有打开的工作区/);
+  expect(disabledBtn.getAttribute("aria-disabled")).toBe("true");
+  expect(disabledBtn.classList.contains("is-unavailable")).toBe(true);
 });
