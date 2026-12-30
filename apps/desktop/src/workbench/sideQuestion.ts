@@ -1,7 +1,7 @@
 import { create } from "zustand";
 import { messageRevision, type AgentProviderId, type FlowCommand, type MessageQuote, type SideQuestionFrame,
   type SideQuestionScope, type SideQuestionTurn } from "@flow/shared";
-import { useFlowStore, type FlowUiState } from "../store/useFlowStore";
+import { scopedCommandPath, unsupportedContext, useFlowStore, type FlowUiState } from "../store/useFlowStore";
 import type { MessageOrigin } from "./messageOrigin";
 
 export type SideTurn = SideQuestionTurn & { author: string; providerId: AgentProviderId; scope: SideQuestionScope };
@@ -97,10 +97,11 @@ if (typeof window !== "undefined") {
 // request, without touching the main session's WebSocket or abort action.
 export async function askSideQuestion(serverUrl: string, cmd: Extract<FlowCommand, { type: "session.sideQuestion" }>,
   signal: AbortSignal, onText: (text: string) => void) {
-  const response = await fetch(serverUrl + "/api/command", {
+  const response = await fetch(serverUrl + scopedCommandPath, {
     method: "POST", signal, body: JSON.stringify(cmd),
     headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
   });
+  if (response.status === 404) throw new Error(unsupportedContext);
   if (!response.ok || !response.body) throw new Error("无法启动追问，请检查本地运行时。");
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let buffer = "";

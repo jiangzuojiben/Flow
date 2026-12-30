@@ -92,9 +92,9 @@ await withDesktopHarness({ offlineAgents: true, failureName: "chat-work" }, asyn
   };
   const proposals = [];
   page.on("request", req => {
-    if (req.method() !== "POST" || !req.url().endsWith("/api/command")) return;
+    if (req.method() !== "POST" || !req.url().includes("/api/command")) return;
     const body = req.postDataJSON();
-    if (body.type === "ticket.split.propose") proposals.push(body);
+    if (body.type === "ticket.split.propose") proposals.push({ path: new URL(req.url()).pathname, body });
   });
   await button("拆单").click();
   const propose = page.getByRole("dialog", { name: "AI 拆单" });
@@ -107,6 +107,7 @@ await withDesktopHarness({ offlineAgents: true, failureName: "chat-work" }, asyn
   await button("转为分派草稿", propose).waitFor();
   assert.equal(requests.length, 1);
   assert.equal(proposals.length, 1);
+  assert.equal(proposals[0].path, "/api/command/scoped");
   assert.doesNotMatch(JSON.stringify(proposals[0]), secret);
   assert.match(requests[0], /检查支付流程/);
   assert.doesNotMatch(requests[0], secret);

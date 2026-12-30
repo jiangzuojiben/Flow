@@ -19,6 +19,11 @@ import type {
 export type NavSection = "workspace" | "plans" | "workflows" | "teamwork" | "inbox";
 export type TicketScope = "project" | "all";
 
+// Startup can reuse a running server. Older servers ignore scope fields on
+// /api/command and would silently include the entire conversation.
+export const scopedCommandPath = "/api/command/scoped";
+export const unsupportedContext = "无法确认发送范围，本次操作已停止。请更新并重启 Flow 本地服务后重试。";
+
 const TICKET_SCOPE_KEY = "flow.ticketScope";
 
 export const useTicketScope = create<{
@@ -368,7 +373,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       /^worktree\.(catalog|compare|mergePatch|localChanges|mergeState|stagedPatch|conflictFile|integrate)$/.test(cmd.type);
     const localUiArtifactError = cmd.type === "uiReview.artifact.read" || cmd.type === "uiReview.artifacts.scan";
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
-    const res = await fetch(`${serverUrl}/api/command`, {
+    const scoped = cmd.type === "ticket.split.propose" || cmd.type === "session.promoteSideQuestion" ||
+      cmd.type === "session.sideQuestion";
+    const res = await fetch(serverUrl + (scoped ? scopedCommandPath : "/api/command"), {
       method: "POST",
       signal: requestSignal,
       headers: { "Content-Type": "application/json" },
@@ -384,6 +391,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       }
       throw error;
     });
+    if (scoped && res.status === 404) throw new Error(unsupportedContext);
     const payload = (await res.json()) as {
       ok: boolean;
       result?: FlowCommandResultMap[C["type"]];

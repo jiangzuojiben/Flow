@@ -15,6 +15,7 @@ node scripts/chat-work-check.mjs
 node scripts/activity-experience-check.mjs
 node scripts/timeline-check.mjs
 node scripts/selection-reply-check.mjs
+node scripts/desktop-check.mjs --suite=chat
 ```
 
 需要快速排查时可只运行对应的脚本或在 `npm test --` 后指定表中的测试文件名。发布前另按 [Windows 必需检查](../CONTRIBUTING.md) 验证。
@@ -33,6 +34,11 @@ node scripts/selection-reply-check.mjs
 | 08 | 选段追问，切换标签后恢复，换范围、模型和智能体，再升级为独立会话 | 仅选段时首问、续问、升级和升级后首次续聊均不包含同条回复的未选部分或主草稿。切换接收方回到仅选段。升级时未发送的下一问进入新草稿 | `selection-reply-check.mjs`、桌面、服务端和适配器的 `sideQuestion.test.ts` |
 | 09 | 选中同条回答中第二处重复短语，分别引用和交接。在评审草稿补字，定位原文后返回 | 两次均高亮 2/2，原稿和补字均保留。链接不拼入发送正文。来源被改写、删除、回退或无法读取时不误跳。慢响应不能抢走另一个标签的焦点 | `chat-work-check.mjs`、`selection-reply-check.mjs`、`SourceLinks.test.ts` |
 | 10 | 比较只读、暂缓执行、普通开发及补充指令后的建议 | 只读和明确限制优先于智能体建议。普通开发可保留下一步建议。Tab 只填入草稿，Esc 忽略，不切换权限 | `chat-experience-check.mjs`、`chatExperience.test.ts` |
+
+## 兼容性复测
+
+- 桌面端可能复用已在运行的本地服务。用独立数据目录连接旧服务，在「仅选段」下提问、升级追问或选择「不带对话」生成拆单。旧服务不识别 `/api/command/scoped` 时，界面应提示更新并重启服务，输入仍可编辑。不得重试旧接口、启动智能体或创建会话。新服务仍支持旧客户端的原接口。对应两端的 `sideQuestion.test.ts`。
+- 运行 `node scripts/draft-recovery-check.mjs` 验证启用附件留存后的冷启动。恢复中关闭再开启留存，应保留附件顺序、完整字节和传递方式。压缩图片复测另见 `promptDrafts.test.ts`。
 
 ## 数据边界
 

@@ -1565,8 +1565,16 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return;
       }
 
-      if (req.method === "POST" && url.pathname === "/api/command") {
+      // This separate route lets a new desktop fail closed on an older server.
+      // The original endpoint remains available to existing clients.
+      const scoped = url.pathname === "/api/command/scoped";
+      if (req.method === "POST" && (url.pathname === "/api/command" || scoped)) {
         const cmd = await readJsonBody<FlowCommand>(req);
+        if (scoped) {
+          const scope = cmd.type === "ticket.split.propose" ? cmd.context?.scope :
+            cmd.type === "session.sideQuestion" || cmd.type === "session.promoteSideQuestion" ? cmd.scope : undefined;
+          if (!scope) throw new Error("请选择有效的发送范围。");
+        }
         const isClaim = cmd.type === "ticket.claim" || cmd.type === "ticket.claim.batch";
         const controller =
           cmd.type === "files.symbols" ||

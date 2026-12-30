@@ -45,6 +45,28 @@ async function setup() {
   return { server, store, run, session, context, ask, stream };
 }
 
+it("requires an explicit scope on the dedicated endpoint before invoking an adapter", async () => {
+  const { server, ask, context, session, store } = await setup();
+  const calls = vi.spyOn(MockAgentAdapter.prototype, "runTurn");
+  const post = (command: object) => fetch("http://127.0.0.1:" + server.port + "/api/command/scoped", {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command),
+  });
+  for (const cmd of [ask, { ...context, type: "session.promoteSideQuestion" },
+    { type: "ticket.split.propose", projectId: session.projectId, worktreeId: session.worktreeId, sessionId: session.id },
+    { type: "session.send", sessionId: session.id, prompt: "非范围请求" }]) {
+    const response = await post(cmd);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ ok: false, error: "请选择有效的发送范围。" });
+  }
+  expect(calls).not.toHaveBeenCalled();
+  expect(store.getSnapshot().agentSessions).toHaveLength(1);
+  const valid = await post({ ...ask, scope: "excerpt" });
+  expect(valid.status).toBe(200);
+  expect(await valid.json()).toMatchObject({ ok: true });
+  expect(calls).toHaveBeenCalledOnce();
+  expect(calls.mock.calls[0][0].prompt).not.toMatch(/前文|样本18|后文/);
+});
+
 it("streams only answer text in isolation while the main turn remains active", async () => {
   const { store, session, stream, run } = await setup();
   let finish!: () => void;

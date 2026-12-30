@@ -64,6 +64,25 @@ afterEach(() => {
   useOverlay.setState({ overlay: null });
 });
 
+it("never retries with implicit history if the running service predates explicit scopes", async () => {
+  const fetch = vi.fn(async (_url: string, _options: RequestInit) => new Response(null, { status: 404 }));
+  vi.stubGlobal("fetch", fetch);
+  try {
+    const scope = side.sideContext(fresh());
+    const { dispatchCommand } = useFlowStore.getInitialState();
+    const { serverUrl } = useFlowStore.getState();
+    await expect(side.askSideQuestion(serverUrl, { type: "session.sideQuestion", ...scope, question: "请核对" },
+      new AbortController().signal, vi.fn())).rejects.toThrow("无法确认发送范围");
+    await expect(dispatchCommand({ type: "session.promoteSideQuestion", ...scope })).rejects.toThrow("无法确认发送范围");
+    await expect(dispatchCommand({ type: "ticket.split.propose", worktreeId: "work", projectId: "project", sessionId: "source",
+      context: { scope: "none", text: "" }, prompt: "仅补充说明" })).rejects.toThrow("无法确认发送范围");
+    expect(fetch.mock.calls.map(([url]) => url)).toEqual(Array(3).fill(serverUrl + "/api/command/scoped"));
+    expect(JSON.stringify(fetch.mock.calls)).not.toMatch(/样本18|主草稿|附件正文/);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("opens the Chinese selection menu, keeps both shortcuts and restores only an identical selection", () => {
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 600, 450));
   vi.spyOn(Range.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(22, 80, 90, 20));
