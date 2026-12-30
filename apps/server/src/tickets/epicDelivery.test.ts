@@ -102,7 +102,11 @@ afterEach(async () => {
   else store?.close();
   vi.restoreAllMocks();
   server = undefined;
-  if (root) rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+  store = undefined as unknown as FlowSqliteStore;
+  if (root) {
+    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+    root = "";
+  }
 });
 
 describe("Epic delivery", () => {
@@ -1185,7 +1189,9 @@ describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
     expect(conflictPreflight.conflictFiles).toEqual([file]);
     expect(conflictPreflight.blockReason).toMatch(/冲突/);
   }, 120_000);
+});
 
+describe("semantic epic branch guard (E-20-T1)", () => {
   it("allows archiving both legacy flow/epic-* and semantic flow/(feature|bug)-e-* branches while rejecting unmanaged branches", async () => {
     expect(isManagedEpicBranch("flow/feature-e-03-auth-login-a1b2c3")).toBe(true);
     expect(isManagedEpicBranch("flow/bug-e-05-a1b2c3")).toBe(true);

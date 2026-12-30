@@ -713,6 +713,7 @@ it("parses, edits, and forwards optional branchSlug in Reply proposal card and T
     return {};
   });
   useFlowStore.setState({
+    connected: true,
     activeNav: "workspace",
     selectedWorktreeId: mainWt.id,
     dispatchCommand,
