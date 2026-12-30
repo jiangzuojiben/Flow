@@ -908,3 +908,129 @@ it("displays semantic feature/bug workspace names and branches cleanly in Sideba
   expect(screen.getByText("bug/E-21 · 修复登录页偶发白屏问题")).toBeTruthy();
   expect(screen.getByText("flow/bug-e-21-login-blank-b2c3d4")).toBeTruthy();
 });
+
+it("offers confirmed remote-PR force archive cleanup for conflicted managed epic branches and hides it for unmanaged or dirty worktrees", async () => {
+  const epic = makeEpic("E-26");
+  const managedWt = makeWorktree({
+    id: "wt-e-26",
+    name: "feature/E-26 · 远端PR冲突清理",
+    branch: "flow/feature-e-26-pr-archive-a1b2c3",
+  });
+  const conflictDelivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "conflict",
+    conflictFiles: ["apps/desktop/src/components/teamwork/TicketBoard.tsx"],
+    hasUncommittedChanges: false,
+    reason: "与主干最新提交存在冲突",
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+    worktreeId: managedWt.id,
+    branch: managedWt.branch,
+    baseBranch: "main",
+    baseCommit: "base1111",
+    headCommit: "head2222",
+  };
+  const archivedDelivery: EpicDeliveryState = {
+    ...conflictDelivery,
+    status: "landed",
+    landedSource: "remote_pr_confirmed",
+    landedCommit: "base1111",
+    cleanedUp: true,
+    conflictFiles: [],
+  };
+
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.cleanup") return { delivery: archivedDelivery };
+    return {};
+  });
+  useFlowStore.setState({
+    activeNav: "teamwork",
+    selectedWorktreeId: "main",
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      worktrees: [managedWt],
+    },
+  });
+
+  const onResult = vi.fn();
+  const refresh = vi.fn();
+  render(createElement(EpicLandDialog, {
+    epic,
+    siblings: [makeTicket({ id: "E-26-T1", epicId: "E-26", worktreeId: managedWt.id, branch: managedWt.branch })],
+    delivery: conflictDelivery,
+    action: "合入主分支",
+    status: "存在冲突",
+    pr: false,
+    checking: false,
+    error: "",
+    canSubmit: true,
+    refresh,
+    close: vi.fn(),
+    onResult,
+  }));
+
+  // Step 1: clicking trigger opens explicit confirmation panel without dispatching cleanup yet
+  const triggerBtn = screen.getByRole("button", { name: /已通过远端 PR 合入 · 强制归档清理工作树/ });
+  fireEvent.click(triggerBtn);
+  expect(dispatchCommand).not.toHaveBeenCalled();
+
+  const confirmRegion = screen.getByRole("region", { name: "确认远端 PR 已合入并强制归档清理" });
+  expect(confirmRegion.textContent).toContain(managedWt.branch);
+  expect(confirmRegion.textContent).toContain("不会改动主干代码或工作区");
+
+  // Step 2: confirming dispatches ticket.epic.cleanup with forceRemoteMerged: true
+  fireEvent.click(screen.getByRole("button", { name: "确认强制归档清理" }));
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.cleanup",
+    projectId: epic.projectId,
+    epicId: epic.id,
+    forceRemoteMerged: true,
+  }));
+  expect(onResult).toHaveBeenCalledWith(archivedDelivery);
+  expect(refresh).toHaveBeenCalled();
+
+  // Guardrail 1: unmanaged branch must NOT expose force archive button
+  cleanup();
+  const unmanagedWt = makeWorktree({ id: "wt-unmanaged", name: "manual", branch: "flow/manual-branch" });
+  useFlowStore.setState({
+    snapshot: { ...useFlowStore.getState().snapshot, worktrees: [unmanagedWt] },
+  });
+  render(createElement(EpicLandDialog, {
+    epic,
+    siblings: [makeTicket({ id: "E-26-T1", epicId: "E-26", worktreeId: unmanagedWt.id, branch: unmanagedWt.branch })],
+    delivery: { ...conflictDelivery, worktreeId: unmanagedWt.id, branch: unmanagedWt.branch },
+    action: "合入主分支",
+    status: "存在冲突",
+    pr: false,
+    checking: false,
+    error: "",
+    canSubmit: true,
+    refresh: vi.fn(),
+    close: vi.fn(),
+    onResult: vi.fn(),
+  }));
+  expect(screen.queryByRole("button", { name: /已通过远端 PR 合入 · 强制归档清理工作树/ })).toBeNull();
+
+  // Guardrail 2: dirty isolated worktree must NOT expose force archive button
+  cleanup();
+  useFlowStore.setState({
+    snapshot: { ...useFlowStore.getState().snapshot, worktrees: [managedWt] },
+  });
+  render(createElement(EpicLandDialog, {
+    epic,
+    siblings: [makeTicket({ id: "E-26-T1", epicId: "E-26", worktreeId: managedWt.id, branch: managedWt.branch })],
+    delivery: { ...conflictDelivery, hasUncommittedChanges: true },
+    action: "合入主分支",
+    status: "存在冲突",
+    pr: false,
+    checking: false,
+    error: "",
+    canSubmit: true,
+    refresh: vi.fn(),
+    close: vi.fn(),
+    onResult: vi.fn(),
+  }));
+  expect(screen.queryByRole("button", { name: /已通过远端 PR 合入 · 强制归档清理工作树/ })).toBeNull();
+});

@@ -1341,10 +1341,83 @@ describe("semantic epic branch guard (E-20-T1)", () => {
       );
       expect(memStore.getWorktree(nonFlowWt.id)).toBeDefined();
 
+      // Force remote-PR archive MUST still reject unmanaged branches
+      await expect(
+        guardService.cleanupEpic({ projectId: project.id, epicId: "E-06", forceRemoteMerged: true }),
+      ).rejects.toThrow(/仅支持一键归档清理/);
+      await expect(
+        guardService.cleanupEpic({ projectId: project.id, epicId: "E-07", forceRemoteMerged: true }),
+      ).rejects.toThrow(/仅支持一键归档清理/);
+      expect(memStore.getWorktree(unmanagedFlowWt.id)).toBeDefined();
+      expect(memStore.getWorktree(nonFlowWt.id)).toBeDefined();
+
       expect(removeIsolatedWorktree).toHaveBeenCalledTimes(3);
       expect(deleteLandedBranch).toHaveBeenCalledTimes(3);
     } finally {
       memStore.close();
     }
+  });
+
+  it("force-archives a conflicted managed worktree after remote PR squash merge without modifying main checkout, while still refusing dirty trees", async () => {
+    const { main, source, wt, service } = await prepare(true);
+    const run = server!.executeCommand;
+
+    // 1. Epic worktree commits its change
+    commitFile(source, file, "epic pr version\n");
+    // 2. Simulate remote PR squash merged into main AND a later main commit modifying the same file
+    //    so local merge preview conflicts!
+    const mainHead = commitFile(main, file, "squashed pr + follow-up main edit\n");
+    const mainBefore = snapshot(main);
+
+    expect(await service.inspect(target)).toMatchObject({
+      status: "conflict",
+      worktreeId: wt.id,
+      branch: wt.branch,
+      conflictFiles: [file],
+    });
+
+    // Normal cleanup (without forceRemoteMerged) MUST refuse
+    await expect(run({ type: "ticket.epic.cleanup", ...target })).rejects.toThrow(/冲突|拒绝清理/);
+    expect(existsSync(source)).toBe(true);
+    expect(store.getWorktree(wt.id)).toBeDefined();
+
+    // Dirty isolated worktree MUST still be refused even with forceRemoteMerged: true
+    writeFileSync(join(source, "uncommitted.txt"), "local draft\n");
+    await expect(
+      run({ type: "ticket.epic.cleanup", ...target, forceRemoteMerged: true }),
+    ).rejects.toThrow(/未提交/);
+    expect(existsSync(source)).toBe(true);
+    rmSync(join(source, "uncommitted.txt"));
+
+    // Explicit forceRemoteMerged: true removes ONLY managed worktree & branch without touching main
+    const { delivery: archived } = await run({
+      type: "ticket.epic.cleanup",
+      ...target,
+      forceRemoteMerged: true,
+    });
+    expect(archived).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      landedCommit: mainHead,
+      cleanedUp: true,
+      branch: wt.branch,
+    });
+    expect(existsSync(source)).toBe(false);
+    expect(store.getWorktree(wt.id)).toBeUndefined();
+    expect(git(main, "branch", "--list", wt.branch)).toBe("");
+    // Main checkout, index, status, content & HEAD are 100% untouched (only the managed epic branch ref was removed)
+    expect(snapshot(main)).toMatchObject({
+      index: mainBefore.index,
+      status: mainBefore.status,
+      content: mainBefore.content,
+    });
+    expect(git(main, "rev-parse", "HEAD")).toBe(mainHead);
+    expect(git(main, "rev-parse", "refs/heads/main")).toBe(mainHead);
+    // Future inspect reports landed & cleanedUp
+    expect(await service.inspect(target)).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      cleanedUp: true,
+    });
   });
 });

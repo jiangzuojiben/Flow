@@ -920,6 +920,7 @@ export type FlowCommand =
       type: "ticket.epic.cleanup";
       projectId: string;
       epicId: string;
+      forceRemoteMerged?: boolean;
     }
   | {
       type: "ticket.epic.policy.set";
