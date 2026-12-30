@@ -9,8 +9,9 @@ import { useDismissOnNotice, useNoticeEditor } from "./notifications";
 type Operation = Extract<FlowCommand, { type: "session.queue" }>["operation"];
 type Editor = { id: string; text: string; original: string; images: number };
 
-export function PromptQueue({ session, connected, canSend, allowImages }: {
+export function PromptQueue({ session, connected, canSend, allowImages, beginSend }: {
   session: AgentSessionRecord; connected: boolean; canSend: boolean; allowImages: boolean;
+  beginSend?: () => (() => void) | undefined;
 }) {
   const [editor, setEditor] = useState<Editor>();
   const [working, setBusy] = useState(false);
@@ -35,8 +36,10 @@ export function PromptQueue({ session, connected, canSend, allowImages }: {
     submitting.current = true;
     setBusy(true);
     try {
+      const follow = operation.action === "sendNow" ? beginSend?.() : undefined;
       const { prompt, deliveryError } = await flow().dispatchCommand({ type: "session.queue", sessionId: session.id, operation });
       if (deliveryError) fail(deliveryError);
+      else follow?.();
       if (operation.action === "edit" && prompt !== undefined && started === generation.current) {
         setError("");
         setEditor({ id: operation.id, text: prompt, original: prompt, images: items.find(q => q.id === operation.id)?.imageCount ?? 0 });

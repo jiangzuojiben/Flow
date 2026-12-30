@@ -1,4 +1,5 @@
 type Row = { id: string };
+const estimatedHeight = 92;
 export type ReadingPosition = { id: string; index: number; offset: number };
 
 // Coordinates are relative to the start of the list, excluding the chat's padding.
@@ -24,7 +25,7 @@ export class TimelineLayout {
 
   private rebuild(from: number) {
     for (let i = from; i < this.ids.length; i++) {
-      this.tops[i + 1] = this.tops[i] + (this.heights.get(this.ids[i]) ?? 92);
+      this.tops[i + 1] = this.tops[i] + (this.heights.get(this.ids[i]) ?? estimatedHeight);
     }
   }
 
@@ -65,6 +66,18 @@ export class TimelineLayout {
   }
 
   get height() { return this.tops[this.ids.length]; }
+
+  // On a transcript prepend, keep the same keyed nodes in the very first
+  // commit. Remounting them in the next layout effect would lose a selection.
+  retain(rows: Row[], range: ReturnType<TimelineLayout["window"]>) {
+    const id = this.ids[range.first];
+    if (!id || rows[range.first]?.id === id) return range;
+    const first = rows.findIndex(row => row.id === id);
+    if (first < 0) return range;
+    let before = 0;
+    for (let i = 0; i < first; i++) before += this.heights.get(rows[i].id) ?? estimatedHeight;
+    return { ...range, first, end: first + range.end - range.first, before };
+  }
 
   window(y: number, height: number) {
     const first = Math.max(0, this.at(y) - 6);

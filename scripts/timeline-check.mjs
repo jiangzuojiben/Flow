@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { _electron as electron } from "playwright-core";
 import electronPath from "electron";
 import { createFlowServer } from "../apps/server/dist/server.js";
@@ -59,14 +60,20 @@ try {
     return { mime: "image/png", name: "示例.png", base64: canvas.toDataURL().split(",")[1] };
   });
   const tool = { id: "command", name: "shell", status: "done", summary: "离线输出", outputPreview: "输出行\n".repeat(60) };
+  const tools = Array.from({ length: 6 }, (_, i) => ({
+    ...tool, id: "t" + i, status: i === 1 || i === 3 ? "error" : "done",
+    summary: i === 1 ? "probe --save-709" : "probe " + i,
+    outputPreview: i === 1 ? "QFAIL-709\n" + "诊断行\n".repeat(80) + "QFAIL-709" : "ok",
+  }));
   for (let i = 0; i < 1000; i++) {
     const text = i % 2 ? "**检查** 第 " + i + " 条\n\n- 完成 `task`\n- 收集记录" : "问题 " + i;
     const marker = [12, 500, 975].includes(i) ? " 检索样本" : "";
-    const long = i === 721 ? "\n\n开头\n\n" + "段落\n\n".repeat(90) + "定位长文末段并复制\n\n" + "结尾\n\n".repeat(6) : "";
+    const long = i === 721 ? "\n\n第一处 **空队列**\n\n" + "段落\n\n".repeat(45) +
+      "Q17 第二处 空**队列**\n\n" + "段落\n\n".repeat(45) + "第三处 `空队列`\n\n定位长文末段并复制\n\n" + "结尾\n\n".repeat(6) : "";
     server.store.insertSessionMessage({
       id: "m" + i, sessionId: session.id, role: i % 2 ? "assistant" : "user", source: "chat",
       status: "completed", createdAt: new Date(1700000000000 + i).toISOString(),
-      toolEvents: i % 10 === 9 ? [tool] : [], content: text + marker + long,
+      toolEvents: i === 333 ? tools : i % 10 === 9 ? [tool] : [], content: text + marker + long,
     }, i === 498 ? Array(4).fill(image) : []);
   }
   const cdp = await page.context().newCDPSession(page);
@@ -111,10 +118,27 @@ try {
     assert.ok(openingGap <= 1, "opening a new conversation should follow the end");
     assert.ok(streamGap <= 1, "streaming output should follow at the end");
     assert.ok(mounted < 60, "only render a window of messages");
+    assert.ok(await timeline.locator("[data-message]").count() < 60, "keep the stream windowed");
     const row = i => timeline.locator('[data-message="m' + i + '"]');
     const find = page.getByPlaceholder("在聊天中查找");
     const y = locator => locator.evaluate(el =>
       el.getBoundingClientRect().top - el.closest(".timeline").getBoundingClientRect().top);
+    async function checkMark(counter, text, paragraph) {
+      await frames();
+      assert.equal(await page.locator(".inline-find small").innerText(), counter);
+      const mark = await timeline.evaluate(view => {
+        const hits = [...CSS.highlights.get("chat-hit")];
+        const range = hits[0], rect = range.getBoundingClientRect(), bounds = view.getBoundingClientRect();
+        return { count: hits.length, text: range.toString(), offset: range.startOffset,
+          paragraph: range.startContainer.parentElement.closest("p")?.textContent,
+          visible: rect.height > 0 && rect.top >= bounds.top && rect.bottom <= bounds.bottom };
+      });
+      assert.equal(mark.count, 1);
+      assert.equal(mark.text, text);
+      assert.ok(mark.visible, "the actual occurrence must be in view");
+      if (paragraph) assert.ok(mark.paragraph.includes(paragraph));
+      return mark.offset;
+    }
     async function checkHit(i) {
       await timeline.locator('[data-message="m' + i + '"].found').waitFor();
       await frames();
@@ -173,6 +197,7 @@ try {
     await row(499).locator("details[open]").waitFor();
     await frames();
     assert.ok(Math.abs(await y(tool) - savedTool) < 2, "preserve an expanded tool across tabs");
+    assert.equal(await find.inputValue(), "问题 500", "restore the search without recentering it");
     await timeline.evaluate(el => { el.scrollTop -= 430; });
     await frames();
     await tool.click();
@@ -237,10 +262,105 @@ try {
     await find.fill("问题 12");
     await checkHit(12);
     await button("回到底部").click();
-    await find.waitFor({ state: "detached" });
     await timeline.locator(".turn-status").waitFor();
     await frames();
     assert.ok(await gap() <= 1);
+    assert.equal(await find.inputValue(), "问题 12");
+    assert.ok(await find.evaluate(input => input === document.activeElement));
+    await find.press("Enter");
+    await checkHit(12);
+
+    await find.fill("空队列");
+    await checkHit(721);
+    await checkMark("1/3", "空队列", "第一处");
+    for (const [key, count, paragraph] of [
+      ["Enter", "2/3", "第二处"], ["Enter", "3/3", "第三处"],
+      ["Enter", "1/3", "第一处"], ["Shift+Enter", "3/3", "第三处"],
+    ]) {
+      await find.press(key);
+      await checkMark(count, "空队列", paragraph);
+    }
+    await find.fill("probe --save-709");
+    await checkHit(333);
+    await checkMark("1/1", "probe --save-709");
+    const earlier = row(333).locator(".earlier-tools");
+    const failed = row(333).locator('[data-tool-id="t1"]');
+    const isOpen = details => details.evaluate(el => el.open);
+    assert.ok(await isOpen(earlier));
+    await find.fill("QFAIL-709");
+    const firstOffset = await checkMark("1/2", "QFAIL-709");
+    assert.ok(await isOpen(failed));
+    await find.press("Enter");
+    assert.ok(await checkMark("2/2", "QFAIL-709") > firstOffset);
+    await find.press("Escape");
+    await frames();
+    assert.ok(!await isOpen(earlier) && !await isOpen(failed), "search-only expansion must be temporary");
+    await earlier.getByRole("button", { name: /2 个失败/ }).click();
+    await frames();
+    assert.ok(await failed.evaluate(el => el.open && document.activeElement === el.querySelector("summary")));
+    await page.keyboard.press("Control+f");
+    await find.fill("QFAIL-709");
+    await find.press("Escape");
+    await frames();
+    assert.ok(await isOpen(earlier) && await isOpen(failed), "preserve user-opened details");
+
+    // Hold each real queued turn in the mock adapter until the previous
+    // viewport and focus assertions have finished. No provider is contacted.
+    async function enqueuePair(prefix) {
+      for (const n of [1, 2]) {
+        await composer.fill(prefix + n);
+        await button("加入待发队列").click();
+        await page.waitForFunction(n => document.querySelectorAll(".queued-row").length === n, n);
+      }
+    }
+    async function deliver(remaining) {
+      const previous = finish;
+      previous();
+      await page.waitForFunction(n => document.querySelectorAll(".queued-row").length === n, remaining);
+      for (let i = 0; finish === previous && i < 150; i++) await delay(50);
+      assert.notEqual(finish, previous, "a queued turn should reach the mock adapter");
+      await frames();
+    }
+    await enqueuePair("查找期间排队");
+    await page.keyboard.press("Control+f");
+    await find.fill("Q17");
+    await checkHit(721);
+    const q17 = row(721).locator("p").filter({ hasText: "Q17" });
+    const parked = await y(q17);
+    for (const remaining of [1, 0]) {
+      await deliver(remaining);
+      assert.equal(await find.inputValue(), "Q17");
+      assert.ok(await find.evaluate(input => document.activeElement === input));
+      await checkMark("1/1", "Q17", "第二处");
+      assert.ok(Math.abs(await y(q17) - parked) <= 8, "queued delivery moved Q17");
+      await button("回到底部").getByText("有新消息").waitFor();
+      assert.ok(await timeline.locator("[data-message]").count() < 60);
+    }
+    await button("回到底部").click();
+    await frames();
+    assert.ok(await gap() <= 1);
+    assert.equal(await find.inputValue(), "Q17");
+    await find.press("Enter");
+    await checkHit(721);
+    await find.press("Escape");
+    await enqueuePair("上滚期间排队");
+    await timeline.evaluate(el => { el.scrollTop -= 80; });
+    await frames();
+    const reading = await y(q17);
+    await deliver(1);
+    assert.ok(Math.abs(await y(q17) - reading) <= 8, "manual scrolling should outlive queued turns");
+    await q17.evaluate(el => window.getSelection().selectAllChildren(el));
+    await deliver(0);
+    assert.equal(await page.evaluate(() => getSelection().toString().trim()), "Q17 第二处 空队列");
+    assert.ok(Math.abs(await y(q17) - reading) <= 8, "selection should keep its reading position");
+    finish();
+    await button("发送").waitFor();
+    await composer.fill("本窗格主动发送");
+    await button("发送").click();
+    await timeline.getByText("本窗格主动发送", { exact: true }).waitFor();
+    await frames();
+    assert.ok(await gap() <= 1, "a local send should resume following");
+    assert.equal(await button("回到底部").count(), 0);
     console.log("Timeline navigation checks passed");
   }
   assert.deepEqual(errors, []);
