@@ -259,10 +259,22 @@ await withDesktopHarness({ failureName: "chat-queue" }, async ctx => {
     assert.match(prepared, /> 空队列\n\n检查重复命中$/);
     assert.doesNotMatch(prepared, /先查|再查|Q-922|occurrence|messageId/);
     await review.fill(prepared + "，保留原文");
+    await selectRepeat();
+    await button("只读追问").click();
+    const side = page.getByLabel("只读追问", { exact: true });
+    await side.fill("追问草稿 Q-923");
     await verifyRepeat();
+    await side.waitFor({ state: "hidden" });
+    await until(() => page.locator(".pane.focused .inline-find input")
+      .evaluate(el => document.activeElement === el), "The side question took focus from the source");
     await button("返回评审草稿").click();
     await page.locator(".pane.focused .draft-source").waitFor();
     assert.equal(await review.inputValue(), prepared + "，保留原文");
+    // The resume button yields its space to inline find until find is closed.
+    await button("关闭查找").click();
+    await button("恢复只读追问").click();
+    assert.equal(await side.inputValue(), "追问草稿 Q-923");
+    await button("丢弃追问").click();
     assert.equal(snapshot().agentSessions.length, 1);
     assert.deepEqual(sent.slice(1), [changed, two]);
     console.log("Quote, handoff and return to an unsent draft preserved the selected second occurrence");

@@ -119,7 +119,11 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
   const rows = db.prepare(`SELECT id, position, paused, pause_reason, unconfirmed, image_count, revision
     FROM queued_prompts WHERE session_id = ? ORDER BY position`).all(sessionId);
   let reason = rows[0]?.pause_reason as QueuePauseReason | null;
-  if (op.action === "pause" && (!rows.length || rows[0].paused && reason === pauseReason)) return {};
+  if (op.action === "pause") {
+    if (!rows.length || rows[0].paused && reason === pauseReason) return {};
+    // Graceful shutdown and cold startup must preserve the same durable pause.
+    if (pauseReason === "restart" && rows[0].paused && reason !== "edit") return {};
+  }
   let edit: ReturnType<typeof readQueuedPrompt> | undefined;
   let pausedForEdit = false;
   let queuedId: string | undefined;

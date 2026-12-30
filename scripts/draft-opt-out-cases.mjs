@@ -98,7 +98,7 @@ export async function checkDraftOptOut({ open, cancel, close, projects, png, com
     assert.deepEqual(marker.snapshot.owners, Object.fromEntries(owners));
     assert.deepEqual(queue(), initialQueue);
   };
-  const names = () => page.locator(".attachment span").allTextContents();
+  const names = () => page.locator(".attachment .attachment-card-name").allTextContents();
   for (const scenario of ["boundary", "single", "overflow", "open", "transaction", "commit", "exit", "cleanup"]) {
     console.log("Checking attachment opt-out", scenario);
     const profile = "opt-out-" + scenario;

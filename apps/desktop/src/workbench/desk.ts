@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { botsForProject, DEFAULT_AGENTS, isBotVisibleInProject, type AgentSettings, type MediaKind, type TerminalShellId, type TicketAgentSpec } from "@flow/shared";
-import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
+import type { AgentProviderId, AppStateSnapshot, ChatImage, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
+import type { DraftQuote } from "./messageOrigin";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { defaultWorkspaceView, stageGroups, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
@@ -224,7 +225,7 @@ export function updatePrompt(id: string, patch: Partial<PromptDraft>) {
   buffers.setPrompt(id, prompt);
 }
 
-export function appendQuote(id: string, quote: MessageQuote) {
+export function appendQuote(id: string, quote: DraftQuote) {
   updatePrompt(id, { quotes: [...useBuffers.getState().prompts[id]?.quotes ?? [], quote] });
 }
 

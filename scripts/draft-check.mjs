@@ -44,7 +44,7 @@ try {
   const button = name => page.getByRole("button", { name, exact: true });
   const composer = page.getByLabel("聊天输入框");
   const attach = page.getByLabel("选择附件", { exact: true });
-  const chips = page.locator(".attachment-list .attachment span");
+  const chips = page.locator(".attachment-list .attachment .attachment-card-name");
   const settled = () => page.waitForFunction(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })));
   const reload = async () => {
     await page.reload();

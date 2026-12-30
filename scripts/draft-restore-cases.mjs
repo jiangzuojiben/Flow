@@ -224,7 +224,7 @@ export async function checkDraftRestore(fixtures) {
       await page.getByText(/已超出本机草稿容量/).first().waitFor();
       assert.equal(await page.evaluate(canLeave), false);
     } else await settle();
-    assert.deepEqual(await page.locator(".attachment span").allTextContents(), names(files));
+    assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), names(files));
     assert.equal(await page.locator(".attachment img").getAttribute("src"), "data:image/png;base64," + files.at(-1).buffer.toString("base64"));
     if (!enabled) files = [];
     const events = await log();
@@ -249,7 +249,7 @@ export async function checkDraftRestore(fixtures) {
     assert.equal(await page.locator(".attachment").count(), 0);
     await project(0);
     assert.equal(await composer().inputValue(), body);
-    assert.deepEqual(await page.locator(".attachment span").allTextContents(), names(files));
+    assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), names(files));
     await verifyRequest(page, fixtures, body, files);
     await close();
   }

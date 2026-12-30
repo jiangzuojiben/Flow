@@ -105,6 +105,20 @@ async function connectEditor() {
 }
 
 describe("queue preview and edit pauses", () => {
+  it.each(["idle", "manual", "running"] as const)("preserves durable pauses and stops interrupted delivery on restart (%s)", async mode => {
+    const { send, queue, state, restart } = await setup();
+    const runs = control();
+    if (mode !== "idle") await send("处理中");
+    await queue({ action: "add", prompt: "保留顺序", images: [image] });
+    await queue({ action: "add", prompt: "第二条" });
+    if (mode === "manual") await queue({ action: "pause" });
+    const before = state().queue!;
+    expect(before.paused).toBe(mode !== "running");
+    await restart();
+    expect(state().queue).toEqual({ ...before, paused: true, pauseReason: mode === "running" ? "restart" : mode });
+    expect(runs).toHaveLength(mode === "idle" ? 0 : 1);
+  });
+
   it("allows normal automatic delivery during a read-only preview", async () => {
     const { send, queue, state, wait } = await setup();
     const runs = control();

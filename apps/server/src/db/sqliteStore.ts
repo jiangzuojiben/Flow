@@ -2016,7 +2016,10 @@ export class FlowSqliteStore {
     this.runInTx(() => {
       this.db.exec(`
         UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
-        UPDATE queued_prompts SET paused = 1, pause_reason = 'restart';
+        -- A durable pause belongs to the user or a previous failure. Only a
+        -- running queue or a temporary edit loses its owner on restart.
+        UPDATE queued_prompts SET paused = 1, pause_reason = 'restart'
+          WHERE paused = 0 OR pause_reason = 'edit';
         UPDATE agent_sessions SET status = 'idle', context_usage_json = NULL WHERE status = 'running';
         UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
       `);

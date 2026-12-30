@@ -83,6 +83,7 @@ if (typeof window !== "undefined") {
     const { saved } = useSideQuestions.getState();
     if (!saved.length) return;
     if (state.serverUrl !== previous.serverUrl) return replace([]);
+    if (state.snapshot === previous.snapshot && state.messagesBySession === previous.messagesBySession) return;
     const kept = saved.filter(({ thread }) => {
       const id = thread.quote.origin.conversationId;
       return state.snapshot === previous.snapshot && state.messagesBySession[id] === previous.messagesBySession[id] ||

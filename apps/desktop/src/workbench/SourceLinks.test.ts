@@ -10,6 +10,7 @@ import { updatePrompt, useBuffers, useDesk } from "./desk";
 import HandoffDialog from "./HandoffDialog";
 import { messageOrigin } from "./messageOrigin";
 import { QuotePreview } from "./SelectionReply";
+import { parkSideQuestion, useSideQuestions } from "./sideQuestion";
 import { emptyLayout, openTab, splitTab, type DraftTab } from "./tabs";
 
 const session: AgentSessionRecord = {
@@ -63,6 +64,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   cleanup();
+  window.dispatchEvent(new Event("pagehide"));
   window.getSelection()?.removeAllRanges();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -146,11 +148,17 @@ it("prepares only the selected text, chosen evidence and instructions, then retu
   expect(selected().layout?.groups).toHaveLength(2);
   updatePrompt(review.id, { text: prompts()[review.id].text + "，已修改" });
   const edited = prompts()[review.id];
+  parkSideQuestion({ server: useFlowStore.getState().serverUrl, quote, scope: "excerpt", choice: { providerId: "mock" },
+    draft: "未发送的追问", turns: [] });
   const timeline = render(createElement(Source));
   const originalLinks = render(createElement(Links, { id: session.id }));
   const target = render(createElement(Links, { id: review.id }));
+  fireEvent.click(button("恢复只读追问"));
+  expect(screen.getByLabelText("只读追问")).toBeTruthy();
   fireEvent.click(within(target.container).getByRole("button", { name: "定位原文" }));
   await screen.findByPlaceholderText("在聊天中查找");
+  expect(screen.queryByLabelText("只读追问")).toBeNull();
+  expect(useSideQuestions.getState().saved[0]?.thread.draft).toBe("未发送的追问");
   expect(selected().tab?.id).toBe(session.id);
   expect(timeline.container.querySelector<HTMLElement>(".message.found")?.dataset.message).toBe(anchor.id);
   const samePane = within(originalLinks.container).getByRole("button", { name: "定位原文" });
@@ -220,6 +228,34 @@ it("does not publish a handoff after the original changed outside the selection"
   fireEvent.click(screen.getByRole("checkbox", { name: "复核" }));
   fireEvent.click(button("写入草稿"));
   expect((await screen.findByRole("alert")).textContent).toContain("变更");
+  expect(prompts()).toBe(before);
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
+it.each(["cancel", "foreign"] as const)("does not write a draft when the source check is interrupted by %s", async reason => {
+  let resolve!: (r: ReturnType<typeof response>) => void;
+  fetcher.mockImplementation(() => new Promise(done => { resolve = done; }));
+  function Dialog() {
+    const overlay = useOverlay(s => s.overlay);
+    return overlay?.type === "handoff" ? createElement(HandoffDialog, { source: overlay.source }) : null;
+  }
+  useOverlay.setState({ overlay: { type: "handoff", source } });
+  render(createElement(Dialog));
+  const before = prompts();
+  fireEvent.click(screen.getByRole("checkbox", { name: "复核" }));
+  fireEvent.click(button("写入草稿"));
+  expect(fetcher).toHaveBeenCalledOnce();
+  if (reason === "cancel") fireEvent.click(button("取消"));
+  else {
+    const { snapshot } = useFlowStore.getState();
+    act(() => useFlowStore.setState({ snapshot: { ...snapshot, agentSessions: [{ ...session, projectId: "elsewhere" }] },
+      messagesBySession: {} }));
+  }
+  await act(async () => resolve(response(messages)));
+  if (reason === "foreign") {
+    expect(screen.getByRole("alert").textContent).toContain("无法读取");
+    expect(useFlowStore.getState().messagesBySession[session.id]).toBeUndefined();
+  } else expect(screen.queryByRole("dialog")).toBeNull();
   expect(prompts()).toBe(before);
   expect(dispatch).not.toHaveBeenCalled();
 });

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type RefObject } from "react";
 import { Forward, MessageCircleQuestion, Quote, X } from "lucide-react";
 import type { DisplayMessage } from "./Chat";
-import { flow, notice, selected, show } from "./actions";
+import { flow, notice, selected, show, useMessageTarget } from "./actions";
 import { appendQuote, removeQuote, useDesk } from "./desk";
 import { shortcutLabel } from "./keybindings";
 import { SideQuestionPopover } from "./SideQuestionPopover";
@@ -39,6 +39,7 @@ export function SelectionReply({ timeline, messages, assistantName }: {
   const [side, setSide] = useState<{ range?: Range; initial: SideThread }>();
   const shortcuts = useDesk(s => s.prefs.shortcuts);
   const id = messages[0]?.sessionId;
+  const locating = useMessageTarget(s => !!id && s.target?.conversationId === id);
   const session = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === id && a.surface === "chat" && !a.activeTerminalId));
   const room = useFlowStore(s => s.snapshot.teamRooms.find(r => r.id === id));
   const server = useFlowStore(s => s.serverUrl);
@@ -46,6 +47,14 @@ export function SelectionReply({ timeline, messages, assistantName }: {
   const recent = useMemo(() => !session ? [] : saved.filter(s => s.thread.quote.origin.conversationId === id &&
     s.expires > Date.now() && liveSelection(s.thread, flow())).map(s => s.thread), [saved, id, messages, session, server]);
   const valid = useMemo(() => !side || liveSelection(side.initial, flow()), [side, session, server, messages]);
+  useEffect(() => {
+    // Do not cover a jump into an already visible split pane. The popover's
+    // normal cleanup preserves its draft without refocusing the composer.
+    if (locating) {
+      setSide(undefined);
+      setOffer(undefined);
+    }
+  }, [locating]);
   useEffect(() => {
     if (!valid) {
       setSide(undefined);
@@ -79,7 +88,7 @@ export function SelectionReply({ timeline, messages, assistantName }: {
   const insert = (id: string, quote: DraftQuote) => {
     const input = composer();
     const readOnly = input instanceof HTMLTextAreaElement ? input.readOnly : input?.getAttribute("aria-readonly") === "true";
-    if (!input || readOnly) return;
+    if (!input || readOnly) return notice("当前草稿暂不可编辑，请稍后再引用。");
     appendQuote(id, quote);
     setSide(undefined);
     setOffer(undefined);

@@ -89,7 +89,7 @@ async function checkPartialSnapshot(fixtures) {
     await input.waitFor();
     await page.locator(".attachment img").waitFor();
     assert.equal(await input.inputValue(), "重试期间的新输入");
-    assert.deepEqual(await page.locator(".attachment span").allTextContents(), ["temporary.txt", "temporary.png"]);
+    assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), ["temporary.txt", "temporary.png"]);
     assert.equal(await fixtures.button("发送").count(), 0);
     assert.equal(await fixtures.button("加入待发队列").count(), 0);
     await page.evaluate(() => {
@@ -229,7 +229,7 @@ export async function checkDraftRetries(fixtures) {
     page = await open("", profile);
     await settle();
     assert.equal((await copies()).length, expected.length);
-    assert.deepEqual(await page.locator(".attachment span").allTextContents(), expected.map(f => f.name));
+    assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), expected.map(f => f.name));
     await verifyRequest(page, fixtures, body, expected);
     await close();
   }
@@ -371,7 +371,7 @@ export async function checkDraftOwners(fixtures) {
       await page.getByText(/已单独隔离/).waitFor();
       await project(2);
       assert.equal(await composer().inputValue(), "");
-      assert.deepEqual(await page.locator(".attachment span").allTextContents(), []);
+      assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), []);
       await composer().fill("同名新项目");
       await settle();
       const held = JSON.parse((await stored())[1]);

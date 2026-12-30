@@ -1005,7 +1005,8 @@ export class AgentSessionService {
       .catch((err) => {
         if (!this.store.getAgentSession(sessionId)) return;
         const isAborted = controller.signal.aborted;
-        changeQueue(this.store, sessionId, { action: "pause" }, false, isAborted ? "stopped" : "failed");
+        const pauseReason = !isAborted ? "failed" : this.stopping ? "restart" : "stopped";
+        changeQueue(this.store, sessionId, { action: "pause" }, false, pauseReason);
         const errMsg = diagnostic(err instanceof Error ? err.message : String(err), launchEnv);
         this.store.updateSessionMessage(assistantMessage.id, {
           content: isAborted ? accText : [accText, "请求失败 · " + errMsg].filter(Boolean).join("\n\n"),
