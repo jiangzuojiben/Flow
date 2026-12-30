@@ -47,6 +47,8 @@ export type Overlay =
       type: "ticketSplit";
       wt: WorktreeRecord;
       sessionId?: string;
+      bufferId?: string;
+      initialScope?: import("@flow/shared").TicketSplitScope;
       initialPrompt?: string;
       providerId?: AgentProviderId;
       model?: string;
@@ -80,7 +82,7 @@ export type Overlay =
       alternate?: { label: string; run: () => void } };
 export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));
 export const useMessageTarget = create<{ target?: {
-  conversationId: string; messageId: string; query: string; back?: Extract<Overlay, { type: "search" }>;
+  conversationId: string; messageId: string; query: string; occurrence?: number; back?: Extract<Overlay, { type: "search" }>;
 } }>(() => ({}));
 export const useDiffTarget = create<{ target?: { wtId: string; path: string } }>(() => ({}));
 export const show = (overlay: Overlay | null) => useOverlay.setState({ overlay });
@@ -229,7 +231,7 @@ export function openChat(wtId: string, id: string) {
 export function splitFromChat(wt: WorktreeRecord, chat: ChatConfig & { id: string; kind?: "draft" }) {
   show({
     type: "ticketSplit", wt, sessionId: chat.kind === "draft" ? undefined : chat.id,
-    initialPrompt: useBuffers.getState().prompts[chat.id]?.text.trim(),
+    bufferId: chat.id,
     providerId: chat.providerId, model: chat.model,
   });
 }
@@ -365,7 +367,7 @@ export function split(direction: Direction) {
 }
 export function focusActiveSurface() {
   const pane = document.querySelector(".pane.focused");
-  const fields = pane?.querySelectorAll<HTMLElement>('.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"]');
+  const fields = pane?.querySelectorAll<HTMLElement>('.timeline-wrap .inline-find input,.composer-wrap[data-compact] .agent-approval,.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"]');
   const field = Array.from(fields ?? []).find(field => field.getClientRects().length);
   (field ?? pane?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]'))?.focus();
 }

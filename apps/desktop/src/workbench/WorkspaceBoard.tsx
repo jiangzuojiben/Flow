@@ -106,8 +106,14 @@ function BoardCard({ row, current, busy, move, drag, navigate, edit }: {
         {conversation.running && <span className="running-dot" aria-label="会话运行中"/>}
         <span className="truncate">{conversation.title}</span>
       </button>}
-      {decision && <button type="button" className="wb-decision" onClick={() => openNotice(decision)}>
-        <Bell size={11}/>{decision.kind === "question" ? "待回答" : "待审批"}
+      {row.requests.length > 1 ? <Popup label={name + " · " + row.requests.length + " 项待处理"} className="wb-decision"
+        width={300} align="end" trigger={<><Bell size={11}/>{row.requests.length} 项待处理</>}>
+        {row.requests.map(({ target, status, text }, i) => <Action key={target.kind + target.id} title={text}
+          onClick={() => openNotice(target)}>
+          {i + 1} · {status}{"sessionId" in target && " #" + target.sessionId.slice(-6)} · {text}
+        </Action>)}
+      </Popup> : decision && <button type="button" className="wb-decision" onClick={() => openNotice(decision)}>
+        <Bell size={11}/>{row.requests[0].status}
       </button>}
       <time>{relativeTime(row.activity ? new Date(row.activity).toISOString() : undefined)}</time>
     </div>

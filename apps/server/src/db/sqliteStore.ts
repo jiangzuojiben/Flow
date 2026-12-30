@@ -645,6 +645,9 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'unconfirmed'").get()) {
       this.db.exec("ALTER TABLE queued_prompts ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'pause_reason'").get()) {
+      this.db.exec("ALTER TABLE queued_prompts ADD COLUMN pause_reason TEXT");
+    }
     for (const name of ["queued_id", "reply_id", "user_id", "input_hash"]) {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queue_receipts') WHERE name = ?").get(name))
         this.db.exec("ALTER TABLE queue_receipts ADD COLUMN " + name + " TEXT");
@@ -1516,6 +1519,12 @@ export class FlowSqliteStore {
     return rows.map((r) => this.mapSessionMessage(r));
   }
 
+  getMessageText(sessionId: string, messageId: string) {
+    return this.db.prepare(`SELECT role, status, content, created_at AS createdAt FROM session_messages
+      WHERE session_id = ? AND id = ?`).get(sessionId, messageId) as
+      Pick<import("@flow/shared").SessionMessageRecord, "role" | "status" | "content" | "createdAt"> | undefined;
+  }
+
   getReply(messageId: string) {
     const row = this.db.prepare(`SELECT m.*, (SELECT count(*) FROM session_images i WHERE i.message_id = m.id) AS image_count
       FROM session_messages m WHERE id = ? AND role = 'assistant'`).get(messageId);
@@ -2007,7 +2016,10 @@ export class FlowSqliteStore {
     this.runInTx(() => {
       this.db.exec(`
         UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
-        UPDATE queued_prompts SET paused = 1;
+        -- A durable pause belongs to the user or a previous failure. Only a
+        -- running queue or a temporary edit loses its owner on restart.
+        UPDATE queued_prompts SET paused = 1, pause_reason = 'restart'
+          WHERE paused = 0 OR pause_reason = 'edit';
         UPDATE agent_sessions SET status = 'idle', context_usage_json = NULL WHERE status = 'running';
         UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
       `);

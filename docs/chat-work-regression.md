@@ -1,0 +1,48 @@
+# 对话工作体验回归
+
+这组检查覆盖从聊天中拆单、处理多会话请求、核对历史和把选段交给其他智能体的完整路径。编号与对话工作体验的十项验收对应，独立于[工作台第一轮清单](orca-ux-regression.md)。
+
+## 运行方式
+
+在同一工作树的根目录安装依赖并构建。以下桌面脚本复用这份构建产物，使用独立的测试配置、临时仓库和本地 Mock 或离线协议脚本。运行期间请勿重建桌面应用。测试不需要真实模型凭据。
+
+```powershell
+npm run typecheck
+npm run typecheck:electron
+npm test -- --maxWorkers=2
+npm run build
+node scripts/chat-work-check.mjs
+node scripts/activity-experience-check.mjs
+node scripts/timeline-check.mjs
+node scripts/selection-reply-check.mjs
+node scripts/desktop-check.mjs --suite=chat
+```
+
+需要快速排查时可只运行对应的脚本或在 `npm test --` 后指定表中的测试文件名。发布前另按 [Windows 必需检查](../CONTRIBUTING.md) 验证。
+
+## 验收场景
+
+| 编号 | 操作 | 核对结果 | 主要检查 |
+| --- | --- | --- | --- |
+| 01 | 已有对话和空白聊天中保留一段未发送文字，反复开关拆单，随后双击生成 | 开关不调用智能体。生成仅发一次，未勾选时请求体与智能体入参均不含草稿。生成后未入池，原稿仍在 | `chat-work-check.mjs`、`TicketSplitDialog.test.ts` |
+| 02 | 在同一工作树让三个会话同时提问，从活动打开中间一项，再为同一会话加入另一项审批 | 等待项按会话归组，每个请求可单独打开。跳转本身不提交。处理一个会话后还有两组 | `activity-experience-check.mjs`、`activityExperience.test.ts` |
+| 03 | 查找旧段落，等待两条消息自动投递，再点底部提示 | 查找框、焦点、命中和选区保留。布局不变时比较文字相对记录区顶部的位置，目标偏移不超过 8 px。主动回到底部才恢复跟随 | `timeline-check.mjs`、`timelineQueue.test.ts` |
+| 04 | 通过活动答题，包含普通选项和自由输入，刷新后查找，再尝试交接和拆单 | 本机确认后只反馈一次。原回复能找到只读决定，无法重放。自由输入原文不进入本机摘要或搜索结果。交接和拆单均不带入决定记录 | `chat-work-check.mjs`、`notification-check.mjs`、`decisionLog.test.ts` |
+| 05 | 在同一回复中重复同一短语三次，含跨 Markdown 标记的词，再查找收起的工具输出 | Enter 与 Shift+Enter 逐处移动。临时展开工具并高亮已保存的命中，退出后恢复原状态。长历史保持虚拟滚动 | `timeline-check.mjs`、`timelineSearch.test.ts` |
+| 06 | 查看长消息全文，分别尝试取消、保存、手动暂停后编辑、断线和等待回执 | 只读预览不暂停，投递后打开的副本仍可读。编辑默认保持暂停。仅当本次编辑暂停了可运行的队列，且连接、回合与状态仍有效时，才可主动选择继续。核对顺序与次数 | `chat-work-check.mjs`、`follow-up-check.mjs`、`PromptQueue.test.ts`、`followUp.test.ts` |
+| 07 | 1000 × 650 窗口中放入两道问题、两条待发和草稿，切换提问与输入区，另测长审批 | 目标为聊天记录区至少 200 px。收起和恢复保留答案、草稿和队列。完整审批内容可滚动到末行，提交前无答复请求 | `activity-experience-check.mjs`、`chat-work-check.mjs` |
+| 08 | 选段追问，切换标签后恢复，换范围、模型和智能体，再升级为独立会话 | 仅选段时首问、续问、升级和升级后首次续聊均不包含同条回复的未选部分或主草稿。切换接收方回到仅选段。升级时未发送的下一问进入新草稿 | `selection-reply-check.mjs`、桌面、服务端和适配器的 `sideQuestion.test.ts` |
+| 09 | 选中同条回答中第二处重复短语，分别引用和交接。在评审草稿补字，定位原文后返回 | 两次均高亮 2/2，原稿和补字均保留。链接不拼入发送正文。来源被改写、删除、回退或无法读取时不误跳。慢响应不能抢走另一个标签的焦点 | `chat-work-check.mjs`、`selection-reply-check.mjs`、`SourceLinks.test.ts` |
+| 10 | 比较只读、暂缓执行、普通开发及补充指令后的建议 | 只读和明确限制优先于智能体建议。普通开发可保留下一步建议。Tab 只填入草稿，Esc 忽略，不切换权限 | `chat-experience-check.mjs`、`chatExperience.test.ts` |
+
+## 兼容性复测
+
+- 桌面端可能复用已在运行的本地服务。用独立数据目录连接旧服务，在「仅选段」下提问、升级追问或选择「不带对话」生成拆单。旧服务不识别 `/api/command/scoped` 时，界面应提示更新并重启服务，输入仍可编辑。不得重试旧接口、启动智能体或创建会话。新服务仍支持旧客户端的原接口。对应两端的 `sideQuestion.test.ts`。
+- 运行 `node scripts/draft-recovery-check.mjs` 验证启用附件留存后的冷启动。恢复中关闭再开启留存，应保留附件顺序、完整字节和传递方式。压缩图片复测另见 `promptDrafts.test.ts`。
+
+## 数据边界
+
+- 待发消息由服务端管理。检查队列行为时同时核对实际收到的请求，不能只看按钮文字。
+- 本机决定按服务、项目、工作树和会话隔离。仅用于回看，最多 30 条。存储不可用时仅在内存中展示。
+- 暂存追问只在当前窗口内恢复。关闭或刷新窗口、来源失效、切换服务后不能依赖它恢复草稿。主动引用、交接、升级后，内容按新草稿或独立聊天的规则保留。
+- 追问范围控制 Flow 提供的聊天上下文。接收智能体在工作树中的只读能力、服务提供方自身的数据处理规则仍然适用。离线测试不衡量线上回复质量、请求费用或服务端保留时长。

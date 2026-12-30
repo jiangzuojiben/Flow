@@ -19,6 +19,11 @@ import type {
 export type NavSection = "workspace" | "plans" | "workflows" | "teamwork" | "inbox";
 export type TicketScope = "project" | "all";
 
+// Startup can reuse a running server. Older servers ignore scope fields on
+// /api/command and would silently include the entire conversation.
+export const scopedCommandPath = "/api/command/scoped";
+export const unsupportedContext = "无法确认发送范围，本次操作已停止。请更新并重启 Flow 本地服务后重试。";
+
 const TICKET_SCOPE_KEY = "flow.ticketScope";
 
 export const useTicketScope = create<{
@@ -90,6 +95,7 @@ export function applyStreamEvent(
 export interface FlowUiState {
   serverUrl: string;
   connected: boolean;
+  connectionId?: string;
   snapshot: AppStateSnapshot;
   // The UI snapshot can also receive partial HTTP acknowledgements. Only the
   // current socket's initial state.snapshot can establish live capabilities.
@@ -118,8 +124,8 @@ export interface FlowUiState {
   setSessionNotice: (notice: string | null) => void;
 
   dispatchCommand: <C extends FlowCommand>(cmd: C, signal?: AbortSignal) => Promise<FlowCommandResultMap[C["type"]]>;
-  fetchSessionMessages: (sessionId: string) => Promise<void>;
-  fetchRoomMessages: (roomId: string) => Promise<void>;
+  fetchSessionMessages: (sessionId: string, verify?: (rows: SessionMessageRecord[]) => void) => Promise<void>;
+  fetchRoomMessages: (roomId: string, verify?: (rows: TeamRoomMessageRecord[]) => void) => Promise<void>;
   switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode,
     confirmClose?: (reason: CliReturnWarning["reason"]) => Promise<boolean | "retry">) => Promise<void>;
   syncSessionTranscript: (sessionId: string) => Promise<number>;
@@ -190,7 +196,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       const wsUrl = resolvedUrl.replace(/^http/, "ws") + "/ws";
       const ws = new WebSocket(wsUrl);
       activeSocket = ws;
-      if (get().connected) set({ connected: false, socketSnapshot: undefined });
+      if (get().connected) set({ connected: false, socketSnapshot: undefined, connectionId: undefined });
 
       ws.onopen = () => {
         if (ws !== activeSocket) return;
@@ -232,6 +238,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
             set({
               snapshot: snap,
               socketSnapshot: snap,
+              ...(msg.kind === "state.snapshot" && msg.connectionId ? { connectionId: msg.connectionId } : {}),
               ...(cleanup ? {
                 messagesBySession: Object.fromEntries(Object.entries(get().messagesBySession)
                   .filter(([id]) => snap.agentSessions.some(s => s.id === id))),
@@ -305,6 +312,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         // show a stale reading if the model or turn changed while offline.
         set(({ snapshot }) => ({
           connected: false,
+          connectionId: undefined,
           socketSnapshot: undefined,
           snapshot: { ...snapshot, agentSessions: snapshot.agentSessions.map(session =>
             session.contextUsage ? { ...session, contextUsage: undefined } : session) },
@@ -365,7 +373,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       /^worktree\.(catalog|compare|mergePatch|localChanges|mergeState|stagedPatch|conflictFile|integrate)$/.test(cmd.type);
     const localUiArtifactError = cmd.type === "uiReview.artifact.read" || cmd.type === "uiReview.artifacts.scan";
     const requestSignal = signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout;
-    const res = await fetch(`${serverUrl}/api/command`, {
+    const scoped = cmd.type === "ticket.split.propose" || cmd.type === "session.promoteSideQuestion" ||
+      cmd.type === "session.sideQuestion";
+    const res = await fetch(serverUrl + (scoped ? scopedCommandPath : "/api/command"), {
       method: "POST",
       signal: requestSignal,
       headers: { "Content-Type": "application/json" },
@@ -381,6 +391,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       }
       throw error;
     });
+    if (scoped && res.status === 404) throw new Error(unsupportedContext);
     const payload = (await res.json()) as {
       ok: boolean;
       result?: FlowCommandResultMap[C["type"]];
@@ -403,14 +414,19 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     return payload.result;
   },
 
-  fetchSessionMessages: async (sessionId) => {
+  fetchSessionMessages: async (sessionId, verify) => {
+    const server = get().serverUrl;
     const previous = get().messagesBySession[sessionId];
     try {
       const res = await fetch(
-        `${get().serverUrl}/api/sessions/${encodeURIComponent(sessionId)}/messages`
+        `${server}/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+        verify ? { cache: "no-store", signal: AbortSignal.timeout(8000) } : undefined,
       );
       const json = (await res.json()) as { ok: boolean; messages?: SessionMessageRecord[] };
-      if (json.ok && json.messages && previous === get().messagesBySession[sessionId]) {
+      if (!res.ok || !json.ok || !Array.isArray(json.messages) || get().serverUrl !== server) throw new Error();
+      if (verify && json.messages.some(m => m.sessionId !== sessionId)) throw new Error();
+      verify?.(json.messages);
+      if (previous === get().messagesBySession[sessionId]) {
         set((state) => ({
           messagesBySession: {
             ...state.messagesBySession,
@@ -419,18 +435,25 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         }));
       }
     } catch {
-      // ignore transient network fetch
+      // A background refresh can keep cached rows. An explicit source link
+      // must never trust a previously readable transcript after a failed read.
+      if (verify) throw new Error("暂时无法读取来源消息，请稍后重试。");
     }
   },
 
-  fetchRoomMessages: async (roomId) => {
+  fetchRoomMessages: async (roomId, verify) => {
+    const server = get().serverUrl;
     const previous = get().roomMessagesByRoom[roomId];
     try {
       const res = await fetch(
-        `${get().serverUrl}/api/team/rooms/${encodeURIComponent(roomId)}/messages`
+        `${server}/api/team/rooms/${encodeURIComponent(roomId)}/messages`,
+        verify ? { cache: "no-store", signal: AbortSignal.timeout(8000) } : undefined,
       );
       const json = (await res.json()) as { ok: boolean; messages?: TeamRoomMessageRecord[] };
-      if (json.ok && json.messages && previous === get().roomMessagesByRoom[roomId]) {
+      if (!res.ok || !json.ok || !Array.isArray(json.messages) || get().serverUrl !== server) throw new Error();
+      if (verify && json.messages.some(m => m.roomId !== roomId)) throw new Error();
+      verify?.(json.messages);
+      if (previous === get().roomMessagesByRoom[roomId]) {
         set((state) => ({
           roomMessagesByRoom: {
             ...state.roomMessagesByRoom,
@@ -439,7 +462,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         }));
       }
     } catch {
-      // ignore
+      if (verify) throw new Error("暂时无法读取来源消息，请稍后重试。");
     }
   },
 

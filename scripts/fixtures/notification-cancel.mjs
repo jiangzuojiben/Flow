@@ -202,9 +202,9 @@ export async function checkNoticeCancellation({ page, server, session, other, al
     await exercise("bot-submit", name, "bot-not-saved", [1, 1], "backdrop", button("创建 Bot"));
     // A drag that only starts or ends outside is not a backdrop click.
     // If a button had focus, cancellation must not pick an unrelated field.
-    await bot.getByPlaceholder("每行一条，可选").click();
-    await page.keyboard.press("Tab");
+    // Project visibility and sharing controls now precede the form footer.
     const cancel = bot.getByRole("button", { name: "取消" });
+    await cancel.focus();
     assert.ok(await cancel.evaluate(el => el === document.activeElement));
     await (await completed(other))();
     const outside = await backdrop(guard);

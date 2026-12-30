@@ -24,6 +24,7 @@ export * from "./contextUsage.ts";
 export * from "./messageQuote.ts";
 export * from "./media.ts";
 export * from "./promptSuggestion.ts";
+export * from "./ticketSplit.ts";
 export * from "./turnProgress.ts";
 export * from "./roomParticipants.ts";
 export * from "./workspaceSearch.ts";

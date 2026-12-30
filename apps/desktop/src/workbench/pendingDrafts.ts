@@ -1,8 +1,8 @@
 import { create } from "zustand";
 import type { AgentApproval, AppStateSnapshot, DecisionGateRecord } from "@flow/shared";
 
-type Reply = { selected: string[]; other: string };
-const questionKey = (r: AgentApproval) => JSON.stringify([r.sessionId, r.id]);
+export type AnswerDraft = { selected: string[]; other: string };
+export const requestKey = (r: Pick<AgentApproval, "sessionId" | "id">) => JSON.stringify([r.sessionId, r.id]);
 const gateKey = (g: DecisionGateRecord) => JSON.stringify([g.projectId, g.sourceType, g.sourceId, g.id]);
 
 // Answers and decision notes may contain secrets. Keep them separate from
@@ -24,17 +24,17 @@ function pendingDrafts<T>() {
   return { useDraft, retain };
 }
 
-const questions = pendingDrafts<Reply[]>();
+const questions = pendingDrafts<AnswerDraft[]>();
 const questionSteps = pendingDrafts<number>();
 const decisions = pendingDrafts<string>();
 
 export function useQuestionDraft(request: AgentApproval) {
-  const key = questionKey(request);
+  const key = requestKey(request);
   const [saved, setDraft] = questions.useDraft(key);
   // A delayed auto-advance changes only the page, never a stale answer.
   const [step = 0, setStep] = questionSteps.useDraft(key);
   const draft = saved ?? request.questions?.map(() => ({ selected: [] as string[], other: "" })) ?? [];
-  const update = (index: number, next: Reply) => setDraft(draft.map((r, i) => i === index ? next : r));
+  const update = (index: number, next: AnswerDraft) => setDraft(draft.map((r, i) => i === index ? next : r));
   return { draft, update, step, setStep };
 }
 
@@ -44,7 +44,7 @@ export function useDecisionDraft(gate: DecisionGateRecord) {
 }
 
 export function retainPendingDrafts(snapshot: AppStateSnapshot) {
-  const openQuestions = () => (snapshot.agentApprovals ?? []).filter(r => r.questions).map(questionKey);
+  const openQuestions = () => (snapshot.agentApprovals ?? []).filter(r => r.questions).map(requestKey);
   questions.retain(openQuestions);
   questionSteps.retain(openQuestions);
   decisions.retain(() => snapshot.decisionGates.filter(g => g.status === "needs_you").map(gateKey));

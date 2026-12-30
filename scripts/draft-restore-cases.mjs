@@ -47,8 +47,13 @@ export async function checkDraftRestore(fixtures) {
     { name: "b.png", mimeType: "image/png", buffer: png },
   ];
   const names = files => files.map(f => f.name);
-  const bytes = files => files.map(f => f.mimeType === "text/plain" ? { name: f.name, text: f.buffer.toString() } :
-    { name: f.name, text: "", image: { name: f.name, mime: f.mimeType, base64: f.buffer.toString("base64") } });
+  const bytes = files => files.map(f => {
+    const stored = { name: f.name, delivery: "inline", sizeBytes: f.buffer.length };
+    return f.mimeType === "text/plain" ? { ...stored, text: f.buffer.toString() } : {
+      ...stored, mediaKind: "image", originalSizeBytes: f.buffer.length, text: "",
+      image: { name: f.name, mime: f.mimeType, base64: f.buffer.toString("base64") },
+    };
+  });
   const ordered = files => files.sort((a, b) => a.name.localeCompare(b.name));
   let page;
   const attach = async files => {
@@ -224,7 +229,7 @@ export async function checkDraftRestore(fixtures) {
       await page.getByText(/已超出本机草稿容量/).first().waitFor();
       assert.equal(await page.evaluate(canLeave), false);
     } else await settle();
-    assert.deepEqual(await page.locator(".attachment span").allTextContents(), names(files));
+    assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), names(files));
     assert.equal(await page.locator(".attachment img").getAttribute("src"), "data:image/png;base64," + files.at(-1).buffer.toString("base64"));
     if (!enabled) files = [];
     const events = await log();
@@ -249,7 +254,7 @@ export async function checkDraftRestore(fixtures) {
     assert.equal(await page.locator(".attachment").count(), 0);
     await project(0);
     assert.equal(await composer().inputValue(), body);
-    assert.deepEqual(await page.locator(".attachment span").allTextContents(), names(files));
+    assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), names(files));
     await verifyRequest(page, fixtures, body, files);
     await close();
   }

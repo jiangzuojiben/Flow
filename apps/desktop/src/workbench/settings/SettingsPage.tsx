@@ -339,7 +339,7 @@ function Preferences({ page, go, projectId }: {
         description="在支持的 Codex 互动聊天中，回复完成后额外请求一次预测，可能消耗额度。其他情况使用本机建议。"
         onChange={sampleCodexSuggestions => configure({ sampleCodexSuggestions })}/>}
       <div className="pref-row">
-        <div><h3>Side Question 默认智能体与模型</h3>
+        <div><h3>只读追问默认智能体与模型</h3>
           <p>只列出支持只读追问的智能体。模型留空时使用该智能体的默认值。</p></div>
         <SideQuestionModel settings value={prefs.sideQuestion} change={sideQuestion => configure({ sideQuestion })}/>
       </div>

@@ -143,7 +143,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   if (process.platform === "win32") store.db.exec("PRAGMA busy_timeout = 250");
   const worktrees = new GitWorktreeManager(worktreesDir);
 
-  const clients = new Set<WebSocket>();
+  const clients = new Map<string, WebSocket>();
   const eventWatchers = new Set<WebSocket>();
   const terminalSubscribers = new Map<string, Set<WebSocket>>();
 
@@ -155,7 +155,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
   const broadcastWs = (msg: WsServerMessage): void => {
     const encoded = JSON.stringify(msg);
-    for (const client of clients) {
+    for (const client of clients.values()) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(encoded);
       }
@@ -232,6 +232,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   syncQuotas = () => quotas.sync();
   const turnFeed: TurnFeed = new TurnFeed(id => sessions.readTurn(id));
   const approvals = new AgentApprovals(() => {
+    sessions.invalidateQueueEditsForApprovals();
     publishAgents();
     turnFeed.refresh();
   });
@@ -250,6 +251,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   });
   const projectSpace = new ProjectSpaceService(store, workflows, teamwork);
   const sessions = new AgentSessionService(store, ptys, adapters, dataDir, {
+    isConnected: id => clients.get(id)?.readyState === WebSocket.OPEN,
     assertAgentStart: (id, policy) => {
       ensureGitIdle(id);
       if (policy !== "plan_readonly") integrations.assertWritable(id);
@@ -1265,7 +1267,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "ticket.comment.add":
         return await tickets.addComment(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.split.propose":
-        return await tickets.proposeSplit(cmd) as FlowCommandResultMap[C["type"]];
+        return await tickets.proposeSplit(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "ticket.split.publish":
         return await tickets.publishSplit(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.create":
@@ -1563,14 +1565,23 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return;
       }
 
-      if (req.method === "POST" && url.pathname === "/api/command") {
+      // This separate route lets a new desktop fail closed on an older server.
+      // The original endpoint remains available to existing clients.
+      const scoped = url.pathname === "/api/command/scoped";
+      if (req.method === "POST" && (url.pathname === "/api/command" || scoped)) {
         const cmd = await readJsonBody<FlowCommand>(req);
+        if (scoped) {
+          const scope = cmd.type === "ticket.split.propose" ? cmd.context?.scope :
+            cmd.type === "session.sideQuestion" || cmd.type === "session.promoteSideQuestion" ? cmd.scope : undefined;
+          if (!scope) throw new Error("请选择有效的发送范围。");
+        }
         const isClaim = cmd.type === "ticket.claim" || cmd.type === "ticket.claim.batch";
         const controller =
           cmd.type === "files.symbols" ||
           cmd.type === "files.find" ||
           cmd.type === "files.search" ||
           cmd.type === "session.sideQuestion" ||
+          cmd.type === "ticket.split.propose" ||
           cmd.type === "ticket.verify.run" ||
           isClaim
             ? new AbortController()
@@ -1653,9 +1664,10 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       if (query.get("runtime") !== runtime.id || turn.length > 200) return ws.close(1008, "invalid target");
       return turnFeed.subscribe(ws, turn);
     }
-    clients.add(ws);
+    const connectionId = randomUUID();
+    clients.set(connectionId, ws);
     const snapshot = store.getSnapshot();
-    sendWs(ws, { kind: "state.snapshot", snapshot });
+    sendWs(ws, { kind: "state.snapshot", snapshot, connectionId });
     // Establish a baseline before the first delta, even if a tab is hidden
     // or the socket was disconnected when the user sent the prompt.
     for (const session of snapshot.agentSessions) {
@@ -1713,7 +1725,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
     ws.on("close", () => {
       desktop.disconnect(ws);
-      clients.delete(ws);
+      clients.delete(connectionId);
       for (const subs of terminalSubscribers.values()) {
         subs.delete(ws);
       }
@@ -1754,7 +1766,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       await ptys.disposeAll();
       turnFeed.close();
       for (const ws of eventWatchers) ws.terminate();
-      for (const ws of clients) {
+      for (const ws of clients.values()) {
         ws.close();
       }
       await new Promise<void>((res) => wss.close(() => res()));

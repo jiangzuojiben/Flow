@@ -156,7 +156,7 @@ try {
     await page.getByTitle("移除附件 b.png").waitFor();
     await page.locator(".attachment img").waitFor();
     assert.equal(await composer().inputValue(), "原正文");
-    assert.deepEqual(await page.locator(".attachment span").allTextContents(), ["a.txt", "b.png"]);
+    assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), ["a.txt", "b.png"]);
     assert.equal(await page.locator(".attachment img").getAttribute("src"), "data:image/png;base64," + png.toString("base64"));
     assert.deepEqual(queue(), initialQueue);
   };
@@ -232,7 +232,7 @@ try {
   await button("重试保存").click();
   await settle();
   assert.equal(await composer().inputValue(), "新输入");
-  assert.deepEqual(await page.locator(".attachment span").allTextContents(), ["new.txt"]);
+  assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), ["new.txt"]);
   const combined = await copies();
   assert.equal(combined.length, 3);
   assert(combined.some(file => file.text === "新附件"));
@@ -246,7 +246,7 @@ try {
   await restored();
   await page.getByRole("tab", { name: "First", exact: true }).click();
   assert.equal(await composer().inputValue(), "新输入");
-  assert.deepEqual(await page.locator(".attachment span").allTextContents(), ["new.txt"]);
+  assert.deepEqual(await page.locator(".attachment .attachment-card-name").allTextContents(), ["new.txt"]);
   await page.getByRole("tab", { name: "已恢复的草稿" }).click();
   for (const fault of ["commit", "stale"]) {
     console.log("Checking uncommitted index", fault);
@@ -283,9 +283,9 @@ try {
   // with explicit Cancel / Discard answers instead of the E2E auto-discard.
   const main = join(root, "dist-electron", "main.cjs");
   const code = readFileSync(main, "utf8");
-  const withDialog = code.replace(/isWindowTest \|\| isSmokeTest \|\| (?=\w+\.dialog\.showMessageBoxSync)/, "");
-  assert.notEqual(code, withDialog);
-  writeFileSync(main, withDialog);
+  const testGuard = "skipConfirm: isWindowTest || isSmokeTest";
+  assert.equal(code.split(testGuard).length, 2, "Expected one close guard in the test build");
+  writeFileSync(main, code.replace(testGuard, "skipConfirm: false"));
   await checkCommittedDrafts({
     launch, closed: () => { app = undefined; }, server, root, projects, png, composer, button, project, toggle,
     stored, settle, canLeave, copies, restored, queue, initialQueue,

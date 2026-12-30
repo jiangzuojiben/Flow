@@ -44,6 +44,8 @@ export interface AgentTurnRequest {
   policy: AgentPermission;
   /** Auto-denies tool permission prompts during read-only background dispatches. */
   readOnly?: boolean;
+  /** A one-shot side question. Do not create a resumable transcript. */
+  ephemeral?: true;
   providerSessionId?: string;
   /** Set by the local dispatcher only. Mock must never interpret evidence as test commands. */
   mockAssignment?: TaskAssignment;

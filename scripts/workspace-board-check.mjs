@@ -154,7 +154,8 @@ await withDesktopHarness({ failureName: "workspace-board-failure" }, async ctx =
   assert.equal(server.store.getWorktree(first.id).comment, "二次复核");
   await button("工作区看板").click();
   await card(first).locator(".wb-decision").click();
-  await page.locator(".decision:focus").filter({ hasText: "确认操作" }).waitFor();
+  await page.getByRole("region", { name: "确认操作" }).and(page.locator(":focus")).waitFor();
+  await button("工作区").click();
   await button("工作区看板").click();
   await card(first).locator(".wb-session").click();
   await page.locator(".message-body").filter({ hasText: "请检查输入框" }).first().waitFor();

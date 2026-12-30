@@ -194,7 +194,7 @@ export class CatalogAdapter implements AgentAdapter {
     if (!AGENT_CATALOG[this.providerId].acp && this.providerId !== "gemini") throw new Error("此智能体只支持交互式终端");
     const started = Date.now();
     const revision = this.settings.settings.revision;
-    const { file, base, env, custom, permissions } = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const { file, base, env, custom, permissions } = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     if (req.providerSessionId) {
       // session/load reports the last turn's settings. Recover the CLI defaults separately after a refresh.
       if (!req.model && !this.settings.getAgent(this.providerId).defaultModel) {

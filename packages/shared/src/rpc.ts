@@ -146,11 +146,15 @@ export type CliReturnWarning =
   | { reason: "other"; token: string }
   | { reason: "unknown"; token?: never };
 
-export type SideQuestionTurn = { question: string; answer: string };
+export type SideQuestionScope = "excerpt" | "history";
+export type SideQuestionTurn = { question: string; answer: string; scope?: SideQuestionScope };
 export type SideQuestionContext = {
   sessionId: string;
   messageId: string;
   excerpt: string;
+  /** Omitted by older clients. Never opt into the parent transcript implicitly. */
+  scope?: SideQuestionScope;
+  source?: { projectId: string; worktreeId: string; revision: string };
   providerId: AgentProviderId;
   model?: string;
   history: SideQuestionTurn[];
@@ -511,8 +515,11 @@ export type FlowCommand =
         | { action: "sendNow"; id: string; revision: number; sendNow: SendNow }
         | { action: "requeue"; id: string; revision: number; confirmed: true }
         | { action: "pause" | "resume" }
-        | { action: "up" | "down" | "remove" | "edit"; id: string }
-        | { action: "save"; id: string; prompt: string; original: string };
+        | { action: "up" | "down" | "remove"; id: string }
+        | { action: "view"; id: string; revision?: number }
+        | { action: "edit"; id: string; revision?: number; connectionId?: string }
+        | { action: "cancel"; id: string; editToken: string; resume?: true }
+        | { action: "save"; id: string; prompt: string; original: string; revision?: number; editToken?: string; resume?: true };
     }
   | {
       type: "messages.search";
@@ -818,6 +825,8 @@ export type FlowCommand =
       projectId: string;
       worktreeId: string;
       sessionId?: string;
+      /** A confirmed preview. Refuse stale history or a different recipient. */
+      context?: { scope: import("./ticketSplit.js").TicketSplitScope; text: string };
       prompt?: string;
       providerId?: AgentProviderId;
       model?: string;
@@ -1206,6 +1215,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
   "session.queue": {
     prompt?: string; queuedId?: string; requestId?: string; userMessageId?: string;
+    revision?: number; imageCount?: number; editToken?: string;
     deliveryError?: string; duplicate?: boolean;
   };
   "session.images": { images: ChatImage[] };
@@ -1336,7 +1346,7 @@ export type WsServerMessage =
   | ({ kind: "turn.snapshot" } & FlowCommandResultMap["session.turn"])
   | { kind: "desktop.request"; id: string; worktreeId: string; request: DesktopNavigation }
   | { kind: "pong" }
-  | { kind: "state.snapshot"; snapshot: AppStateSnapshot }
+  | { kind: "state.snapshot"; snapshot: AppStateSnapshot; connectionId?: string }
   | { kind: "files.changed"; worktreeId: string }
   | { kind: "domain.event"; event: DomainEventRecord; snapshot: AppStateSnapshot }
   | { kind: "pty.scrollback"; terminalId: string; data: string }

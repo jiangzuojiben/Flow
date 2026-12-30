@@ -20,10 +20,12 @@ export function boardColumns(snap: Parameters<typeof workspaceGroups>[0], pinned
     const items = groups.find(g => g.id === group.id)?.rows ?? [];
     const rows = items.map(row => {
       const { wt, project } = row;
+      const waiting = new Set(row.requests.map(({ target, gate }) =>
+        "sessionId" in target ? target.sessionId : gate?.sourceType === "session" ? gate.sourceId : undefined));
       const conversations = [...row.sessions, ...row.rooms].map(item => {
         const title = "topic" in item ? item.name : item.title;
         const provider = "topic" in item ? "群聊" : providerNames[item.providerId];
-        return { item, title, unread: messages.has(item.id), running: item.status === "running",
+        return { item, title, unread: messages.has(item.id), running: item.status === "running" && !waiting.has(item.id),
           index: normalize(title + " " + provider) };
       }).sort((a, b) => Number(b.unread) - Number(a.unread) || Number(b.running) - Number(a.running) ||
         b.item.updatedAt.localeCompare(a.item.updatedAt));

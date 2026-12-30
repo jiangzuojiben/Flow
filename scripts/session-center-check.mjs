@@ -44,6 +44,9 @@ await withDesktopHarness({ failureName: "sessions-failure" }, async ctx => {
   await button("会话中心").click();
   await button("复核草稿恢复 的会话操作", center).click();
   await center.getByRole("menuitem", { name: "关闭标签页" }).click();
+  await button("仅关闭标签页").click();
+  await center.waitFor({ state: "hidden" });
+  await button("会话中心").click();
   await row(target).getByText("未打开").waitFor();
   await filter("有草稿").click();
   await count(center.locator(".session-item"), 1);
@@ -222,7 +225,9 @@ await withDesktopHarness({ failureName: "sessions-failure" }, async ctx => {
   await filter("待处理").click();
   await count(center.locator(".session-item"), 1);
   await row(other).getByText("待决策").click();
-  await page.getByText("确认文档更新范围", { exact: true }).first().waitFor();
+  const decision = page.getByRole("region", { name: "确认文档更新范围", exact: true });
+  await decision.getByText("是否纳入本次发布？", { exact: true }).waitFor();
+  assert.equal(server.store.getSnapshot().decisionGates.find(g => g.id === "review-session").status, "needs_you");
   await resize(1280, 780);
   await enter(original);
   await handOver();
@@ -289,6 +294,7 @@ await withDesktopHarness({ failureName: "sessions-failure" }, async ctx => {
   await center.waitFor({ state: "hidden" });
   assert.match(await content(), /未发送的原始草稿/);
   assert.equal(server.store.listSessionMessages(target.id).length, 0);
+  await button("工作区").click();
   const sidebar = page.locator('.wt-card:has([data-worktree="' + b.mainWorktree.id + '"])');
   await sidebar.locator(".wt-top").click({ button: "right" });
   await page.getByRole("menuitem", { name: "查看工作区会话" }).click();
