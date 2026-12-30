@@ -89,6 +89,22 @@ test("attachment-only drafts, duplicate names and interleaved types round trip i
   expect(stageCopies).toHaveBeenCalledTimes(1);
 });
 
+test("cold restore keeps inline and compressed labels, measures the bytes and ignores unrelated paths", async () => {
+  const inline: Attachment = { ...one, delivery: "inline", sizeBytes: 9 };
+  const img: Attachment = { ...picture, delivery: "inline", mediaKind: "image", sizeBytes: 16, originalSizeBytes: 16 };
+  const compressed: Attachment = { ...img, delivery: "compressed", originalSizeBytes: 4200 };
+  const prompts = { a: draft("保留附件", inline, img, compressed) };
+  await saveDrafts(prompts, ids, all);
+  for (const [key, file] of disk) disk.set(key, { ...file, sizeBytes: -3, stagedPath: "not-an-inline-field" });
+  const cold = loadDrafts(all);
+  const restored = (await restoreCopies(cold))(cold);
+  expect(restored).toEqual(prompts);
+  await saveDrafts(restored, ids, textOnly);
+  await saveDrafts(restored, ids, all);
+  const reopened = loadDrafts(all);
+  expect((await restoreCopies(reopened))(reopened)).toEqual(prompts);
+});
+
 test("late reads never overwrite edits, removals, replacements or moves", async () => {
   await saveDrafts({ a: draft("", one, two), b: draft("", picture) }, ids, all);
   const initial = loadDrafts(all);

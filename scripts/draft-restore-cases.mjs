@@ -47,8 +47,13 @@ export async function checkDraftRestore(fixtures) {
     { name: "b.png", mimeType: "image/png", buffer: png },
   ];
   const names = files => files.map(f => f.name);
-  const bytes = files => files.map(f => f.mimeType === "text/plain" ? { name: f.name, text: f.buffer.toString() } :
-    { name: f.name, text: "", image: { name: f.name, mime: f.mimeType, base64: f.buffer.toString("base64") } });
+  const bytes = files => files.map(f => {
+    const stored = { name: f.name, delivery: "inline", sizeBytes: f.buffer.length };
+    return f.mimeType === "text/plain" ? { ...stored, text: f.buffer.toString() } : {
+      ...stored, mediaKind: "image", originalSizeBytes: f.buffer.length, text: "",
+      image: { name: f.name, mime: f.mimeType, base64: f.buffer.toString("base64") },
+    };
+  });
   const ordered = files => files.sort((a, b) => a.name.localeCompare(b.name));
   let page;
   const attach = async files => {

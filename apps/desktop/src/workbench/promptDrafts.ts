@@ -91,7 +91,12 @@ async function restoreFile({ name, mime, length, digest }: Slot, value: unknown)
       return { name, text: copy.text, media: true };
     }
     if (image === undefined && mime === undefined && copy.text.length === length &&
-        (!digest || await fingerprint(copy.text) === digest)) return { name, text: copy.text };
+        (!digest || await fingerprint(copy.text) === digest)) {
+      const text = copy.text;
+      return copy.delivery === "inline"
+        ? { name, text, delivery: "inline", sizeBytes: new TextEncoder().encode(text).byteLength }
+        : { name, text };
+    }
     if (image && image.name === name && name.length <= 255 && typeof image.base64 === "string" && image.mime === mime &&
         image.base64.length === length && length <= 8 * 1024 * 1024 && ["image/jpeg", "image/png", "image/webp"].includes(image.mime)) {
       // Decoding a DOM image can wait for a paint in a background window.
@@ -102,7 +107,18 @@ async function restoreFile({ name, mime, length, digest }: Slot, value: unknown)
       for (let i = 0; i < bytes.length; i++) bytes[i] = raw.charCodeAt(i);
       const preview = await createImageBitmap(new Blob([bytes], { type: mime }), { resizeWidth: 1, resizeHeight: 1 });
       preview.close();
-      return { name, text: "", image: { name, mime: image.mime, base64: image.base64 } };
+      const file: Attachment = { name, text: "", image: { name, mime: image.mime, base64: image.base64 } };
+      // Keep the delivery label across a cold restore and a subsequent save.
+      // Recompute the payload size and never import paths from an inline copy.
+      if (copy.delivery === "inline" || copy.delivery === "compressed") {
+        file.delivery = copy.delivery;
+        file.mediaKind = "image";
+        file.sizeBytes = raw.length;
+        if (copy.delivery === "inline") file.originalSizeBytes = raw.length;
+        else if (typeof copy.originalSizeBytes === "number" && Number.isSafeInteger(copy.originalSizeBytes) &&
+            copy.originalSizeBytes >= raw.length) file.originalSizeBytes = copy.originalSizeBytes;
+      }
+      return file;
     }
   }
   return { name, text: "", unavailable: "missing" };
