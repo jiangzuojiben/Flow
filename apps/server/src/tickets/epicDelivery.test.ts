@@ -3,9 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { isManagedEpicBranch, type ProjectRecord, type WorktreeRecord } from "@flow/shared";
+import { buildEpicPrTitle, isManagedEpicBranch, type ProjectRecord, type WorktreeRecord } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
 import { FlowSqliteStore } from "../db/sqliteStore.js";
+import type { GithubApi } from "../delivery/githubApi.js";
+import { validatePullRequestDraft } from "../delivery/publish.js";
 import { GitWorktreeManager } from "../git/worktreeManager.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 import { EpicDeliveryService } from "./epicDeliveryService.js";
@@ -58,7 +60,7 @@ function pushFromOtherClone(bareDir: string, rootDir: string, name: string, file
   return sha;
 }
 
-async function prepare(withServer = false) {
+async function prepare(withServer = false, mockGithubApi?: GithubApi) {
   root = mkdtempSync(join(tmpdir(), "flow-epic-test-"));
   const main = join(root, "repo");
   mkdirSync(main);
@@ -81,7 +83,7 @@ async function prepare(withServer = false) {
     projectId: project.id, id: "base", name: "main", branch: "main", baseRef: "main", path: main,
     isMainCheckout: true, status: "ready", baseCommit: initial, ...dates,
   };
-  if (withServer) server = await createFlowServer({ port: 0, dataDir: root });
+  if (withServer) server = await createFlowServer({ port: 0, dataDir: root, githubApi: mockGithubApi });
   store = server?.store ?? new FlowSqliteStore(join(root, "test.sqlite"));
   store.upsertProjectWithMainWorktree(project, base);
   const manager = server?.worktrees ?? new GitWorktreeManager(join(root, "trees"));
@@ -93,7 +95,7 @@ async function prepare(withServer = false) {
     ...target, id: "E-03-T1", title: "代码", priority: "P0", status: "in_review", useCase: "交付",
     dependsOn: [], acceptance: [], worktreeId: wt.id, branch: wt.branch, ...dates,
   }], "test.setup");
-  const service = new EpicDeliveryService(store, manager);
+  const service = new EpicDeliveryService(store, manager, new Set(), { githubApi: mockGithubApi });
   return { main, initial, wt, source: wt.path, manager, service, project };
 }
 
@@ -1189,6 +1191,237 @@ describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
     expect(conflictPreflight.conflictFiles).toEqual([file]);
     expect(conflictPreflight.blockReason).toMatch(/冲突/);
   }, 120_000);
+});
+
+describe("Epic PR creation with Conventional Commits and remote PR detection (E-23-T1)", () => {
+  function attachMockGithubRemote(main: string, rootDir: string, repo = "acme/flow") {
+    const bareDir = join(rootDir, "github-remote.git");
+    mkdirSync(bareDir, { recursive: true });
+    git(bareDir, "init", "--bare", "--initial-branch=main", "--template=");
+    const remoteUrl = `https://github.com/${repo}.git`;
+    const bareUrl = bareDir.replace(/\\/g, "/");
+    git(main, "remote", "add", "origin", remoteUrl);
+    git(main, "config", `url.${bareUrl}.insteadOf`, remoteUrl);
+    git(main, "push", "-u", "origin", "main");
+    return bareDir;
+  }
+
+  it("generates fix(tickets) for all-bug epics and feat(tickets) for mixed epics with multi-commit body and special-char safety", async () => {
+    const apiCalls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
+    const createdPrs: Array<{
+      number: number;
+      state: "OPEN" | "MERGED" | "CLOSED";
+      title: string;
+      isDraft: boolean;
+      headRefName: string;
+      baseRefName: string;
+      headRefOid: string;
+      isCrossRepository: boolean;
+      headRepository: { nameWithOwner: string };
+      createdAt: string;
+    }> = [];
+
+    const mockApi: GithubApi = async req => {
+      apiCalls.push(req);
+      if (req.path === "graphql") {
+        const vars = (req.body.variables ?? {}) as { source?: string; base?: string };
+        return {
+          data: {
+            repository: {
+              nameWithOwner: "acme/flow",
+              pullRequests: {
+                nodes: createdPrs.filter(p => p.headRefName === vars.source && p.baseRefName === vars.base),
+              },
+            },
+          },
+        };
+      }
+      if (req.method === "POST" && req.path === "repos/acme/flow/pulls") {
+        const head = String(req.body.head ?? "");
+        const base = String(req.body.base ?? "");
+        const title = String(req.body.title ?? "");
+        const draft = Boolean(req.body.draft);
+        const headSha = git(bareDir, "rev-parse", `refs/heads/${head}`);
+        const pr = {
+          number: 84,
+          state: "OPEN" as const,
+          title,
+          isDraft: draft,
+          headRefName: head,
+          baseRefName: base,
+          headRefOid: headSha,
+          isCrossRepository: false,
+          headRepository: { nameWithOwner: "acme/flow" },
+          createdAt: "2026-12-30T15:00:00.000Z",
+        };
+        createdPrs.push(pr);
+        return {
+          number: pr.number,
+          title: pr.title,
+          draft: pr.isDraft,
+          head: { sha: headSha },
+          base: { ref: base },
+          created_at: pr.createdAt,
+        };
+      }
+      throw new Error(`Unexpected GitHub API request: ${req.method} ${req.path}`);
+    };
+
+    const { main, source, wt, project } = await prepare(true, mockApi);
+    const bareDir = attachMockGithubRemote(main, root);
+    const run = server!.executeCommand;
+
+    const maliciousTitle = '修复 $(touch /tmp/pwned) `whoami` "双引号" \'单引号\'; rm -rf /\n换行\0控制';
+    const { ticketEpics: [epic], teamTickets: [first] } = store.getSnapshot();
+    const bugTickets = [
+      { ...first, id: "E-03-T1", title: "修复标题 $(id)", kind: "bug" as const, status: "done" as const },
+      { ...first, id: "E-03-T2", title: "修复回显 `uname`", kind: "bug" as const, status: "done" as const },
+    ];
+    const updatedEpics = [{ ...epic, title: maliciousTitle, summary: "避免 shell 注入与分支名标题" }];
+    await new GitTicketRepository(root).save(
+      project,
+      { epics: [], tickets: [] },
+      { epics: updatedEpics, tickets: bugTickets },
+    );
+    store.replaceTickets(
+      project.id,
+      updatedEpics,
+      bugTickets,
+      "test.setup",
+    );
+
+    // Multi-commit epic branch (previously caused gh pr create --fill to use branch name as title)
+    commitFile(source, "bug-1.txt", "fix 1\n");
+    const headSha = commitFile(source, "bug-2.txt", "fix 2\n");
+
+    const bugPreflight = await run({ type: "ticket.epic.git.status", ...target });
+    expect(bugPreflight.githubRepo).toBe("acme/flow");
+    expect(bugPreflight.pullRequest).toBeUndefined();
+    expect(bugPreflight.suggestedPrTitle).toMatch(/^fix\(tickets\): /);
+    expect(bugPreflight.suggestedPrTitle).toContain("(E-03)");
+    expect(bugPreflight.suggestedPrTitle).not.toContain(wt.branch);
+    expect(bugPreflight.suggestedPrTitle).not.toMatch(/[\r\n\0]/);
+    expect(bugPreflight.suggestedPrBody).toContain("E-03-T1");
+    expect(bugPreflight.suggestedPrBody).toContain("E-03-T2");
+    expect(bugPreflight.suggestedPrBody).toContain("bug-1.txt");
+    expect(bugPreflight.suggestedPrBody).toContain("bug-2.txt");
+
+    // Verify mixed tickets switch prefix from fix -> feat
+    expect(
+      buildEpicPrTitle({ id: "E-21", title: "飞书单子体验升级" }, [{ kind: "bug" }, { kind: "feature" }]),
+    ).toBe("feat(tickets): 飞书单子体验升级 (E-21)");
+    expect(
+      buildEpicPrTitle({ id: "E-23", title: "全部是缺陷修复" }, [{ kind: "bug" }, { kind: "bug" }]),
+    ).toBe("fix(tickets): 全部是缺陷修复 (E-23)");
+    expect(() => validatePullRequestDraft("line1\nline2", "body", false)).toThrow(/单行 PR 标题/);
+    expect(() => validatePullRequestDraft("bad\0title", "body", false)).toThrow(/单行 PR 标题/);
+
+    // Push & create PR safely via server GitHub API with special characters preserved verbatim in JSON body
+    const pushed = await run({
+      type: "ticket.epic.git.push",
+      ...target,
+      revision: bugPreflight.revision,
+      createPr: true,
+      prTitle: bugPreflight.suggestedPrTitle,
+      prBody: bugPreflight.suggestedPrBody,
+      prDraft: false,
+    });
+    expect(pushed.pullRequest).toMatchObject({
+      number: 84,
+      state: "OPEN",
+      url: "https://github.com/acme/flow/pull/84",
+      title: bugPreflight.suggestedPrTitle,
+      headBranch: wt.branch,
+      baseBranch: "main",
+      headSha,
+    });
+    expect(pushed.delivery.pullRequest).toEqual(pushed.pullRequest);
+
+    const postCall = apiCalls.find(c => c.method === "POST" && c.path === "repos/acme/flow/pulls");
+    expect(postCall?.body).toMatchObject({
+      title: bugPreflight.suggestedPrTitle,
+      body: bugPreflight.suggestedPrBody,
+      head: wt.branch,
+      base: "main",
+      draft: false,
+    });
+
+    // Persisted PR receipt survives restart and echoes on inspect & git.status
+    await server!.close();
+    server = await createFlowServer({ port: 0, dataDir: root, githubApi: mockApi });
+    const inspected = await server.executeCommand({ type: "ticket.epic.delivery.inspect", ...target });
+    expect(inspected.delivery.pullRequest).toMatchObject({
+      number: 84,
+      state: "OPEN",
+      url: "https://github.com/acme/flow/pull/84",
+    });
+
+    const afterStatus = await server.executeCommand({ type: "ticket.epic.git.status", ...target });
+    expect(afterStatus.pullRequest).toMatchObject({
+      number: 84,
+      state: "OPEN",
+      url: "https://github.com/acme/flow/pull/84",
+    });
+
+    // Re-calling createPr when PR #84 already exists is idempotent and does NOT create a second PR
+    const postCountBefore = apiCalls.filter(c => c.path === "repos/acme/flow/pulls").length;
+    const retry = await server.executeCommand({
+      type: "ticket.epic.git.push",
+      ...target,
+      revision: afterStatus.revision,
+      createPr: true,
+      prTitle: afterStatus.suggestedPrTitle,
+      prBody: afterStatus.suggestedPrBody,
+    });
+    expect(retry.pullRequest?.number).toBe(84);
+    expect(apiCalls.filter(c => c.path === "repos/acme/flow/pulls")).toHaveLength(postCountBefore);
+  }, 90_000);
+
+  it("detects an externally created remote PR during delivery preflight inspect", async () => {
+    const existingPr = {
+      number: 91,
+      state: "OPEN" as const,
+      title: "feat(tickets): 外部已建 PR (E-03)",
+      isDraft: false,
+      headRefName: "",
+      baseRefName: "main",
+      headRefOid: "",
+      isCrossRepository: false,
+      headRepository: { nameWithOwner: "acme/flow" },
+      createdAt: "2026-12-30T16:00:00.000Z",
+    };
+    const mockApi: GithubApi = async req => {
+      if (req.path === "graphql") {
+        return {
+          data: {
+            repository: {
+              nameWithOwner: "acme/flow",
+              pullRequests: { nodes: [existingPr] },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected GitHub API call: ${req.method} ${req.path}`);
+    };
+
+    const { main, source, wt, service } = await prepare(false, mockApi);
+    attachMockGithubRemote(main, root);
+    const head = commitFile(source, "external-pr.txt", "already pushed\n");
+    existingPr.headRefName = wt.branch;
+    existingPr.headRefOid = head;
+
+    const delivery = await service.inspect(target);
+    expect(delivery.status).toBe("ready");
+    expect(delivery.pullRequest).toMatchObject({
+      number: 91,
+      state: "OPEN",
+      title: "feat(tickets): 外部已建 PR (E-03)",
+      url: "https://github.com/acme/flow/pull/91",
+      headBranch: wt.branch,
+      baseBranch: "main",
+      headSha: head,
+    });
+  }, 60_000);
 });
 
 describe("semantic epic branch guard (E-20-T1)", () => {

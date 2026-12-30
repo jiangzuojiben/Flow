@@ -401,6 +401,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     },
     sessions,
     adapters,
+    githubApi: options.githubApi,
   });
   store.setMergeTrainsProvider(() => delivery.listMergeTrain());
   tickets.setEpicHooks({
@@ -1393,6 +1394,10 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
             revision: cmd.revision,
             remote: cmd.remote,
             targetBranch: cmd.targetBranch,
+            createPr: cmd.createPr,
+            prTitle: cmd.prTitle,
+            prBody: cmd.prBody,
+            prDraft: cmd.prDraft,
             pushedBy: tickets.currentMemberName,
           })
         )) as FlowCommandResultMap[C["type"]];

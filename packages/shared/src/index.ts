@@ -2,11 +2,16 @@ export type * from "./domain.js";
 export type * from "./gitHistory.js";
 export * from "./gitPatch.ts";
 export {
+  buildEpicPrBody,
+  buildEpicPrDraft,
+  buildEpicPrTitle,
   DEFAULT_FORMAL_TICKET_KIND,
   DEFAULT_TEMP_TICKET_KIND,
   defaultWorkspaceStage,
+  inferEpicCommitType,
   isTicketKind,
   isWorkspaceStage,
+  sanitizePrSingleLine,
   TICKET_COMMENT_KINDS,
   TICKET_KINDS,
   TICKET_VERIFICATION_STATUSES,
