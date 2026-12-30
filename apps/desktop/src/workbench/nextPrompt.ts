@@ -3,13 +3,14 @@ import { promptSuggestion, type AgentPermission, type SessionMessageRecord } fro
 // Check the whole request, including constraints below the first line. Do not
 // try to infer whether an arbitrary agent suggestion is safe to execute.
 export function readOnlyRequest(text: string, policy?: AgentPermission) {
-  return policy === "plan_readonly" || /^\s*\/plan\b/im.test(text) ||
+  return policy === "plan_readonly" || /^[ \t]*\/plan\b/im.test(text) ||
     /(?:只|仅)(?:需|要|做|进行)?(?:分析|规划|评估|审查|审阅|讨论|解释|列出|给出?方案|提供方案)/.test(text) ||
     /(?:^|[\s，。；：])只读(?:模式|规划|分析|评审|[\s，。；：]|$)/m.test(text) ||
     /(?:不要?|不用|不许|不得|不需要?|别|禁止|无需)\s*(?:直接|实际|进行|做任何)?(?:改(?!变)|修改|更改|变更|动代码|动文件|动手|写入|写代码|实施|实现|执行|运行|落地)/.test(text) ||
     /(?:^|[\s，。；：])(?:请)?(?:暂缓|推迟|等我确认后?再|确认后再)\s*(?:执行|实施|修改|动手|写入|运行|改代码)/m.test(text) ||
     /\b(?:hold off on|wait for (?:my )?(?:approval|confirmation) before)\s+(?:edit|writ|chang|modif|implement|execut|run)/i.test(text) ||
-    /\b(?:(?:analysis|plan(?:ning)?|review)[ -]only|read[ -]only|(?:only|just)\s+(?:analy[sz]e|plan|review|explain))\b/i.test(text) ||
+    /\b(?:(?:analysis|plan(?:ning)?|review)[ -]only|(?:only|just)\s+(?:analy[sz]e|plan|review|explain))\b/i.test(text) ||
+    /(?:^[ \t]*|\b(?:stay|remain|strictly|keep (?:it|this))\s+)read[ -]only\b|\bread[ -]only\s+(?:analysis|review|audit|mode)\b/im.test(text) ||
     /\b(?:do not|don['’]t|never|without|no)\s+(?:edit|writ|chang|modif|implement|execut|run|touch)/i.test(text);
 }
 

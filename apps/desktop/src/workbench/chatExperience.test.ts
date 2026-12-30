@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import {
-  promptSuggestion, type AgentApproval, type AgentSessionRecord, type SessionMessageRecord, type WorktreeRecord,
+  promptSuggestion, type AgentApproval, type AgentSessionRecord, type FlowCommand, type SessionMessageRecord, type WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore, type FlowUiState } from "../store/useFlowStore";
 import { useTicketFiles } from "../components/teamwork/TicketAttachments";
@@ -42,7 +42,7 @@ afterEach(() => {
 });
 
 function setup(pending?: AgentApproval) {
-  const dispatch = vi.fn(async () => ({}));
+  const dispatch = vi.fn(async (_cmd: FlowCommand) => ({}));
   const snapshot = { ...useFlowStore.getInitialState().snapshot, agentSessions: [chat], worktrees: [wt],
     agentApprovals: pending ? [pending] : [] };
   useFlowStore.setState({ serverUrl, connected: true, messagesBySession: { chat: [question, answer] },
@@ -138,6 +138,9 @@ it("keeps read-only requests ahead of native suggestions, offers, failures and i
   }
   expect(nextPrompt([{ ...question, content: "Plan only. Do not edit files." }, answer], "ask")).toContain("risks");
   expect(nextPrompt([{ ...question, content: "Hold off on implementation." }, answer], "ask")).toContain("risks");
+  expect(nextPrompt([{ ...question, content: "Please do a read-only review." }, answer], "ask")).toContain("risks");
+  expect(nextPrompt([{ ...question, content: "Implement a read-only preview." },
+    { ...answer, promptSuggestion: "Run the tests" }], "worktree_write")).toBe("Run the tests");
   const initial = { ...question, content: "只分析，不修改" };
   const steer = { ...question, id: "steer", content: "再补充回归步骤", steeredTo: answer.id };
   expect(nextPrompt([initial, steer, answer], "worktree_write")).toContain("验收标准");
@@ -158,7 +161,8 @@ it.each([
   await act(async () => { fireEvent.keyDown(field(), { key: "Enter", ctrlKey: true }); });
   expect(dispatch).toHaveBeenCalledOnce();
   expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "session.send", prompt: text }));
-  expect((dispatch.mock.calls[0] as unknown as [{ sampleSuggestion?: true }])[0].sampleSuggestion).toBe(sample);
+  const [sent] = dispatch.mock.calls[0];
+  expect(sent.type === "session.send" && sent.sampleSuggestion).toBe(sample);
 });
 
 it("rechecks native suggestions when permissions change, with Tab filling and Escape dismissing only", () => {

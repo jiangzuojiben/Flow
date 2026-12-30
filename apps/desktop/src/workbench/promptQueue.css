@@ -5,4 +5,4 @@
 .queue-edit-choice legend { margin-bottom: 6px; }
 .form-body .queue-edit-choice label { flex-direction: row; align-items: center; cursor: pointer; color: var(--body); }
 .form-body .queue-edit-choice input[type=radio] { width: 14px; height: 14px; padding: 0; margin: 0; accent-color: var(--accent); }
-.queue-edit-choice input:focus-visible, .queued-row .truncate:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.form-body .queue-edit-choice input:focus-visible, .queued-row .truncate:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

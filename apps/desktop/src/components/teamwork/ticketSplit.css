@@ -1,5 +1,5 @@
 .ticket-split .split-preview {
-  display: grid; gap: 8px; min-width: 0; color: var(--secondary); font-size: 12px;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; color: var(--secondary); font-size: 12px;
   background: var(--canvas); border: 1px solid var(--border); border-radius: 9px; padding: 10px;
 }
 .ticket-split .split-options, .ticket-split .split-options label {

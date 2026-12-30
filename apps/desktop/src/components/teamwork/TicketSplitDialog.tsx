@@ -137,8 +137,10 @@ export function TicketSplitDialog({
   const missingHistory = !messages && !!session?.lastMessage && range !== "none";
   // The chat buffer is never the editable supplement. Reopening a proposal
   // (including from dispatch) always requires a fresh opt-in for this text.
-  const [unsent] = useState(() => bufferId
-    ? useBuffers.getState().prompts[bufferId]?.text.trim().replace(/^\/split(?:\s+|$)/i, "") : "");
+  const [unsent] = useState(() => {
+    const key = bufferId ?? sessionId;
+    return key ? useBuffers.getState().prompts[key]?.text.trim().replace(/^\/split(?:\s+|$)/i, "") : "";
+  });
   const [includeUnsent, setIncludeUnsent] = useState(false);
   const selfName = snap.teamHub.self?.name?.trim() ?? "";
   const scope = useTicketScope(s => s.scope);
@@ -235,6 +237,7 @@ export function TicketSplitDialog({
           <select aria-label="所属项目" disabled={!!busy} value={projectId} onChange={e => {
             const next = e.target.value;
             setProjectId(next);
+            setIncludeUnsent(false);
             setError("");
             setDraft({ ...draft, tickets: tickets.map(item => ({
               ...item, agentSpec: agentForProject(snap, next, item.agentSpec),
@@ -256,7 +259,7 @@ export function TicketSplitDialog({
           <span>{recipient ? (targetModel || "默认模型") + " · 只读规划" : "请选择支持只读规划的智能体"}</span>
           {sessionId && <label>已发上下文
             <select disabled={!!busy} value={range} onChange={e => setRange(e.target.value as TicketSplitScope)}>
-              <option value="conversation">全部已发对话</option>
+              <option value="conversation">已发需求和已完成回复</option>
               <option value="lastTurn">最近一轮</option>
               <option value="requests">仅已发需求</option>
               <option value="none">不带对话</option>

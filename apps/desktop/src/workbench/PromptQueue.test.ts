@@ -52,8 +52,10 @@ it.each([false, true])("opens a read-only full body without editing or pausing (
 
 it("keeps the opened copy readable while the real queue changes and drains", async () => {
   const { operations, changeQueue: update } = setup();
+  expect(screen.getByRole("status").closest(".prompt-queue")).toBeTruthy();
   fireEvent.click(button("消息开头"));
   const input = await screen.findByLabelText("待发消息全文") as HTMLTextAreaElement;
+  expect(screen.getByRole("dialog").contains(screen.getByRole("status"))).toBe(true);
   expect(screen.getByRole("status").textContent).toContain("当前回合结束后依次发送");
   update({ paused: true, pauseReason: "manual", items: [item] });
   expect(screen.getByRole("status").textContent).toContain("已手动暂停");
@@ -80,6 +82,15 @@ it.each(["取消", "保存"])("offers keeping the pause first and sends one cond
   ]);
 });
 
+it("keeps the pause on Escape even after choosing to continue", async () => {
+  const { edit, operations } = setup();
+  await edit();
+  fireEvent.click(screen.getByLabelText("继续原队列"));
+  fireEvent(screen.getByRole("dialog"), new Event("cancel", { cancelable: true }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(operations()[1]).toEqual({ action: "cancel", id: item.id, editToken: "token" });
+});
+
 it("drops the continuation across reconnect and keeps Ctrl+Enter as save only", async () => {
   const { edit, operations } = setup();
   const input = await edit();
@@ -94,6 +105,20 @@ it("drops the continuation across reconnect and keeps Ctrl+Enter as save only", 
 it("keeps a previously paused queue untouched when cancelling", async () => {
   const { edit, operations } = setup({ paused: true, pauseReason: "manual", items: [item] });
   await edit();
+  expect(screen.queryByLabelText("继续原队列")).toBeNull();
+  fireEvent.click(button("取消"));
+  expect(operations()).toHaveLength(1);
+});
+
+it("does not restore an earlier choice to continue after an approval", async () => {
+  const { edit, operations } = setup();
+  await edit();
+  fireEvent.click(screen.getByLabelText("继续原队列"));
+  const { snapshot } = useFlowStore.getState();
+  act(() => useFlowStore.setState({ snapshot: { ...snapshot, agentApprovals: [
+    { sessionId: "chat", id: "ask", title: "确认", options: [] },
+  ] } }));
+  act(() => useFlowStore.setState({ snapshot }));
   expect(screen.queryByLabelText("继续原队列")).toBeNull();
   fireEvent.click(button("取消"));
   expect(operations()).toHaveLength(1);

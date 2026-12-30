@@ -171,6 +171,47 @@ it("requires opt-in for a new chat and keeps the explicit brief from other entry
   expect(useBuffers.getState().prompts[tab.id]).toBe(draft);
 });
 
+it("keeps a proposal opened from a reply when a new response is invalid", async () => {
+  const { wt, session, insert, turn, fetchSessionMessages } = await setup();
+  insert("user", "保留这条需求");
+  insert("assistant", "OMITTED-" + "长".repeat(25_000));
+  await fetchSessionMessages();
+  act(() => show({ type: "ticketSplit", wt, sessionId: session.id, initialDraft: exampleProposal("原有草稿") }));
+  expect(optIn().checked).toBe(false);
+  expect(turn).not.toHaveBeenCalled();
+  expect(screen.getByLabelText("将发送的对话正文").textContent).toContain("保留这条需求");
+  turn.mockResolvedValueOnce({ outputText: "格式不正确", exitCode: 0, durationMs: 1 });
+  fireEvent.click(button("重新拆单"));
+  expect((await screen.findByRole("alert")).textContent).toContain("未返回有效的拆单草稿");
+  expect(screen.getByDisplayValue("原有草稿")).toBeTruthy();
+  expect(JSON.stringify(turn.mock.calls)).not.toMatch(/原有草稿|DRAFT-831|OMITTED/);
+  expect(server.store.getSnapshot().teamTickets).toHaveLength(0);
+});
+
+it("refuses an unavailable recipient before sending and aborts a pending generation on close", async () => {
+  const { wt, turn, session, open, draft } = await setup();
+  await expect(server.executeCommand({
+    type: "ticket.split.propose", worktreeId: wt.id, projectId: wt.projectId, providerId: "codex",
+    context: { scope: "none", text: "" }, prompt: "不能转交其他智能体",
+  })).rejects.toThrow("接收方");
+  expect(turn).not.toHaveBeenCalled();
+  open();
+  fireEvent.change(supplement(), { target: { value: "需求" } });
+  turn.mockImplementationOnce((_req, _emit, signal) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("已取消")), { once: true });
+  }));
+  fireEvent.click(button("生成草稿"));
+  expect(turn).toHaveBeenCalledOnce();
+  expect(button("拆单中").disabled).toBe(true);
+  await act(async () => { fireEvent.click(button("关闭")); });
+  expect(turn.mock.calls[0][2].aborted).toBe(true);
+  open();
+  expect(supplement().value).toBe("");
+  expect(optIn().checked).toBe(false);
+  expect(useBuffers.getState().prompts[session.id]).toBe(draft);
+  expect(turn).toHaveBeenCalledOnce();
+});
+
 it("opens /split as a preview without submitting or rewriting the chat buffer", async () => {
   const { wt, session, dispatch, turn } = await setup();
   const original = { text: "/split  DRAFT-831  ", attachments: [] };

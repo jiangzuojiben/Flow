@@ -132,7 +132,7 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
   const selected = choices[index] ? index : 0;
   const source = messages?.at(-1)?.id;
   const eligible = showPredictions && focused && connected && !draft && chat.status === "idle" &&
-    !queued && !approval && !sending && !reading && !isolated && !unavailable && !unsupportedPolicy &&
+    !queued && !approval && !sending && !reading && !isolated && !revoked && !unavailable && !unsupportedPolicy &&
     !text && !prompt.attachments.length && !prompt.quotes?.length && !prompt.pasteMissing &&
     !composing && !showHints && !!source && source !== dismissed;
   const prediction = useMemo(() => eligible ? nextPrompt(messages, chat.policy) : undefined, [eligible, messages, chat.policy]);

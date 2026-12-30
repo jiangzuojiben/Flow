@@ -13,7 +13,7 @@ export function queuePreviews(db: DatabaseSync) {
   for (const row of rows) {
     const key = String(row.session_id);
     const queue = result.get(key) ?? {
-      paused: Boolean(row.paused), pauseReason: row.pause_reason as QueuePauseReason | null ?? undefined, items: [],
+      paused: Boolean(row.paused), pauseReason: (row.pause_reason as QueuePauseReason | null) ?? undefined, items: [],
     };
     queue.items.push({
       id: String(row.id), preview: String(row.preview), imageCount: Number(row.image_count),

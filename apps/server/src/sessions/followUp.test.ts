@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { AgentPermission, ChatImage, QueuedPrompt, SendNow } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
+import { AgentApprovals } from "../adapters/agentApprovals.js";
 import type { AgentTurnRequest, Steer } from "../adapters/types.js";
 import type { QueueOperation } from "../db/promptQueue.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
@@ -104,6 +105,22 @@ async function connectEditor() {
 }
 
 describe("queue preview and edit pauses", () => {
+  it("allows normal automatic delivery during a read-only preview", async () => {
+    const { send, queue, state, wait } = await setup();
+    const runs = control();
+    await send("处理中");
+    await queue({ action: "add", prompt: "看完也不暂停" });
+    const { id, revision } = state().queue!.items[0];
+    await expect(queue({ action: "view", id, revision })).resolves.toMatchObject({ prompt: "看完也不暂停" });
+    runs[0].finish();
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    expect(runs[1].req.prompt).toBe("看完也不暂停");
+    await expect(queue({ action: "view", id, revision })).rejects.toThrow("已发送");
+    runs[1].finish();
+    await wait("idle");
+    expect(state().queue).toBeUndefined();
+  });
+
   it("reads the full text without a write, then resumes only the original queue on explicit cancel or save", async () => {
     const { send, queue, state, wait } = await setup();
     const { connectionId } = await connectEditor();
@@ -131,6 +148,8 @@ describe("queue preview and edit pauses", () => {
     expect(state().queue).toEqual(before);
     const { editToken } = await queue(edit);
     expect(editToken).toBeTruthy();
+    await queue({ action: "cancel", id: first.id, editToken: firstToken });
+    expect(state().queue?.pauseReason).toBe("edit");
     const save = { action: "save", id: first.id, prompt: "已修改", original, revision: 0, resume: true } as const;
     await expect(queue(save)).rejects.toThrow();
     await expect(queue({ ...save, editToken: firstToken })).rejects.toThrow();
@@ -153,7 +172,7 @@ describe("queue preview and edit pauses", () => {
     expect(state().queue).toBeUndefined();
   });
 
-  it.each(["manual", "reorder", "another editor", "disconnect", "restart", "stop", "completed", "settings", "add", "unknown receipt"])(
+  it.each(["manual", "reorder", "another editor", "disconnect", "restart", "stop", "completed", "settings", "approval", "add", "unknown receipt"])(
     "rejects both stale continuations after %s without saving or sending", async change => {
       const { send, queue, state, wait, restart, id: sessionId } = await setup();
       const { connectionId, disconnect } = await connectEditor();
@@ -179,6 +198,19 @@ describe("queue preview and edit pauses", () => {
         case "settings":
           await server!.executeCommand({ type: "agents.update", change: { kind: "defaults", patch: { permission: "ask" } } });
           break;
+        case "approval": {
+          const list = vi.spyOn(AgentApprovals.prototype, "list");
+          const snapshot = () => server!.store.getSnapshot().agentApprovals!;
+          expect(snapshot()).toHaveLength(0);
+          const approvals = list.mock.contexts[0] as AgentApprovals;
+          const pending = approvals.request({ sessionId, title: "需要确认", options: [
+            { optionId: "no", name: "拒绝", kind: "deny" },
+          ] }, runs[0].signal);
+          await server!.executeCommand({ type: "agents.respond", id: snapshot()[0].id, optionId: "no" });
+          await pending;
+          expect(snapshot()).toHaveLength(0);
+          break;
+        }
         case "add": await queue({ action: "add", prompt: "新增" }); break;
         case "unknown receipt":
           await queue(select(other, { kind: "steer", turnId: state().turn!.id }));

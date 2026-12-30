@@ -65,6 +65,10 @@ export function PromptQueue({ session, connected, canSend, allowImages, beginSen
     session.status === "running" && !!session.turn && session.turn.id === editor.turnId &&
     editor.settingsRevision === settingsRevision && editor.sessionVersion === session.updatedAt &&
     (allowImages || !items.some(q => q.imageCount));
+  useLayoutEffect(() => {
+    if (editor?.editToken && (approval || !connected || !canSend || editor.connectionId !== connectionId))
+      setEditor({ ...editor, editToken: undefined, resume: false });
+  }, [editor, approval, connected, canSend, connectionId]);
   const perform = async (operation: Operation) => {
     if (!connected || (busy && operation.action !== "view") || submitting.current) return;
     const started = generation.current;
@@ -116,7 +120,8 @@ export function PromptQueue({ session, connected, canSend, allowImages, beginSen
   };
   const list = !!items.length && <section className="prompt-queue" aria-label="待发消息">
     <header><ListOrdered size={14}/><strong>待发消息 · {items.length}</strong>
-      <span>{status}</span>
+      {/* The foreground dialog already announces queue updates. */}
+      <span role={preview || editor ? undefined : "status"}>{status}</span>
       <div className="spacer"/>
       <button title={status} disabled={!connected || paused && (busy || !canSend || unconfirmed)}
         onClick={event => { if (event.detail <= 1) togglePaused(); }}>
@@ -164,7 +169,8 @@ export function PromptQueue({ session, connected, canSend, allowImages, beginSen
     {editor && <Modal title="编辑待发消息" width={510} close={() => cancel()}>
       <div className="form-body">
         <p className="modal-sub" role="status">{stale ? "原消息或队列已变化，无法保存。可复制编辑内容后关闭。" :
-          (canContinue ? "本次编辑已临时暂停队列。" : status + "。") + (editor.images ? "保留原有 " + editor.images + " 张图片。" : "")}</p>
+          (canContinue ? "本次编辑已临时暂停队列。" : pauseReason === "edit" && !unconfirmed
+            ? "队列已暂停，需手动继续。" : status + "。") + (editor.images ? "保留原有 " + editor.images + " 张图片。" : "")}</p>
         <textarea rows={6} data-autofocus aria-label="待发消息内容" value={editor.text} readOnly={busy || stale}
           onChange={e => setEditor({ ...editor, text: e.target.value })}
           onKeyDown={e => {
@@ -177,6 +183,7 @@ export function PromptQueue({ session, connected, canSend, allowImages, beginSen
             onChange={() => setEditor({ ...editor, resume: false })}/>保持暂停</label>
           {canContinue && <label><input type="radio" name="queue-after-edit" checked={editor.resume}
             onChange={() => setEditor({ ...editor, resume: true })}/>继续原队列</label>}
+          {canContinue && editor.resume && <span>按 Esc 或关闭窗口仍保持暂停</span>}
         </fieldset>}
         {error && <p className="error-text" role="alert">{error}</p>}
         <footer>

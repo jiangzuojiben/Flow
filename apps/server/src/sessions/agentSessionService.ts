@@ -596,6 +596,14 @@ export class AgentSessionService {
     return { receipt, approvals };
   }
 
+  invalidateQueueEditsForApprovals() {
+    // Resolving a question must not revive an earlier permission to resume.
+    for (const { sessionId } of this.adapters.approvals.list()) {
+      const turn = this.activeTurns.get(sessionId);
+      if (turn) turn.queueEdit = undefined;
+    }
+  }
+
   async manageQueue(sessionId: string, operation: QueueOperation) {
     const session = this.store.getAgentSession(sessionId);
     if (this.stopping || !session || session.surface !== "chat" || session.activeTerminalId) throw new Error("请先打开对应的聊天。");
@@ -619,12 +627,15 @@ export class AgentSessionService {
     // A temporary pause belongs to one live turn and one connected editor.
     // Its token never enters the snapshot, event log or persistent database.
     const working = !!running && !running.controller.signal.aborted;
+    const edit = running?.queueEdit;
+    const resumingEdit = (operation.action === "save" || operation.action === "cancel") && operation.resume === true;
+    if (operation.action === "cancel" && !resumingEdit &&
+        (!edit || edit.token !== operation.editToken || edit.id !== operation.id)) return {};
     const canContinue = (connectionId: string) => working && session.status === "running" &&
       this.events.isConnected(connectionId) && running.settingsRevision === this.adapters.settings.settings.revision &&
       !this.adapters.approvals.list().some(request => request.sessionId === sessionId);
     const { pausedForEdit, ...result } = this.writerTransaction(() => {
-      if ((operation.action === "save" || operation.action === "cancel") && operation.resume === true) {
-        const edit = running?.queueEdit;
+      if (resumingEdit) {
         const current = this.store.getAgentSession(sessionId);
         if (!edit || edit.token !== operation.editToken || edit.id !== operation.id || !canContinue(edit.connectionId) ||
             !current || current.updatedAt !== edit.sessionVersion || current.surface !== "chat" || current.activeTerminalId ||
@@ -634,14 +645,14 @@ export class AgentSessionService {
         if (current.botId) assertBotPolicy(requireProjectBot(this.store, current.botId, current.projectId), current.policy);
       }
       return changeQueue(this.store, sessionId, operation, working);
-    });
+    }, resumingEdit ? session : undefined);
     if (running && operation.action === "edit") {
       const connectionId = operation.connectionId;
       running.queueEdit = pausedForEdit && connectionId && canContinue(connectionId)
         ? { id: operation.id, connectionId, token: randomUUID(), sessionVersion: session.updatedAt } : undefined;
       return { ...result, editToken: running.queueEdit?.token };
     }
-    if (running && operation.action !== "edit") running.queueEdit = undefined;
+    if (running) running.queueEdit = undefined;
     if (operation.action === "resume" && !running) await this.startNext(sessionId);
     return result;
   }

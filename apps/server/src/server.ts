@@ -232,6 +232,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   syncQuotas = () => quotas.sync();
   const turnFeed: TurnFeed = new TurnFeed(id => sessions.readTurn(id));
   const approvals = new AgentApprovals(() => {
+    sessions.invalidateQueueEditsForApprovals();
     publishAgents();
     turnFeed.refresh();
   });
