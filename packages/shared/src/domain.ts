@@ -638,6 +638,7 @@ export interface LocalTempTicketRecord {
   worktreeId?: string;
   branch?: string;
   sessionId?: string;
+  attachments?: TicketAttachmentMeta[];
   linkedFormalTicketId?: string;
   /** Short IDs can coincide in the local Git pool and on different Hubs. */
   linkedFormalCreatedAt?: string;
@@ -1003,6 +1004,15 @@ export interface EpicGitStatusSnapshot {
   blockReason?: string;
 }
 
+export interface TicketLinkedTempRef {
+  tempId: string;
+  reporter: string;
+  originKey?: string;
+  branch?: string;
+  title?: string;
+  summary?: string;
+}
+
 export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" | "acceptance"> {
   id: string;
   epicId: string;
@@ -1011,7 +1021,7 @@ export interface TeamTicketRecord extends Omit<TicketSplitDraftItem, "tempKey" |
   acceptance: TicketChecklistItem[];
   comments?: TicketCommentRecord[];
   attachments?: TicketAttachmentMeta[];
-  linkedTempRef?: { tempId: string; reporter: string; originKey?: string };
+  linkedTempRef?: TicketLinkedTempRef;
   worktreeId?: string;
   branch?: string;
   sessionId?: string;

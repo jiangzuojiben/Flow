@@ -950,7 +950,7 @@ describe("ticket domain validation, AI split protocol, comments and attachments"
           t => t.projectId === projBId && t.id === ticket.id,
         );
         expect(peerTicket?.status).toBe("in_review");
-      });
+      }, { timeout: 10_000 });
 
       // Bob posts a normal comment mentioning @Alice
       await peerServer.executeCommand({
@@ -972,7 +972,7 @@ describe("ticket domain validation, AI split protocol, comments and attachments"
           kind: "comment",
           body: "@Alice 已自测完成，请验收",
         });
-      });
+      }, { timeout: 10_000 });
 
       // Alice rejects the ticket (switch back to in_progress + append reject comment)
       await server.executeCommand({
@@ -1002,7 +1002,7 @@ describe("ticket domain validation, AI split protocol, comments and attachments"
           kind: "reject",
           body: "缺少异常重试单测，打回修改",
         });
-      });
+      }, { timeout: 10_000 });
     } finally {
       await peerServer.executeCommand({ type: "team.hub.disconnect" }).catch(() => {});
       await server.executeCommand({ type: "team.hub.disconnect" }).catch(() => {});

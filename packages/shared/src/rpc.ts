@@ -771,6 +771,7 @@ export type FlowCommand =
       status?: Exclude<LocalTempTicketRecord["status"], "done">;
       startLocalFix?: boolean;
       providerId?: AgentProviderId;
+      attachments?: TicketAttachmentInput[];
     }
   | {
       type: "ticket.temp.update";
@@ -781,6 +782,8 @@ export type FlowCommand =
       kind?: TicketKind;
       priority?: TicketPriority;
       status?: LocalTempTicketRecord["status"];
+      addAttachments?: TicketAttachmentInput[];
+      removeAttachmentIds?: string[];
     }
   | { type: "ticket.temp.delete"; projectId: string; tempTicketId: string }
   | {
@@ -804,6 +807,8 @@ export type FlowCommand =
       verifyCommand?: string;
       uiVerify?: TicketUiVerifySlot;
       attachments?: TicketAttachmentInput[];
+      /** Optional subset of Demo attachment IDs to inherit; omit to inherit all. */
+      inheritAttachmentIds?: string[];
     }
   | { type: "ticket.attachment.read"; projectId: string; ticketId: string; attachmentId: string }
   | {

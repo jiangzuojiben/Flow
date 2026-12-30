@@ -29,7 +29,7 @@ export function legacyChatText(
   const text = botPrompt && content.startsWith(botPrompt + "\n\n")
     ? content.slice(botPrompt.length + 2).trim() : content;
   if (text !== content && known(text)) return text;
-  if (!/^\[(?:Flow (?:单子驱动工作流（软约束）|当前状态提示|单子执行上下文|本地临时单上下文)\]|项目共享记忆规则 · )/.test(text))
+  if (!/^\[(?:Flow (?:单子驱动工作流（软约束）|当前状态提示|单子执行上下文|本地临时单上下文|本地 Demo 单上下文)\]|项目共享记忆规则 · )/.test(text))
     return content;
   // Bound suffix comparisons on pasted logs or tickets with many paragraphs.
   let remaining = 16;
