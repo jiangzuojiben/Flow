@@ -365,7 +365,7 @@ export function split(direction: Direction) {
 }
 export function focusActiveSurface() {
   const pane = document.querySelector(".pane.focused");
-  const fields = pane?.querySelectorAll<HTMLElement>('.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"]');
+  const fields = pane?.querySelectorAll<HTMLElement>('.timeline-wrap .inline-find input,.composer-wrap[data-compact] .agent-approval,.composer textarea,.cm-content,.xterm-helper-textarea,input[aria-label="网址"]');
   const field = Array.from(fields ?? []).find(field => field.getClientRects().length);
   (field ?? pane?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]'))?.focus();
 }

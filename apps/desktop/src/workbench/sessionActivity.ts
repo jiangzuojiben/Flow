@@ -1,12 +1,15 @@
 import type { AppStateSnapshot } from "@flow/shared";
 import { completionKinds } from "./notificationEvents";
+import { requestKey } from "./pendingDrafts";
 import type { SessionRow } from "./sessionRows";
 
-type Update = { label: "失败" | "已完成" | "待处理" | "已撤回" | "已处理" | "已处理或撤回"; time: number };
+export type ReplyState = "正在核对" | "已处理" | "已失效" | "结果未核实";
+type Update = { label: "失败" | "已完成" | "待处理" | "已撤回" | "已处理或撤回" | ReplyState; time: number };
 type History = {
   result?: Update;
   request?: Update;
-  pending?: string;
+  pending?: string[];
+  checking?: string;
 };
 export type SessionActivity = { seq: number; items: Map<string, History> };
 
@@ -16,12 +19,17 @@ const key = (kind: string, project: string, tree: string, id: string) => JSON.st
 const timeOf = (date?: string) => date && Date.parse(date) || 0;
 
 export function collectSessionActivity(previous: SessionActivity | undefined, snap: AppStateSnapshot,
-  now = Date.now()): SessionActivity {
+  now = Date.now(), replies: ReadonlyMap<string, ReplyState> = new Map()): SessionActivity {
   const seq = snap.recentEvents[0]?.seq ?? 0;
   if (previous && seq < previous.seq) return previous;
   const items = new Map<string, History>();
   const sources = new Map<string, { id: string; projectId: string }>();
-  const requests = new Map<string, { id: string; time: number }>();
+  const requests = new Map<string, { ids: string[]; time: number }>();
+  const pendingRequest = (id: string, token: string, time: number) => {
+    const pending = requests.get(id);
+    if (pending) pending.ids.push(token);
+    else requests.set(id, { ids: [token], time });
+  };
   for (const source of [...snap.agentSessions, ...snap.teamRooms]) {
     const room = "topic" in source;
     const kind = room ? "room" : "session";
@@ -70,9 +78,9 @@ export function collectSessionActivity(previous: SessionActivity | undefined, sn
     const history = items.get(id)!;
     const token = "gate:" + gate.id;
     if (gate.status === "needs_you") {
-      requests.set(id, { id: token, time: timeOf(gate.createdAt) });
+      pendingRequest(id, token, timeOf(gate.createdAt));
     } else {
-      const time = timeOf(gate.resolution?.resolvedAt) || (history.pending === token ? now : timeOf(gate.createdAt));
+      const time = timeOf(gate.resolution?.resolvedAt) || (history.pending?.includes(token) ? now : timeOf(gate.createdAt));
       if (time >= (history.request?.time ?? 0)) {
         history.request = { label: gate.status === "canceled" ? "已撤回" : "已处理", time };
       }
@@ -80,18 +88,27 @@ export function collectSessionActivity(previous: SessionActivity | undefined, sn
   }
   for (const approval of snap.agentApprovals ?? []) {
     const source = sources.get("session:" + approval.sessionId);
-    if (source) requests.set(source.id, { id: "agent:" + approval.id, time: now });
+    if (source) pendingRequest(source.id, requestKey(approval), now);
   }
   for (const [id, history] of items) {
     const pending = requests.get(id);
-    if (pending && (pending.id !== history.pending || history.request?.label !== "待处理")) {
+    if (pending && (pending.ids.length !== history.pending?.length ||
+        pending.ids.some((token, i) => token !== history.pending?.[i]) || history.request?.label !== "待处理")) {
       history.request = { label: "待处理", time: pending.time || now };
+      history.checking = undefined;
     } else if (!pending && history.pending && history.request?.label === "待处理") {
-      // The ephemeral agent API doesn't distinguish a reply from withdrawal.
+      // A socket update can precede the reply to our own HTTP command.
+      const local = history.pending.find(token => replies.has(token));
+      const label = local && replies.get(local);
       const finished = history.result !== previous?.items.get(id)?.result ? history.result : undefined;
-      history.request = { label: "已处理或撤回", time: finished?.time ?? now };
+      history.request = { label: label || "已处理或撤回", time: finished?.time ?? now };
+      history.checking = label === "正在核对" ? local : undefined;
+    } else if (history.checking && history.request?.label === "正在核对") {
+      const label = replies.get(history.checking) ?? "结果未核实";
+      history.request = { ...history.request, label };
+      if (label !== "正在核对") history.checking = undefined;
     }
-    history.pending = pending?.id;
+    history.pending = pending?.ids;
     if (!history.result && !history.request) items.delete(id);
   }
   return { seq, items };

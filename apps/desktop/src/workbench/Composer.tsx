@@ -34,8 +34,9 @@ import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
 import { AccountWarning, ContextUsage } from "./ContextUsage";
 import { quotaFor } from "./accountQuota";
-import { AgentPrompt } from "./AgentPrompt";
+import { PromptDock } from "./PromptDock";
 import { useNoticeTarget } from "./notifications";
+import { currentApproval } from "./sessionRequests";
 import { PromptQueue } from "./PromptQueue";
 import { SendNowButton } from "./SendNowButton";
 import { useReviews } from "./review";
@@ -49,10 +50,13 @@ import { useComposerCatalog } from "./useComposerCatalog";
 import { useFileMatches } from "./useFiles";
 import { fileLocation } from "./fileSearch";
 
-type Props = { wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean };
+type Props = {
+  wt: WorktreeRecord; chat: AgentSessionRecord | DraftTab; focused: boolean;
+  beginSend?: () => (() => void) | undefined;
+};
 const retryHint = "未收到发送结果，草稿已保留。直接重试会核对同一条消息。";
 
-export function Composer({ wt, chat, focused }: Props) {
+export function Composer({ wt, chat, focused, beginSend }: Props) {
   const snapshot = useFlowStore(s => s.snapshot);
   const connected = useFlowStore(s => s.connected);
   const prompt = useBuffers(s => s.prompts[chat.id] ?? blankPrompt);
@@ -99,8 +103,7 @@ export function Composer({ wt, chat, focused }: Props) {
   const permissions = agentPermissions(providerId, "chat").filter(p => !bot || botAllowsPolicy(bot, p));
   const unsupportedPolicy = !permissions.includes(chat.policy);
   const target = useNoticeTarget(s => s.target && "sessionId" in s.target && s.target.sessionId === chat.id ? s.target : undefined);
-  const approval = (target && snapshot.agentApprovals?.find(item => item.sessionId === chat.id && item.id === target.id))
-    ?? snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
+  const approval = currentApproval(snapshot, chat.id, target);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
   const previewOnly = prompt.attachments.some(a => a.media && !a.text && !a.stagedPath);
   const incomplete = prompt.attachments.some(a => a.unavailable);
@@ -143,16 +146,12 @@ export function Composer({ wt, chat, focused }: Props) {
     if (window.flowDesktop?.getHostname) void window.flowDesktop.getHostname().then(setHost).catch(() => {});
   }, []);
   useEffect(() => {
-    if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
+    if (!focused || input.current?.closest(".chat")?.querySelector(".inline-find") || document.querySelector("dialog[open], .popup")) return;
+    const dock = input.current?.closest(".composer-wrap");
+    const prompt = dock?.querySelector<HTMLElement>(".agent-approval");
+    if (prompt?.contains(document.activeElement)) return;
+    (prompt && dock?.hasAttribute("data-compact") ? prompt : input.current)?.focus({ preventScroll: true });
   }, [focused, chat.id]);
-  useEffect(() => {
-    if (!focused || !target || approval?.id !== target.id) return;
-    // Focus the prompt itself, never an action that Enter could approve.
-    const frame = requestAnimationFrame(() => {
-      input.current?.closest(".composer-wrap")?.querySelector<HTMLElement>(".agent-approval")?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [focused, target, approval?.id]);
   useEffect(() => { setIndex(0); }, [token, wt.id, chat.id, chat.providerId]);
   useEffect(() => {
     suggestions.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
@@ -264,6 +263,7 @@ export function Composer({ wt, chat, focused }: Props) {
         return;
       }
       const previous = queueRequest(prompt);
+      const follow = !queued || sendNow ? beginSend?.() : undefined;
       if (queued || previous) {
         const requestId = previous ?? reserveQueueRequest(prompt);
         const result = await flow().dispatchCommand({
@@ -275,11 +275,15 @@ export function Composer({ wt, chat, focused }: Props) {
         if (previous && flow().lastError === retryHint) flow().clearError();
         if (result.deliveryError) fail(result.deliveryError);
         if (result.duplicate) notice("这条消息已提交，请查看聊天记录或待发队列。");
-      } else await flow().dispatchCommand({
-        type: "session.send", sessionId: id, prompt: content, images, reviewRefs,
-        ...(providerId === "codex" && { nativeQuestions: true }),
-        ...(showPredictions && desk().prefs.sampleCodexSuggestions && providerId === "codex" && { sampleSuggestion: true }),
-      });
+        if (!result.deliveryError && !result.duplicate) follow?.();
+      } else {
+        await flow().dispatchCommand({
+          type: "session.send", sessionId: id, prompt: content, images, reviewRefs,
+          ...(providerId === "codex" && { nativeQuestions: true }),
+          ...(showPredictions && desk().prefs.sampleCodexSuggestions && providerId === "codex" && { sampleSuggestion: true }),
+        });
+        follow?.();
+      }
       if (useBuffers.getState().prompts[id] === prompt) {
         useBuffers.getState().setPrompt(id, blankPrompt);
         setCursor(0);
@@ -355,12 +359,10 @@ export function Composer({ wt, chat, focused }: Props) {
       <button className="underline" disabled={!text} onClick={() => copyText(text)}>复制正文</button>
     </div>
   </div>;
-  return <div className="composer-wrap">
-    {approval && <AgentPrompt key={approval.id} request={approval} provider={chat.providerId}
-      onResolved={() => {
-        if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
-      }}/>}
-    {!draft && <PromptQueue session={chat} connected={connected} canSend={!revoked && !unavailable && !unsupportedPolicy} allowImages={allowImages}/>}
+  return <PromptDock request={approval} provider={chat.providerId} session={draft ? undefined : chat}
+    input={input} focused={focused} hasDraft={hasContent || !!prompt.quotes?.length}>
+    {!draft && <PromptQueue session={chat} connected={connected} canSend={!revoked && !unavailable && !unsupportedPolicy}
+      allowImages={allowImages} beginSend={beginSend}/>}
     <DraftWarning id={chat.id}/>
     {revoked && <div className="composer-alert">当前项目已无法使用这个 Bot，请新建聊天。</div>}
     {providerId !== chat.providerId && <div className="composer-alert" role="status">
@@ -478,5 +480,5 @@ export function Composer({ wt, chat, focused }: Props) {
         <Action icon={<CircleHelp/>} shortcut="help" onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
       </Popup>
     </div>
-  </div>;
+  </PromptDock>;
 }

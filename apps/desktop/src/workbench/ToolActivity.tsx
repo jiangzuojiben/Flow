@@ -12,15 +12,12 @@ import { fail, flow, notice, openFileAt, showChange } from "./actions";
 import { fileLocation } from "./fileSearch";
 import { fileLink } from "./fileLink";
 import { IconButton } from "./ui";
+import { toolGroups, toolSummary } from "./toolSummary";
+import type { TimelineHit } from "./timelineSearch";
+
+export { toolLabel } from "./toolSummary";
 
 const actionNames = { read: "读取", update: "修改", add: "新增", delete: "删除" };
-const names: Record<string, string> = {
-  shell: "运行命令", file_change: "更改文件", write_file: "写入文件", list_workspace: "浏览工作区",
-  todo_list: "任务进度", web_search: "网页搜索", mcp_tool_call: "MCP 工具",
-  webSearch: "网页搜索", mcpToolCall: "MCP 工具", dynamicToolCall: "调用工具", collabAgentToolCall: "智能体协作",
-  read: "读取文件", edit: "编辑文件", execute: "运行命令", search: "搜索", fetch: "获取内容",
-  Read: "读取", Write: "写入", Edit: "编辑", MultiEdit: "编辑", Bash: "运行命令",
-};
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
 const QUOTED_IMAGE_PATH_RE = /(["'`])((?:[A-Za-z]:[\\/]|\/|\.[\\/])?[^\s"'`\r\n&|;<>][^"'`\r\n&|;<>]*\.(?:png|jpe?g|webp))\1/gi;
 const IMAGE_PATH_RE = /(?:^|[\s"'`(,=:[{])((?:[A-Za-z]:[\\/]|\/|\.[\\/])?[A-Za-z0-9_.\u4e00-\u9fff-]+(?:[\\/][A-Za-z0-9_.\u4e00-\u9fff-]+)*\.(?:png|jpe?g|webp))(?=$|[\s"'`),:;\]}!?])/gi;
@@ -99,12 +96,13 @@ export function extractToolImages(tools: SessionToolEvent[], rootPath?: string):
 // Native details keep their own state while mounted. Restore it by message and
 // tool ID after a window change, even if a tool moved into the earlier group.
 export function activityState(expanded: Set<string>, messageId: string) {
-  return (name: string) => {
+  return (name: string, reveal = false) => {
     const key = JSON.stringify([messageId, name]);
     return {
-      open: expanded.has(key),
+      open: reveal || expanded.has(key),
       onToggle(event: ToggleEvent<HTMLDetailsElement>) {
-        if (event.target !== event.currentTarget) return;
+        // Programmatically opening a hit must not overwrite the user's choice.
+        if (event.target !== event.currentTarget || reveal) return;
         if (event.currentTarget.open) expanded.add(key);
         else expanded.delete(key);
       },
@@ -113,17 +111,14 @@ export function activityState(expanded: Set<string>, messageId: string) {
 }
 export type Details = ReturnType<typeof activityState>;
 
-export function toolLabel(tool: SessionToolEvent) {
-  return Object.hasOwn(names, tool.name) ? names[tool.name] : tool.name;
-}
-
-function Tool({ tool, wt, details }: { tool: SessionToolEvent; wt?: Checkout; details: Details }) {
-  const label = toolLabel(tool);
+function Tool({ tool, wt, details, hit }: { tool: SessionToolEvent; wt?: Checkout; details: Details; hit?: TimelineHit }) {
+  const part = hit?.toolId === tool.id ? hit.part : undefined;
   const Icon = tool.name === "todo_list" ? ListChecks : ["shell", "Bash", "execute"].includes(tool.name) ? Terminal :
     tool.files?.length || ["read", "Read", "edit", "Edit"].includes(tool.name) ? FileCode : Wrench;
-  return <details className="activity-detail" data-tool-state={tool.status} {...details("tool:" + tool.id)}>
+  return <details className="activity-detail" data-tool-state={tool.status} data-tool-id={tool.id}
+    data-tool-hit={part} {...details("tool:" + tool.id, part === "output")}>
     <summary>
-      <Icon size={13}/><span className="truncate" title={tool.summary}>{label}{tool.summary && label !== tool.summary && " · " + tool.summary}</span>
+      <Icon size={13}/><span className={part === "summary" ? "tool-match" : "truncate"} title={tool.summary}>{toolSummary(tool)}</span>
       {tool.status === "running" ? <span className="tool-running" role="img" aria-label="进行中"/> :
         tool.status === "error" ? <CircleAlert className="danger" size={13}/> : <Check size={13}/>}
     </summary>
@@ -327,26 +322,36 @@ export function ToolActivity({
   wt,
   details,
   sessionId,
+  hit,
 }: {
   tools: SessionToolEvent[];
   wt?: Checkout;
   details: Details;
   sessionId?: string;
+  hit?: TimelineHit;
 }) {
   const detectedImages = useMemo(() => extractToolImages(tools, wt?.path), [tools, wt?.path]);
   if (!tools.length) return null;
-  // A long-lived plan or command stays visible as newer tools finish.
-  const recent: SessionToolEvent[] = [], earlier: SessionToolEvent[] = [];
-  tools.forEach((tool, i) => {
-    (tools.length <= 4 || i >= tools.length - 2 || tool.status === "running" ? recent : earlier).push(tool);
-  });
+  const { earlier, recent } = toolGroups(tools);
   const errors = earlier.filter(t => t.status === "error").length;
+  const renderTool = (tool: SessionToolEvent) => <Tool key={tool.id} tool={tool} wt={wt} details={details} hit={hit}/>;
   return <>
-    {recent.length < tools.length && <details className="activity-detail earlier-tools" {...details("earlier")}>
-      <summary>此前的 {tools.length - recent.length} 个操作{errors > 0 && <span className="danger"> · {errors} 个失败</span>}</summary>
-      {earlier.map(t => <Tool key={t.id} tool={t} wt={wt} details={details}/>)}
+    {earlier.length > 0 && <details className="activity-detail earlier-tools"
+      {...details("earlier", !!hit && earlier.some(tool => tool.id === hit.toolId))}>
+      <summary>此前的 {earlier.length} 个操作{errors > 0 && <button type="button" className="danger tool-failures"
+        aria-label={errors + " 个失败，定位首个失败操作"} title="定位到首个失败操作" onClick={event => {
+          event.preventDefault();
+          const group = event.currentTarget.closest("details")!;
+          const failed = group.querySelector<HTMLDetailsElement>('[data-tool-state="error"]');
+          if (!failed) return;
+          group.open = failed.open = true;
+          failed.querySelector("summary")?.focus({ preventScroll: true });
+          const view = group.closest<HTMLElement>(".timeline");
+          if (view) view.scrollTop += failed.getBoundingClientRect().top - view.getBoundingClientRect().top - 72;
+        }}> · {errors} 个失败</button>}</summary>
+      {earlier.map(renderTool)}
     </details>}
-    {recent.map(t => <Tool key={t.id} tool={t} wt={wt} details={details}/>)}
+    {recent.map(renderTool)}
     {wt && detectedImages.length > 0 && <ToolImageFilmstrip entries={detectedImages} wt={wt} sessionId={sessionId}/>}
   </>;
 }

@@ -4,6 +4,7 @@ import type {
   WorkspaceStage, WorktreeRecord,
 } from "@flow/shared";
 import type { ConversationNotice } from "../types/desktop";
+import { sessionRequests, type SessionRequest } from "./sessionRequests";
 
 export const stageLabels: Record<WorkspaceStage, string> = {
   todo: "待办", "in-progress": "进行中", "in-review": "评审中", completed: "已完成",
@@ -56,6 +57,7 @@ export type WorkspaceItem = {
   runningCount: number;
   runningBreakdown: RunningBreakdown;
   failed: boolean;
+  requests: SessionRequest[];
   decision?: ConversationNotice;
   unread: boolean;
   pending: boolean;
@@ -96,16 +98,17 @@ function timestamp(value?: string) {
 function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) {
   const pins = new Set(pinned);
   const messages = new Set(unread);
-  const approvals = new Map(snap.agentApprovals?.map(a => [a.sessionId, a]));
-  const gates = new Map(snap.decisionGates?.filter(g => g.status === "needs_you")
-    .map(g => [[g.projectId, g.sourceType, g.sourceId].join("/"), g.id]));
+  const requests = sessionRequests(snap);
+  const waiting = new Set<string>();
   const projects = new Map(snap.projects.map(project => [project.id, project]));
   const items = new Map<string, WorkspaceItem>();
   for (const wt of snap.worktrees) {
     const project = projects.get(wt.projectId);
     if (!project) continue;
     items.set(wt.id, {
-      wt, project, sessions: [], rooms: [], terminals: [], pinned: pins.has(wt.id), unread: false, pending: false,
+      wt, project, sessions: [], rooms: [], terminals: [], pinned: pins.has(wt.id), unread: false, requests: [],
+      get pending() { return this.requests.length > 0; },
+      get decision() { return this.requests[0]?.target; },
       runningCount: 0, followUp: false,
       runningBreakdown: { sessions: 0, rooms: 0, pipelines: 0, epics: 0 },
       failed: false,
@@ -118,11 +121,11 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     const row = items.get(source.worktreeId);
     if (!row || source.projectId !== row.project.id) return;
     row.activity = Math.max(row.activity, timestamp(source.updatedAt));
-    const gate = (id: string) => gates.get([row.project.id, type, id].join("/"));
-    const id = gate(source.id) ?? (arenaGroupId && gate(arenaGroupId));
-    if (id) {
-      row.pending = true;
-      row.decision ??= { kind: "gate", id, worktreeId: row.wt.id };
+    for (const request of requests(source, type, arenaGroupId)) {
+      if (type === "session") waiting.add(source.id);
+      // Several plans may point at the same arena decision.
+      if (arenaGroupId && row.requests.some(r => r.gate?.id === request.gate?.id)) continue;
+      row.requests.push(request);
     }
     return row;
   }
@@ -131,12 +134,8 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     if (!row) continue;
     row.sessions.push(session);
     row.unread ||= messages.has(session.id);
-    const approval = approvals.get(session.id);
-    if (approval) {
-      row.pending = true;
-      row.decision = { kind: approval.questions ? "question" : "approval", id: approval.id,
-        sessionId: session.id, worktreeId: row.wt.id };
-    } else if (session.status === "running") {
+    if (waiting.has(session.id)) continue;
+    if (session.status === "running") {
       row.runningCount++;
       row.runningBreakdown.sessions++;
     } else if (session.status === "error") {
@@ -168,7 +167,7 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     if (run.status !== "running") continue;
     // While the runner waits for a turn, the session already accounts for its activity or approval.
     const active = run.activeSessionId && row.sessions.find(s => s.id === run.activeSessionId);
-    if (active && (active.status === "running" || active.status === "waiting_gate" || approvals.has(active.id))) continue;
+    if (active && (active.status === "running" || active.status === "waiting_gate" || waiting.has(active.id))) continue;
     row.runningCount++;
     row.runningBreakdown.epics++;
   }

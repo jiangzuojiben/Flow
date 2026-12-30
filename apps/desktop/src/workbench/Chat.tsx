@@ -1,4 +1,4 @@
-import { createContext, lazy, memo, Suspense, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, lazy, memo, Suspense, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
@@ -15,17 +15,22 @@ import { type DraftTab, providerNames } from "./tabs";
 import { SurfaceSwitch } from "./SurfaceSwitch";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
+import { DecisionHistory, DecisionList, useMessageDecisions, type DecisionGroup } from "./DecisionHistory";
 import { ChatForks, ForkAction, ForkOrigin } from "./ChatFork";
 import { SelectionReply } from "./SelectionReply";
-import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
+import { hasTimelineSelection, type TimelineMemory, useTimelineMemory, useTimelineWindow } from "./useTimelineWindow";
+import { timelineSearch, type TimelineHit } from "./timelineSearch";
 import { activityState, ToolActivity } from "./ToolActivity";
 import { Thinking, TurnStatus } from "./TurnStatus";
 import { checkLimits, imageSource } from "./attachments";
 import { openDispatch } from "./notifications";
 import { ChatMedia } from "./ChatMedia";
 import { UserAttachmentStrip } from "./AttachmentChips";
+import "./timeline.css";
 
-const Reply = lazy(() => import("./Reply"));
+// Moving between occurrences and refreshing tool state leave the Markdown
+// unchanged. Preserve its text nodes (and any live selection) in those cases.
+const Reply = memo(lazy(() => import("./Reply")));
 
 function Images({ messageId, heights }: { messageId: string; heights: Map<string, number> }) {
   const element = useRef<HTMLDivElement>(null);
@@ -157,21 +162,21 @@ export function RewindDialog({ message, worktreeId, close }: {
 
 export type DisplayMessage = SessionMessageRecord & { author?: { name: string; bot?: RoleBotRecord } };
 type Checkout = Pick<WorktreeRecord, "id" | "path" | "projectId">;
-const Message = memo(function Message({ message, highlighted, wt, memory }: {
-  message: DisplayMessage; highlighted: boolean; wt?: Checkout; memory: TimelineMemory;
+const Message = memo(function Message({ message, hit, wt, memory, decisions }: {
+  message: DisplayMessage; hit?: TimelineHit; wt?: Checkout; memory: TimelineMemory; decisions?: DecisionGroup;
 }) {
   const user = message.role === "user";
   const rewind = useContext(RewindContext);
-  if (message.role === "system") return <p data-message={message.id} className={"room-note" + (highlighted ? " found" : "")}>{message.content}</p>;
+  if (message.role === "system") return <p data-message={message.id} className={"room-note" + (hit ? " found" : "")}>{message.content}</p>;
   const details = activityState(memory.expanded, message.id);
-  return <article className={`message ${user ? "from-user" : "from-agent"} ${highlighted ? "found" : ""}`}
-    data-message={message.id} data-status={message.status}>
+  return <article className={`message ${user ? "from-user" : "from-agent"} ${hit ? "found" : ""}`}
+    data-message={message.id} data-status={message.status} data-find-part={hit?.part}>
     {!user && message.author && <div className="room-author">
       <Avatar bot={message.author.bot} size={22}/>{message.author.name}
     </div>}
     {message.status === "streaming" && <TurnStatus message={message}/>}
     <Thinking message={message} details={details}/>
-    <ToolActivity wt={wt} tools={message.toolEvents} details={details} sessionId={message.sessionId}/>
+    <ToolActivity wt={wt} tools={message.toolEvents} details={details} sessionId={message.sessionId} hit={hit}/>
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
     {message.content && <div className={"message-body " + message.status}>
@@ -179,6 +184,7 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
         <Reply content={message.content} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
       </Suspense>}
     </div>}
+    {decisions && <DecisionList group={decisions} details={details} reveal={hit?.part === "decision"}/>}
     {message.status === "aborted" && <div className="turn-status">已停止</div>}
     {(message.status !== "streaming" || !!message.content) && <div className="message-actions">
       {message.source === "cli_imported" && <span>来自 CLI</span>}
@@ -197,103 +203,139 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
   </article>;
 });
 
-export function Timeline({ messages, find, setFind, wt, focused, assistantName }: {
+type TimelineHandle = { beginSend: () => () => void };
+
+export function useChatTimeline(worktreeId: string, id: string) {
+  const server = useFlowStore(s => s.serverUrl);
+  const pane = useDesk(s => s.layouts[worktreeId]?.groups.find(group => group.active === id)?.paneId);
+  const memory = useTimelineMemory(JSON.stringify([server, worktreeId, pane, id]));
+  const [find, setFind] = useState(!!memory.search);
+  const handle = useRef<TimelineHandle>(null);
+  return { memory, find, setFind, handle };
+}
+
+const findScope = "查找消息正文、工具命令与摘要、已保存的输出预览和本机决定记录，不含原始日志";
+
+export function Timeline({ messages, find, setFind, wt, focused, assistantName, memory: saved, handle, session }: {
   messages: DisplayMessage[]; find: boolean; setFind: (value: boolean) => void; wt?: WorktreeRecord; focused?: boolean;
-  assistantName?: string;
+  assistantName?: string; memory?: TimelineMemory; handle?: Ref<TimelineHandle>; session?: AgentSessionRecord;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const field = useRef<HTMLInputElement>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
+  const local = useTimelineMemory();
+  const memory = saved ?? local;
   const checkout = useMemo(() => wt && { id: wt.id, path: wt.path, projectId: wt.projectId }, [wt?.id, wt?.path, wt?.projectId]);
   const conversation = wt && messages[0]?.sessionId;
-  const lastUser = messages.findLast(m => m.role === "user")?.id;
-  const previousUser = useRef(lastUser);
   const target = useMessageTarget(s => s.target);
   const [back, setBack] = useState<NonNullable<typeof target>["back"]>();
   const server = useFlowStore(s => s.serverUrl);
-  const [search, setSearch] = useState({ query: "", index: 0 });
-  const { query, index } = search;
-  const matches = useMemo(() => {
-    const needle = query.toLowerCase();
-    return find && needle ? messages.filter(m => m.content.toLowerCase().includes(needle)) : [];
-  }, [messages, find, query]);
-  const highlighted = matches[index % matches.length]?.id;
-  // Repeating Enter should reveal even a single match again after manual scrolling.
-  const hit = useMemo(() => highlighted ? { id: highlighted, query: search.query } : undefined, [highlighted, search]);
-  const { first, end, before, after, jump, scrollToEnd, inspectActivity, onScroll, memory } =
-    useTimelineWindow(ref, messages, conversation, find, hit);
+  const [search, setSearch] = useState({ query: memory.search?.query ?? "", external: false });
+  const [cursor, setCursor] = useState(memory.search?.hit);
+  const { query } = search;
+  const decisions = useMessageDecisions(session);
+  const scan = useMemo(() => timelineSearch(find ? query : "", decisions), [find, query, decisions]);
+  const matches = useMemo(() => scan(messages), [scan, messages]);
+  const index = cursor ? matches.indexOf(cursor) : 0;
+  // A refresh can remove the selected occurrence. Wait for Enter instead
+  // of sending the reader to another message. Global Markdown snippets
+  // still have an explicit message to reveal even if their syntax is hidden.
+  const current = index >= 0 ? matches.at(index) : find && search.external ? cursor : undefined;
+  // Repeating Enter on a single result must still refresh its DOM Range.
+  const hit = useMemo(() => current && { ...current, query },
+    [search, current?.id, current?.part, current?.toolId, current?.occurrence]);
+  const { first, end, before, after, jump, unread, unreadCount, beginSend, scrollToEnd, inspectActivity, onScroll } =
+    useTimelineWindow(ref, messages, memory, find, hit, search);
+  useImperativeHandle(handle, () => ({ beginSend }));
+  useLayoutEffect(() => {
+    memory.search = find ? { query, hit: hit ?? cursor } : undefined;
+    if (hit && hit.occurrence !== cursor?.occurrence) setCursor(hit);
+  }, [memory, find, hit, query, cursor]);
   const closeFind = () => {
     setFind(false);
     setBack(undefined);
-    const target = ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)") ??
-      ref.current?.closest<HTMLElement>(".history-body");
-    target?.focus({ preventScroll: true });
+    const previous = previousFocus.current;
+    const target = previous?.isConnected && !previous.closest("[hidden]") ? previous :
+      ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer-wrap[data-compact] .agent-approval, .composer :is(textarea, .cm-content)") ??
+      ref.current?.closest<HTMLElement>(".history-body") ?? ref.current;
+    previousFocus.current = null;
+    if (focused !== false && ref.current && field.current?.parentElement?.contains(document.activeElement) &&
+      !hasTimelineSelection(ref.current)) target?.focus({ preventScroll: true });
   };
   useEffect(() => {
     if (!focused) return;
     const open = () => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && !active.closest(".inline-find") && ref.current?.closest(".chat")?.contains(active))
+        previousFocus.current = active;
       setFind(true);
-      field.current?.focus();
+      field.current?.focus({ preventScroll: true });
       field.current?.select();
     };
     window.addEventListener("flow:find", open);
     return () => window.removeEventListener("flow:find", open);
   }, [focused, setFind]);
   useEffect(() => {
-    if (!target || messages[0]?.sessionId !== target.conversationId) return;
-    const at = messages.filter(m => m.content.toLowerCase().includes(target.query.toLowerCase()))
-      .findIndex(m => m.id === target.messageId);
-    if (at < 0) return;
+    if (!target || focused === false || messages[0]?.sessionId !== target.conversationId ||
+      !messages.some(message => message.id === target.messageId)) return;
     setBack(target.back);
-    setSearch({ query: target.query, index: at });
+    previousFocus.current = ref.current?.closest<HTMLElement>(".history-body") ?? ref.current;
+    setSearch({ query: target.query, external: true });
+    setCursor({ id: target.messageId, part: "body", occurrence: 0 });
     setFind(true);
-    field.current?.focus();
+    field.current?.focus({ preventScroll: true });
     useMessageTarget.setState({ target: undefined });
-  }, [target, messages, setFind]);
-  useLayoutEffect(() => {
-    if (lastUser && previousUser.current !== lastUser) {
-      setFind(false);
-      scrollToEnd();
-    }
-    previousUser.current = lastUser;
-  }, [lastUser]);
+  }, [target, messages, setFind, focused]);
   const next = (direction: number) => {
-    if (matches.length) setSearch({ query, index: (index + direction + matches.length) % matches.length });
+    if (!matches.total) return;
+    setCursor(matches.at(index < 0 ? (direction > 0 ? 0 : -1) : index + direction));
+    setSearch({ query, external: false });
   };
   return <div className="timeline-wrap">
-    {find && <div className="inline-find">
-      <Search size={13}/><input ref={field} autoFocus value={query} placeholder="在聊天中查找" onChange={e => setSearch({ query: e.target.value, index: 0 })}
-        onKeyDown={e => {
-          if (inputMethodActive(e.nativeEvent)) return;
-          if (e.key === "Escape") { e.preventDefault(); closeFind(); }
-          if (e.key === "Enter") next(e.shiftKey ? -1 : 1);
+    {find && <div className="inline-find" role="search" aria-label="聊天查找"
+      onMouseDown={e => { if ((e.target as Element).closest("button")) e.preventDefault(); }}
+      onKeyDown={e => {
+        if (inputMethodActive(e.nativeEvent)) return;
+        if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeFind(); }
+        if (e.key === "Enter" && e.target === field.current) { e.preventDefault(); next(e.shiftKey ? -1 : 1); }
+      }}>
+      <Search size={13} aria-hidden/><input ref={field} autoFocus={focused !== false} value={query}
+        aria-label="在聊天中查找" aria-description={findScope} title={findScope} placeholder="在聊天中查找" onChange={e => {
+          setCursor(undefined);
+          setSearch({ query: e.target.value, external: false });
         }}/>
+      <span className="find-scope" title={findScope}>{decisions.size ? "正文、工具和决定" : "正文和工具"}</span>
       {back?.resume && back.resume.server === server && back.resume.conversationId === messages[0]?.sessionId &&
         <button type="button" className="find-back" aria-label="返回搜索结果" title="返回搜索结果"
-          onClick={() => { closeFind(); show(back); }}>
+          onClick={() => { setFind(false); setBack(undefined); show(back); }}>
           <ArrowLeft size={13} aria-hidden/><span>返回搜索结果</span>
         </button>}
-      <small>{matches.length ? (index % matches.length + 1) + "/" : ""}{matches.length}</small>
-      <IconButton label="上一个" onClick={() => next(-1)}><ArrowUp/></IconButton>
-      <IconButton label="下一个" onClick={() => next(1)}><ArrowDown/></IconButton>
+      <small role="status" aria-atomic="true">{matches.total ? (index + 1) + "/" : ""}{matches.total}</small>
+      <IconButton label="上一个" title="上一个 (Shift+Enter)" disabled={!matches.total} onClick={() => next(-1)}><ArrowUp/></IconButton>
+      <IconButton label="下一个" title="下一个 (Enter)" disabled={!matches.total} onClick={() => next(1)}><ArrowDown/></IconButton>
       <IconButton label="关闭查找" onClick={closeFind}><X/></IconButton>
     </div>}
-    <div ref={ref} role="log" aria-label="聊天记录" className="timeline" onScroll={onScroll}
+    <div ref={ref} role="log" tabIndex={-1} aria-label="聊天记录" className="timeline" onScroll={onScroll}
       onClickCapture={e => {
-        if ((e.target as Element).closest('.message:not([data-status="streaming"]) details:not([open]) > summary')) {
+        const target = e.target as Element;
+        if (target.closest('.message:not([data-status="streaming"]) details:not([open]) > summary, .tool-failures') ||
+          find && target.closest(".activity-detail > summary")) {
           inspectActivity();
         }
       }}>
       <div className="conversation">
         <div aria-hidden style={{ height: before }}/>
         {messages.slice(first, end).map(message => <Message key={message.id} wt={checkout}
-          message={message} memory={memory} highlighted={message.id === highlighted}/>)}
+          message={message} memory={memory} decisions={decisions.get(message.id)} hit={message.id === hit?.id ? hit : undefined}/>)}
         {after > 0 && <div aria-hidden style={{ height: after }}/>}
       </div>
     </div>
-    {jump && <IconButton label="回到底部" className="jump" onClick={() => {
-      if (find) closeFind();
-      scrollToEnd();
-    }}><ArrowDown/></IconButton>}
+    {jump && <IconButton label="回到底部" className={"jump" + (unread ? " has-new-messages" : "")}
+      title={unread ? unreadCount + " 条新消息，回到最新" : "回到底部"} aria-description={unread ? unreadCount + " 条新消息" : undefined}
+      onMouseDown={e => { if (find) e.preventDefault(); }} onClick={() => {
+        scrollToEnd();
+        if (find) field.current?.focus({ preventScroll: true });
+      }}><ArrowDown/>{unread && <span role="status">{unreadCount} 条新消息 · 回到最新</span>}</IconButton>}
     {conversation && <SelectionReply key={conversation} timeline={ref} messages={messages} assistantName={assistantName}/>}
   </div>;
 }
@@ -395,7 +437,7 @@ function ChatTicketBar({ wt, chat }: { wt: WorktreeRecord; chat: DraftTab | Agen
 export function Chat({ wt, chat, focused }: {
   wt: WorktreeRecord; chat: DraftTab | AgentSessionRecord; focused: boolean;
 }) {
-  const [find, setFind] = useState(false);
+  const timeline = useChatTimeline(wt.id, chat.id);
   const [rewind, setRewind] = useState<SessionMessageRecord>();
   const draft = "kind" in chat;
   const tab = draft ? chat : { id: chat.id, kind: "session" as const };
@@ -423,7 +465,7 @@ export function Chat({ wt, chat, focused }: {
         <SurfaceSwitch chat={chat} wtId={wt.id} menu/>
         {!draft && <>
           <Action icon={<RefreshCw/>} disabled={running} onClick={() => report(flow().syncSessionTranscript(chat.id))}>同步本地会话记录</Action>
-          <Action icon={<Search/>} disabled={!messages?.length} shortcut="find" onClick={() => setFind(true)}>在聊天中查找</Action>
+          <Action icon={<Search/>} disabled={!messages?.length} shortcut="find" onClick={() => timeline.setFind(true)}>在聊天中查找</Action>
           {chat.providerSessionId && <Action icon={<Copy/>} onClick={() => copyText(chat.providerSessionId!)}>复制会话 ID</Action>}
         </>}
         {bot && <Action icon={<Avatar bot={bot} size={15}/>} onClick={() => show({ type: "bot", bot })}>Bot 设置</Action>}
@@ -439,11 +481,12 @@ export function Chat({ wt, chat, focused }: {
       </div> : <ChatForks key={chat.id} session={draft ? undefined : chat}>
         <RewindContext.Provider value={!draft && connected && chat.surface === "chat" && !chat.activeTerminalId &&
           (chat.status === "idle" || chat.status === "error") ? setRewind : undefined}>
-          <Timeline messages={messages} wt={wt} focused={focused} find={find} setFind={setFind} assistantName={bot?.name ?? agent}/>
+          <Timeline messages={messages} wt={wt} focused={focused} {...timeline} session={draft ? undefined : chat} assistantName={bot?.name ?? agent}/>
         </RewindContext.Provider>
       </ChatForks>}
     {rewind?.sessionId === chat.id && <RewindDialog key={rewind.id} message={rewind} worktreeId={wt.id} close={() => setRewind(undefined)}/>}
+    {!draft && <DecisionHistory session={chat}/>}
     <ChatTicketBar wt={wt} chat={chat}/>
-    <Composer wt={wt} chat={chat} focused={focused}/>
+    <Composer wt={wt} chat={chat} focused={focused} beginSend={() => timeline.handle.current?.beginSend()}/>
   </div>;
 }

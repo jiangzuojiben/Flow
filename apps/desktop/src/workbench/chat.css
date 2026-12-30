@@ -567,7 +567,7 @@
 .message { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding-bottom: 12px; user-select: text; }
 .message.from-user { align-items: flex-end; }
 .message.found .message-body { outline: 2px solid var(--warning); border-radius: 8px; }
-::highlight(chat-hit) { color: light-dark(#523200, #ffe2a4); background: light-dark(#f2b92466, #865625); }
+::highlight(chat-hit) { color: #382500; background-color: #ffda80; text-shadow: none; }
 .message .message-body { line-height: 1.7; max-width: 100%; overflow-wrap: anywhere; }
 .from-user .message-body { max-width: 86%; background: var(--bubble); border-radius: 14px; padding: 8px 14px; white-space: pre-wrap; }
 .from-agent .message-body { color: var(--body); width: 100%; }

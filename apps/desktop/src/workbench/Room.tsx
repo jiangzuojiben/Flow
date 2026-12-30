@@ -4,7 +4,7 @@ import { ArrowUp, AtSign, Ellipsis, LoaderCircle, Plus, Search, Square, Trash2, 
 import { useFlowStore } from "../store/useFlowStore";
 import { createRoom, deleteRoom, desk, flow, overlayOpen, report, show } from "./actions";
 import { openActivitySidebar } from "./activity";
-import { Timeline, type DisplayMessage } from "./Chat";
+import { Timeline, useChatTimeline, type DisplayMessage } from "./Chat";
 import { blankPrompt, markSending, updatePrompt, useBuffers, useDesk, useSending } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { QuotePreview } from "./SelectionReply";
@@ -25,7 +25,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
   const { text, quotes } = prompt;
   const isolated = useDraftStatus(s => s.readError);
   const { chatFont, sendWithMod } = useDesk(s => s.prefs);
-  const [find, setFind] = useState(false);
+  const reader = useChatTimeline(wt.id, id);
   const sending = useSending(s => s.ids.has(id));
   const mode = useDesk(s => s.prefs.roomModes[id] ?? "all");
   const setMode = (next: typeof mode) => desk().configure({ roomModes: { ...desk().prefs.roomModes, [id]: next } });
@@ -48,7 +48,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
     if (connected) void flow().fetchRoomMessages(id);
   }, [connected, id]);
   useEffect(() => {
-    if (focused && !overlayOpen()) input.current?.focus();
+    if (focused && !reader.find && !overlayOpen()) input.current?.focus();
   }, [focused]);
   useEffect(() => { setIndex(0); }, [token]);
 
@@ -71,11 +71,13 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
     markSending(id, true);
     useBuffers.getState().setPrompt(id, blankPrompt);
     try {
+      const follow = reader.handle.current?.beginSend();
       const result = await flow().dispatchCommand({
         type: "team.room.send", roomId: id, message: text, triggerRounds: rounds, singleRound: mode === "single",
         quotes: quotes?.map(({ messageId, text }) => ({ messageId, text })),
       });
       useFlowStore.setState(s => ({ roomMessagesByRoom: { ...s.roomMessagesByRoom, [id]: result.messages } }));
+      follow?.();
     } catch (err) {
       if ((flow().roomMessagesByRoom[id]?.length ?? 0) === last && !useBuffers.getState().prompts[id]) {
         useBuffers.getState().setPrompt(id, prompt);
@@ -94,13 +96,13 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
           hint={bot.id === room.moderatorBotId ? "主持人" : providerNames[bot.providerId]} onClick={() => show({ type: "bot", bot })}>{bot.name}</Action>)}
       </Popup>
       <Popup label="群聊操作" trigger={<Ellipsis/>} align="end">
-        <Action icon={<Search/>} shortcut="find" onClick={() => setFind(true)}>在群聊中查找</Action>
+        <Action icon={<Search/>} shortcut="find" onClick={() => reader.setFind(true)}>在群聊中查找</Action>
         {room.deliverableSummary && <Action icon={<Users/>} onClick={() => show({ type: "handoff", source: { id } })}>交接群聊总结</Action>}
         <Action icon={<Plus/>} onClick={createRoom}>新建群聊</Action>
         <Action icon={<Trash2/>} disabled={running} danger onClick={() => deleteRoom(room)}>删除群聊</Action>
       </Popup>
     </header>
-    <Timeline messages={timeline} wt={wt} focused={focused} find={find} setFind={setFind}/>
+    <Timeline messages={timeline} wt={wt} focused={focused} {...reader}/>
     <div className="composer-wrap">
       <div className="room-progress">
         {running && <><LoaderCircle size={13} className="animate-spin"/>正在讨论</>}
