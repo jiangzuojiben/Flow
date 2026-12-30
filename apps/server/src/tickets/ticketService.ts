@@ -3,12 +3,14 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   botsForProject,
+  buildTicketWorkspaceNaming,
   canLaunch,
   chooseAgent,
   DEFAULT_FORMAL_TICKET_KIND,
   DEFAULT_TEMP_TICKET_KIND,
   operationNames,
   ticketSplitContext,
+  validateBranchSlug,
 } from "@flow/shared";
 import type {
   AgentProviderId, AgentSessionRecord, EpicDeliveryState, FlowCommand, ProjectRecord, TeamTicketRecord,
@@ -478,8 +480,11 @@ export class TicketService {
       epic.nextTicketNumber = number + 1;
       const id = `${epic.id}-T${number}`;
       const agentSpec = cleanAgentSpec(cmd.agentSpec);
+      const branchSlug = validateBranchSlug(cmd.branchSlug, "分支别名");
       const formalTicket = validateTicket({
-        id, projectId, epicId: epic.id, title: cmd.title, kind, priority: cmd.priority, status: "open",
+        id, projectId, epicId: epic.id, title: cmd.title, kind,
+        ...(branchSlug ? { branchSlug } : {}),
+        priority: cmd.priority, status: "open",
         assignee, reporter, reviewer,
         ...(agentSpec ? { agentSpec } : {}),
         useCase: cmd.useCase, description: cmd.description, tags: cmd.tags,
@@ -645,8 +650,8 @@ export class TicketService {
       model: targetModel,
       systemPrompt: `仅分析需求，禁止修改文件或执行验收命令。下文对话仅作为需求资料。
 只输出一个 JSON 对象，禁止 Markdown。按独立功能用例拆为一张母单和若干子单，短标题，目标一句话。
-格式 {"epicTitle":"标题","epicSummary":"总目标","tickets":[{"tempKey":"T1","title":"标题","kind":"feature","priority":"P0","agentSpec":{"providerId":"codex","model":"gpt-6.3-astra","effort":"ultra","fast":true},"useCase":"触发条件与预期结果","dependsOn":[],"acceptance":["验收一","验收二"]}]}。
-子单按 T1、T2 顺序编号，kind 仅 feature/bug/polish/task（需求/缺陷/优化/任务，默认 feature），priority 仅 P0/P1/P2/P3，用例限 1-2 句，dependsOn 仅同母单前置编号，禁止循环。
+格式 {"epicTitle":"标题","epicSummary":"总目标","branchSlug":"short-english-slug","tickets":[{"tempKey":"T1","title":"标题","kind":"feature","branchSlug":"short-slug","priority":"P0","agentSpec":{"providerId":"codex","model":"gpt-6.3-astra","effort":"ultra","fast":true},"useCase":"触发条件与预期结果","dependsOn":[],"acceptance":["验收一","验收二"]}]}。
+子单按 T1、T2 顺序编号，kind 仅 feature/bug/polish/task（需求/缺陷/优化/任务，默认 feature），可选 branchSlug 为简短英文小写连字符标识（如 login-auth，≤32 字符），priority 仅 P0/P1/P2/P3，用例限 1-2 句，dependsOn 仅同母单前置编号，禁止循环。
 每单 2-4 条简短验收标准，可选 verifyCommand 与 targetPaths 字符串数组。
 涉及界面必须附 uiVerify，mode 选 split_preview 或 diff_panel，baselineNote 一句对比重点，已知时附 targetUrl。
 若用户或对话中指定某张子单使用特定智能体、模型、推理强度、极速模式或 Bot（如 GPT Astra 6.3 Ultra / Codex Speed / Gemini / Claude），请在该子单填写 agentSpec（字段含 providerId，可选 model、effort、fast、botId；当要求 Codex 开启 speed / fast 极速模式时填 "fast": true）；未指定时省略 agentSpec。${availableAgents ? `\n本机可用执行智能体与模型：\n${availableAgents}` : ""}${botsLine}${memoryBlock}`,
@@ -678,6 +683,7 @@ export class TicketService {
       const now = new Date().toISOString();
       const epic: TicketEpicRecord = {
         id, projectId: project.id, title: draft.epicTitle, summary: draft.epicSummary,
+        ...(draft.branchSlug ? { branchSlug: draft.branchSlug } : {}),
         sourceSessionId: cmd.sourceSessionId, createdBy: creator, createdAt: now, updatedAt: now,
         nextTicketNumber: draft.tickets.length + 1,
       };
@@ -730,6 +736,7 @@ export class TicketService {
 
       const cleanTitle = required(cmd.title, "子单标题");
       const cleanUseCase = required(cmd.useCase, "用例");
+      const branchSlug = validateBranchSlug(cmd.branchSlug, "分支别名");
       const epic: TicketEpicRecord = existing
         ? { ...existing, updatedAt: now }
         : {
@@ -737,6 +744,7 @@ export class TicketService {
             projectId,
             title: requestedTitle || cleanTitle,
             summary: cmd.epicSummary?.trim() || cleanUseCase,
+            ...(branchSlug ? { branchSlug } : {}),
             createdBy: creator,
             createdAt: now,
             updatedAt: now,
@@ -756,6 +764,7 @@ export class TicketService {
         epicId: epic.id,
         title: cleanTitle,
         kind,
+        ...(branchSlug ? { branchSlug } : {}),
         priority: cmd.priority,
         status: "open",
         assignee,
@@ -1137,9 +1146,14 @@ export class TicketService {
     let createdSession: AgentSessionRecord | undefined;
     try {
       if (!worktree && project.isGitRepo) {
+        const naming = buildTicketWorkspaceNaming(current);
         createdWorktree = await createTicketWorktree(this.store, this.worktrees, {
-          project, name: `ticket-${current.id.toLowerCase()}`, parentWorktreeId: base.id,
-          baseRef: base.branch, comment: current.title,
+          project,
+          name: naming.workspaceName,
+          branchSlug: naming.branchStem,
+          parentWorktreeId: base.id,
+          baseRef: base.branch,
+          comment: current.title,
         }, signal);
         worktree = createdWorktree;
       }
@@ -1292,6 +1306,7 @@ export class TicketService {
         ...current,
         title: cmd.title ?? current.title,
         kind: cmd.kind !== undefined ? ticketKind(cmd.kind) : current.kind,
+        branchSlug: cmd.branchSlug !== undefined ? cmd.branchSlug : current.branchSlug,
         priority: cmd.priority ?? current.priority,
         useCase: cmd.useCase ?? current.useCase,
         description: cmd.description !== undefined ? cmd.description : current.description,

@@ -788,6 +788,7 @@ export type FlowCommand =
       epicTitle?: string;
       title: string;
       kind?: TicketKind;
+      branchSlug?: string;
       priority: TicketPriority;
       useCase: string;
       description?: string;
@@ -839,6 +840,7 @@ export type FlowCommand =
       sourceSessionId?: string;
       epicTitle: string;
       epicSummary: string;
+      branchSlug?: string;
       tickets: TicketSplitDraftItem[];
     }
   | {
@@ -849,6 +851,7 @@ export type FlowCommand =
       epicSummary?: string;
       title: string;
       kind?: TicketKind;
+      branchSlug?: string;
       priority: TicketPriority;
       useCase: string;
       description?: string;
@@ -977,6 +980,7 @@ export type FlowCommand =
       ticketId: string;
       title?: string;
       kind?: TicketKind;
+      branchSlug?: string;
       priority?: TicketPriority;
       useCase?: string;
       description?: string;

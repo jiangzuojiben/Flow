@@ -243,6 +243,7 @@ export class GitWorktreeManager {
   async createIsolatedWorktree(params: {
     project: ProjectRecord;
     name: string;
+    branchSlug?: string;
     baseRef?: string;
     parentWorktreeId?: string;
     comment?: string;
@@ -255,7 +256,7 @@ export class GitWorktreeManager {
       throw new Error(`Project "${project.name}" is a plain folder, not a Git repository.`);
     }
 
-    const slug = slugify(name).slice(0, 64);
+    const slug = slugify(params.branchSlug ?? name).slice(0, 64).replace(/-+$/g, "") || "task";
     const shortId = randomUUID().slice(0, 6);
     const branchName = params.existingBranch ?? `flow/${slug}-${shortId}`;
     const projectDir = join(this.worktreesRootDir, slugify(project.name));
