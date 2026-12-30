@@ -34,8 +34,9 @@ import { ModelPicker, PermissionPicker } from "./ModelPicker";
 import { BranchPicker } from "./BranchPicker";
 import { AccountWarning, ContextUsage } from "./ContextUsage";
 import { quotaFor } from "./accountQuota";
-import { AgentPrompt } from "./AgentPrompt";
+import { PromptDock } from "./PromptDock";
 import { useNoticeTarget } from "./notifications";
+import { currentApproval } from "./sessionRequests";
 import { PromptQueue } from "./PromptQueue";
 import { SendNowButton } from "./SendNowButton";
 import { useReviews } from "./review";
@@ -99,8 +100,7 @@ export function Composer({ wt, chat, focused }: Props) {
   const permissions = agentPermissions(providerId, "chat").filter(p => !bot || botAllowsPolicy(bot, p));
   const unsupportedPolicy = !permissions.includes(chat.policy);
   const target = useNoticeTarget(s => s.target && "sessionId" in s.target && s.target.sessionId === chat.id ? s.target : undefined);
-  const approval = (target && snapshot.agentApprovals?.find(item => item.sessionId === chat.id && item.id === target.id))
-    ?? snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
+  const approval = currentApproval(snapshot, chat.id, target);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
   const previewOnly = prompt.attachments.some(a => a.media && !a.text && !a.stagedPath);
   const incomplete = prompt.attachments.some(a => a.unavailable);
@@ -143,16 +143,10 @@ export function Composer({ wt, chat, focused }: Props) {
     if (window.flowDesktop?.getHostname) void window.flowDesktop.getHostname().then(setHost).catch(() => {});
   }, []);
   useEffect(() => {
-    if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
+    if (!focused || document.querySelector("dialog[open], .popup")) return;
+    const prompt = input.current?.closest(".composer-wrap[data-compact]")?.querySelector<HTMLElement>(".agent-approval");
+    (prompt ?? input.current)?.focus({ preventScroll: true });
   }, [focused, chat.id]);
-  useEffect(() => {
-    if (!focused || !target || approval?.id !== target.id) return;
-    // Focus the prompt itself, never an action that Enter could approve.
-    const frame = requestAnimationFrame(() => {
-      input.current?.closest(".composer-wrap")?.querySelector<HTMLElement>(".agent-approval")?.focus();
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [focused, target, approval?.id]);
   useEffect(() => { setIndex(0); }, [token, wt.id, chat.id, chat.providerId]);
   useEffect(() => {
     suggestions.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
@@ -355,11 +349,8 @@ export function Composer({ wt, chat, focused }: Props) {
       <button className="underline" disabled={!text} onClick={() => copyText(text)}>复制正文</button>
     </div>
   </div>;
-  return <div className="composer-wrap">
-    {approval && <AgentPrompt key={approval.id} request={approval} provider={chat.providerId}
-      onResolved={() => {
-        if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
-      }}/>}
+  return <PromptDock request={approval} provider={chat.providerId} session={draft ? undefined : chat}
+    input={input} focused={focused} hasDraft={hasContent || !!prompt.quotes?.length}>
     {!draft && <PromptQueue session={chat} connected={connected} canSend={!revoked && !unavailable && !unsupportedPolicy} allowImages={allowImages}/>}
     <DraftWarning id={chat.id}/>
     {revoked && <div className="composer-alert">当前项目已无法使用这个 Bot，请新建聊天。</div>}
@@ -478,5 +469,5 @@ export function Composer({ wt, chat, focused }: Props) {
         <Action icon={<CircleHelp/>} shortcut="help" onClick={() => show({ type: "shortcuts" })}>快捷键</Action>
       </Popup>
     </div>
-  </div>;
+  </PromptDock>;
 }

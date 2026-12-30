@@ -1,6 +1,7 @@
-import type { AgentProviderId, AgentSessionRecord, AppStateSnapshot, ProjectRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
+import type { AgentProviderId, AgentSessionRecord, AppStateSnapshot, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import type { ConversationNotice } from "../types/desktop";
 import { matchesSessionPart, normalizeSessionText as normalize } from "./conversationSearch";
+import { sessionRequests, type SessionRequest } from "./sessionRequests";
 import { chatTitle, providerNames, worktreeName, type Layout, type Tab } from "./tabs";
 
 export type SessionRow = {
@@ -18,6 +19,7 @@ export type SessionRow = {
   surface: "chat" | "cli" | "room";
   status: string;
   decision?: ConversationNotice;
+  requests: SessionRequest[];
   attention: boolean;
   running: boolean;
   unread: boolean;
@@ -28,17 +30,32 @@ export type SessionRow = {
   identifiers: string[];
 };
 
+// A display hint only. Never rename the tab or consult unsent text, queued
+// prompts, tool arguments, native session IDs or an approval's detail.
+export function requestTitle(snap: AppStateSnapshot, session: AgentSessionRecord, bot: RoleBotRecord | undefined,
+  agentTitles: boolean) {
+  const title = chatTitle(session, bot);
+  const provider = providerNames[session.providerId];
+  const defaultTitle = session.providerId + " · " + snap.worktrees.find(w => w.id === session.worktreeId)?.name;
+  if (session.title && session.title !== provider + " Chat" && session.title !== provider + " CLI" &&
+      session.title !== bot?.name && session.title !== defaultTitle) return title;
+  const owner = (t: { sessionId?: string; projectId: string }) => t.sessionId === session.id && t.projectId === session.projectId;
+  const task = snap.teamTickets?.find(owner) ?? snap.localTempTickets?.find(owner);
+  if (task?.title) return task.title;
+  const line = agentTitles && session.lastMessage?.trim().split(/\r?\n/, 1)[0];
+  const preview = line && !/https?:|[\\/]|[=`@]|token|secret|password|api[-_ ]?key|\bsk-|\d{6}|密码|密钥|令牌|附件|^\[/i.test(line)
+    ? line.slice(0, 48) : "";
+  return "#" + session.id.slice(-6) + " · " + (preview || title);
+}
+
 // Join by identity, including closed tabs. Never derive "working" from a PTY
 // being alive, and never index the contents of an unsent draft.
 export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layout>, unread: string[],
-  prompts: Record<string, unknown>) {
+  prompts: Record<string, unknown>, agentTitles = false) {
   const projects = new Map(snap.projects.map(p => [p.id, p]));
   const worktrees = new Map(snap.worktrees.map(w => [w.id, w]));
   const terminals = new Map(snap.terminals.map(t => [t.id, t]));
-  const approvals = new Map(snap.agentApprovals?.map(a => [a.sessionId, a]));
-  const gateKey = (project: string, type: string, id: string) => JSON.stringify([project, type, id]);
-  const gates = new Map(snap.decisionGates.filter(g => g.status === "needs_you")
-    .map(g => [gateKey(g.projectId, g.sourceType, g.sourceId), g]));
+  const pending = sessionRequests(snap);
   const bots = new Map(snap.roleBots.map(bot => [bot.id, bot]));
   const sessions = new Map(snap.agentSessions.map(s => [s.id, s]));
   const parents = new Map<string, AgentSessionRecord>();
@@ -72,19 +89,17 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
     const providerId = !room ? item.providerId : undefined;
     const bot = !room && item.botId ? bots.get(item.botId) : undefined;
     const provider = providerId && providerNames[providerId];
-    const title = room ? item.name : chatTitle(item, bot);
+    const requests = draft ? [] : pending(item);
+    const decision = requests[0]?.target;
+    const title = room ? item.name : session && decision ? requestTitle(snap, session, bot, agentTitles) : chatTitle(item, bot);
     const parent = session && parents.get(id);
     const parentName = parent && chatTitle(parent, parent.botId ? bots.get(parent.botId) : undefined);
     const children = forks.get(id) ?? 0;
     const members = room ? item.memberBotIds.map(id => bots.get(id)?.name).filter(Boolean).join("、") : "";
     const subtitle = room ? item.memberBotIds.length + " 人 · " + item.currentRound + "/" + item.maxRounds + " 轮"
       : [parent && "分叉自 " + parentName, bot?.name !== title && bot?.name, provider, item.model].filter(Boolean).join(" · ");
-    const preview = room ? item.deliverableSummary || item.topic : session?.lastError || session?.lastMessage || "";
-    const approval = session?.surface === "chat" && approvals.get(id);
-    const gate = !draft && gates.get(gateKey(project.id, room ? "teamwork" : "session", id));
-    const decision: ConversationNotice | undefined = approval
-      ? { kind: approval.questions ? "question" : "approval", id: approval.id, sessionId: id, worktreeId: wtId }
-      : gate ? { kind: "gate", id: gate.id, worktreeId: wtId } : undefined;
+    const recent = room ? item.deliverableSummary || item.topic : session?.lastError || session?.lastMessage || "";
+    const preview = requests[0]?.text ?? recent;
     const terminal = session?.activeTerminalId && terminals.get(session.activeTerminalId);
     const online = terminal && terminal.worktreeId === wtId && terminal.linkedAgentSessionId === id && terminal.status === "running";
     const running = !draft && !decision && item.status === "running" && surface !== "cli";
@@ -93,17 +108,22 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
     const failed = session?.status === "error";
     const waiting = session?.status === "waiting_gate";
     const attention = !!decision || paused || failed || waiting || surface === "cli" && !online;
-    const status = decision?.kind === "question" ? "待回答" : decision?.kind === "approval" ? "待审批"
-      : decision || waiting ? "待决策" : failed ? "出错" : paused ? "队列暂停"
+    const status = requests[0]?.status ?? (waiting ? "待决策" : failed ? "出错" : paused ? "队列暂停"
       : running ? room ? "讨论中" : "运行中"
       : surface === "cli" ? online ? "终端在线" : "终端已退出"
       : draft ? "草稿" : room && item.status === "converged" ? "已完成"
-      : session?.lastMessageStatus === "aborted" ? "已停止" : queue ? "待发送" : "空闲";
-    const index = normalize([title, subtitle, children ? "分叉" : "", providerId, members, surface, room ? "群聊" : "", status,
-      preview, room ? item.topic : "", project.name, worktreeName(wt), wt.branch].join(" "));
+      : session?.lastMessageStatus === "aborted" ? "已停止" : queue ? "待发送" : "空闲");
+    // Keep short issue numbers out of the display-only ID hint. Match the
+    // complete hint or deliberate ID fragments through identifiers instead.
+    const hint = "#" + id.slice(-6);
+    const hinted = decision && title.startsWith(hint + " · ");
+    const index = normalize([hinted ? title.slice(hint.length + 3) : title, subtitle, children ? "分叉" : "",
+      providerId, members, surface, room ? "群聊" : "", status, decision ? "" : recent,
+      ...requests.map(r => r.status + " " + r.text), room ? item.topic : "", project.name, worktreeName(wt), wt.branch].join(" "));
     const identifiers = [normalize(id)];
+    if (hinted) identifiers.push(normalize(hint));
     if (session?.providerSessionId) identifiers.push(normalize(session.providerSessionId));
-    rows.push({ tab, wt, project, title, subtitle, preview, providerId, surface, status, decision, running, attention,
+    rows.push({ tab, wt, project, title, subtitle, preview, providerId, surface, status, decision, requests, running, attention,
       parentId: parent?.id, forks: children, nativeId: session?.providerSessionId,
       unread: messages.has(id), open: !!current, hasDraft: !!prompts[id], queue, index, identifiers,
       updatedAt: draft ? undefined : item.updatedAt });

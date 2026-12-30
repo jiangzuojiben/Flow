@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState } from "react";
-import { Check, ChevronLeft, ChevronRight, LockKeyhole } from "lucide-react";
+import { useEffect, useRef } from "react";
+import { Check, ChevronDown, ChevronLeft, ChevronRight, LockKeyhole } from "lucide-react";
 import type { AgentApproval, AgentProviderId } from "@flow/shared";
-import { flow } from "./actions";
-import { useQuestionDraft } from "./pendingDrafts";
+import { useFlowStore } from "../store/useFlowStore";
+import { requestKey, useQuestionDraft } from "./pendingDrafts";
+import { liveRequestSession, submitAgentReply, useNoticeTarget } from "./notifications";
 import { AgentIcon } from "./ui";
 import { providerNames } from "./tabs";
 import { inputMethodActive } from "./inputMethod";
 
-export function AgentPrompt({ request, provider, onResolved }: {
-  request: AgentApproval; provider: AgentProviderId; onResolved?: () => void;
+export function AgentPrompt({ request, provider, onCollapse }: {
+  request: AgentApproval; provider: AgentProviderId; onCollapse?: () => void;
 }) {
   const { id, questions } = request;
   const { draft, update, step, setStep } = useQuestionDraft(request);
-  const [busy, setBusy] = useState(false);
+  const state = useNoticeTarget(s => s.replies.get(requestKey(request)));
+  const live = useFlowStore(s => !!liveRequestSession(s.socketSnapshot, request));
+  const busy = !live || !!state && state !== "结果未核实";
+  const feedback = state ?? (!live && "正在重连，暂时无法核对请求。");
   const form = useRef<HTMLFormElement>(null);
   const timer = useRef<number | undefined>(undefined);
   const cancelAdvance = () => clearTimeout(timer.current);
@@ -24,26 +28,24 @@ export function AgentPrompt({ request, provider, onResolved }: {
       if (form.current?.contains(document.activeElement)) form.current.focus({ preventScroll: true });
     }
   };
-  const answers = draft.map(({ selected, other }) => [...new Set([...selected, other.trim()].filter(Boolean))]);
-  const reply = async (optionId: string | null, submit = false) => {
+  const answered = draft.map(({ selected, other }) => !!selected.length || !!other.trim());
+  const reply = (optionId: string | null, submit = false) => {
     if (busy) return;
-    const owner = document.activeElement?.closest(".agent-approval");
     cancelAdvance();
-    setBusy(true);
-    try {
-      const result = submit ? await flow().dispatchCommand({ type: "agents.answer", id, answers })
-        : await flow().dispatchCommand({ type: "agents.respond", id, optionId });
-      if (result.resolved && owner && (document.activeElement === document.body || owner.contains(document.activeElement))) {
-        onResolved?.();
-      }
-    } catch { /* The transport displays the error and the form stays editable. */ }
-    finally { setBusy(false); }
+    void submitAgentReply(request, submit ? draft : optionId);
   };
   const sender = <span className="prompt-sender"><AgentIcon id={provider} size={15}/>{providerNames[provider]}</span>;
-  if (!questions?.length) return <section className="agent-approval" data-provider={provider} tabIndex={-1} aria-live="polite">
-    {sender}
-    <h3><LockKeyhole size={15}/>{request.title}</h3>
-    {request.detail && <pre>{request.detail}</pre>}
+  const collapse = onCollapse && <button type="button" className="prompt-collapse" aria-expanded="true"
+    aria-label={questions ? "收起提问" : "收起审批"} title={questions ? "收起提问" : "收起审批"}
+    onClick={onCollapse}><ChevronDown size={15}/></button>;
+  if (!questions?.length) return <section className="agent-approval" data-provider={provider} tabIndex={-1}
+    aria-label="智能体审批" aria-live="polite">
+    <header>{sender}<span className="spacer"/>{collapse}</header>
+    <section className="approval-content" tabIndex={0} aria-label="审批内容">
+      <h3><LockKeyhole size={15}/>{request.title}</h3>
+      {request.detail && <pre>{request.detail}</pre>}
+    </section>
+    {feedback && <p role="status">{feedback}</p>}
     <div>
       {!request.options.some(o => o.optionId === "cancel") &&
         <button className="secondary" disabled={busy} onClick={() => reply(null)}>取消请求</button>}
@@ -69,9 +71,9 @@ export function AgentPrompt({ request, provider, onResolved }: {
     }
   };
   const proceed = () => {
-    if (busy || !answers[step].length) return;
+    if (busy || !answered[step]) return;
     if (!last) return go(step + 1);
-    const missing = answers.findIndex(a => !a.length);
+    const missing = answered.indexOf(false);
     if (missing >= 0) go(missing);
     else void reply(null, true);
   };
@@ -96,6 +98,7 @@ export function AgentPrompt({ request, provider, onResolved }: {
       {q.multiple && <small>可多选</small>}
       <span className="spacer"/>
       {questions.length > 1 && <span className="question-step" aria-live="polite">第 {step + 1} / {questions.length} 题</span>}
+      {collapse}
     </header>
     <section key={step}>
       <fieldset disabled={busy}>
@@ -122,12 +125,13 @@ export function AgentPrompt({ request, provider, onResolved }: {
           }}/>}
       </fieldset>
     </section>
+    {feedback && <p role="status">{feedback}</p>}
     <div>
       <button type="button" className="secondary" disabled={busy} onClick={() => reply(null)}>跳过问题</button>
       <span className="spacer"/>
       {step > 0 && <button type="button" className="secondary" disabled={busy} onClick={() => go(step - 1)}>
         <ChevronLeft size={13}/>上一题</button>}
-      <button type="submit" className="primary" disabled={busy || !answers[step].length}>
+      <button type="submit" className="primary" disabled={busy || !answered[step]}>
         {last ? "提交回答" : <>下一题<ChevronRight size={13}/></>}</button>
     </div>
   </form>;

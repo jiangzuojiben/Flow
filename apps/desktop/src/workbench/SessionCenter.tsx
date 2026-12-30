@@ -92,7 +92,13 @@ const SessionItem = memo(function SessionItem({ row, current, connected, beside,
         <time dateTime={row.updatedAt}>{relativeTime(row.updatedAt)}</time>
       </span>
     </button>
-    {decision && <button type="button" className="session-handle" disabled={!connected}
+    {row.requests.length > 1 ? <Popup label={row.requests.length + " 项待处理 · " + title} className="session-handle"
+      disabled={!connected} align="end" width={300} trigger={row.requests.length + " 项待处理"}>
+      {row.requests.map(({ target, text, status }, index) =>
+        <Action key={target.kind + target.id} onClick={() => openFromList(target)} title={text}>
+          {index + 1} · {status} · {text}
+        </Action>)}
+    </Popup> : decision && <button type="button" className="session-handle" disabled={!connected}
       aria-label={status + " · " + title} onClick={() => enter(row, true)}>{status}</button>}
     <Popup label={title + " 的会话操作"} trigger={<Ellipsis/>} align="end" width={204}>
       <Action icon={<MessagesSquare/>} disabled={!connected} onClick={() => enter(row)}>{open ? "打开会话" : "重新打开会话"}</Action>
@@ -130,6 +136,7 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
   const workspace = useFlowStore(s => s.activeNav === "workspace");
   const layouts = useDesk(s => s.layouts);
   const shortcuts = useDesk(s => s.prefs.shortcuts);
+  const agentTitles = useDesk(s => s.prefs.agentTitles);
   const layout = wtId && layouts[wtId];
   const current = layout && layout.groups[layout.focused]?.active;
   const beside = (row: SessionRow) => workspace && current && row.wt.id === wtId && row.tab.id !== current ? current : undefined;
@@ -170,7 +177,7 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
   }, []);
   // Preserve row identities when typing so large lists only render changed matches.
   // Refresh relative timestamps once a minute even without new events.
-  const rows = useMemo(() => sessionRows(snapshot, layouts, unread, prompts), [snapshot, layouts, unread, prompts, minute]);
+  const rows = useMemo(() => sessionRows(snapshot, layouts, unread, prompts, agentTitles), [snapshot, layouts, unread, prompts, agentTitles, minute]);
   const byId = useMemo(() => new Map(rows.map(r => [r.tab.id, r])), [rows]);
   const scopeOptions = useMemo(() => searchRanges(snapshot), [snapshot.projects, snapshot.worktrees]);
   const projectId = scopeOptions.projects.has(scope) ? scope : "";

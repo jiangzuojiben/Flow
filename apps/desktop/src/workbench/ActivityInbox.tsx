@@ -3,7 +3,7 @@ import {
   Bell, Check, CheckCheck, ChevronDown, CircleAlert, CircleDot, ListFilter, Mail, MailOpen, Search, Users, X,
 } from "lucide-react";
 import type {
-  AgentApproval, AgentSessionRecord, DecisionGateRecord, TeamRoomRecord,
+  AgentSessionRecord, DecisionGateRecord, TeamRoomRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, openChat, openRoom, report } from "./actions";
@@ -11,68 +11,29 @@ import { dismissActivity, markRead, markSessionsRead, markUnread, useActivity } 
 import { useDesk, type ActivityStatusFilter } from "./desk";
 import { openNotice, useNoticeTarget } from "./notifications";
 import { useDecisionDraft } from "./pendingDrafts";
-import { worktreeName } from "./tabs";
+import { sessionRequests, type SessionRequest } from "./sessionRequests";
+import { requestTitle } from "./sessionRows";
+import { chatTitle, worktreeName } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime } from "./ui";
 import "./activityInbox.css";
 
-type ActivityEntry =
-  | {
-      kind: "approval";
-      key: string;
-      entityId: string;
-      title: string;
-      preview: string;
-      context: string;
-      updatedAt: string;
-      todo: true;
-      read: false;
-      status: "attention";
-      badge: string;
-      approval: AgentApproval;
-      session: AgentSessionRecord;
-    }
-  | {
-      kind: "gate";
-      key: string;
-      entityId: string;
-      title: string;
-      preview: string;
-      context: string;
-      updatedAt: string;
-      todo: true;
-      read: false;
-      status: "attention";
-      badge: string;
-      gate: DecisionGateRecord;
-    }
-  | {
-      kind: "session";
-      key: string;
-      entityId: string;
-      title: string;
-      preview: string;
-      context: string;
-      updatedAt: string;
-      todo: false;
-      read: boolean;
-      status: "done" | "failed" | "running";
-      badge?: string;
-      session: AgentSessionRecord;
-    }
-  | {
-      kind: "room";
-      key: string;
-      entityId: string;
-      title: string;
-      preview: string;
-      context: string;
-      updatedAt: string;
-      todo: false;
-      read: boolean;
-      status: "done" | "failed" | "running";
-      badge?: string;
-      room: TeamRoomRecord;
-    };
+type ActivityEntry = {
+  key: string;
+  entityId: string;
+  title: string;
+  preview: string;
+  context: string;
+  updatedAt: string;
+  todo: boolean;
+  read: boolean;
+  status: "attention" | "done" | "failed" | "running";
+  badge?: string;
+  requests: SessionRequest[];
+} & (
+  | { kind: "gate"; gate: DecisionGateRecord }
+  | { kind: "session"; session: AgentSessionRecord }
+  | { kind: "room"; room: TeamRoomRecord }
+);
 
 const statusLabels: Record<ActivityStatusFilter, string> = {
   all: "全部状态",
@@ -81,10 +42,20 @@ const statusLabels: Record<ActivityStatusFilter, string> = {
   failed: "失败",
 };
 
-function InlineGateDecision({ gate }: { gate: DecisionGateRecord }) {
+function InlineGateDecision({ gate, source }: {
+  gate: DecisionGateRecord; source?: Extract<ActivityEntry, { kind: "room" | "session" }>;
+}) {
   const [note, setNote] = useDecisionDraft(gate);
   const [busy, setBusy] = useState(false);
+  const live = useFlowStore(s => s.socketSnapshot?.decisionGates.some(g => g.id === gate.id &&
+    g.projectId === gate.projectId && g.sourceType === gate.sourceType && g.sourceId === gate.sourceId && g.status === "needs_you"));
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    panel.current?.focus({ preventScroll: true });
+    panel.current?.scrollIntoView({ block: "nearest" });
+  }, []);
   const resolve = async (optionId: string) => {
+    if (busy || !live) return;
     setBusy(true);
     try {
       await flow().dispatchCommand({
@@ -97,12 +68,19 @@ function InlineGateDecision({ gate }: { gate: DecisionGateRecord }) {
       setBusy(false);
     }
   };
-  return <div className="activity-gate-panel" onClick={e => e.stopPropagation()}>
+  return <div className="decision activity-gate-panel" ref={panel} role="region" tabIndex={-1} aria-label={gate.title}
+    onClick={e => e.stopPropagation()}>
+    <strong>{gate.title}</strong>
+    {source && <button type="button" className="secondary" disabled={!live} onClick={() => openNotice({
+      kind: source.kind, id: source.entityId, failed: false,
+      worktreeId: source.kind === "room" ? source.room.worktreeId : source.session.worktreeId,
+    })}>{source.kind === "room" ? "打开群聊" : "打开会话"}</button>}
     {gate.question && <p className="activity-gate-question">{gate.question}</p>}
     {gate.evidenceSummary && <pre className="activity-gate-evidence">{gate.evidenceSummary}</pre>}
     <textarea
       value={note}
       rows={2}
+      aria-label="决定说明（可选）"
       placeholder="添加决定说明（可选）"
       onChange={e => setNote(e.target.value)}
     />
@@ -110,7 +88,7 @@ function InlineGateDecision({ gate }: { gate: DecisionGateRecord }) {
       {gate.options.map(option => <button
         key={option.id}
         type="button"
-        disabled={busy}
+        disabled={busy || !live}
         className="activity-gate-option"
         onClick={() => report(resolve(option.id))}
       >
@@ -123,6 +101,7 @@ function InlineGateDecision({ gate }: { gate: DecisionGateRecord }) {
 
 export function ActivityInbox() {
   const snap = useFlowStore(s => s.snapshot);
+  const connected = useFlowStore(s => !!s.socketSnapshot);
   const selectedWtId = useFlowStore(s => s.selectedWorktreeId);
   const activeTabId = useDesk(s => {
     const layout = selectedWtId ? s.layouts[selectedWtId] : undefined;
@@ -130,6 +109,7 @@ export function ActivityInbox() {
   });
   const unread = useActivity(s => s.unread);
   const dismissed = useActivity(s => s.dismissed);
+  const agentTitles = useDesk(s => s.prefs.agentTitles);
   const unreadOnly = useDesk(s => s.prefs.activityUnreadOnly);
   const statusFilter = useDesk(s => s.prefs.activityStatusFilter);
   const gateTarget = useNoticeTarget(s => s.target?.kind === "gate" ? s.target : undefined);
@@ -144,44 +124,45 @@ export function ActivityInbox() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
-    if (gateTarget?.kind === "gate") {
-      setExpandedGateId(gateTarget.id);
-      setOpenedKey("gate:" + gateTarget.id);
-      useNoticeTarget.setState({ target: undefined });
-    }
-  }, [gateTarget]);
-
   const entries = useMemo<ActivityEntry[]>(() => {
     const projects = new Map(snap.projects.map(p => [p.id, p]));
     const worktrees = new Map(snap.worktrees.map(w => [w.id, w]));
     const unreadSet = new Set(unread);
     const list: ActivityEntry[] = [];
 
-    for (const approval of snap.agentApprovals ?? []) {
-      const session = snap.agentSessions.find(s => s.id === approval.sessionId);
-      if (!session) continue;
-      const project = projects.get(session.projectId);
-      const wt = worktrees.get(session.worktreeId);
+    const pending = sessionRequests(snap);
+    const linkedGates = new Set<string>();
+    for (const item of [...snap.agentSessions, ...snap.teamRooms]) {
+      const room = "topic" in item;
+      const requests = pending(item);
+      for (const request of requests) if (request.gate) linkedGates.add(request.gate.id);
+      const first = requests[0];
+      const isUnread = unreadSet.has(item.id);
+      const dismissedAt = dismissed[item.id];
+      if (!first && !isUnread && dismissedAt && item.updatedAt <= dismissedAt && item.status !== "running") continue;
+      const project = projects.get(item.projectId);
+      const wt = worktrees.get(item.worktreeId);
+      const bot = !room && item.botId ? snap.roleBots.find(b => b.id === item.botId) : undefined;
+      const status = first ? "attention" : item.status === "error" ? "failed" : item.status === "running" ? "running" : "done";
       list.push({
-        kind: "approval",
-        key: "approval:" + approval.id,
-        entityId: approval.id,
-        title: approval.title,
-        preview: session.title,
-        context: [project?.name, wt ? worktreeName(wt) : undefined].filter(Boolean).join(" · "),
-        updatedAt: session.updatedAt,
-        todo: true,
-        read: false,
-        status: "attention",
-        badge: approval.questions ? "待回答" : "待审批",
-        approval,
-        session,
+        ...room ? { kind: "room" as const, room: item } : { kind: "session" as const, session: item },
+        key: (room ? "room:" : "session:") + item.id,
+        entityId: item.id,
+        title: room ? item.name : first ? requestTitle(snap, item, bot, agentTitles) : chatTitle(item, bot),
+        preview: first?.text ?? (room ? item.deliverableSummary || item.topic || "群聊讨论"
+          : item.lastError || item.lastMessage || "暂无消息"),
+        context: [wt ? worktreeName(wt) : undefined, project?.name].filter(Boolean).join(" · "),
+        updatedAt: item.updatedAt,
+        todo: !!first,
+        read: !isUnread,
+        status,
+        requests,
+        badge: first?.status ?? (status === "running" ? room ? "讨论中" : "运行中" : status === "failed" ? "失败" : undefined),
       });
     }
 
     for (const gate of snap.decisionGates) {
-      if (gate.status !== "needs_you") continue;
+      if (gate.status !== "needs_you" || linkedGates.has(gate.id)) continue;
       const project = projects.get(gate.projectId);
       list.push({
         kind: "gate",
@@ -196,52 +177,7 @@ export function ActivityInbox() {
         status: "attention",
         badge: "待决策",
         gate,
-      });
-    }
-
-    for (const session of snap.agentSessions) {
-      const isUnread = unreadSet.has(session.id);
-      const dismissedAt = dismissed[session.id];
-      if (!isUnread && dismissedAt && session.updatedAt <= dismissedAt && session.status !== "running") continue;
-      const project = projects.get(session.projectId);
-      const wt = worktrees.get(session.worktreeId);
-      const status = session.status === "error" ? "failed" : session.status === "running" ? "running" : "done";
-      list.push({
-        kind: "session",
-        key: "session:" + session.id,
-        entityId: session.id,
-        title: session.title,
-        preview: session.lastError || session.lastMessage || "暂无消息",
-        context: [project?.name, wt ? worktreeName(wt) : undefined].filter(Boolean).join(" · "),
-        updatedAt: session.updatedAt,
-        todo: false,
-        read: !isUnread,
-        status,
-        badge: status === "running" ? "运行中" : status === "failed" ? "失败" : undefined,
-        session,
-      });
-    }
-
-    for (const room of snap.teamRooms) {
-      const isUnread = unreadSet.has(room.id);
-      const dismissedAt = dismissed[room.id];
-      if (!isUnread && dismissedAt && room.updatedAt <= dismissedAt && room.status !== "running") continue;
-      const project = projects.get(room.projectId);
-      const wt = worktrees.get(room.worktreeId);
-      const status = room.status === "running" ? "running" : "done";
-      list.push({
-        kind: "room",
-        key: "room:" + room.id,
-        entityId: room.id,
-        title: room.name,
-        preview: room.deliverableSummary || room.topic || "群聊讨论",
-        context: [project?.name, wt ? worktreeName(wt) : undefined].filter(Boolean).join(" · "),
-        updatedAt: room.updatedAt,
-        todo: false,
-        read: !isUnread,
-        status,
-        badge: status === "running" ? "讨论中" : undefined,
-        room,
+        requests: [],
       });
     }
 
@@ -249,7 +185,7 @@ export function ActivityInbox() {
     const rank = (entry: ActivityEntry) => entry.todo ? 0 : !entry.read ? 1 : 2;
     list.sort((a, b) => rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt));
     return list;
-  }, [snap, unread, dismissed]);
+  }, [snap, unread, dismissed, agentTitles]);
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -259,12 +195,27 @@ export function ActivityInbox() {
       if (statusFilter === "done" && entry.status !== "done") return false;
       if (statusFilter === "failed" && entry.status !== "failed") return false;
       if (q) {
-        const hay = `${entry.title}\n${entry.preview}\n${entry.context}`.toLowerCase();
+        const hay = [entry.title, entry.preview, entry.context, entry.badge,
+          ...entry.requests.map(r => r.status + " " + r.text)].join("\n").toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
   }, [entries, unreadOnly, keptWhileUnreadOnly, statusFilter, query]);
+
+  useEffect(() => {
+    if (gateTarget?.kind !== "gate") return;
+    const entry = entries.find(e => e.kind === "gate" ? e.gate.id === gateTarget.id :
+      e.requests.some(r => r.gate?.id === gateTarget.id));
+    if (!entry) return;
+    if (!shown.includes(entry)) {
+      setQuery("");
+      if (statusFilter === "done" || statusFilter === "failed") desk().configure({ activityStatusFilter: "attention" });
+    }
+    setExpandedGateId(gateTarget.id);
+    setOpenedKey(entry.key);
+    useNoticeTarget.setState({ target: undefined });
+  }, [gateTarget, entries, shown, statusFilter]);
 
   const pickable = useMemo(() => shown.filter(e => !e.todo), [shown]);
   const pickableKeys = useMemo(() => new Set(pickable.map(e => e.key)), [pickable]);
@@ -281,7 +232,8 @@ export function ActivityInbox() {
     if (selectAllRef.current) selectAllRef.current.indeterminate = somePicked;
   }, [somePicked]);
 
-  const hasUnreadNews = entries.some(e => !e.todo && !e.read);
+  const hasUnreadNews = entries.some(e => e.kind !== "gate" && !e.read);
+  const todoCount = shown.reduce((count, e) => count + (e.kind === "gate" ? 1 : e.requests.length), 0);
   const pickedHasUnread = pickedEntries.some(e => !e.read);
   const pickedHasRead = pickedEntries.some(e => e.read);
   const readCount = pickable.filter(e => e.read).length;
@@ -331,24 +283,18 @@ export function ActivityInbox() {
     setPicked(new Set());
   };
 
-  const handleOpen = (entry: ActivityEntry) => {
+  const handleOpen = (entry: ActivityEntry, request = entry.requests[0]) => {
     setOpenedKey(entry.key);
-    if (entry.kind === "gate") {
-      setExpandedGateId(curr => curr === entry.gate.id ? null : entry.gate.id);
+    const gate = entry.kind === "gate" ? entry.gate : request?.gate;
+    if (gate) {
+      setExpandedGateId(curr => curr === gate.id ? null : gate.id);
       return;
     }
-    if (entry.kind === "approval") {
-      openNotice({
-        kind: entry.approval.questions ? "question" : "approval",
-        id: entry.approval.id,
-        sessionId: entry.session.id,
-        worktreeId: entry.session.worktreeId,
-      });
-      return;
-    }
+    if (entry.kind === "gate") return;
     if (unreadOnly && !entry.read) {
       setKeptWhileUnreadOnly(prev => new Set([...prev, entry.key]));
     }
+    if (request) return openNotice(request.target);
     markRead(entry.entityId);
     if (entry.kind === "room") openRoom(entry.room);
     else openChat(entry.session.worktreeId, entry.session.id);
@@ -364,6 +310,9 @@ export function ActivityInbox() {
     <div className="activity-header">
       <strong className="activity-title">活动</strong>
       <span className="activity-count" aria-label={`共 ${shown.length} 项活动`}>{shown.length}</span>
+      {todoCount > 0 && <span className="activity-badge is-attention" role="status">
+        待办 {todoCount}{!connected && " · 重连中"}
+      </span>}
       <div className="spacer"/>
       <IconButton
         label="全部标为已读"
@@ -472,7 +421,9 @@ export function ActivityInbox() {
 
     <div className="side-scroll activity-list" role="list" aria-label="活动列表">
       {shown.map(entry => {
-        const isPicked = picked.has(entry.key);
+        const isPicked = !entry.todo && picked.has(entry.key);
+        const firstGate = entry.kind === "gate" ? entry.gate : entry.requests[0]?.gate;
+        const expanded = entry.kind === "gate" ? entry.gate : entry.requests.find(r => r.gate?.id === expandedGateId)?.gate;
         const isSelected = selectedKey === entry.key;
         const bot = entry.kind === "session" ? snap.roleBots.find(b => b.id === entry.session.botId) : undefined;
         const isRead = !entry.todo && entry.read;
@@ -497,11 +448,14 @@ export function ActivityInbox() {
           <button
             type="button"
             className="activity-item-btn"
+            disabled={!connected && entry.todo && !firstGate}
+            aria-current={isSelected || undefined}
+            aria-expanded={firstGate && firstGate.id === expandedGateId}
+            title={entry.title + "\n" + entry.preview + "\n" + entry.context}
             onClick={() => handleOpen(entry)}
           >
             <span className="activity-avatar" aria-hidden="true">
-              {entry.kind === "approval" ? <AgentIcon id={entry.session.providerId} size={18}/>
-                : entry.kind === "gate" ? <Bell size={16}/>
+              {entry.kind === "gate" ? <Bell size={16}/>
                 : entry.kind === "room" ? <Users size={16}/>
                 : bot ? <Avatar bot={bot} size={22}/>
                 : <AgentIcon id={entry.session.providerId} size={18}/>}
@@ -512,17 +466,28 @@ export function ActivityInbox() {
                 {entry.badge && <span className={"activity-badge is-" + entry.status}>{entry.badge}</span>}
                 <time>{relativeTime(entry.updatedAt)}</time>
               </span>
-              <span className="activity-item-preview truncate">{entry.preview}</span>
+              <span className="activity-item-preview truncate">
+                {entry.requests.length > 1 && "1 · "}{entry.preview}
+              </span>
               <span className="activity-item-context">
                 {entry.status === "failed" ? <CircleAlert size={11} className="is-failed"/>
                   : entry.status === "running" ? <span className="ai-spinner" aria-hidden="true"/>
-                  : !isRead && !entry.todo ? <span className="message-dot" title="未读"/>
+                  : !entry.read && entry.kind !== "gate" ? <span className="message-dot" title="未读" aria-label="未读"/>
                   : <CircleDot size={10} className="is-muted"/>}
                 <span className="truncate">{entry.context || "工作区"}</span>
               </span>
             </span>
           </button>
-          {!entry.todo && <div className="activity-row-actions" onClick={e => e.stopPropagation()}>
+          {entry.requests.slice(1).map((request, index) => <button type="button"
+            key={request.target.kind + request.target.id} className="activity-extra-request"
+            disabled={!connected && !request.gate}
+            aria-label={entry.title + " · " + (index + 2) + " · " + request.status + " · " + request.text}
+            aria-expanded={request.gate && request.gate.id === expandedGateId}
+            title={request.text} onClick={() => handleOpen(entry, request)}>
+            <span className="activity-badge is-attention">{request.status}</span>
+            <span className="truncate">{index + 2} · {request.text}</span>
+          </button>)}
+          {entry.kind !== "gate" && <div className="activity-row-actions" onClick={e => e.stopPropagation()}>
             <IconButton
               label={entry.read ? "标为未读" : "标为已读"}
               onClick={() => {
@@ -536,14 +501,15 @@ export function ActivityInbox() {
             >
               {entry.read ? <Mail/> : <MailOpen/>}
             </IconButton>
-            <IconButton
+            {!entry.todo && <IconButton
               label="从活动列表清除"
               onClick={() => dismissActivity([{ id: entry.entityId, updatedAt: entry.updatedAt }])}
             >
               <X/>
-            </IconButton>
+            </IconButton>}
           </div>}
-          {entry.kind === "gate" && expandedGateId === entry.gate.id && <InlineGateDecision gate={entry.gate}/>}
+          {expanded && expandedGateId === expanded.id && <InlineGateDecision key={expanded.id} gate={expanded}
+            source={entry.kind === "gate" ? undefined : entry}/>}
         </div>;
       })}
 

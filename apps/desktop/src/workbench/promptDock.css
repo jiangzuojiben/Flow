@@ -1,0 +1,63 @@
+.chat:has(> .composer-wrap[data-prompt]) { overflow-y: auto; }
+.composer-wrap[data-prompt] {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  padding-block: 4px 8px;
+}
+.prompt-editor { flex: none; min-width: 0; }
+.prompt-editor[hidden] { display: none; }
+.composer-wrap[data-scroll-editor] .prompt-editor {
+  flex-shrink: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.composer-wrap[data-prompt] .agent-approval {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  margin-bottom: 6px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.agent-approval > header { display: flex; align-items: center; gap: 6px; }
+.agent-approval > :is(header, div, p) { flex: none; }
+.agent-approval > p { margin-top: 4px; font-size: 12px; color: var(--muted); }
+.agent-approval .approval-content {
+  min-height: 56px;
+  margin-top: 5px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.agent-approval .approval-content pre { max-height: none; overflow: visible; margin-bottom: 0; }
+.agent-approval > div button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+.agent-questions > section { min-height: 62px; }
+.prompt-collapse, .prompt-dock-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--secondary);
+}
+.prompt-dock-bar { width: 100%; padding: 6px 9px; background: var(--field); white-space: nowrap; }
+.prompt-dock-bar > span { color: var(--muted); font-size: 11.5px; }
+.prompt-dock-bar > span[role=status] { color: var(--secondary); }
+.prompt-dock-bar + .prompt-editor:not([hidden]) { margin-top: 6px; }
+.prompt-collapse:hover, .prompt-dock-bar:hover { background: var(--hover); color: var(--text); }
+.composer-wrap[data-compact] .agent-approval { padding: 8px 10px; }
+.composer-wrap[data-compact] .agent-questions > section { max-height: 380px; }
+.composer-wrap[data-compact] .question-option label { padding: 6px 9px; }
+@container (max-width: 440px) {
+  .composer-wrap[data-prompt] .prompt-queue header > span { display: inline; white-space: normal; }
+  .composer-wrap[data-prompt] .prompt-queue header button { flex: none; }
+  .prompt-dock-bar > span:not(.spacer, .truncate, [role=status]) { display: none; }
+}
+@container (max-width: 360px) {
+  .composer-wrap .agent-questions > header { flex-wrap: wrap; gap: 4px; }
+  .composer-wrap .agent-questions > header .truncate { display: none; }
+  .prompt-dock-bar { flex-wrap: wrap; }
+}

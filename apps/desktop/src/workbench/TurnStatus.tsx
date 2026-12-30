@@ -2,6 +2,8 @@ import { memo, useEffect, useState } from "react";
 import { Hand, LoaderCircle, WifiOff } from "lucide-react";
 import { agentNames, describeProgress, formatTurnDuration, progressLabels, type SessionMessageRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
+import { useNoticeTarget } from "./notifications";
+import { currentApproval } from "./sessionRequests";
 import { AgentIcon } from "./ui";
 import type { Details } from "./ToolActivity";
 
@@ -18,7 +20,8 @@ const Elapsed = memo(function Elapsed({ start }: { start: string }) {
 export function TurnStatus({ message }: { message: SessionMessageRecord }) {
   const connected = useFlowStore(s => s.connected);
   const provider = useFlowStore(s => s.snapshot.agentSessions.find(a => a.id === message.sessionId)?.providerId);
-  const pending = useFlowStore(s => s.snapshot.agentApprovals?.find(a => a.sessionId === message.sessionId));
+  const target = useNoticeTarget(s => s.target);
+  const pending = useFlowStore(s => currentApproval(s.snapshot, message.sessionId, target));
   const { phase, tool } = describeProgress(message);
   const stopping = phase === "stopping";
   const label = !connected ? "正在重新连接 Flow" : stopping ? progressLabels.stopping :

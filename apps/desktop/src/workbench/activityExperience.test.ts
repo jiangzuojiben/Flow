@@ -6,7 +6,9 @@ import type { AppStateSnapshot } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useOverlay } from "./actions";
 import { markRead, openWorkspacesSidebar, useActivity, useConversationActivity } from "./activity";
+import { ActivityInbox } from "./ActivityInbox";
 import { useBuffers, useDesk } from "./desk";
+import { Features } from "./Features";
 import { openFromList, useDesktopNotifications, useNoticeTarget } from "./notifications";
 import { clearRevealHighlight } from "./revealHighlight";
 import SessionCenter from "./SessionCenter";
@@ -213,8 +215,9 @@ it("restores board filters only when opted in, forgets text and clears expired p
 it("toggles Orca-style sidebar Activity Inbox from the rail and supports filters, search, and bulk actions", () => {
   update({
     agentApprovals: [approval],
-    recentEvents: [event(1, "session.turn.completed", "sa")],
+    recentEvents: [event(1, "session.turn.completed", "sb")],
   });
+  act(() => useActivity.setState({ unread: ["sb"] }));
   render(createElement("div", null, createElement(Rail), createElement(Sidebar)));
 
   const activityBtn = () => screen.getByRole("button", { name: /^活动/ });
@@ -234,20 +237,146 @@ it("toggles Orca-style sidebar Activity Inbox from the rail and supports filters
   // Unread-only toggle keeps opened row visible until toggled off
   fireEvent.click(screen.getByRole("button", { name: "仅看未读" }));
   expect(useDesk.getState().prefs.activityUnreadOnly).toBe(true);
-  const unreadRow = document.querySelector('[data-activity-key="session:sa"]')!;
+  const unreadRow = document.querySelector('[data-activity-key="session:sb"]')!;
   expect(unreadRow).toBeTruthy();
   fireEvent.click(within(unreadRow as HTMLElement).getByRole("button", { name: /同名会话/ }));
-  expect(useActivity.getState().unread).not.toContain("sa");
-  expect(document.querySelector('[data-activity-key="session:sa"]')).toBeTruthy();
+  expect(useActivity.getState().unread).not.toContain("sb");
+  expect(document.querySelector('[data-activity-key="session:sb"]')).toBeTruthy();
 
   // Search filters list and bulk clear dismisses read news
   fireEvent.click(screen.getByRole("button", { name: "仅看未读" }));
   fireEvent.click(screen.getByLabelText("选择活动条目"));
   expect(screen.getByText(/已选 \d+ 项/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "清除" }));
-  expect(document.querySelector('[data-activity-key="session:sa"]')).toBeNull();
+  expect(document.querySelector('[data-activity-key="session:sb"]')).toBeNull();
   // Pending approval to-do stays visible after bulk clear
-  expect(document.querySelector('[data-activity-key="approval:request"]')).toBeTruthy();
+  expect(document.querySelector('[data-activity-key="session:sa"]')?.textContent).toContain("待审批");
+});
+
+it("shows one identifiable task per chat, even for three identical questions in the same checkout", () => {
+  const tasks = ["登录", "支付", "注销"];
+  const chats = tasks.map((name, index) => ({ ...mock(["a"]).agentSessions[0], id: "session-" + index,
+    title: "Flow Mock Chat", lastMessage: "检查" + name + "\n下一行不展示", status: "running" as const }));
+  const requests = chats.map((s, i) => ({ ...approval, sessionId: s.id, id: "request-" + i,
+    questions: [{ header: "", question: "需要检查哪些部分？", multiple: false, options: [] }] }));
+  update({ agentSessions: chats, agentApprovals: requests });
+  useBuffers.getState().setPrompt(chats[0].id, { text: "绝密草稿", attachments: [] });
+  render(createElement(ActivityInbox));
+  const list = () => screen.getAllByRole("listitem");
+  expect(list()).toHaveLength(3);
+  expect(screen.getByText("待办 3")).toBeTruthy();
+  expect(new Set(list().map(r => r.textContent)).size).toBe(3);
+  for (const row of list()) {
+    expect(row.textContent).toContain("需要检查哪些部分？");
+    expect(row.textContent).not.toMatch(/运行中|检查登录|检查支付|检查注销|绝密草稿/);
+    expect(within(row).queryByRole("checkbox")).toBeNull();
+  }
+  act(() => useDesk.getState().configure({ agentTitles: true, activityStatusFilter: "attention" }));
+  tasks.forEach(t => expect(screen.getByText(new RegExp("检查" + t))).toBeTruthy());
+  expect(screen.queryByText(/下一行不展示|绝密草稿/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /检查支付/ }));
+  expect(useNoticeTarget.getState().target).toEqual({ kind: "question", id: "request-1", sessionId: "session-1", worktreeId: "wa" });
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
+  update({ agentApprovals: [requests[0], requests[2]] });
+  expect(list()).toHaveLength(2);
+  expect(screen.getByText("待办 2")).toBeTruthy();
+  expect(screen.queryByText(/检查支付/)).toBeNull();
+  act(() => useDesk.getState().configure({ activityStatusFilter: "all" }));
+  expect(list()).toHaveLength(3);
+  expect(screen.getAllByText("运行中")).toHaveLength(1);
+});
+
+it("can filter and navigate every request in a merged row without resolving it or losing other requests", () => {
+  const q = { ...approval, id: "second", questions: [{ header: "", question: "再查支付吗？", multiple: false, options: [] }] };
+  const gate = { id: "gate", sourceType: "session" as const, sourceId: "sa", projectId: "a", status: "needs_you" as const,
+    title: "发布范围", question: "发布吗？", options: [{ id: "yes", label: "允许发布" }], createdAt: new Date().toISOString() };
+  update({ agentApprovals: [approval, q], decisionGates: [gate] });
+  act(() => useActivity.setState({ unread: ["sa"] }));
+  const inbox = render(createElement(ActivityInbox));
+  fireEvent.click(screen.getByLabelText("搜索活动"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "再查支付" } });
+  const row = within(screen.getByRole("listitem"));
+  expect(row.getByLabelText("未读")).toBeTruthy();
+  fireEvent.click(row.getByRole("button", { name: /发布范围/ }));
+  expect(row.getByRole("button", { name: "允许发布" })).toBeTruthy();
+  act(() => useFlowStore.setState({ socketSnapshot: undefined }));
+  expect((row.getByRole("button", { name: "允许发布" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((row.getByRole("button", { name: /再查支付/ }) as HTMLButtonElement).disabled).toBe(true);
+  update({});
+  fireEvent.click(row.getByRole("button", { name: /再查支付/ }));
+  expect(useNoticeTarget.getState().target?.id).toBe("second");
+  fireEvent.click(row.getByRole("button", { name: /待审批/ }));
+  expect(useNoticeTarget.getState().target?.id).toBe("request");
+  inbox.unmount();
+  render(createElement(SessionCenter, { Editor: editor }));
+  fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "再查支付" } });
+  fireEvent.click(screen.getByRole("button", { name: /3 项待处理/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /再查支付/ }));
+  expect(useNoticeTarget.getState().target?.id).toBe("second");
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
+  update({ agentApprovals: [approval] });
+  expect(screen.queryByText("再查支付吗？")).toBeNull();
+});
+
+it("keeps full-page TeamWork inbox conversations unique and preserves the processed gate view", () => {
+  const session = { ...mock(["a"]).agentSessions[0], status: "running" as const, title: "Flow Mock Chat" };
+  const question = { ...approval, id: "another", questions: [{ header: "", question: "检查支付？", multiple: false, options: [] }] };
+  const gate = { id: "past", projectId: "a", sourceType: "session" as const, sourceId: session.id,
+    status: "canceled" as const, title: "已结束的闸门", question: "发布吗？", options: [], createdAt: session.updatedAt };
+  update({ agentSessions: [session], agentApprovals: [approval, question], decisionGates: [gate] });
+  useFlowStore.setState({ activeNav: "inbox" });
+  useActivity.setState({ unread: [session.id] });
+  render(createElement(Features, {}));
+  expect(document.querySelectorAll(".inbox .activity-row")).toHaveLength(1);
+  click("全部");
+  expect(screen.getByText("已撤回")).toBeTruthy();
+  expect(document.querySelectorAll(".inbox .activity-row")).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: /#sa .*2 项待处理/ }));
+  fireEvent.click(screen.getByRole("menuitem", { name: /检查支付/ }));
+  expect(useNoticeTarget.getState().target?.id).toBe("another");
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
+});
+
+it("lists every question from the same running session on the board in arrival order", () => {
+  const running = { ...mock(["a"]).agentSessions[0], status: "running" as const };
+  const question = { ...approval, id: "second", questions: [{ header: "", question: "是否检查注销？", multiple: false, options: [] }] };
+  update({ agentSessions: [running], agentApprovals: [approval, question] });
+  render(createElement(WorkspaceBoard, { Editor: editor }));
+  expect(screen.queryByLabelText("会话运行中")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /2 项待处理/ }));
+  expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual(["1 · 待审批 #sa · 审核", "2 · 待回答 #sa · 是否检查注销？"]);
+  fireEvent.click(screen.getByRole("menuitem", { name: /注销/ }));
+  expect(useNoticeTarget.getState().target?.id).toBe("second");
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
+});
+
+it("keeps the source room accessible and unread independent of a merged gate, including filtered navigation", () => {
+  const now = new Date().toISOString();
+  const room = { id: "room", projectId: "a", worktreeId: "wa", name: "登录讨论", topic: "核对登录",
+    moderatorBotId: "bot", memberBotIds: [], maxRounds: 2, currentRound: 1, deliverableKind: "report" as const,
+    status: "running" as const, createdAt: now, updatedAt: now };
+  const gate = { id: "room-gate", sourceType: "teamwork" as const, sourceId: room.id, projectId: "a",
+    status: "needs_you" as const, title: "登录结论", question: "继续吗？", options: [{ id: "yes", label: "继续" }], createdAt: now };
+  update({ teamRooms: [room], decisionGates: [gate] });
+  useActivity.setState({ unread: [room.id] });
+  useDesk.getState().configure({ activityStatusFilter: "failed", activityUnreadOnly: true });
+  render(createElement(ActivityInbox));
+  act(() => openFromList({ kind: "gate", id: gate.id, worktreeId: "wa" }));
+  const row = within(screen.getByRole("listitem"));
+  expect(row.getByRole("region", { name: "登录结论" })).toBe(document.activeElement);
+  expect(row.getByText("登录结论").closest(".decision")).toBe(document.activeElement);
+  expect(row.queryByText("讨论中")).toBeNull();
+  expect(row.queryByLabelText("从活动列表清除")).toBeNull();
+  fireEvent.click(row.getByLabelText("标为已读"));
+  expect(row.queryByLabelText("未读")).toBeNull();
+  expect(row.getByText("待决策")).toBeTruthy();
+  fireEvent.click(row.getByRole("button", { name: "打开群聊" }));
+  expect(useDesk.getState().layouts.wa.groups[0].active).toBe(room.id);
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
+  update({ decisionGates: [{ ...gate, status: "canceled" }] });
+  expect(screen.queryByText("待决策")).toBeNull();
+  act(() => useDesk.getState().configure({ activityStatusFilter: "all", activityUnreadOnly: false }));
+  expect(screen.getByText("讨论中")).toBeTruthy();
 });
 
 it("highlights the active worktree card with a timed pulse on Reveal Current and disables when none selected", () => {

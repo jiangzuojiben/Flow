@@ -15,6 +15,7 @@ import { type DraftTab, providerNames } from "./tabs";
 import { SurfaceSwitch } from "./SurfaceSwitch";
 import { Action, AgentIcon, Avatar, IconButton, Modal, Popup } from "./ui";
 import { Composer } from "./Composer";
+import { DecisionHistory } from "./DecisionHistory";
 import { ChatForks, ForkAction, ForkOrigin } from "./ChatFork";
 import { SelectionReply } from "./SelectionReply";
 import { type TimelineMemory, useTimelineWindow } from "./useTimelineWindow";
@@ -224,7 +225,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
   const closeFind = () => {
     setFind(false);
     setBack(undefined);
-    const target = ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer :is(textarea, .cm-content)") ??
+    const target = ref.current?.closest(".chat")?.querySelector<HTMLElement>(".composer-wrap[data-compact] .agent-approval, .composer :is(textarea, .cm-content)") ??
       ref.current?.closest<HTMLElement>(".history-body");
     target?.focus({ preventScroll: true });
   };
@@ -443,6 +444,7 @@ export function Chat({ wt, chat, focused }: {
         </RewindContext.Provider>
       </ChatForks>}
     {rewind?.sessionId === chat.id && <RewindDialog key={rewind.id} message={rewind} worktreeId={wt.id} close={() => setRewind(undefined)}/>}
+    {!draft && <DecisionHistory session={chat}/>}
     <ChatTicketBar wt={wt} chat={chat}/>
     <Composer wt={wt} chat={chat} focused={focused}/>
   </div>;
