@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AtSign, Check, Columns2, Copy, Eye, GitBranch, Link2, MessageSquare, PencilLine, Plus, RotateCcw, Send, Trash2,
-  UserCheck, X,
+  AlertTriangle, AtSign, Check, Columns2, Copy, Eye, GitBranch, Link2, LoaderCircle, MessageSquare, PencilLine,
+  Plus, RotateCcw, Send, Trash2, UserCheck, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -27,6 +27,68 @@ const COMMENT_LIMIT = 4000;
 const USE_CASE_LIMIT = 200;
 const MAX_TAGS = 20;
 const TAG_LIMIT = 32;
+export const DRAWER_AUTOSAVE_DEBOUNCE_MS = 800;
+
+type AutoSaveState =
+  | { status: "idle" }
+  | { status: "pending" }
+  | { status: "saving" }
+  | { status: "saved" }
+  | { status: "error"; message: string };
+
+interface DraftSnapshot {
+  key: string;
+  projectId: string;
+  ticketId: string;
+  title: string;
+  bodyText: string;
+  verifyCommand: string;
+}
+
+interface SyncedBaseline {
+  key: string;
+  title: string;
+  body: string;
+  verifyCommand: string;
+  useCase: string;
+}
+
+function buildAutoSavePlan(draft: DraftSnapshot, baseline: SyncedBaseline) {
+  const cleanTitle = draft.title.trim();
+  const cleanBody = draft.bodyText.trim();
+  const cleanVerify = draft.verifyCommand.trim();
+  const titleDirty = cleanTitle !== baseline.title;
+  const bodyDirty = cleanBody !== baseline.body.trim();
+  const verifyDirty = cleanVerify !== baseline.verifyCommand;
+  if (!titleDirty && !bodyDirty && !verifyDirty) return null;
+
+  if (!cleanTitle) {
+    return { ok: false as const, error: "标题不能为空" };
+  }
+  if (Array.from(cleanBody).length > DESCRIPTION_LIMIT) {
+    return { ok: false as const, error: `正文描述请控制在 ${DESCRIPTION_LIMIT} 字以内` };
+  }
+
+  const nextUseCase = bodyDirty ? deriveUseCaseSummary(cleanBody, cleanTitle) : baseline.useCase;
+  const nextBody = bodyDirty ? cleanBody : baseline.body;
+  return {
+    ok: true as const,
+    payload: {
+      type: "ticket.update" as const,
+      projectId: draft.projectId,
+      ticketId: draft.ticketId,
+      title: cleanTitle,
+      ...(bodyDirty ? { description: cleanBody, useCase: nextUseCase } : {}),
+      verifyCommand: cleanVerify,
+    },
+    normalized: {
+      title: cleanTitle,
+      body: nextBody,
+      verifyCommand: cleanVerify,
+      useCase: nextUseCase,
+    },
+  };
+}
 
 const WORKFLOW_STEPS: readonly { key: TicketStatus; label: string }[] = [
   { key: "open", label: "待认领" },
@@ -565,12 +627,14 @@ export function TicketDrawer({
   siblings,
   wt,
   onClose,
+  autoSaveDelayMs = DRAWER_AUTOSAVE_DEBOUNCE_MS,
 }: {
   ticket: TeamTicketRecord;
   epic?: TicketEpicRecord;
   siblings: TeamTicketRecord[];
   wt: WorktreeRecord;
   onClose: () => void;
+  autoSaveDelayMs?: number;
 }) {
   const hub = useFlowStore(s => s.snapshot.teamHub);
   const localCheckout = useFlowStore(s =>
@@ -579,6 +643,7 @@ export function TicketDrawer({
   const mine = isAssignedTo(ticket.assignee, hub.self);
 
   const initialBody = resolveTicketBody(ticket);
+  const ticketRefKey = `${ticket.projectId}:${ticket.id}`;
   const [title, setTitle] = useState(ticket.title);
   const [bodyText, setBodyText] = useState(initialBody);
   const [verifyCommand, setVerifyCommand] = useState(ticket.verifyCommand ?? "");
@@ -588,27 +653,251 @@ export function TicketDrawer({
   const [busy, setBusy] = useState(false);
   const [fileDragging, setFileDragging] = useState(false);
   const [rejecting, setRejecting] = useState(false);
+  const [autoSave, setAutoSave] = useState<AutoSaveState>({ status: "idle" });
 
   const drawerRef = useRef<HTMLElement>(null);
-  const syncedRef = useRef({
-    key: `${ticket.projectId}:${ticket.id}`,
+  const mountedRef = useRef(true);
+  const skipUnmountFlushRef = useRef(false);
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inFlightKeyRef = useRef<string | null>(null);
+  const followUpFlushRef = useRef(false);
+  const lastSubmittedRef = useRef<{ key: string; signature: string } | null>(null);
+
+  const syncedRef = useRef<SyncedBaseline>({
+    key: ticketRefKey,
     title: ticket.title,
     body: initialBody,
     verifyCommand: ticket.verifyCommand ?? "",
+    useCase: ticket.useCase,
   });
+
+  const draftRef = useRef<DraftSnapshot>({
+    key: ticketRefKey,
+    projectId: ticket.projectId,
+    ticketId: ticket.id,
+    title: ticket.title,
+    bodyText: initialBody,
+    verifyCommand: ticket.verifyCommand ?? "",
+  });
+
+  const clearDebounceTimer = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+  }, []);
+
+  const flushDraft = useCallback(async (
+    draft: DraftSnapshot,
+    baseline: SyncedBaseline,
+    opts?: { background?: boolean; force?: boolean },
+  ): Promise<boolean> => {
+    if (!opts?.background) {
+      clearDebounceTimer();
+    }
+    const plan = buildAutoSavePlan(draft, baseline);
+    if (!plan) {
+      if (!opts?.background && mountedRef.current && draftRef.current.key === draft.key) {
+        setAutoSave(prev => (prev.status === "pending" || prev.status === "error" ? { status: "idle" } : prev));
+      }
+      return true;
+    }
+    if (!plan.ok) {
+      if (!opts?.background && mountedRef.current && draftRef.current.key === draft.key) {
+        setAutoSave({ status: "error", message: plan.error });
+      }
+      return false;
+    }
+
+    const signature = JSON.stringify([
+      plan.normalized.title,
+      plan.normalized.body,
+      plan.normalized.verifyCommand,
+    ]);
+    if (
+      !opts?.force &&
+      lastSubmittedRef.current?.key === draft.key &&
+      lastSubmittedRef.current.signature === signature
+    ) {
+      return true;
+    }
+
+    if (opts?.background) {
+      const stillExists = flow().snapshot.teamTickets.some(
+        t => t.projectId === draft.projectId && t.id === draft.ticketId
+      );
+      if (!stillExists) return true;
+    }
+
+    if (!opts?.background && inFlightKeyRef.current === draft.key) {
+      followUpFlushRef.current = true;
+      return true;
+    }
+
+    lastSubmittedRef.current = { key: draft.key, signature };
+    if (!opts?.background) {
+      inFlightKeyRef.current = draft.key;
+      if (mountedRef.current && draftRef.current.key === draft.key) {
+        setAutoSave({ status: "saving" });
+      }
+    }
+
+    try {
+      await flow().dispatchCommand(plan.payload);
+      if (mountedRef.current && draftRef.current.key === draft.key) {
+        syncedRef.current = {
+          key: draft.key,
+          ...plan.normalized,
+        };
+        const remainingPlan = buildAutoSavePlan(draftRef.current, syncedRef.current);
+        if (!remainingPlan) {
+          setAutoSave({ status: "saved" });
+        } else if (followUpFlushRef.current) {
+          followUpFlushRef.current = false;
+          if (inFlightKeyRef.current === draft.key) inFlightKeyRef.current = null;
+          return await flushDraft(draftRef.current, syncedRef.current);
+        } else {
+          setAutoSave({ status: "pending" });
+        }
+      }
+      return true;
+    } catch (err) {
+      if (
+        lastSubmittedRef.current?.key === draft.key &&
+        lastSubmittedRef.current.signature === signature
+      ) {
+        lastSubmittedRef.current = null;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      if (!opts?.background && mountedRef.current && draftRef.current.key === draft.key) {
+        flow().clearError();
+        setAutoSave({ status: "error", message });
+      } else {
+        flow().clearError();
+        notice(`${draft.ticketId} 自动保存失败：${message}`);
+      }
+      return false;
+    } finally {
+      if (!opts?.background && inFlightKeyRef.current === draft.key) {
+        inFlightKeyRef.current = null;
+      }
+    }
+  }, [clearDebounceTimer]);
+
+  const flushCurrentDraft = useCallback((opts?: { force?: boolean }) => {
+    return flushDraft(draftRef.current, syncedRef.current, opts);
+  }, [flushDraft]);
+
+  const scheduleAutoSave = useCallback((nextDraft: DraftSnapshot) => {
+    clearDebounceTimer();
+    const plan = buildAutoSavePlan(nextDraft, syncedRef.current);
+    if (!plan) {
+      setAutoSave(prev => (prev.status === "pending" || prev.status === "error" ? { status: "idle" } : prev));
+      return;
+    }
+    if (!plan.ok) {
+      setAutoSave({ status: "error", message: plan.error });
+      return;
+    }
+    setAutoSave(prev => (prev.status === "saving" ? prev : { status: "pending" }));
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      void flushDraft(draftRef.current, syncedRef.current);
+    }, autoSaveDelayMs);
+  }, [autoSaveDelayMs, clearDebounceTimer, flushDraft]);
+
+  const updateTitle = (nextTitle: string) => {
+    setTitle(nextTitle);
+    const nextDraft: DraftSnapshot = { ...draftRef.current, title: nextTitle };
+    draftRef.current = nextDraft;
+    scheduleAutoSave(nextDraft);
+  };
+
+  const updateBodyText = (nextBody: string) => {
+    setBodyText(nextBody);
+    const nextDraft: DraftSnapshot = { ...draftRef.current, bodyText: nextBody };
+    draftRef.current = nextDraft;
+    scheduleAutoSave(nextDraft);
+  };
+
+  const updateVerifyCommand = (nextVerify: string) => {
+    setVerifyCommand(nextVerify);
+    const nextDraft: DraftSnapshot = { ...draftRef.current, verifyCommand: nextVerify };
+    draftRef.current = nextDraft;
+    scheduleAutoSave(nextDraft);
+  };
+
+  const revertDraft = () => {
+    clearDebounceTimer();
+    const base = syncedRef.current;
+    setTitle(base.title);
+    setBodyText(base.body);
+    setVerifyCommand(base.verifyCommand);
+    draftRef.current = {
+      key: base.key,
+      projectId: ticket.projectId,
+      ticketId: ticket.id,
+      title: base.title,
+      bodyText: base.body,
+      verifyCommand: base.verifyCommand,
+    };
+    setAutoSave({ status: "idle" });
+  };
+
+  const handleClose = useCallback(() => {
+    clearDebounceTimer();
+    if (!skipUnmountFlushRef.current) {
+      void flushDraft(draftRef.current, syncedRef.current, { background: true });
+    }
+    onClose();
+  }, [clearDebounceTimer, flushDraft, onClose]);
 
   const uploader = useTicketAttachmentUploader(ticket, busy);
   const uploaderRef = useRef(uploader);
   uploaderRef.current = uploader;
 
-  // Reset all draft fields when switching tickets; preserve unsaved text edits on metadata-only updates.
+  // Flush any pending unsaved draft on drawer unmount unless explicitly deleted.
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearDebounceTimer();
+      if (!skipUnmountFlushRef.current) {
+        void flushDraft(draftRef.current, syncedRef.current, { background: true });
+      }
+    };
+  }, [clearDebounceTimer, flushDraft]);
+
+  // Flush previous ticket's pending edits before switching tickets; preserve unsaved text edits on metadata-only updates.
   useEffect(() => {
     const nextKey = `${ticket.projectId}:${ticket.id}`;
     const nextBody = resolveTicketBody(ticket);
     const nextVerify = ticket.verifyCommand ?? "";
-    const prev = syncedRef.current;
+    const prevBaseline = syncedRef.current;
+    const prevDraft = draftRef.current;
 
-    if (prev.key !== nextKey) {
+    if (prevBaseline.key !== nextKey) {
+      clearDebounceTimer();
+      followUpFlushRef.current = false;
+      void flushDraft(prevDraft, prevBaseline, { background: true });
+
+      syncedRef.current = {
+        key: nextKey,
+        title: ticket.title,
+        body: nextBody,
+        verifyCommand: nextVerify,
+        useCase: ticket.useCase,
+      };
+      draftRef.current = {
+        key: nextKey,
+        projectId: ticket.projectId,
+        ticketId: ticket.id,
+        title: ticket.title,
+        bodyText: nextBody,
+        verifyCommand: nextVerify,
+      };
+      lastSubmittedRef.current = null;
+
       setTitle(ticket.title);
       setBodyText(nextBody);
       setVerifyCommand(nextVerify);
@@ -616,19 +905,37 @@ export function TicketDrawer({
       setNewCheck("");
       setNewTag("");
       setRejecting(false);
-    } else {
-      setTitle(curr => (curr === prev.title ? ticket.title : curr));
-      setBodyText(curr => (curr === prev.body ? nextBody : curr));
-      setVerifyCommand(curr => (curr === prev.verifyCommand ? nextVerify : curr));
+      setAutoSave({ status: "idle" });
+      return;
     }
+
+    const nextTitleState = draftRef.current.title === prevBaseline.title ? ticket.title : draftRef.current.title;
+    const nextBodyState = draftRef.current.bodyText === prevBaseline.body ? nextBody : draftRef.current.bodyText;
+    const nextVerifyState = draftRef.current.verifyCommand === prevBaseline.verifyCommand ? nextVerify : draftRef.current.verifyCommand;
+
+    setTitle(nextTitleState);
+    setBodyText(nextBodyState);
+    setVerifyCommand(nextVerifyState);
 
     syncedRef.current = {
       key: nextKey,
       title: ticket.title,
       body: nextBody,
       verifyCommand: nextVerify,
+      useCase: ticket.useCase,
     };
-  }, [ticket.projectId, ticket.id, ticket.updatedAt, ticket.title, ticket.description, ticket.useCase, ticket.verifyCommand]);
+    draftRef.current = {
+      key: nextKey,
+      projectId: ticket.projectId,
+      ticketId: ticket.id,
+      title: nextTitleState,
+      bodyText: nextBodyState,
+      verifyCommand: nextVerifyState,
+    };
+  }, [
+    ticket.projectId, ticket.id, ticket.updatedAt, ticket.title, ticket.description,
+    ticket.useCase, ticket.verifyCommand, clearDebounceTimer, flushDraft,
+  ]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -639,12 +946,12 @@ export function TicketDrawer({
           return;
         }
         e.preventDefault();
-        onClose();
+        handleClose();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  }, [handleClose]);
 
   // Allow Ctrl+V screenshot paste while drawer is open even when focus is on document.body
   useEffect(() => {
@@ -667,11 +974,11 @@ export function TicketDrawer({
 
   const bodyLen = Array.from(bodyText).length;
   const bodyOverLimit = bodyLen > DESCRIPTION_LIMIT;
-  const bodyDirty = bodyText.trim() !== initialBody.trim();
+  const bodyDirty = bodyText.trim() !== syncedRef.current.body.trim();
   const dirty =
-    title.trim() !== ticket.title ||
+    title.trim() !== syncedRef.current.title ||
     bodyDirty ||
-    verifyCommand.trim() !== (ticket.verifyCommand ?? "");
+    verifyCommand.trim() !== syncedRef.current.verifyCommand;
 
   const run = async (action: () => Promise<unknown>) => {
     if (busy) return;
@@ -679,36 +986,6 @@ export function TicketDrawer({
     try { await action(); }
     finally { setBusy(false); }
   };
-
-  const saveFields = () => run(async () => {
-    const cleanTitle = title.trim();
-    const cleanBody = bodyText.trim();
-    if (!cleanTitle) throw new Error("标题不能为空");
-    if (Array.from(cleanBody).length > DESCRIPTION_LIMIT) {
-      throw new Error(`正文描述请控制在 ${DESCRIPTION_LIMIT} 字以内`);
-    }
-    const nextUseCase = bodyDirty ? deriveUseCaseSummary(cleanBody, cleanTitle) : ticket.useCase;
-    const nextBody = bodyDirty ? (cleanBody || nextUseCase) : initialBody;
-    const nextVerify = verifyCommand.trim();
-    await flow().dispatchCommand({
-      type: "ticket.update",
-      projectId: ticket.projectId,
-      ticketId: ticket.id,
-      title: cleanTitle,
-      ...(bodyDirty ? { description: cleanBody, useCase: nextUseCase } : {}),
-      verifyCommand: nextVerify,
-    });
-    setTitle(cleanTitle);
-    if (bodyDirty) setBodyText(nextBody);
-    setVerifyCommand(nextVerify);
-    syncedRef.current = {
-      key: `${ticket.projectId}:${ticket.id}`,
-      title: cleanTitle,
-      body: nextBody,
-      verifyCommand: nextVerify,
-    };
-    notice(`${ticket.id} 已保存`);
-  });
 
   const addTags = () => {
     const parsed = parseTagsInput(newTag);
@@ -849,17 +1126,60 @@ export function TicketDrawer({
         </span>
       </div>
       <div className="drawer-header-tools">
+        {autoSave.status !== "idle" && (
+          <div
+            className={`drawer-autosave-status is-${autoSave.status}`}
+            role="status"
+            aria-live="polite"
+            data-autosave-status={autoSave.status}
+          >
+            {autoSave.status === "saving" && (
+              <>
+                <LoaderCircle size={11} className="animate-spin"/>
+                <span>保存中…</span>
+              </>
+            )}
+            {autoSave.status === "saved" && (
+              <>
+                <Check size={11}/>
+                <span>已保存</span>
+              </>
+            )}
+            {autoSave.status === "pending" && (
+              <>
+                <span className="drawer-autosave-dot" aria-hidden="true"/>
+                <span>待保存</span>
+              </>
+            )}
+            {autoSave.status === "error" && (
+              <>
+                <AlertTriangle size={11}/>
+                <span title={autoSave.message}>保存失败</span>
+                <button
+                  type="button"
+                  className="drawer-autosave-retry"
+                  onMouseDown={e => e.preventDefault()}
+                  onClick={() => void flushCurrentDraft({ force: true })}
+                >
+                  重试
+                </button>
+              </>
+            )}
+          </div>
+        )}
         <IconButton label={`删除 ${ticket.id}`} onClick={() => show({
           type: "confirm",
           title: `删除 ${ticket.id}？`,
           accept: "删除单子",
           message: "同时解除其他子单对此单的依赖，保留工作区和聊天。",
           run: async () => {
+            skipUnmountFlushRef.current = true;
+            clearDebounceTimer();
             await flow().dispatchCommand({ type: "ticket.delete", projectId: ticket.projectId, ticketId: ticket.id });
             onClose();
           },
         })}><Trash2 size={14}/></IconButton>
-        <IconButton label="关闭详情" onClick={onClose}><X size={15}/></IconButton>
+        <IconButton label="关闭详情" onClick={handleClose}><X size={15}/></IconButton>
       </div>
     </header>
 
@@ -921,11 +1241,12 @@ export function TicketDrawer({
           className="drawer-title-input"
           value={title}
           placeholder="单子标题"
-          onChange={e => setTitle(e.target.value)}
+          onChange={e => updateTitle(e.target.value)}
+          onBlur={() => void flushCurrentDraft()}
           onKeyDown={e => {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
               e.preventDefault();
-              if (dirty && !bodyOverLimit) report(saveFields());
+              void flushCurrentDraft({ force: true });
             }
           }}
         />
@@ -1076,12 +1397,13 @@ export function TicketDrawer({
             className="drawer-markdown-textarea"
             rows={7}
             value={bodyText}
-            placeholder="支持 Markdown（标题、列表、任务清单、代码块、表格等），最多 8000 字；Ctrl+S 快速保存"
-            onChange={e => setBodyText(e.target.value)}
+            placeholder="支持 Markdown（标题、列表、任务清单、代码块、表格等），最多 8000 字；失焦或停顿自动保存"
+            onChange={e => updateBodyText(e.target.value)}
+            onBlur={() => void flushCurrentDraft()}
             onKeyDown={e => {
               if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
                 e.preventDefault();
-                if (dirty && !bodyOverLimit) report(saveFields());
+                void flushCurrentDraft({ force: true });
               }
             }}
           />
@@ -1127,24 +1449,62 @@ export function TicketDrawer({
           aria-label="验收命令"
           className="drawer-mono-input"
           value={verifyCommand}
-          placeholder="例如：npm test 或 vitest run（可选）"
-          onChange={e => setVerifyCommand(e.target.value)}
+          placeholder="例如：npm test 或 vitest run（可选，失焦自动保存）"
+          onChange={e => updateVerifyCommand(e.target.value)}
+          onBlur={() => void flushCurrentDraft()}
           onKeyDown={e => {
             if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
               e.preventDefault();
-              if (dirty && !bodyOverLimit) report(saveFields());
+              void flushCurrentDraft({ force: true });
             }
           }}
         />
-        {dirty && (
+        {autoSave.status === "error" && (
+          <div className="drawer-save-bar is-error">
+            <span role="alert" className="error-text drawer-autosave-err-msg">
+              保存失败：{autoSave.message}
+            </span>
+            <button
+              type="button"
+              className="secondary"
+              disabled={busy}
+              onMouseDown={e => e.preventDefault()}
+              onClick={revertDraft}
+            >
+              还原
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || bodyOverLimit || !title.trim()}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => void flushCurrentDraft({ force: true })}
+            >
+              <RotateCcw size={12}/>重试保存
+            </button>
+          </div>
+        )}
+        {dirty && autoSave.status !== "error" && (
           <div className="drawer-save-bar">
-            <span className="drawer-dirty-hint">有未保存的文本修改</span>
-            <button type="button" className="secondary" disabled={busy} onClick={() => {
-              setTitle(ticket.title);
-              setBodyText(initialBody);
-              setVerifyCommand(ticket.verifyCommand ?? "");
-            }}>还原</button>
-            <button type="button" className="primary" disabled={busy || bodyOverLimit} onClick={() => report(saveFields())}>
+            <span className="drawer-dirty-hint">
+              {autoSave.status === "saving" ? "正在自动保存…" : "有未保存修改（失焦或停顿自动保存）"}
+            </span>
+            <button
+              type="button"
+              className="secondary"
+              disabled={busy || autoSave.status === "saving"}
+              onMouseDown={e => e.preventDefault()}
+              onClick={revertDraft}
+            >
+              还原
+            </button>
+            <button
+              type="button"
+              className="primary"
+              disabled={busy || autoSave.status === "saving" || bodyOverLimit || !title.trim()}
+              onMouseDown={e => e.preventDefault()}
+              onClick={() => void flushCurrentDraft({ force: true })}
+            >
               <Check size={13}/>保存修改
             </button>
           </div>

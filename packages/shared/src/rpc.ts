@@ -762,6 +762,36 @@ export type FlowCommand =
       attachments?: TicketAttachmentInput[];
     }
   | {
+      type: "ticket.epic.update";
+      projectId: string;
+      epicId: string;
+      title?: string;
+      summary?: string;
+    }
+  | {
+      type: "ticket.epic.delete";
+      projectId: string;
+      epicId: string;
+      cascade?: boolean;
+    }
+  | {
+      type: "ticket.batch.update";
+      projectId: string;
+      ticketIds: string[];
+      status?: TicketStatus;
+      priority?: TicketPriority;
+      kind?: TicketKind;
+      assignee?: string;
+      reviewer?: string;
+      addTags?: string[];
+      removeTags?: string[];
+    }
+  | {
+      type: "ticket.batch.delete";
+      projectId: string;
+      ticketIds: string[];
+    }
+  | {
       type: "ticket.epic.delivery.inspect";
       projectId: string;
       epicId: string;
@@ -1104,6 +1134,17 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.split.propose": { proposal: TicketSplitProposal };
   "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
   "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
+  "ticket.epic.update": { epic: TicketEpicRecord };
+  "ticket.epic.delete": { deletedEpicId: string; deletedTicketIds: string[] };
+  "ticket.batch.update": {
+    updated: TeamTicketRecord[];
+    skipped: Array<{ ticketId: string; reason: string }>;
+  };
+  "ticket.batch.delete": {
+    deletedIds: string[];
+    skipped: Array<{ ticketId: string; reason: string }>;
+    cleanedDependentIds: string[];
+  };
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
   "ticket.epic.land": { delivery: EpicDeliveryState };
