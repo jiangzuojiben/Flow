@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { LoaderCircle, Plus, Trash2 } from "lucide-react";
-import { agentPermissions, canLaunch, DEFAULT_FORMAL_TICKET_KIND, ticketSplitContext } from "@flow/shared";
+import {
+  agentPermissions, BRANCH_SLUG_MAX_LENGTH, canLaunch, DEFAULT_FORMAL_TICKET_KIND, ticketSplitContext,
+  validateBranchSlug,
+} from "@flow/shared";
 import type {
   AgentProviderId, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal, TicketSplitScope, TicketUiVerifyMode,
 } from "@flow/shared";
@@ -77,6 +80,18 @@ function DraftCard({ projectId, defaultVerifyCommand, item, siblings, update, re
       <span className="ticket-agent-label">执行指派</span>
       <TicketAgentField projectId={projectId} compact value={item.agentSpec} onChange={agentSpec => update({ agentSpec })}/>
     </div>
+    <div className="ticket-row ticket-slug-row">
+      <span className="ticket-agent-label">分支别名</span>
+      <input
+        className="ticket-slug-input"
+        aria-label={`${tempKey} 分支别名`}
+        placeholder="短英文小写连字符（可选，留空自动推断）"
+        maxLength={BRANCH_SLUG_MAX_LENGTH}
+        title="可选短英文小写连字符标识（如 login-auth，≤32 字符），留空由服务端自动推断"
+        value={item.branchSlug ?? ""}
+        onChange={e => update({ branchSlug: e.target.value || undefined })}
+      />
+    </div>
     {siblings.length > 1 && <div className="ticket-row ticket-deps">
       前置
       {siblings.filter(t => t !== item).map(t => {
@@ -148,15 +163,25 @@ export function TicketSplitDialog({
   const targetWt = worktreeForProject(projectId, wt);
   const defaultVerifyCommand = useProjectVerifyCommand(projectId);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
-  const hydrateProposal = (proposal: TicketSplitProposal): TicketSplitProposal => ({
-    ...proposal,
-    tickets: proposal.tickets.map(t => ({
-      ...t,
-      kind: resolveTicketKind(t.kind),
-      reporter: t.reporter?.trim() || selfName || undefined,
-      reviewer: t.reviewer?.trim() || t.reporter?.trim() || selfName || undefined,
-    })),
-  });
+  const hydrateProposal = (proposal: TicketSplitProposal): TicketSplitProposal => {
+    const cleanEpicSlug = proposal.branchSlug?.trim() || undefined;
+    const { branchSlug: _rawEpicSlug, ...proposalRest } = proposal;
+    return {
+      ...proposalRest,
+      ...(cleanEpicSlug ? { branchSlug: cleanEpicSlug } : {}),
+      tickets: proposal.tickets.map(t => {
+        const cleanTicketSlug = t.branchSlug?.trim() || undefined;
+        const { branchSlug: _rawTicketSlug, ...ticketRest } = t;
+        return {
+          ...ticketRest,
+          ...(cleanTicketSlug ? { branchSlug: cleanTicketSlug } : {}),
+          kind: resolveTicketKind(t.kind),
+          reporter: t.reporter?.trim() || selfName || undefined,
+          reviewer: t.reviewer?.trim() || t.reporter?.trim() || selfName || undefined,
+        };
+      }),
+    };
+  };
   const [draft, setDraft] = useState<TicketSplitProposal>(() =>
     initialDraft ? hydrateProposal(initialDraft) : { epicTitle: "", epicSummary: "", tickets: [] }
   );
@@ -191,20 +216,28 @@ export function TicketSplitDialog({
       } else {
         const missing = tickets.find(t => !t.assignee?.trim());
         if (flow().snapshot.teamHub.paired && missing) throw new Error(`请为 ${missing.tempKey} 指定负责人`);
+        const epicBranchSlug = validateBranchSlug(draft.branchSlug, "母单分支别名");
+        const { branchSlug: _rawEpicSlug, ...draftRest } = draft;
         const result = await flow().dispatchCommand({
           type: "ticket.split.publish",
           projectId,
           sourceSessionId: sessionId,
-          epicTitle: draft.epicTitle,
-          epicSummary: draft.epicSummary,
-          tickets: tickets.map(t => ({
-            ...t,
-            kind: resolveTicketKind(t.kind),
-            reporter: t.reporter?.trim() || selfName || undefined,
-            reviewer: t.reviewer?.trim() || t.reporter?.trim() || selfName || undefined,
-            acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
-            verifyCommand: t.verifyCommand?.trim() || defaultVerifyCommand,
-          })),
+          epicTitle: draftRest.epicTitle,
+          epicSummary: draftRest.epicSummary,
+          ...(epicBranchSlug ? { branchSlug: epicBranchSlug } : {}),
+          tickets: tickets.map(t => {
+            const { branchSlug: rawTicketSlug, ...ticketRest } = t;
+            const ticketBranchSlug = validateBranchSlug(rawTicketSlug, `${t.tempKey} 分支别名`);
+            return {
+              ...ticketRest,
+              ...(ticketBranchSlug ? { branchSlug: ticketBranchSlug } : {}),
+              kind: resolveTicketKind(t.kind),
+              reporter: t.reporter?.trim() || selfName || undefined,
+              reviewer: t.reviewer?.trim() || t.reporter?.trim() || selfName || undefined,
+              acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
+              verifyCommand: t.verifyCommand?.trim() || defaultVerifyCommand,
+            };
+          }),
         });
         show(null);
         flow().setActiveNav("teamwork");
@@ -295,6 +328,18 @@ export function TicketSplitDialog({
           <label>一句话总目标<input required placeholder="期望达成什么结果" value={draft.epicSummary}
             onChange={e => setDraft({ ...draft, epicSummary: e.target.value })}/></label>
         </div>
+        <label className="ticket-inline-person-label ticket-epic-slug-field">
+          <span>分支别名</span>
+          <input
+            className="ticket-slug-input"
+            aria-label="母单分支别名"
+            placeholder="短英文小写连字符，如 semantic-naming（可选，留空由服务端自动推断）"
+            maxLength={BRANCH_SLUG_MAX_LENGTH}
+            title="可选短英文小写连字符标识（如 semantic-naming，≤32 字符），留空由服务端自动推断"
+            value={draft.branchSlug ?? ""}
+            onChange={e => setDraft({ ...draft, branchSlug: e.target.value || undefined })}
+          />
+        </label>
         {tickets.map(item => <DraftCard key={item.tempKey} projectId={projectId} defaultVerifyCommand={defaultVerifyCommand}
           item={item} siblings={tickets}
           update={patch => setDraft({ ...draft, tickets: tickets.map(t => t === item ? { ...t, ...patch } : t) })}

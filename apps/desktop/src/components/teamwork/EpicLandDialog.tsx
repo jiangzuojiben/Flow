@@ -3,7 +3,7 @@ import {
   AlertTriangle, Archive, CheckCircle2, ExternalLink, GitBranch, GitMerge, GitPullRequest,
   LoaderCircle, MessageSquare, RefreshCw, ShieldAlert, Sparkles, Upload,
 } from "lucide-react";
-import { chooseAgent } from "@flow/shared";
+import { chooseAgent, isManagedEpicBranch } from "@flow/shared";
 import type {
   EpicAutoRunRecord, EpicDeliveryState, EpicGitStatusSnapshot, EpicLandPolicy, GitUploadMode,
   MergeTrainEntry, MergeTrainPhase, ProjectGitDeliveryPolicy, TeamTicketRecord, TicketEpicRecord,
@@ -87,7 +87,7 @@ function canArchiveLandedWorktree(
     state?.status === "landed" &&
     !state.cleanedUp &&
     !state.hasUncommittedChanges &&
-    state.branch?.startsWith("flow/epic-") &&
+    isManagedEpicBranch(state.branch) &&
     hasLiveIsolatedWorktree(state, worktrees),
   );
 }

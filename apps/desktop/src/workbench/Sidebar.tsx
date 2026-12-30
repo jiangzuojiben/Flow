@@ -306,8 +306,8 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     }}
     onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
     <button type="button" className="wt-top" title={isMainPreviewing && previewSource
-      ? `${wt.path}\n主工程试玩中：${previewSource.label} (${previewSource.branch} @ ${previewSource.shortSha})`
-      : wt.path + "\n" + wt.branch} aria-current={selected ? "page" : undefined}
+      ? `${name}\n主工程试玩中：${previewSource.label} (${previewSource.branch} @ ${previewSource.shortSha})\n${wt.path}`
+      : `${name}\n${wt.branch}\n${wt.path}`} aria-current={selected ? "page" : undefined}
       data-worktree={wt.id} onKeyDown={event => {
         if (event.ctrlKey || event.metaKey || event.altKey || inputMethodActive(event.nativeEvent)) return;
         if (event.key === "Escape") { event.preventDefault(); focusActiveSurface(); return; }
@@ -389,7 +389,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         <AgentIcon id={d.providerId} size={12}/>
       </button>)}
       {!sessions.length && !terminals.length && !drafts.length && <GitBranch size={12}/>}
-      {!wt.isMainCheckout && name !== wt.branch && <span className="wt-branch truncate">{wt.branch}</span>}
+      {!wt.isMainCheckout && name !== wt.branch && <span className="wt-branch truncate" title={wt.branch}>{wt.branch}</span>}
       <button type="button" className="spacer" aria-label={"选择 " + name} onClick={e => { e.stopPropagation(); selectRow(); }}/>
       <IconButton label="在此工作区新建聊天" className="quick-chat"
         onClick={e => { e.stopPropagation(); flow().selectWorktree(wt.id); newChat(); }}

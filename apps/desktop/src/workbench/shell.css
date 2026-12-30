@@ -222,6 +222,7 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .wt-card:has(:is(.wt-top, .wt-comment):focus-visible) { outline: 1px solid var(--border-strong); outline-offset: -1px; }
 .wt-top:focus-visible, .wt-comment:focus-visible { outline: 0; }
 .wt-top { height: 24px; gap: 8px; font-weight: 470; }
+.wt-top > .truncate { flex: 0 1 auto; min-width: 0; }
 .wt-top svg { width: 12px; height: 12px; color: var(--muted); flex: none; }
 @keyframes ai-spinner-spin { to { transform: rotate(360deg); } }
 .ai-spinner {
@@ -264,6 +265,9 @@ button, input, textarea, select, .tab-scroll, .resize, .popup, .modal { -webkit-
 .wt-top time { min-width: 21px; padding-right: 5px; color: var(--subtle); }
 .wt-comment { display: block; text-align: left; width: 100%; font-size: 11px; color: var(--muted); }
 .wt-meta { color: var(--subtle); min-height: 22px; gap: 3px; font-size: 11px; }
+.wt-meta > svg, .wt-meta .stage-menu, .wt-meta .tiny-agent, .wt-meta .quick-chat { flex: none; }
+.wt-meta .workspace-project { flex: 0 1 auto; min-width: 0; }
+.wt-branch { flex: 0 1 auto; min-width: 0; font-family: var(--font-mono); font-size: 10.5px; color: var(--subtle); }
 .wt-meta .spacer { align-self: stretch; }
 .wt-meta .quick-chat { opacity: 0; width: 19px; height: 19px; }
 .wt-card:is(:hover,:focus-within) .quick-chat { opacity: 1; }
