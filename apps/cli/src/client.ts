@@ -110,8 +110,15 @@ export class Runtime {
   }
 
   async command<C extends FlowCommand>(command: C): Promise<FlowCommandResultMap[C["type"]]> {
-    if (needsConfirmation(command.type, command) && !this.args.bool("yes"))
+    if (needsConfirmation(command.type, command) && !this.args.bool("yes")) {
+      if (command.type === "ticket.split.publish" || command.type === "ticket.create") {
+        throw new CliError(
+          "confirmation_required",
+          "直接发布单子入池需要 --yes 明确确认。在 Flow 对话中开单或拆单，默认应先输出 ```flow-tickets JSON 提案卡片供用户讨论与修改，仅当用户明确要求直接入池时才传 --yes 调用 CLI。可用 flow skills get flow-cli 查看卡片格式。"
+        );
+      }
       throw new CliError("confirmation_required", "此操作需要 --yes 明确确认。");
+    }
     const health = await this.health();
     if ((health.cliProtocol ?? 0) < 2 && (command.type === "session.submit" || command.type === "session.receipt"))
       throw new CliError("runtime_outdated", "发送回执需要同版本的 Flow 服务。");
