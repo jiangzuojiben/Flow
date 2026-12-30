@@ -557,3 +557,260 @@ it("uses unified ticket.epic.git.status and ticket.epic.git.push RPCs instead of
   const prLink = await screen.findByRole("link", { name: /一键创建 PR/ });
   expect(prLink.getAttribute("href")).toBe("https://github.com/acme/flow/compare/main...feat/e-10?expand=1");
 });
+
+it("prefills Conventional Commits title/body for all-bug and mixed epics, lets user edit safely, creates PR via server API, and echoes PR #84", async () => {
+  const epic = {
+    ...dates,
+    id: "E-23",
+    projectId: "project",
+    title: '修复 $(echo pwned) `id` "创建 PR" 异常',
+    summary: "生成规范 PR 标题并回显状态",
+    createdBy: "local",
+  };
+  const wt = makeWorktree({ id: "isolated", branch: "flow/epic-e-23-d24bce" });
+  const bugTickets = [
+    makeTicket({ id: "E-23-T1", epicId: "E-23", kind: "bug", title: "修复默认 PR 标题", branch: wt.branch }),
+    makeTicket({ id: "E-23-T2", epicId: "E-23", kind: "bug", title: "回显已创建 PR 状态", branch: wt.branch }),
+  ];
+  const delivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "ready",
+    conflictFiles: [],
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+    worktreeId: wt.id,
+    branch: wt.branch,
+    baseBranch: "main",
+    baseCommit: "base1111",
+    headCommit: "head2222",
+    hasUncommittedChanges: false,
+  };
+  const createdPr = {
+    number: 84,
+    url: "https://github.com/acme/flow/pull/84",
+    state: "OPEN" as const,
+    title: 'fix(tickets): 自定义 $(safe) PR 标题 (E-23)',
+    draft: true,
+    headBranch: wt.branch,
+    baseBranch: "main",
+    headSha: "head2222",
+  };
+  const gitDelivery = {
+    remote: "origin",
+    branch: wt.branch,
+    commitSha: "head2222",
+    pushedAt: "2026-12-30T15:00:00.000Z",
+    pushedBy: "alice",
+    compareUrl: "https://github.com/acme/flow/compare/main...flow/epic-e-23-d24bce?expand=1",
+  };
+  let prCreated = false;
+  const baseGitStatus: EpicGitStatusSnapshot = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    revision: "rev-e23-pr",
+    strategy: "worktree_pr",
+    policy: { uploadMode: "branch_pr", remoteName: "origin" },
+    defaultBranch: "main",
+    remotes: [{ name: "origin", url: "https://github.com/acme/flow.git" }],
+    selectedRemote: "origin",
+    targetBranch: wt.branch,
+    suggestedBranch: wt.branch,
+    sourceWorktreeId: wt.id,
+    sourceBranch: wt.branch,
+    headCommit: "head2222",
+    needsRebase: false,
+    hasUncommittedChanges: false,
+    ahead: 2,
+    behind: 0,
+    remoteBranchExists: false,
+    verifyCommands: [],
+    conflictFiles: [],
+    githubRepo: "acme/flow",
+    suggestedPrTitle: 'fix(tickets): 修复 $(echo pwned) `id` "创建 PR" 异常 (E-23)',
+    suggestedPrBody: "## 母单概要\n- **母单**：E-23\n\n## 提交摘要\n- `1111111` fix(E-23-T1): 修复默认 PR 标题",
+    compareUrl: gitDelivery.compareUrl,
+    upToDateWithDelivery: false,
+    canPush: true,
+  };
+  const updatedDelivery: EpicDeliveryState = { ...delivery, gitDelivery, pullRequest: createdPr };
+
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.git.status") {
+      return prCreated
+        ? { ...baseGitStatus, ahead: 0, remoteBranchExists: true, latestDelivery: gitDelivery, pullRequest: createdPr }
+        : baseGitStatus;
+    }
+    if (cmd.type === "ticket.epic.git.push") {
+      prCreated = true;
+      return { delivery: updatedDelivery, gitDelivery, pullRequest: createdPr, strategy: "worktree_pr", rebased: false };
+    }
+    throw new Error(`Unexpected command: ${cmd.type}`);
+  });
+
+  useFlowStore.setState({
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      projects: [{
+        ...dates,
+        id: "project",
+        name: "Flow",
+        repoPath: "/repo",
+        defaultBranch: "main",
+        isGitRepo: true,
+        gitDeliveryPolicy: { uploadMode: "branch_pr", remoteName: "origin" },
+      }],
+      worktrees: [wt],
+    },
+  });
+
+  const onResult = vi.fn();
+  render(createElement(EpicLandDialog, {
+    epic,
+    delivery,
+    siblings: bugTickets,
+    action: "创建 PR",
+    status: "待创建 PR",
+    pr: true,
+    checking: false,
+    error: "",
+    canSubmit: true,
+    refresh: vi.fn(),
+    close: vi.fn(),
+    onResult,
+  }));
+
+  const titleInput = await screen.findByLabelText("PR 标题") as HTMLInputElement;
+  const bodyInput = screen.getByLabelText("PR 正文") as HTMLTextAreaElement;
+  expect(titleInput.value).toBe('fix(tickets): 修复 $(echo pwned) `id` "创建 PR" 异常 (E-23)');
+  expect(titleInput.value).not.toContain("flow/epic");
+  expect(bodyInput.value).toContain("fix(E-23-T1)");
+
+  // User tweaks title, body, and draft toggle before confirming
+  fireEvent.change(titleInput, { target: { value: 'fix(tickets): 自定义 $(safe) PR 标题 (E-23)' } });
+  fireEvent.change(bodyInput, { target: { value: "自定义 PR 正文\n- 包含 `special` 字符" } });
+  fireEvent.click(screen.getByRole("checkbox", { name: "创建为草稿 PR" }));
+
+  const createBtn = screen.getByRole("button", { name: "推送并创建 PR" });
+  fireEvent.click(createBtn);
+
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.git.push",
+    projectId: "project",
+    epicId: "E-23",
+    revision: "rev-e23-pr",
+    remote: "origin",
+    targetBranch: wt.branch,
+    createPr: true,
+    prTitle: 'fix(tickets): 自定义 $(safe) PR 标题 (E-23)',
+    prBody: "自定义 PR 正文\n- 包含 `special` 字符",
+    prDraft: true,
+  }));
+  expect(onResult).toHaveBeenCalledWith(updatedDelivery);
+  expect(dispatchCommand.mock.calls.some(c => c[0].type === "terminal.create")).toBe(false);
+
+  // After creation, dialog echoes PR #84 and hides the create-PR button
+  const prLinks = await screen.findAllByRole("link", { name: /PR #84/ });
+  expect(prLinks.some(link => link.getAttribute("href") === "https://github.com/acme/flow/pull/84")).toBe(true);
+  expect(screen.queryByRole("button", { name: /推送并创建 PR|创建 PR/ })).toBeNull();
+  expect(screen.queryByRole("link", { name: /一键创建 PR/ })).toBeNull();
+
+  // Also verify mixed epic (bug + feature) defaults to feat(tickets):
+  cleanup();
+  const mixedDispatch = vi.fn().mockResolvedValue({
+    ...baseGitStatus,
+    suggestedPrTitle: undefined,
+    suggestedPrBody: undefined,
+  });
+  useFlowStore.setState({ dispatchCommand: mixedDispatch });
+  render(createElement(EpicLandDialog, {
+    epic: { ...epic, id: "E-21", title: "单子工作台增强" },
+    delivery: { ...delivery, epicId: "E-21" },
+    siblings: [
+      makeTicket({ id: "E-21-T1", epicId: "E-21", kind: "bug" }),
+      makeTicket({ id: "E-21-T2", epicId: "E-21", kind: "feature" }),
+    ],
+    action: "创建 PR",
+    status: "待创建 PR",
+    pr: true,
+    checking: false,
+    error: "",
+    canSubmit: true,
+    refresh: vi.fn(),
+    close: vi.fn(),
+    onResult: vi.fn(),
+  }));
+  const mixedTitle = await screen.findByLabelText("PR 标题") as HTMLInputElement;
+  expect(mixedTitle.value).toBe("feat(tickets): 单子工作台增强 (E-21)");
+});
+
+it("echoes existing PR #84 in EpicDeliveryControls status chip and hides pending-PR text and duplicate create button", async () => {
+  const epic = makeEpic("E-23");
+  const wt = makeWorktree({ id: "isolated", branch: "flow/epic-e-23-d24bce" });
+  const prefKey = `flow.epicPrOnly:${epic.projectId}:${epic.id}:${epic.createdAt}`;
+  localStorage.setItem(prefKey, "1");
+  try {
+    const existingPr = {
+      number: 84,
+      url: "https://github.com/acme/flow/pull/84",
+      state: "OPEN" as const,
+      title: "feat(tickets): AI 合入列车 (E-23)",
+      draft: false,
+      headBranch: wt.branch,
+      baseBranch: "main",
+      headSha: "head2222",
+    };
+    const delivery: EpicDeliveryState = {
+      projectId: epic.projectId,
+      epicId: epic.id,
+      status: "ready",
+      conflictFiles: [],
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      worktreeId: wt.id,
+      branch: wt.branch,
+      baseBranch: "main",
+      headCommit: "head2222",
+      pullRequest: existingPr,
+    };
+    const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+      if (cmd.type === "ticket.epic.delivery.inspect") return { delivery };
+      return {};
+    });
+    vi.spyOn(globalThis, "fetch").mockResolvedValue({
+      json: async () => ({
+        ok: true,
+        diff: {
+          worktreeId: wt.id,
+          branch: wt.branch,
+          baseCommit: "base1111",
+          headCommit: "head2222",
+          changedFiles: [{ path: "src/a.ts", status: "M", additions: 5, deletions: 1 }],
+        },
+      }),
+    } as Response);
+    useFlowStore.setState({
+      dispatchCommand,
+      refreshDiff: vi.fn(),
+      snapshot: {
+        ...useFlowStore.getState().snapshot,
+        projects: [{ ...dates, id: "project", name: "Flow", repoPath: "/repo", defaultBranch: "main", isGitRepo: true }],
+        worktrees: [wt],
+      },
+    });
+
+    render(createElement(EpicDeliveryControls, {
+      epic,
+      siblings: [makeTicket({ id: "E-23-T1", epicId: "E-23", status: "done", branch: wt.branch })],
+      syncing: false,
+    }));
+
+    expect(await screen.findByRole("button", { name: /PR #84 · 查看 PR/ })).toBeTruthy();
+    const openLink = screen.getByRole("link", { name: /打开 PR #84/ });
+    expect(openLink.getAttribute("href")).toBe("https://github.com/acme/flow/pull/84");
+    expect(screen.queryByText(/待创建 PR/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /^创建 PR$|^推送提 PR$/ })).toBeNull();
+  } finally {
+    localStorage.removeItem(prefKey);
+  }
+});

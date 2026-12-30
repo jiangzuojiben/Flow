@@ -13,6 +13,7 @@ import type {
   EpicGitPushStrategy,
   EpicGitStatusSnapshot,
   EpicLandPolicy,
+  EpicPullRequestRecord,
   MainPreviewRecord,
   MergeTrainEntry,
   PermissionPolicy,
@@ -936,6 +937,10 @@ export type FlowCommand =
       revision?: string;
       remote?: string;
       targetBranch?: string;
+      createPr?: boolean;
+      prTitle?: string;
+      prBody?: string;
+      prDraft?: boolean;
     }
   | {
       type: "ticket.epic.autorun";
@@ -1300,6 +1305,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & Plugin
   "ticket.epic.git.push": {
     delivery: EpicDeliveryState;
     gitDelivery: TicketGitDeliveryRecord;
+    pullRequest?: EpicPullRequestRecord;
     strategy: EpicGitPushStrategy;
     rebased: boolean;
   };

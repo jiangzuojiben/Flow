@@ -66,6 +66,20 @@ export const branchesQuery = `query FlowBranches($owner:String!, $name:String!, 
   }
 }`;
 
+export const epicPullRequestsQuery = `query FlowEpicPullRequests($owner:String!, $name:String!, $source:String!, $base:String!) {
+  repository(owner:$owner, name:$name) {
+    nameWithOwner
+    pullRequests(first:20, headRefName:$source, baseRefName:$base, orderBy:{field:CREATED_AT,direction:DESC}) {
+      nodes {
+        ${identity}
+        title
+        isDraft
+        createdAt
+      }
+    }
+  }
+}`;
+
 function rollup(required: boolean) {
   const isRequired = required ? "isRequired(pullRequestNumber:$number)" : "";
   return `statusCheckRollup {
