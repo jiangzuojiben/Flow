@@ -3,7 +3,7 @@ import { House, Palette, LayoutGrid, Bot, UserRoundCog, CircleEllipsis, MessageS
 export const pages = [
   { id: "general", title: "通用", icon: House, group: "", keywords: "本机 运行时 布局 项目 引导 向导 首次 版本 更新 升级 通道 稳定版 预发布 stable pre-release 检查更新" },
   { id: "appearance", title: "外观", icon: Palette, group: "", keywords: "主题 浅色 深色 跟随系统 明暗 窗口 缩放 字号 字体 界面字体 聊天字体 代码字体 终端字体 编辑器字号 导航栏 自动换行" },
-  { id: "plugins", title: "插件", icon: LayoutGrid, group: "", keywords: "扩展 本机集成 ACP 适配器 接口" },
+  { id: "plugins", title: "插件", icon: LayoutGrid, group: "", keywords: "插件中心 安装 扩展 本机集成 MCP 智能体工具 Meshy 3D 模型 贴图 API Key 登录" },
   { id: "agents", title: "智能体", icon: Bot, group: "智能体", keywords: "打开方式 默认 权限 命令 参数 环境变量 聊天 终端 检测 安装 CLI 自动审批 休眠 模型" },
   { id: "providers", title: "AI 提供商账户", icon: UserRoundCog, group: "智能体", keywords: "登录 账户 环境变量 自动查询 余额 额度 配额" },
   { id: "bots", title: "机器人", icon: CircleEllipsis, group: "智能体", keywords: "Bots 角色 指令" },

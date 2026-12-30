@@ -64,6 +64,32 @@ describe("session center", () => {
     expect(ids(terminals.attention)).toEqual(["mismatched"]);
   });
 
+  it("preserves same-session requests, named work, privacy and the primary request order", () => {
+    const session = chat("s-123456", { title: "Flow Mock Chat", status: "running", lastMessage: "token=private",
+      providerSessionId: "native-sensitive" });
+    const a = { id: "first", sessionId: session.id, title: "允许执行？", options: [], detail: "secret CLI arguments" };
+    const b = { ...a, id: "second", questions: [{ header: "", question: "检查登录？", options: [], multiple: false }] };
+    const snap = { ...snapshot, teamRooms: [], agentSessions: [session], agentApprovals: [a, b] };
+    const [row] = sessionRows(snap, {}, [], {});
+    expect(row.requests.map(r => r.target.id)).toEqual(["first", "second"]);
+    expect(row).toMatchObject({ title: "#123456 · Flow Mock Chat", status: "待审批", preview: a.title, running: false });
+    expect(row.title + row.preview + row.index).not.toMatch(/secret CLI arguments|token=private|native-sensitive/);
+    expect(filterSessions([row], "123", "", "", "").all).toEqual([]);
+    expect(filterSessions([row], "#123456", "", "", "").all).toEqual([row]);
+    expect(filterSessions([row], "检查登录", "", "", "").all).toEqual([row]);
+    expect(sessionRows({ ...snap, agentApprovals: [b], agentSessions: [{ ...session, title: "支付重试" }] }, {}, [], {})[0])
+      .toMatchObject({ title: "支付重试", status: "待回答", preview: "检查登录？" });
+  });
+
+  it("prefers an explicitly linked task over local hints and ignores other tasks on the same checkout", () => {
+    const task = { projectId: "p", sessionId: "ask", worktreeId: "wt", title: "检查支付" };
+    const session = chat("ask", { title: "mock · 文档", lastMessage: "检查登录" });
+    const snap = { ...snapshot, teamRooms: [], agentSessions: [session],
+      teamTickets: [{ ...task, sessionId: "other" }, task] as AppStateSnapshot["teamTickets"] };
+    expect(sessionRows(snap, {}, [], {})[0].title).toBe("检查支付");
+    expect(sessionRows({ ...snap, teamTickets: [] }, {}, [], {})[0].title).toBe("检查登录 · #ask");
+  });
+
   it("scopes a workspace by ID even when two branches have the same display name", () => {
     const snap = { ...snapshot, teamRooms: [], worktrees: [...snapshot.worktrees, { ...snapshot.worktrees[0], id: "two" }],
       agentSessions: [chat("one"), chat("other", { worktreeId: "two" })] };

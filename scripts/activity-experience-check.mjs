@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { _electron as electron } from "playwright-core";
 import electronPath from "electron";
 import { bindTestPort } from "./test-port.mjs";
+import { checkDecisionExperience } from "./fixtures/decision-experience.mjs";
 
 mkdirSync("output", { recursive: true });
 const home = mkdtempSync(resolve("output/flow-activity-check-"));
@@ -25,10 +26,10 @@ await new Promise(resolve => reservation.close(resolve));
 const server = await createFlowServer({ port, dataDir: join(home, "runtime") });
 let app;
 try {
-  const { settings } = server.sessions.adapters;
+  const { settings, approvals: live } = server.sessions.adapters;
   let approvals = [];
   server.store.setAgentStateProvider(() => ({
-    installedAgents: settings.agents, agentSettings: settings.settings, agentApprovals: approvals,
+    installedAgents: settings.agents, agentSettings: settings.settings, agentApprovals: [...approvals, ...live.list()],
   }));
   const command = server.executeCommand;
   await command({ type: "agents.update", change: { kind: "defaults", patch: { preferred: "mock", surface: "chat" } } });
@@ -45,6 +46,8 @@ try {
   const second = await chat(b.mainWorktree);
   app = await electron.launch({ executablePath: electronPath,
     args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(home, "profile"),
+      // In a hidden window, an animated End scroll can stall before its first frame.
+      "--disable-smooth-scrolling",
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"],
     env: { ...process.env, FLOW_SERVER_URL: "http://127.0.0.1:" + server.port }, timeout: 20000 });
   const page = await app.firstWindow();
@@ -181,6 +184,7 @@ try {
   await page.keyboard.press("Escape");
   await menu();
   await item("取消稍后跟进");
+  await checkDecisionExperience({ app, page, server, worktreeId: a.mainWorktree.id });
   assert.deepEqual(errors, []);
   console.log("Activity and board checks passed");
 } finally {

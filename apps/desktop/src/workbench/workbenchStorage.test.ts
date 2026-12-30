@@ -167,10 +167,13 @@ test("validate owner and session identities against the first snapshot before re
 
 test("a room conflict retains both text drafts without moving either into agent chat", () => {
   const layouts = { first: openTab(emptyLayout(), { id: "room", kind: "room" }) };
-  const saved = { prefs, layouts, prompts: { room: draft("旧消息") } };
-  const result = recoverEdits(saved, layouts, { room: draft("新消息") }, {} as AppStateSnapshot)!;
+  const old = { kind: "session" as const, projectId: "project", worktreeId: "first",
+    conversationId: "source", messageId: "old", revision: "v1", from: 0, length: 1 };
+  const next = { ...old, messageId: "new" };
+  const saved = { prefs, layouts, prompts: { room: { ...draft("旧消息"), handoffs: [old] } } };
+  const result = recoverEdits(saved, layouts, { room: { ...draft("新消息"), handoffs: [next] } }, {} as AppStateSnapshot)!;
   expect(result.layouts.first.groups).toEqual(layouts.first.groups);
-  expect(result.prompts).toEqual({ room: draft("新消息\n\n旧消息") });
+  expect(result.prompts).toEqual({ room: { ...draft("新消息\n\n旧消息"), handoffs: [next, old] } });
 });
 
 test("retry keeps new input in its workspace and does not carry full access into a recovered draft", () => {

@@ -40,6 +40,10 @@ function assertPackagedLayout() {
     join(unpackedDir, "resources/app.asar"),
     join(unpackedDir, "resources/app-update.yml"),
     join(unpackedDir, "resources/server/dist/index.js"),
+    join(unpackedDir, "resources/server/dist/plugins/stdio.js"),
+    join(unpackedDir, "resources/server/dist/plugins/pluginService.js"),
+    join(unpackedDir, "resources/server/node_modules/oauth4webapi/package.json"),
+    join(unpackedDir, "resources/server/node_modules/@flow/shared/dist/plugin-node.js"),
     join(unpackedDir, "resources/server/node_modules/@flow/shared/dist/index.js"),
     join(unpackedDir, "resources/server/node_modules/node-pty/prebuilds/win32-x64/conpty.node"),
     join(unpackedDir, "resources/server/node_modules/koffi/index.cjs"),
@@ -132,6 +136,14 @@ async function verifyPackagedDesktopCli() {
     const { worktree: mainWorktree } = cli("worktree", "current");
     assert.ok(opened.ready && opened.worktreeId === mainWorktree.id);
     assert.equal(opened.runtimeId, cli("status").runtime.runtimeId);
+    const plugins = cli("plugin", "list");
+    assert(plugins.plugins.some(p => p.id === "meshy" && !p.enabled && !p.credential));
+    const sample = cli("plugin", "create", join(dir, "local-brief"));
+    cli("plugin", "install", sample.path, "--approve", sample.fingerprint);
+    const result = cli("plugin", "call", "local-brief", "brief", "--args", JSON.stringify({ style: "低多边形", subject: "木剑" }));
+    assert.match(result.data.text, /低多边形.*木剑/);
+    cli("plugin", "uninstall", "local-brief", "--yes");
+    console.log("[package-check] Bundled Meshy and declarative plugin creation, install, invocation and removal passed.");
     const chat = cli("agent", "launch", "--agent", "mock", "--surface", "chat", "--focus", "--prompt", "离线验收", "--wait");
     assert.equal(chat.worktreeId, mainWorktree.id);
     assert.equal(chat.navigated, true);

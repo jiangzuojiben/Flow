@@ -31,7 +31,7 @@ describe("workbench shortcuts", () => {
     expect(press("Ctrl+KeyE", "selection", edits)).toBeUndefined();
     expect(press("Alt+KeyE", "selection", edits)).toBe("sideQuestion");
     expect(press("Ctrl+KeyL", "global", edits)).toBe("toggleRight");
-    expect(editShortcut({}, "quote", "Ctrl+KeyE").error).toContain("Side Question");
+    expect(editShortcut({}, "quote", "Ctrl+KeyE").error).toContain("只读追问");
   });
 
   test("all defaults, aliases and reset targets agree with the dispatcher", () => {

@@ -1,11 +1,14 @@
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
 import type { AgentPermission, ChatImage, QueuedPrompt, SendNow } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
+import { AgentApprovals } from "../adapters/agentApprovals.js";
 import type { AgentTurnRequest, Steer } from "../adapters/types.js";
 import type { QueueOperation } from "../db/promptQueue.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
@@ -94,6 +97,181 @@ function holdWriter() {
   return { release, aborted: () => signal.aborted };
 }
 
+async function connectEditor() {
+  const socket = new WebSocket("ws://127.0.0.1:" + server!.port + "/ws");
+  const { connectionId } = JSON.parse(String((await once(socket, "message"))[0])) as { connectionId: string };
+  expect(connectionId).toBeTruthy();
+  return { connectionId, disconnect: async () => { socket.close(); await once(socket, "close"); } };
+}
+
+describe("queue preview and edit pauses", () => {
+  it.each(["idle", "manual", "running"] as const)("preserves durable pauses and stops interrupted delivery on restart (%s)", async mode => {
+    const { send, queue, state, restart } = await setup();
+    const runs = control();
+    if (mode !== "idle") await send("处理中");
+    await queue({ action: "add", prompt: "保留顺序", images: [image] });
+    await queue({ action: "add", prompt: "第二条" });
+    if (mode === "manual") await queue({ action: "pause" });
+    const before = state().queue!;
+    expect(before.paused).toBe(mode !== "running");
+    await restart();
+    expect(state().queue).toEqual({ ...before, paused: true, pauseReason: mode === "running" ? "restart" : mode });
+    expect(runs).toHaveLength(mode === "idle" ? 0 : 1);
+  });
+
+  it("allows normal automatic delivery during a read-only preview", async () => {
+    const { send, queue, state, wait } = await setup();
+    const runs = control();
+    await send("处理中");
+    await queue({ action: "add", prompt: "看完也不暂停" });
+    const { id, revision } = state().queue!.items[0];
+    await expect(queue({ action: "view", id, revision })).resolves.toMatchObject({ prompt: "看完也不暂停" });
+    runs[0].finish();
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    expect(runs[1].req.prompt).toBe("看完也不暂停");
+    await expect(queue({ action: "view", id, revision })).rejects.toThrow("已发送");
+    runs[1].finish();
+    await wait("idle");
+    expect(state().queue).toBeUndefined();
+  });
+
+  it("reads the full text without a write, then resumes only the original queue on explicit cancel or save", async () => {
+    const { send, queue, state, wait } = await setup();
+    const { connectionId } = await connectEditor();
+    const runs = control();
+    await send("正在处理");
+    const original = "正文".repeat(150) + "末尾";
+    await queue({ action: "add", prompt: original, images: [image] });
+    await queue({ action: "add", prompt: "第二条" });
+    const [first, second] = state().queue!.items;
+    expect(first.preview).not.toContain("末尾");
+    const before = state().queue;
+    const events = vi.spyOn(server!.store, "appendEvent");
+    await expect(queue({ action: "view", id: first.id, revision: 0 })).resolves.toEqual({
+      prompt: original, revision: 0, imageCount: 1,
+    });
+    expect(events).not.toHaveBeenCalled();
+    expect(state().queue).toEqual(before);
+    const edit = { action: "edit", id: first.id, revision: 0, connectionId } as const;
+    const firstToken = (await queue(edit)).editToken!;
+    expect(firstToken).toBeTruthy();
+    expect(state().queue).toMatchObject({ paused: true, pauseReason: "edit" });
+    expect(JSON.stringify(server!.store.getSnapshot())).not.toContain(firstToken);
+    await expect(queue({ action: "cancel", id: second.id, editToken: firstToken, resume: true })).rejects.toThrow();
+    await queue({ action: "cancel", id: first.id, editToken: firstToken, resume: true });
+    expect(state().queue).toEqual(before);
+    const { editToken } = await queue(edit);
+    expect(editToken).toBeTruthy();
+    await queue({ action: "cancel", id: first.id, editToken: firstToken });
+    expect(state().queue?.pauseReason).toBe("edit");
+    const save = { action: "save", id: first.id, prompt: "已修改", original, revision: 0, resume: true } as const;
+    await expect(queue(save)).rejects.toThrow();
+    await expect(queue({ ...save, editToken: firstToken })).rejects.toThrow();
+    await expect(queue({ ...save, editToken, original: "过期" })).rejects.toThrow("更新");
+    expect(state().queue?.paused).toBe(true);
+    await queue({ ...save, editToken });
+    await expect(queue({ ...save, editToken })).rejects.toThrow();
+    expect(state().queue).toMatchObject({ paused: false, items: [
+      { id: first.id, preview: "已修改", imageCount: 1, revision: 1 }, { id: second.id, preview: "第二条" },
+    ] });
+    expect(runs).toHaveLength(1);
+    runs[0].finish();
+    await vi.waitFor(() => expect(runs).toHaveLength(2));
+    expect(runs[1].req).toMatchObject({ prompt: "已修改", images: [image] });
+    runs[1].finish();
+    await vi.waitFor(() => expect(runs).toHaveLength(3));
+    expect(runs[2].req.prompt).toBe("第二条");
+    runs[2].finish();
+    await wait("idle");
+    expect(state().queue).toBeUndefined();
+  });
+
+  it.each(["manual", "reorder", "another editor", "disconnect", "restart", "stop", "completed", "settings", "approval", "add", "unknown receipt"])(
+    "rejects both stale continuations after %s without saving or sending", async change => {
+      const { send, queue, state, wait, restart, id: sessionId } = await setup();
+      const { connectionId, disconnect } = await connectEditor();
+      const runs = control(async () => { throw new Error("回执丢失"); });
+      await send("等待中");
+      await queue({ action: "add", prompt: "原文" });
+      await queue({ action: "add", prompt: "后续" });
+      const [{ id }, other] = state().queue!.items;
+      const { editToken } = await queue({ action: "edit", id, connectionId });
+      expect(editToken).toBeTruthy();
+      switch (change) {
+        case "manual": await queue({ action: "pause" }); break;
+        case "reorder": await queue({ action: "down", id }); await queue({ action: "up", id }); break;
+        case "another editor": expect((await queue({ action: "edit", id, connectionId })).editToken).toBeUndefined(); break;
+        case "disconnect": await disconnect(); expect((await connectEditor()).connectionId).not.toBe(connectionId); break;
+        case "restart": await restart(); expect(state().queue?.pauseReason).toBe("restart"); break;
+        case "stop":
+          await server!.executeCommand({ type: "session.abort", sessionId });
+          await wait("idle");
+          expect(state().queue?.pauseReason).toBe("stopped");
+          break;
+        case "completed": runs[0].finish(); await wait("idle"); break;
+        case "settings":
+          await server!.executeCommand({ type: "agents.update", change: { kind: "defaults", patch: { permission: "ask" } } });
+          break;
+        case "approval": {
+          const list = vi.spyOn(AgentApprovals.prototype, "list");
+          const snapshot = () => server!.store.getSnapshot().agentApprovals!;
+          expect(snapshot()).toHaveLength(0);
+          const approvals = list.mock.contexts[0] as AgentApprovals;
+          const pending = approvals.request({ sessionId, title: "需要确认", options: [
+            { optionId: "no", name: "拒绝", kind: "deny" },
+          ] }, runs[0].signal);
+          await server!.executeCommand({ type: "agents.respond", id: snapshot()[0].id, optionId: "no" });
+          await pending;
+          expect(snapshot()).toHaveLength(0);
+          break;
+        }
+        case "add": await queue({ action: "add", prompt: "新增" }); break;
+        case "unknown receipt":
+          await queue(select(other, { kind: "steer", turnId: state().turn!.id }));
+          expect(state().queue?.items[1].unconfirmed).toBe(true);
+          expect((await queue({ action: "view", id: other.id })).prompt).toBe("后续");
+          await expect(queue({ action: "resume" })).rejects.toThrow("核对");
+          break;
+      }
+      await expect(queue({ action: "save", id, prompt: "绝不发送", original: "原文", editToken, resume: true })).rejects.toThrow();
+      await expect(queue({ action: "cancel", id, editToken: editToken!, resume: true })).rejects.toThrow();
+      expect(state().queue?.paused).toBe(true);
+      expect(state().queue?.items[0].preview).toBe("原文");
+      expect(runs).toHaveLength(1);
+    });
+
+  it("never grants continuation for a pre-existing pause, a missing connection or a failed turn", async () => {
+    const { send, queue, state, wait } = await setup();
+    const { connectionId } = await connectEditor();
+    let fail!: () => void;
+    const turn = vi.spyOn(MockAgentAdapter.prototype, "runTurn").mockImplementation(() => new Promise((_, reject) => {
+      fail = () => reject(new Error("离线失败"));
+    }));
+    await send("开始");
+    await queue({ action: "add", prompt: "待发送" });
+    const { id } = state().queue!.items[0];
+    const edit = { action: "edit", id, connectionId } as const;
+    expect((await queue({ ...edit, connectionId: "offline" })).editToken).toBeUndefined();
+    await queue({ action: "pause" });
+    expect((await queue(edit)).editToken).toBeUndefined();
+    expect(state().queue?.pauseReason).toBe("manual");
+    await queue({ action: "resume" });
+    const { editToken } = await queue(edit);
+    await queue({ action: "cancel", id, editToken: editToken! });
+    expect(state().queue).toMatchObject({ paused: true, pauseReason: "manual" });
+    await queue({ action: "resume" });
+    const temporary = await queue(edit);
+    fail();
+    await wait("error");
+    expect(state().queue?.pauseReason).toBe("failed");
+    await expect(queue({ action: "cancel", id, editToken: temporary.editToken!, resume: true })).rejects.toThrow();
+    expect((await queue(edit)).editToken).toBeUndefined();
+    await queue({ action: "save", id, original: "待发送", prompt: "改后仍暂停" });
+    expect(state().queue).toMatchObject({ paused: true, pauseReason: "failed" });
+    expect(turn).toHaveBeenCalledOnce();
+  });
+});
+
 describe("immediate queued messages", () => {
   it("keeps one submission per token across concurrent sends, a paused queue and a restart", async () => {
     const { state, queue, restart, messages, wait } = await setup();
@@ -140,6 +318,7 @@ describe("immediate queued messages", () => {
       DROP TABLE queue_receipts;
       ALTER TABLE queued_prompts DROP COLUMN revision;
       ALTER TABLE queued_prompts DROP COLUMN unconfirmed;
+      ALTER TABLE queued_prompts DROP COLUMN pause_reason;
       ALTER TABLE session_messages DROP COLUMN steered_to;
       ALTER TABLE queued_prompts ADD COLUMN extra TEXT DEFAULT 'kept';
     `);

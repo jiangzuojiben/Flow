@@ -7,6 +7,12 @@ export async function checkNotificationEdits({ page, server, first, session, cli
     type: "session.create", worktreeId: first.id, providerId: "mock", surface: "chat", title: "另一工作区",
   });
   const button = name => page.getByRole("button", { name, exact: true });
+  const activity = async () => {
+    if (!await page.locator(".activity-inbox").isVisible()) {
+      await page.getByRole("button", { name: /^活动 · .*项待处理/ }).click();
+    }
+    await page.locator(".activity-inbox").waitFor();
+  };
   const tab = chat => page.getByRole("tab", { name: chat.title, selected: true });
   const dialog = name => page.getByRole("dialog", { name, exact: true });
   const sent = [];
@@ -88,8 +94,8 @@ export async function checkNotificationEdits({ page, server, first, session, cli
   await form.filter({ hasText: a.title }).waitFor();
   assert.ok(await choice.isChecked());
   assert.equal(await answer.inputValue(), "保留我的回答");
-  await button("活动 · 需要你").click();
-  await page.locator(".activity-row").filter({ hasText: b.title }).click();
+  await activity();
+  await page.locator(".activity-extra-request").filter({ hasText: b.title }).click();
   assert.equal(await answer.inputValue(), "只属于第二个问题");
   assert.equal(await choice.isChecked(), false);
   await verifyPrivate();
@@ -141,16 +147,20 @@ export async function checkNotificationEdits({ page, server, first, session, cli
   console.log("Queue edit cancellation, explicit discard and pause state passed");
 
   // Switching worktrees leaves the gate and its local note untouched.
-  await button("活动 · 需要你").click();
-  const note = page.locator(".decision").filter({ hasText: "待决目标" }).locator("textarea");
+  const note = page.getByRole("region", { name: "待决目标", exact: true }).getByRole("textbox");
+  const openGate = async () => {
+    await activity();
+    if (!await note.isVisible()) await page.locator(".activity-item-btn").filter({ hasText: "待决目标" }).click();
+  };
+  await openGate();
   await note.fill("未提交的决定说明");
   await jump(other);
-  await button("活动 · 需要你").click();
+  await openGate();
   assert.equal(await note.inputValue(), "未提交的决定说明");
   assert.equal(server.store.getSnapshot().decisionGates.find(g => g.id === "gate").status, "needs_you");
   await verifyPrivate();
   console.log("Pending decision note retention passed");
-  await button("返回工作区").click();
+  await page.locator(".rail").getByRole("button", { name: "工作区", exact: true }).click();
 
   // A click during disconnection must protect the form edited AFTER the
   // click, even if the WebSocket has opened before the snapshot arrives.

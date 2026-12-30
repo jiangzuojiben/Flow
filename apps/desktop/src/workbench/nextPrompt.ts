@@ -1,8 +1,22 @@
-import { promptSuggestion, type SessionMessageRecord } from "@flow/shared";
+import { promptSuggestion, type AgentPermission, type SessionMessageRecord } from "@flow/shared";
+
+// Check the whole request, including constraints below the first line. Do not
+// try to infer whether an arbitrary agent suggestion is safe to execute.
+export function readOnlyRequest(text: string, policy?: AgentPermission) {
+  return policy === "plan_readonly" || /^[ \t]*\/plan\b/im.test(text) ||
+    /(?:只|仅)(?:需|要|做|进行)?(?:分析|规划|评估|审查|审阅|讨论|解释|列出|给出?方案|提供方案)/.test(text) ||
+    /(?:^|[\s，。；：])只读(?:模式|规划|分析|评审|[\s，。；：]|$)/m.test(text) ||
+    /(?:不要?|不用|不许|不得|不需要?|别|禁止|无需)\s*(?:直接|实际|进行|做任何)?(?:改(?!变)|修改|更改|变更|动代码|动文件|动手|写入|写代码|实施|实现|执行|运行|落地)/.test(text) ||
+    /(?:^|[\s，。；：])(?:请)?(?:暂缓|推迟|等我确认后?再|确认后再)\s*(?:执行|实施|修改|动手|写入|运行|改代码)/m.test(text) ||
+    /\b(?:hold off on|wait for (?:my )?(?:approval|confirmation) before)\s+(?:edit|writ|chang|modif|implement|execut|run)/i.test(text) ||
+    /\b(?:(?:analysis|plan(?:ning)?|review)[ -]only|(?:only|just)\s+(?:analy[sz]e|plan|review|explain))\b/i.test(text) ||
+    /(?:^[ \t]*|\b(?:stay|remain|strictly|keep (?:it|this))\s+)read[ -]only\b|\bread[ -]only\s+(?:analysis|review|audit|mode)\b/im.test(text) ||
+    /\b(?:do not|don['’]t|never|without|no)\s+(?:edit|writ|chang|modif|implement|execut|run|touch)/i.test(text);
+}
 
 // This fallback never launches a CLI or sends chat history anywhere. Prefer
 // the agent's explicit next step, then the last turn's artifacts or failures.
-export function nextPrompt(messages: SessionMessageRecord[] | undefined) {
+export function nextPrompt(messages: SessionMessageRecord[] | undefined, policy?: AgentPermission) {
   const reply = messages?.at(-1);
   if (!messages || !reply || reply.role !== "assistant" || reply.status !== "completed") return;
   const request = messages.findLast(m => m.role === "user");
@@ -10,12 +24,17 @@ export function nextPrompt(messages: SessionMessageRecord[] | undefined) {
   const question = request.content.trim().split("\n")[0].slice(0, 600);
   const answer = reply.content.slice(-4000).trim();
   if (/^(?:好(?:的|了)?|谢谢.*|不用了|结束|thanks?(?: you)?|done|stop)[.。!！\s]*$/i.test(question)) return;
+  const chinese = /[\u3400-\u9fff]/.test(question.replace(/^\/plan\b/i, "").trim() || answer);
+  const choose = (zh: string, en: string) => chinese ? zh : en;
+  // A steer is displayed as a second user message before the same reply.
+  // Keep the original constraints until the next independent request.
+  const start = messages.findLastIndex(m => m.role === "user" && !m.steeredTo);
+  const inputs = request.steeredTo === reply.id ? messages.slice(Math.max(start, 0)) : [request];
+  if (inputs.some(m => m.role === "user" && m.sessionId === reply.sessionId && readOnlyRequest(m.content, policy)))
+    return choose("请列出主要风险、验收标准和待确认事项", "List the main risks, acceptance criteria and open questions");
   const native = promptSuggestion(reply.promptSuggestion);
   if (native) return native;
   if (!answer && !reply.imageCount && !reply.toolEvents.length) return;
-
-  const chinese = /[\u3400-\u9fff]/.test(question || answer);
-  const choose = (zh: string, en: string) => chinese ? zh : en;
   const tail = answer.replace(/^\s*>.*$/gm, "").replace(/\*\*/g, "").trim();
   const offer = chinese
     ? /(?:接下来(?:我)?可以|下一步(?:建议|可以|是)?|我(?:还)?可以(?:继续)?(?:帮你)?|是否需要我)[：:，, ]*([^。\n？！!?]{3,55})[。？！!?]?\s*$/.exec(tail)

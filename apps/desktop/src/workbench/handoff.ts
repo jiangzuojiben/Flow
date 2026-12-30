@@ -1,11 +1,13 @@
-import { canLaunch, formatReply, permissionLabels, type AgentProviderId, type AppStateSnapshot, type RoleBotRecord,
+import { botsForProject, canLaunch, containsExcerpt, formatReply, permissionLabels, type AgentProviderId, type AppStateSnapshot, type RoleBotRecord,
   type SessionMessageRecord, type TeamRoomMessageRecord } from "@flow/shared";
 import type { PromptDraft } from "./desk";
+import { parseUserMessageAttachments } from "./attachments";
 import { matchesSessionPart, normalizeSessionText } from "./conversationSearch";
+import { messageOrigin, type MessageOrigin } from "./messageOrigin";
 import { draftTextLimit, pastedRanges, queueRequest } from "./pastedText";
 import { chatTitle, openBeside, openTab, providerNames, worktreeName, type DraftTab, type Layout, type Tab } from "./tabs";
 
-export type HandoffSource = { id: string; messageId?: string; selection?: string };
+export type HandoffSource = { id: string; messageId?: string; selection?: string; origin?: MessageOrigin };
 export type HandoffTarget = {
   key: string;
   kind: "bot" | "agent" | "session" | "draft" | "room";
@@ -33,16 +35,17 @@ export function handoffContext(snap: AppStateSnapshot, source: HandoffSource,
   messages: SessionMessageRecord[] = [], roomMessages: TeamRoomMessageRecord[] = []) {
   const chat = snap.agentSessions.find(s => s.id === source.id);
   const room = snap.teamRooms.find(s => s.id === source.id);
-  const wt = snap.worktrees.find(w => w.id === (chat ?? room)?.worktreeId);
-  if (!wt || wt.projectId !== (chat ?? room)?.projectId) return;
-  const bot = chat && snap.roleBots.find(b => b.id === chat.botId);
+  const owner = chat ?? room;
+  const wt = snap.worktrees.find(w => w.id === owner?.worktreeId);
+  if (!owner || chat && room || !wt || wt.projectId !== owner.projectId) return;
+  const bot = chat && botsForProject(snap.roleBots, wt.projectId).find(b => b.id === chat.botId);
   const title = chat ? chatTitle(chat, bot) : room?.name;
   const label = [worktreeName(wt), title].join(" / ");
   const quote = (author: string, text: string) => formatReply("", {
     author: label + " · " + author, text, messageId: source.messageId ?? "",
   }).trimEnd();
   if (!source.messageId) {
-    if (!room?.deliverableSummary) return;
+    if (!room?.deliverableSummary || source.selection !== undefined || source.origin) return;
     return { wt, label, single: quote("主持人总结", room.deliverableSummary) };
   }
   const turns = chat ? messages.filter(m => m.sessionId === chat.id && m.role !== "system" &&
@@ -53,10 +56,26 @@ export function handoffContext(snap: AppStateSnapshot, source: HandoffSource,
   const agent = chat && (bot?.name ?? providerNames[chat.providerId]);
   const author = (m: typeof turns[number]) => "senderName" in m ? m.senderName : m.role === "user" ? "我" : agent!;
   const current = turns[at];
+  const origin = messageOrigin(owner, chat ? "session" : "room", current, source.selection, source.origin?.occurrence);
+  const old = source.origin;
+  if (old && (old.worktreeId !== wt.id || old.projectId !== wt.projectId || old.kind !== origin.kind ||
+      old.conversationId !== source.id || old.messageId !== current.id || old.revision !== origin.revision)) return;
+  if (source.selection !== undefined && !containsExcerpt(current.content, source.selection)) return;
   const single = quote(author(current), source.selection ?? current.content);
-  const recent = turns.slice(Math.max(0, at - 5), at + 1);
-  return { wt, label, single, recent: !source.selection && recent.length > 1
-    ? quote("最近 " + recent.length + " 条消息", recent.map(m => author(m) + "\n" + m.content).join("\n\n")) : undefined };
+  const recent = (limit: number) => {
+    const rows = turns.slice(Math.max(0, at + 1 - limit), at + 1);
+    return quote("最近 " + rows.length + " 条消息", rows.map(m => author(m) + "\n" + m.content).join("\n\n"));
+  };
+  // Evidence is opt-in. Never offer the remainder of the selected message,
+  // later replies, tool events, private reasoning or inline attachment data.
+  const evidence = source.selection ? turns.slice(Math.max(0, at - 3), at).reverse().flatMap(m => {
+    const body = "role" in m && m.role === "user" ? parseUserMessageAttachments(m.content).body : m.content;
+    return body.trim() ? [{ id: m.id, label: author(m) + " · " + body.replace(/\s+/g, " ").slice(0, 48),
+      text: quote(author(m), body) }] : [];
+  }) : [];
+  return { wt, label, single, origin, evidence,
+    recentFour: !source.selection && at >= 4 ? recent(4) : undefined,
+    recent: !source.selection && at > 0 ? recent(6) : undefined };
 }
 
 // Only local chat drafts are writable. A CLI may be running an unrelated
@@ -67,7 +86,7 @@ export function handoffTargets(snap: AppStateSnapshot, wtId: string, sourceId: s
   const wt = snap.worktrees.find(w => w.id === wtId);
   if (!wt) return targets;
   const providers = new Set(snap.installedAgents.filter(a => canLaunch(a, "chat")).map(a => a.providerId));
-  const bots = new Map(snap.roleBots.map(b => [b.id, b]));
+  const bots = new Map(botsForProject(snap.roleBots, wt.projectId).map(b => [b.id, b]));
   for (const bot of bots.values()) {
     if (!providers.has(bot.providerId)) continue;
     targets.push({ key: "bot:" + bot.id, kind: "bot", name: bot.name, bot,
@@ -76,7 +95,7 @@ export function handoffTargets(snap: AppStateSnapshot, wtId: string, sourceId: s
   for (const providerId of providers) targets.push({ key: "agent:" + providerId, kind: "agent",
     name: providerNames[providerId], detail: "新聊天", providerId });
   for (const s of snap.agentSessions) {
-    if (s.id === sourceId || s.worktreeId !== wtId || s.projectId !== wt.projectId || s.surface !== "chat" ||
+    if (s.id === sourceId || s.worktreeId !== wtId || s.projectId !== wt.projectId || s.surface !== "chat" || s.activeTerminalId ||
         !providers.has(s.providerId) || s.botId && !bots.has(s.botId)) continue;
     const bot = s.botId ? bots.get(s.botId) : undefined;
     const name = chatTitle(s, bot);
@@ -103,7 +122,8 @@ export function handoffTargets(snap: AppStateSnapshot, wtId: string, sourceId: s
 }
 
 export function prepareHandoff(targets: HandoffTarget[], keys: string[], content: string,
-  prompts: Record<string, PromptDraft>, busy: Set<string>, create: (target: HandoffTarget) => DraftTab, instruction = "") {
+  prompts: Record<string, PromptDraft>, busy: Set<string>, create: (target: HandoffTarget) => DraftTab, instruction = "",
+  origin?: MessageOrigin) {
   if (!content.trim() && !instruction.trim() || !keys.length) throw new Error("请填写交接内容并选择接收方。");
   const chosen = new Map(targets.map(t => [t.key, t]));
   return [...new Set(keys)].map(key => {
@@ -121,6 +141,7 @@ export function prepareHandoff(targets: HandoffTarget[], keys: string[], content
     // A long quote can collapse like a paste, but the new instruction should remain visible.
     const pastes = pastedRanges(existing?.pastes ?? [], { from: previous.length, to: previous.length, insert: separator + content });
     const prompt: PromptDraft = { ...existing, attachments: existing?.attachments ?? [], text, pastes: pastes.length ? pastes : undefined };
+    if (origin && content.trim()) prompt.handoffs = [...existing?.handoffs ?? [], origin];
     return { tab, prompt };
   });
 }

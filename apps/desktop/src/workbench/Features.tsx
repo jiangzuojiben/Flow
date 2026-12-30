@@ -6,6 +6,8 @@ import { addProject, flow, openChat, openRoom, report, show } from "./actions";
 import { markRead, useActivity } from "./activity";
 import { openNotice, useNoticeTarget } from "./notifications";
 import { useDecisionDraft } from "./pendingDrafts";
+import { sessionRequests } from "./sessionRequests";
+import { requestTitle } from "./sessionRows";
 import { AppMenu, navigation } from "./Sidebar";
 import { worktreeName } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime } from "./ui";
@@ -62,16 +64,24 @@ function Decision({ gate }: { gate: DecisionGateRecord }) {
 
 function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
   const snap = useFlowStore(s => s.snapshot);
+  const connected = useFlowStore(s => !!s.socketSnapshot);
   const unread = useActivity(s => s.unread);
   const pending = gates.filter(g => g.status === "needs_you");
   const count = pending.length + (snap.agentApprovals?.length ?? 0);
   const [filter, setFilter] = useState(count || !unread.length ? "pending" : "unread");
   const gateTarget = useNoticeTarget(s => s.target?.kind === "gate" ? s.target : undefined);
   useEffect(() => { if (gateTarget) setFilter("pending"); }, [gateTarget]);
-  const approvals = filter === "unread" ? [] : snap.agentApprovals ?? [];
+  // TeamWork also opens this full-page inbox. Gates here have their own
+  // detailed cards, including previously resolved and canceled decisions.
+  const pendingFor = sessionRequests(snap);
+  const approvals = filter === "unread" ? [] : snap.agentSessions.flatMap(chat => {
+    const requests = pendingFor(chat).filter(r => !r.gate);
+    return requests.length ? [{ chat, requests }] : [];
+  });
+  const waiting = new Set(approvals.map(a => a.chat.id));
   const shown = filter === "pending" ? pending : filter === "all" ? gates : [];
   const chats = [...snap.agentSessions, ...snap.teamRooms].filter(s =>
-    filter === "unread" ? unread.includes(s.id) : filter === "all")
+    filter === "unread" ? unread.includes(s.id) : filter === "all" && !waiting.has(s.id))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return <div className="inbox">
     <div className="scope-tabs">
@@ -81,20 +91,26 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
       <span className="spacer"/>
       {!!unread.length && <button onClick={() => markRead()}>全部标为已读</button>}
     </div>
-    {approvals.map(request => {
-      const chat = snap.agentSessions.find(s => s.id === request.sessionId);
-      if (!chat) return null;
+    {approvals.map(({ chat, requests }) => {
       const project = snap.projects.find(p => p.id === chat.projectId);
-      return <button key={request.id} className="activity-row" onClick={() => openNotice({
-        kind: request.questions ? "question" : "approval", id: request.id, sessionId: chat.id, worktreeId: chat.worktreeId,
-      })}>
+      const wt = snap.worktrees.find(w => w.id === chat.worktreeId);
+      const title = requestTitle(snap, chat, snap.roleBots.find(b => b.id === chat.botId));
+      const label = requests.length > 1 ? requests.length + " 项待处理" : requests[0].status;
+      const content = <>
         <AgentIcon id={chat.providerId} size={20}/>
         <span className="activity-caption">
-          <strong className="truncate">{request.title}</strong>
-          <span className="truncate">{chat.title}</span>
+          <strong className="truncate">{title}</strong>
+          <span className="truncate">{requests[0].text}</span>
         </span>
-        <small className="truncate">{project?.name}</small><time>{request.questions ? "等待回答" : "等待审批"}</time><Bell size={14}/>
-      </button>;
+        <small className="truncate">{wt && worktreeName(wt)} · {project?.name}</small><time>{label}</time><Bell size={14}/>
+        {unread.includes(chat.id) && <span className="message-dot" aria-label="未读"/>}
+      </>;
+      return requests.length === 1
+        ? <button key={chat.id} className="activity-row" disabled={!connected} onClick={() => openNotice(requests[0].target)}>{content}</button>
+        : <Popup key={chat.id} label={title + " · " + label} className="activity-row" disabled={!connected} width={300} trigger={content}>
+          {requests.map(({ target, status, text }, i) => <Action key={target.id} title={text}
+            onClick={() => openNotice(target)}>{i + 1} · {status} · {text}</Action>)}
+        </Popup>;
     })}
     {shown.map(g => <Decision gate={g} key={g.id}/>)}
     {chats.map(chat => {

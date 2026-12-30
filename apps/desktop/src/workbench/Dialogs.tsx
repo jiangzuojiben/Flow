@@ -619,7 +619,7 @@ export function Dialogs() {
     case "room": return <RoomForm key={overlay.wt.id} wt={overlay.wt}/>;
     case "projectMemory": return <ProjectMemoryDialog key={overlay.projectId} projectId={overlay.projectId}/>;
     case "projectConfigImport": return <ProjectConfigImportDialog {...overlay}/>;
-    case "ticketSplit": return <TicketSplitDialog {...overlay}/>;
+    case "ticketSplit": return <TicketSplitDialog key={overlay.bufferId ?? overlay.sessionId ?? overlay.wt.id} {...overlay}/>;
     case "teamHub": return <TeamHubDialog/>;
     case "projectSetup": return <ProjectSetupDialog/>;
     case "externalEditor": return <EditorDialog target={overlay.target}/>;

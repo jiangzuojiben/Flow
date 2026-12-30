@@ -171,8 +171,8 @@ try {
   await expectTitles(alerts);
   await click(2);
   await page.getByRole("tab", { name: "后台会话", selected: true }).waitFor();
-  await button("活动 · 需要你").click();
-  await page.getByRole("button", { name: /^未读/ }).click();
+  await page.getByRole("button", { name: /^活动 · .*项待处理/ }).click();
+  await button("仅看未读").click();
   server.store.insertDecisionGate({
     id: "gate", projectId: original.projectId, sourceType: "session", sourceId: session.id,
     title: "待决目标", question: "确认范围", options: [], status: "needs_you", createdAt: new Date().toISOString(),
@@ -180,7 +180,10 @@ try {
   alerts.push("Flow · 有事项需要你决定");
   await expectTitles(alerts);
   await click(3);
-  await page.locator(".decision:focus").filter({ hasText: "待决目标" }).waitFor();
+  const gate = page.getByRole("region", { name: "待决目标", exact: true });
+  await gate.waitFor();
+  await gate.and(page.locator(":focus")).waitFor();
+  assert.equal(server.store.getSnapshot().decisionGates.find(g => g.id === "gate").status, "needs_you");
   const { room } = await command({
     type: "team.room.create", projectId: first.projectId, worktreeId: first.id, name: "跨区群聊",
     topic: "离线讨论", moderatorBotId: "bot-coordinator", memberBotIds: ["bot-architect"], deliverableKind: "plan",

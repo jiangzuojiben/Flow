@@ -3,6 +3,7 @@ import { RefreshCw, Search } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { flow, focusActiveSurface, overlayOpen, selected, show } from "./actions";
 import { Timeline } from "./Chat";
+import { DecisionHistory } from "./DecisionHistory";
 import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { matchShortcut } from "./keybindings";
@@ -62,11 +63,12 @@ export function SessionHistory({ id, title, onDismiss }: { id: string; title: st
           onClick={() => void sync()}><RefreshCw size={13} className={syncing ? "animate-spin" : ""}/>同步本地记录</button>
       </div>
       <div className="history-preview">
-        {messages?.length ? <Timeline messages={messages} find={find} setFind={setFind}/> : <div className="empty-note">
+        {messages?.length ? <Timeline messages={messages} find={find} setFind={setFind} session={session}/> : <div className="empty-note">
           {messages ? "暂无聊天记录" : loading ? "正在读取聊天记录…" :
             <button type="button" className="secondary" onClick={read}>重新读取聊天记录</button>}
         </div>}
       </div>
+      {session && <DecisionHistory session={session}/>}
     </div>
   </Modal>;
 }

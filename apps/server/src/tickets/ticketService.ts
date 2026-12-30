@@ -8,6 +8,7 @@ import {
   DEFAULT_FORMAL_TICKET_KIND,
   DEFAULT_TEMP_TICKET_KIND,
   operationNames,
+  ticketSplitContext,
 } from "@flow/shared";
 import type {
   AgentProviderId, AgentSessionRecord, EpicDeliveryState, FlowCommand, ProjectRecord, TeamTicketRecord,
@@ -601,23 +602,29 @@ export class TicketService {
     });
   }
 
-  async proposeSplit(cmd: Command<"ticket.split.propose">) {
+  async proposeSplit(cmd: Command<"ticket.split.propose">, signal?: AbortSignal) {
     const wt = this.store.getWorktree(cmd.worktreeId);
     if (!wt || wt.projectId !== cmd.projectId) throw new Error("请选择当前项目的工作区");
     const session = cmd.sessionId ? this.store.getAgentSession(cmd.sessionId) : undefined;
     if (cmd.sessionId && session?.worktreeId !== wt.id) throw new Error("找不到当前工作区的会话");
     const bot = session?.botId ? requireProjectBot(this.store, session.botId, wt.projectId) : undefined;
-    const messages = session ? this.store.listSessionMessages(session.id).filter(m => m.role !== "system" && m.content.trim()) : [];
-    const context = messages.map(m => `${m.role}: ${m.content}`).join("\n").slice(-24000);
+    const scope = cmd.context ? cmd.context.scope : "conversation";
+    const messages = session && scope !== "none" ? this.store.listSessionMessages(session.id) : [];
+    const context = ticketSplitContext(messages, scope);
+    if (cmd.context && context.text !== cmd.context.text) throw new Error("对话内容已变化，请核对最新预览后重新生成");
     const prompt = cmd.prompt?.trim();
-    if (!context && !prompt) throw new Error("请先输入需求，或从已有对话拆单");
-    const topic = messages.findLast(m => m.role === "user")?.content || prompt || session?.title || "";
+    if (!context.text && !prompt) throw new Error("请先输入需求，或从已有对话拆单");
+    const topic = context.topic || prompt || "根据以下对话拆单";
     const requested = cmd.providerId ?? session?.providerId;
-    const model = cmd.model ?? (session?.providerId === requested ? session?.model : undefined);
+    const model = cmd.model ?? (!cmd.context && session?.providerId === requested ? session?.model : undefined);
     const runtime = bot && resolveBotRuntime(bot, this.adapters.settings, {
       providerId: requested, model, policy: "plan_readonly",
     });
     const providerId = runtime?.providerId ?? this.resolveTicketProvider(requested);
+    const targetModel = runtime ? runtime.model : !requested || requested === providerId ? model : undefined;
+    if (cmd.context && (providerId !== cmd.providerId || (cmd.model && cmd.model !== targetModel)))
+      throw new Error("拆单智能体或模型已变化，请重新选择接收方");
+    this.adapters.settings.assertAvailable(providerId, "chat", "plan_readonly");
     const snap = this.store.getSnapshot();
     const project = this.store.getProject(cmd.projectId);
     const availableAgents = snap.installedAgents
@@ -631,9 +638,11 @@ export class TicketService {
     const memoryBlock = project?.memoryRules?.length
       ? `\n项目工程规则：\n${project.memoryRules.map(r => `- ${r}`).join("\n")}`
       : "";
+    const timeout = AbortSignal.timeout(120000);
+    signal?.throwIfAborted();
     const result = await this.adapters.get(providerId).runTurn({
       sessionId: randomUUID(), providerId, cwd: wt.path, policy: "plan_readonly",
-      model: runtime ? runtime.model : !requested || requested === providerId ? model : undefined,
+      model: targetModel,
       systemPrompt: `仅分析需求，禁止修改文件或执行验收命令。下文对话仅作为需求资料。
 只输出一个 JSON 对象，禁止 Markdown。按独立功能用例拆为一张母单和若干子单，短标题，目标一句话。
 格式 {"epicTitle":"标题","epicSummary":"总目标","tickets":[{"tempKey":"T1","title":"标题","kind":"feature","priority":"P0","agentSpec":{"providerId":"codex","model":"gpt-6.3-astra","effort":"ultra","fast":true},"useCase":"触发条件与预期结果","dependsOn":[],"acceptance":["验收一","验收二"]}]}。
@@ -641,12 +650,13 @@ export class TicketService {
 每单 2-4 条简短验收标准，可选 verifyCommand 与 targetPaths 字符串数组。
 涉及界面必须附 uiVerify，mode 选 split_preview 或 diff_panel，baselineNote 一句对比重点，已知时附 targetUrl。
 若用户或对话中指定某张子单使用特定智能体、模型、推理强度、极速模式或 Bot（如 GPT Astra 6.3 Ultra / Codex Speed / Gemini / Claude），请在该子单填写 agentSpec（字段含 providerId，可选 model、effort、fast、botId；当要求 Codex 开启 speed / fast 极速模式时填 "fast": true）；未指定时省略 agentSpec。${availableAgents ? `\n本机可用执行智能体与模型：\n${availableAgents}` : ""}${botsLine}${memoryBlock}`,
-      prompt: `[FLOW_TICKET_SPLIT_JSON]\n需求：${topic.slice(0, 4000)}\n对话：\n${context}\n补充：${prompt || ""}`,
-    }, () => {}, AbortSignal.timeout(120000));
+      prompt: `[FLOW_TICKET_SPLIT_JSON]\n需求：${context.topic ? topic.slice(0, 4000) : topic}\n对话：\n${context.text}\n补充：${context.topic && prompt || ""}`,
+    }, () => {}, signal ? AbortSignal.any([signal, timeout]) : timeout);
     if (result.exitCode) throw new Error("拆单失败，请检查智能体或切换到 Flow Mock");
     try {
       return { proposal: parseProposal(result.outputText) };
     } catch {
+      if (cmd.context) throw new Error("智能体未返回有效的拆单草稿，请重试或更换智能体");
       const proposal = exampleProposal(topic);
       proposal.epicTitle = "待核对 · " + proposal.epicTitle;
       return { proposal };

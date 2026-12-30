@@ -1,0 +1,17 @@
+.ticket-split .split-preview {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; min-width: 0; color: var(--secondary); font-size: 12px;
+  background: var(--canvas); border: 1px solid var(--border); border-radius: 9px; padding: 10px;
+}
+.ticket-split .split-options, .ticket-split .split-options label {
+  display: flex; flex-flow: row wrap; align-items: center; gap: 7px; min-width: 0;
+}
+.ticket-split .split-options select { width: auto; max-width: 100%; }
+.ticket-split .split-options span { overflow-wrap: anywhere; flex: 1 1 100px; color: var(--muted); }
+.ticket-split .split-options details { flex: 1 1 170px; min-width: 0; }
+.ticket-split .split-options summary, .ticket-split .split-options label:has(input) { cursor: pointer; }
+.ticket-split .split-options input { accent-color: var(--accent); }
+.ticket-split .split-preview pre {
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow: auto; max-height: min(150px, 18vh);
+  user-select: text; font: inherit; line-height: 1.6; color: var(--body);
+}
+.ticket-split .split-preview :is(summary, pre, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

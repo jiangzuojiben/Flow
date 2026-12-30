@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef } from "react";
 import { create } from "zustand";
-import type { AppStateSnapshot, DispatchSummary } from "@flow/shared";
+import type { AgentApproval, AppStateSnapshot, DispatchSummary } from "@flow/shared";
 import { navigateDispatch } from "../components/teamwork/dispatchDesk";
 import type { ConversationNotice } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
@@ -8,8 +8,9 @@ import { desk, flow, notice, openChat, openRoom, selected, show, useOverlay } fr
 import { openActivitySidebar } from "./activity";
 import { useBuffers } from "./desk";
 import { isLiveNotice, noticeCollector } from "./notificationEvents";
-import { retainPendingDrafts } from "./pendingDrafts";
-import { collectSessionActivity, type SessionActivity } from "./sessionActivity";
+import { requestKey, retainPendingDrafts } from "./pendingDrafts";
+import { collectSessionActivity, type ReplyState, type SessionActivity } from "./sessionActivity";
+import { decisionLogKey, decisionSummary, recordDecision, retainDecisionLogs, type AgentReply } from "./decisionLog";
 
 type Editor = { title: string; busy: boolean; discard?: () => void; retainedIn?: string };
 // Local drafts are navigation targets only, never system notifications.
@@ -18,11 +19,65 @@ type Destination = ConversationNotice | DraftTarget;
 type Confirmation = { target: Destination; registered: Editor[]; editors: Editor[]; expired?: boolean; fromList: boolean };
 export const useNoticeTarget = create<{
   activity?: SessionActivity;
+  replies: Map<string, ReplyState>;
   target?: ConversationNotice;
   editors: Editor[];
   confirmation?: Confirmation;
-}>(() => ({ editors: [] }));
+}>(() => ({ editors: [], replies: new Map() }));
 const reconnecting = "正在连接，稍后将定位通知。";
+
+function reconcileReplies(snapshot: AppStateSnapshot, replies: Map<string, ReplyState>) {
+  const activity = collectSessionActivity(useNoticeTarget.getState().activity, snapshot, Date.now(), replies);
+  if (!replies.size) return { activity, replies };
+  const live = new Set(snapshot.agentApprovals?.map(requestKey));
+  return { activity, replies: new Map([...replies].filter(([id, state]) => state === "正在核对" || live.has(id))) };
+}
+
+export function liveRequestSession(snapshot: AppStateSnapshot | undefined, request: AgentApproval) {
+  const { id, sessionId } = request;
+  const session = snapshot?.agentSessions.find(s => s.id === sessionId);
+  if (snapshot && session && isLiveNotice(snapshot, {
+    kind: request.questions ? "question" : "approval", id, sessionId, worktreeId: session.worktreeId,
+  })) return session;
+}
+
+// Register before dispatch. A request disappearing from the socket alone
+// neither proves nor disproves that this window's response was accepted.
+export async function submitAgentReply(request: AgentApproval, reply: AgentReply) {
+  const { id, sessionId } = request;
+  const key = requestKey(request);
+  const { replies } = useNoticeTarget.getState();
+  const prior = replies.get(key);
+  if (prior && prior !== "结果未核实") return false;
+  const { serverUrl, socketSnapshot } = flow();
+  const session = liveRequestSession(socketSnapshot, request);
+  if (!session) return false;
+  useNoticeTarget.setState({ replies: new Map(replies).set(key, "正在核对") });
+  let resolved: boolean | undefined;
+  try {
+    const signal = AbortSignal.timeout(12_000);
+    const result = Array.isArray(reply)
+      ? await flow().dispatchCommand({ type: "agents.answer", id, answers: reply.map(({ selected, other }) =>
+        [...new Set([...selected, other.trim()].filter(Boolean))]) }, signal)
+      : await flow().dispatchCommand({ type: "agents.respond", id, optionId: reply }, signal);
+    resolved = result.resolved;
+  } catch { /* Keep an unconfirmed answer editable if the request is still live. */ }
+  const state = resolved === true ? "已处理" : resolved === false ? "已失效" : "结果未核实";
+  const current = flow();
+  const next = new Map(useNoticeTarget.getState().replies).set(key, state);
+  useNoticeTarget.setState(reconcileReplies(current.socketSnapshot ?? current.snapshot, next));
+  if (current.serverUrl === serverUrl && current.snapshot.agentSessions.some(s =>
+    s.id === sessionId && s.projectId === session.projectId && s.worktreeId === session.worktreeId)) {
+    // Capture the original reply. A queued follow-up can already be running when the RPC returns.
+    recordDecision(decisionLogKey(serverUrl, session), decisionSummary(request, reply, resolved, session.turn?.id));
+    const target = useNoticeTarget.getState().target;
+    if (!resolved && current.activeNav === "workspace" && selected().tab?.id === sessionId &&
+        (!target || "sessionId" in target && requestKey(target) === key)) {
+      notice(resolved === false ? "该请求已失效，未提交本次选择。" : "未能核实处理结果，请先核对请求状态。");
+    }
+  }
+  return resolved === true;
+}
 
 // The chat can stay mounted across a jump. Only its own transient surfaces
 // opt in, and only a validated navigation dismisses them.
@@ -120,7 +175,7 @@ export function openNotice(target: Destination, confirmed?: Confirmation, fromLi
   } else {
     openChat(worktreeId, "sessionId" in target ? target.sessionId : id);
   }
-  useNoticeTarget.setState({ target: kind === "gate" || kind === "approval" || kind === "question" ? target : undefined });
+  useNoticeTarget.setState({ target: kind === "gate" || kind === "approval" || kind === "question" ? { ...target } : undefined });
 }
 
 export function useDesktopNotifications() {
@@ -133,11 +188,15 @@ export function useDesktopNotifications() {
       if (!warned) notice("无法发送系统通知，请检查系统通知设置。");
       warned = true;
     };
-    const update = () => {
+    const update = (previous?: AppStateSnapshot) => {
       const { socketSnapshot: snapshot } = flow();
       if (!snapshot) return;
       retainPendingDrafts(snapshot);
-      useNoticeTarget.setState(s => ({ activity: collectSessionActivity(s.activity, snapshot) }));
+      if (!previous || snapshot.agentSessions.length !== previous.agentSessions.length) {
+        retainDecisionLogs(flow().serverUrl, snapshot.agentSessions);
+      }
+      const { replies } = useNoticeTarget.getState();
+      useNoticeTarget.setState(reconcileReplies(snapshot, replies));
       if (bridge?.notify) {
         const { prefs } = desk();
         for (const item of collect(snapshot, prefs)) {
@@ -150,8 +209,15 @@ export function useDesktopNotifications() {
       }
       if (target && !isLiveNotice(snapshot, target)) {
         useNoticeTarget.setState({ target: undefined });
-        if (target.kind === "gate" && (flow().activeNav === "inbox" || desk().prefs.sidebarBody === "activity") ||
-            "sessionId" in target && flow().activeNav === "workspace" && selected().tab?.id === target.sessionId) {
+        if (target.kind === "gate" && (flow().activeNav === "inbox" || desk().prefs.sidebarBody === "activity")) {
+          notice(expiredNotice(target));
+        } else if ("sessionId" in target && !replies.has(requestKey(target)) &&
+            flow().activeNav === "workspace" && selected().tab?.id === target.sessionId) {
+          // Only record the targeted prompt we actually saw disappear. A
+          // snapshot alone cannot say who answered or whether it was canceled.
+          const request = previous?.agentApprovals?.find(a => a.id === target.id && a.sessionId === target.sessionId);
+          const session = snapshot.agentSessions.find(s => s.id === target.sessionId && s.worktreeId === target.worktreeId);
+          if (session && request) recordDecision(decisionLogKey(flow().serverUrl, session), decisionSummary(request, null, "gone"));
           notice(expiredNotice(target));
         }
       }
@@ -164,7 +230,7 @@ export function useDesktopNotifications() {
     };
     update();
     const unsubscribe = useFlowStore.subscribe((state, prev) => {
-      if (state.socketSnapshot !== prev.socketSnapshot) update();
+      if (state.socketSnapshot !== prev.socketSnapshot) update(prev.socketSnapshot);
     });
     const off = bridge?.onNotificationClick?.(target => {
       // WebSocket open precedes the authoritative snapshot. Never route a

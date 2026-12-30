@@ -8,6 +8,7 @@ import { AgentRpcRejection, record, records, startAgentRpc, stringValue, type Ob
 import { CodexContext } from "./contextUsage.js";
 import { CodexReplyImages } from "../sessions/chatImages.js";
 import { appendToolOutput, planActivity } from "./turnActivity.js";
+import { codexMcp } from "../plugins/agentBridge.js";
 
 const decisions = [
   { optionId: "decline", kind: "reject_once", name: "拒绝" },
@@ -87,7 +88,7 @@ export async function runCodexChat(
     emit({ type: "tool_activity", tool });
   }
   const rpc = startAgentRpc({
-    file, cwd: req.cwd, env, args: [...base, ...custom, "app-server", "--listen", "stdio://"],
+    file, cwd: req.cwd, env, args: [...base, ...custom, ...codexMcp(req.pluginMcp, env), "app-server", "--listen", "stdio://"],
   }, {
     notify(method, params) {
       if (finished) return;

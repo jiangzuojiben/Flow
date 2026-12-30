@@ -20,6 +20,8 @@ export interface TaskAssignment {
 }
 
 export interface AgentTurnRequest {
+  /** Short-lived tools for a direct, user-initiated chat only. */
+  pluginMcp?: import("../plugins/agentBridge.js").PluginMcp;
   sessionId: string;
   providerId: AgentProviderId;
   model?: string;
@@ -44,6 +46,8 @@ export interface AgentTurnRequest {
   policy: AgentPermission;
   /** Auto-denies tool permission prompts during read-only background dispatches. */
   readOnly?: boolean;
+  /** A one-shot side question. Do not create a resumable transcript. */
+  ephemeral?: true;
   providerSessionId?: string;
   /** Set by the local dispatcher only. Mock must never interpret evidence as test commands. */
   mockAssignment?: TaskAssignment;

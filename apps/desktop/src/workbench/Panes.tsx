@@ -9,6 +9,8 @@ import { useFlowStore } from "../store/useFlowStore";
 import { agentPreferences, useBuffers, useDesk } from "./desk";
 import { useDraftStatus } from "./promptDrafts";
 import { useActivity } from "./activity";
+import { useNoticeTarget } from "./notifications";
+import { currentApproval } from "./sessionRequests";
 import {
   closeTab, deleteChat, desk, flow, merge, newAgent, newBrowser, newChat, newFile, newTerminal, reopen, report, restartTerminal,
   show, split, switchPane, toggleExpanded,
@@ -80,6 +82,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
   const expanded = useDesk(s => s.layouts[wt.id]?.expanded);
   const dirty = useBuffers(s => s.files);
   const unread = useActivity(s => s.unread);
+  const target = useNoticeTarget(s => s.target);
   const previews = usePreviews();
   const strip = useRef<HTMLDivElement>(null);
   const popup = useRef<HTMLDivElement>(null);
@@ -113,18 +116,18 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
         const title = previews[t.id]?.title || tabName(t, snap);
         const color = tabColor(t);
         const isCli = agent && "surface" in agent && agent.surface === "cli";
-        const pending = t.kind === "session" && snap.agentApprovals?.some(a => a.sessionId === t.id);
+        const pending = t.kind === "session" && currentApproval(snap, t.id, target);
         const running = t.kind === "room" ? snap.teamRooms.some(r => r.id === t.id && r.status === "running")
-          : agent && "status" in agent && agent.status === "running";
+          : !pending && agent && "status" in agent && agent.status === "running";
         const failed = !running && !pending && agent && "status" in agent && agent.status === "error";
-        const statusHint = pending ? "等待审批" : running ? "运行中" : failed ? "执行失败" : undefined;
+        const statusHint = pending ? pending.questions ? "等待回答" : "等待审批" : running ? "运行中" : failed ? "执行失败" : undefined;
         const tabTitle = t.kind === "file" || t.kind === "diff" ? t.path
           : statusHint ? `${title} · ${statusHint}` : title;
         const activate = () => desk().open(wt.id, t, index);
         return <div role="tab" aria-selected={active} aria-label={title} tabIndex={active ? 0 : -1}
           aria-description={[t.pinned && "已置顶", statusHint, color?.name].filter(Boolean).join("，") || undefined}
           data-pinned={t.pinned || undefined} data-color={color?.id}
-          data-running={running || undefined} data-pending={pending || undefined} data-failed={failed || undefined}
+          data-running={running || undefined} data-pending={!!pending || undefined} data-failed={failed || undefined}
           style={color && { boxShadow: "inset 0 -2px " + color.value }}
           key={t.id} className="tab" draggable title={tabTitle}
           onDragStart={e => { e.dataTransfer.setData(tabDragType, t.id); e.dataTransfer.effectAllowed = "move"; setDrag(t.id); }}
@@ -150,7 +153,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
             popup.current?.querySelector("button")?.click();
           }}>
           {t.pinned && <Pin size={12} aria-label="已置顶"/>}
-          {pending ? <Hand size={13} color="var(--warning)" aria-label="等待审批"/> :
+          {pending ? <Hand size={13} color="var(--warning)" aria-label={statusHint}/> :
             running ? <span className="tab-running" role="img" title="AI 运行中" aria-label="运行中">
               <span className="ai-spinner" aria-hidden="true"/>
             </span> :

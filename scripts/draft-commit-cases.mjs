@@ -72,7 +72,7 @@ export async function checkCommittedDrafts(fixtures) {
   const attach = files => page.getByLabel("选择附件", { exact: true }).setInputFiles(files);
   const note = (name, text) => ({ name, mimeType: "text/plain", buffer: Buffer.from(text) });
   const image = (name = "b.png") => ({ name, mimeType: "image/png", buffer: png });
-  const names = () => page.locator(".attachment span").allTextContents();
+  const names = () => page.locator(".attachment .attachment-card-name").allTextContents();
   const cancel = async (expected = "新正文") => {
     const buttons = await app.evaluate(({ BrowserWindow }) => new Promise(resolve => {
       const win = BrowserWindow.getAllWindows()[0];

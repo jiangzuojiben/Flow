@@ -269,7 +269,7 @@ function defaultCapabilitiesForBool(allowImages: boolean): AgentAttachmentCapabi
   };
 }
 
-function workspaceRelativePath(file: File, workspace?: string): string | undefined {
+export function workspaceRelativePath(file: File, workspace?: string): string | undefined {
   if (!workspace || typeof window === "undefined") return undefined;
   const full = window.flowDesktop?.getFilePath?.(file);
   if (!full) return undefined;

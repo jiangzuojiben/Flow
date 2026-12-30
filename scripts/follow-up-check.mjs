@@ -116,7 +116,11 @@ try {
   await page.waitForFunction(() => innerWidth > 1450);
   await button("补充指令", tools).dblclick();
   await cleared();
-  await page.locator(".from-user").filter({ hasText: "检查边界条件" }).getByAltText("像素.png").waitFor();
+  const steered = page.locator(".from-user").filter({ hasText: "结合附件继续" });
+  await steered.getByText("说明.txt", { exact: true }).waitFor();
+  await steered.getByAltText("像素.png").waitFor();
+  // The transcript renders a chip. Verify the content at the offline agent.
+  assert.match(frames().find(f => f.method === "turn/steer").params.input[0].text, /检查边界条件/);
   assert.equal(session().turn.id, original);
   assert.equal(session().queue.paused, true);
   assert.equal(session().policy, "ask");
