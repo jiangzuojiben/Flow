@@ -257,6 +257,9 @@ describe("TicketGitUploadDialog & E-10-T2 UI flows", () => {
 
     render(createElement(BoardHarness));
 
+    // Default status filter hides completed (done) tickets; clear it to reveal the done row in table view
+    fireEvent.click(screen.getByRole("button", { name: "清除状态筛选" }));
+
     // Table actions column & Drawer footer both provide 上传 Git button
     const uploadButtons = screen.getAllByRole("button", { name: "上传 Git" });
     expect(uploadButtons.length).toBeGreaterThanOrEqual(2);
@@ -305,8 +308,9 @@ describe("TicketGitUploadDialog & E-10-T2 UI flows", () => {
       expect(screen.getByRole("button", { name: "再次上传 Git" })).toBeTruthy();
     });
 
-    // Switch to Kanban view -> card also shows 已上传 Git badge & 再次上传 button
+    // Switch to Kanban view -> expand collapsed '已完成' column, card also shows 已上传 Git badge & 再次上传 button
     fireEvent.click(screen.getByRole("button", { name: "看板" }));
+    fireEvent.click(screen.getByRole("button", { name: /展开已完成列/ }));
     await waitFor(() => {
       expect(screen.getAllByText("已上传 Git").length).toBeGreaterThanOrEqual(2);
       expect(screen.getByRole("button", { name: "再次上传" })).toBeTruthy();
