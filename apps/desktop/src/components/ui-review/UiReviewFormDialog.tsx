@@ -73,6 +73,12 @@ function readGalleryImageFile(file: File): Promise<ChatImage> {
   });
 }
 
+function isTicketVisualArtifact(candidate: UiReviewArtifactCandidate): boolean {
+  return candidate.source === "session_file" ||
+    candidate.source === "session_image" ||
+    Boolean(candidate.changedInWorktree);
+}
+
 function artifactToSource(candidate: UiReviewArtifactCandidate): UiReviewCaptureSource | undefined {
   if (candidate.relativePath) return { relativePath: candidate.relativePath };
   if (candidate.sessionId && candidate.messageId && candidate.imageIndex !== undefined) {
@@ -121,10 +127,30 @@ export function UiReviewFormDialog({
   onSaved,
 }: FormProps) {
   const dispatch = useFlowStore(s => s.dispatchCommand);
+  const snap = useFlowStore(s => s.snapshot);
   const [kind, setKind] = useState<UiReviewKind>(item?.kind ?? initialKind ?? "compare");
   const [title, setTitle] = useState(item?.title ?? initialTicket?.title.slice(0, 200) ?? "");
   const [description, setDescription] = useState(item?.description ?? initialTicket?.uiVerify?.baselineNote ?? initialTicket?.useCase ?? "");
   const [ticketId, setTicketId] = useState(item?.ticketId ?? initialTicket?.id ?? "");
+
+  const project = useMemo(
+    () => snap.projects.find(p => p.id === projectId),
+    [snap.projects, projectId]
+  );
+  const selectedTicketRecord = useMemo(
+    () => ticketId ? snap.teamTickets.find(t => t.projectId === projectId && t.id === ticketId) : undefined,
+    [snap.teamTickets, projectId, ticketId]
+  );
+  const resolvedWorktree = useMemo(() => {
+    const preferredId = worktreeId ?? selectedTicketRecord?.worktreeId;
+    if (preferredId) {
+      const found = snap.worktrees.find(w => w.id === preferredId && w.projectId === projectId);
+      if (found) return found;
+    }
+    return snap.worktrees.find(w => w.projectId === projectId && w.isMainCheckout)
+      ?? snap.worktrees.find(w => w.projectId === projectId);
+  }, [snap.worktrees, projectId, worktreeId, selectedTicketRecord?.worktreeId]);
+  const isGitWorktree = Boolean(project?.isGitRepo && resolvedWorktree && resolvedWorktree.baseCommit !== "NONE");
 
   // Compare state
   const [uploads, setUploads] = useState<Partial<Record<Side, Upload>>>({});
@@ -152,6 +178,7 @@ export function UiReviewFormDialog({
 
   // Workspace candidates picker state
   const [candidatesOpen, setCandidatesOpen] = useState(false);
+  const [browseAllWorkspace, setBrowseAllWorkspace] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState("");
   const [candidates, setCandidates] = useState<UiReviewArtifactCandidate[]>([]);
@@ -289,18 +316,31 @@ export function UiReviewFormDialog({
     }
   }
 
-  async function scanWorkspaceCandidates() {
+  async function scanWorkspaceCandidates(includeAll = false) {
     setScanning(true);
     setScanError("");
+    setBrowseAllWorkspace(includeAll);
     try {
+      const resolvedSessionId = selectedTicketRecord?.sessionId
+        ?? (initialTicket?.id === ticketId ? initialTicket.sessionId : undefined);
       const result = await dispatch({
         type: "uiReview.artifacts.scan",
         projectId,
         worktreeId,
         ticketId: ticketId || undefined,
+        ...(resolvedSessionId ? { sessionId: resolvedSessionId } : {}),
+        ...(includeAll ? { includeAllWorkspace: true } : {}),
       });
       setCandidates(result.artifacts);
-      setSelectedCandidates(new Set());
+      if (includeAll) {
+        setSelectedCandidates(new Set());
+      } else {
+        const remainingSlots = Math.max(0, MAX_GALLERY_FRAMES - galleryFrames.length);
+        const autoSelectable = result.artifacts
+          .filter(c => !c.tooLarge && isTicketVisualArtifact(c))
+          .slice(0, Math.min(12, remainingSlots));
+        setSelectedCandidates(new Set(autoSelectable.map(c => c.id)));
+      }
       // Lazily fetch thumbnails for the top few non-oversized candidates.
       const previewTargets = result.artifacts.filter(c => !c.tooLarge).slice(0, 12);
       void Promise.all(previewTargets.map(async candidate => {
@@ -328,8 +368,8 @@ export function UiReviewFormDialog({
   function toggleCandidatePicker() {
     const next = !candidatesOpen;
     setCandidatesOpen(next);
-    if (next && !candidates.length && !scanning) {
-      void scanWorkspaceCandidates();
+    if (next && !scanning) {
+      void scanWorkspaceCandidates(false);
     }
   }
 
@@ -642,10 +682,28 @@ export function UiReviewFormDialog({
 
         {candidatesOpen && <section aria-label="工作区截图候选"
           className="rounded-lg border border-white/15 bg-neutral-900/95 p-2.5 text-xs">
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <span className="font-medium text-neutral-200">工作区截图候选 ({candidates.length})</span>
-            <div className="flex items-center gap-1.5">
-              <button type="button" className="secondary" disabled={scanning} onClick={() => void scanWorkspaceCandidates()}>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-medium text-neutral-200">
+                {browseAllWorkspace ? "仓库全部图片" : "工作区截图候选"} ({candidates.length})
+              </span>
+              {browseAllWorkspace && <span className="text-[11px] text-neutral-400">默认不勾选，请手动选择</span>}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {isGitWorktree && !browseAllWorkspace && candidates.length > 0 && (
+                <button type="button" className="secondary" disabled={scanning || importingCandidates}
+                  onClick={() => void scanWorkspaceCandidates(true)}>
+                  浏览仓库全部图片
+                </button>
+              )}
+              {isGitWorktree && browseAllWorkspace && (
+                <button type="button" className="secondary" disabled={scanning || importingCandidates}
+                  onClick={() => void scanWorkspaceCandidates(false)}>
+                  仅看本单产物
+                </button>
+              )}
+              <button type="button" className="secondary" disabled={scanning}
+                onClick={() => void scanWorkspaceCandidates(browseAllWorkspace)}>
                 <RefreshCw size={12} className={scanning ? "animate-spin" : ""}/>重新扫描
               </button>
               <button type="button" className="primary" disabled={!selectedCandidates.size || importingCandidates}
@@ -656,10 +714,23 @@ export function UiReviewFormDialog({
           </div>
           {scanError && <p role="alert" className="error-text">{scanError}</p>}
           {scanning ? <div className="flex items-center gap-2 py-3 text-neutral-400">
-            <LoaderCircle size={14} className="animate-spin"/>正在扫描工作区截图…
-          </div> : !candidates.length ? <p className="py-2 text-neutral-400">
-            当前工作区未发现 PNG / JPEG / WebP 截图文件。
-          </p> : <div className="max-h-44 space-y-1 overflow-y-auto pr-1">
+            <LoaderCircle size={14} className="animate-spin"/>
+            {browseAllWorkspace ? "正在扫描仓库全部图片…" : "正在扫描本单会话与分支改动中的截图…"}
+          </div> : !candidates.length ? <div className="space-y-2 py-2 text-neutral-400">
+            <p className="m-0 leading-relaxed">
+              {isGitWorktree && !browseAllWorkspace
+                ? "本单会话与分支改动中暂未发现新增或修改的截图（已自动过滤仓库历史静态图）。你可以直接向上方区域拖入或按 Ctrl/⌘ + V 粘贴截图，也可手动浏览仓库全部图片。"
+                : "当前工作区未发现 PNG / JPEG / WebP 截图文件，可直接向上方区域拖入或粘贴截图。"}
+            </p>
+            {isGitWorktree && !browseAllWorkspace && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="button" className="secondary" disabled={scanning || importingCandidates}
+                  onClick={() => void scanWorkspaceCandidates(true)}>
+                  <FolderSearch size={12}/>浏览仓库全部图片
+                </button>
+              </div>
+            )}
+          </div> : <div className="max-h-44 space-y-1 overflow-y-auto pr-1">
             {candidates.map(candidate => {
               const checked = selectedCandidates.has(candidate.id);
               const thumb = candidateThumbs[candidate.id];
@@ -679,7 +750,13 @@ export function UiReviewFormDialog({
                   </span>
                 </span>
                 <span className="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-[10px] text-neutral-300">
-                  {candidate.tooLarge ? "超 6MB" : candidate.changedInWorktree ? "工作区变更" : sourceLabels[candidate.source]}
+                  {candidate.tooLarge
+                    ? "超 6MB"
+                    : candidate.changedInWorktree
+                      ? "工作区变更"
+                      : candidate.source === "workspace" && isGitWorktree
+                        ? "历史静态图"
+                        : sourceLabels[candidate.source]}
                 </span>
               </label>;
             })}

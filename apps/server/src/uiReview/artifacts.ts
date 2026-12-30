@@ -39,6 +39,7 @@ const MAX_WALK_DEPTH = 8;
 const MAX_WALK_ENTRIES = 8_000;
 const DEFAULT_SCAN_LIMIT = 60;
 const MAX_SCAN_LIMIT = 200;
+const COMMIT_OID_RE = /^[a-f0-9]{40,64}$/i;
 
 // Match plausible relative image paths in session text or tool output previews.
 const IMAGE_PATH_PATTERN = /(?:^|[\s"'`(,=:[{])((?:\.[\\/])?[A-Za-z0-9_.\u4e00-\u9fff-]+(?:[\\/][A-Za-z0-9_.\u4e00-\u9fff-]+)*\.(?:png|jpe?g|webp))(?=$|[\s"'`),:;\]}!?])/gi;
@@ -79,29 +80,88 @@ function resolveWorktree(
   return main;
 }
 
+function isSafeGitBaseRef(ref: string, currentBranch: string): boolean {
+  if (!ref || ref === "HEAD" || ref === "folder" || ref === currentBranch) return false;
+  if (ref.startsWith("-") || ref.includes("..") || /[\s~^:?*[\]\\]/.test(ref)) return false;
+  return true;
+}
+
 async function listChangedPaths(wt: WorktreeRecord): Promise<Set<string>> {
   const changed = new Set<string>();
   if (wt.baseCommit === "NONE") return changed;
+
+  // 1. Uncommitted working-tree & index changes (staged, unstaged, untracked).
   try {
-    const { stdout } = await exec("git", ["status", "--porcelain", "-z", "-uall"], {
-      cwd: wt.path,
-      windowsHide: true,
-      timeout: 4000,
-      maxBuffer: 8 * 1024 * 1024,
-    });
+    const { stdout } = await exec(
+      "git",
+      ["-c", "core.quotePath=false", "--no-optional-locks", "status", "--porcelain", "-z", "-uall"],
+      {
+        cwd: wt.path,
+        windowsHide: true,
+        timeout: 4000,
+        maxBuffer: 8 * 1024 * 1024,
+      }
+    );
     const tokens = stdout.split("\0");
     for (let i = 0; i < tokens.length; i++) {
       const entry = tokens[i];
       if (!entry || entry.length < 4) continue;
       const status = entry.slice(0, 2);
-      const path = entry.slice(3).replaceAll("\\", "/");
-      if (path) changed.add(path);
+      const path = normalizeRelativePath(entry.slice(3));
+      const isDeleted = status === "D " || status === " D" || status === "DD";
+      if (path && !isDeleted) changed.add(path);
       // Renames/copies emit an extra original path token in -z mode.
       if (status[0] === "R" || status[0] === "C") i++;
     }
   } catch {
     // Non-git or unavailable git status: treat as no git status metadata.
   }
+
+  // 2. Committed additions/modifications/renames/copies on an isolated branch relative to baseRef / baseCommit.
+  if (!wt.isMainCheckout) {
+    const baseCandidates: string[] = [];
+    const trimmedBaseRef = wt.baseRef?.trim();
+    if (trimmedBaseRef && isSafeGitBaseRef(trimmedBaseRef, wt.branch)) {
+      baseCandidates.push(trimmedBaseRef);
+    }
+    const trimmedBaseCommit = wt.baseCommit?.trim();
+    if (trimmedBaseCommit && COMMIT_OID_RE.test(trimmedBaseCommit) && !baseCandidates.includes(trimmedBaseCommit)) {
+      baseCandidates.push(trimmedBaseCommit);
+    }
+
+    for (const base of baseCandidates) {
+      try {
+        const { stdout } = await exec(
+          "git",
+          [
+            "-c",
+            "core.quotePath=false",
+            "--no-optional-locks",
+            "diff",
+            "--name-only",
+            "-z",
+            "--diff-filter=ACMR",
+            `${base}...HEAD`,
+            "--",
+          ],
+          {
+            cwd: wt.path,
+            windowsHide: true,
+            timeout: 4000,
+            maxBuffer: 8 * 1024 * 1024,
+          }
+        );
+        for (const raw of stdout.split("\0")) {
+          const path = normalizeRelativePath(raw);
+          if (path) changed.add(path);
+        }
+        break;
+      } catch {
+        // Base ref unavailable or HEAD unborn: try next fallback candidate.
+      }
+    }
+  }
+
   return changed;
 }
 
@@ -186,7 +246,8 @@ export async function scanUiReviewArtifacts(
   cmd: ScanCommand
 ): Promise<FlowCommandResultMap["uiReview.artifacts.scan"]> {
   const { projectId } = cmd;
-  if (!store.getProject(projectId)) throw new Error("找不到该项目");
+  const project = store.getProject(projectId);
+  if (!project) throw new Error("找不到该项目");
   const ticket = cmd.ticketId ? store.getTicketSummary(projectId, cmd.ticketId) : undefined;
   if (cmd.ticketId && !ticket) throw new Error("当前项目中找不到该单子");
 
@@ -200,11 +261,43 @@ export async function scanUiReviewArtifacts(
   const wt = resolveWorktree(store, projectId, cmd.worktreeId, ticket?.worktreeId, activeSession?.worktreeId);
   const limit = Math.max(1, Math.min(MAX_SCAN_LIMIT, Math.floor(cmd.limit ?? DEFAULT_SCAN_LIMIT)));
 
-  const changedPaths = await listChangedPaths(wt);
+  const isGitWorktree = Boolean(project.isGitRepo && wt.baseCommit !== "NONE");
+  const includeAllWorkspace = Boolean(cmd.includeAllWorkspace);
+  const scanFullWorkspace = includeAllWorkspace || !isGitWorktree;
+
+  const changedPaths = isGitWorktree ? await listChangedPaths(wt) : new Set<string>();
   const byRelPath = new Map<string, UiReviewArtifactCandidate>();
   const sessionImages: UiReviewArtifactCandidate[] = [];
   let visited = 0;
   let walkTruncated = false;
+
+  async function addWorkspaceCandidate(relPath: string, changedInWorktree: boolean): Promise<void> {
+    const norm = normalizeRelativePath(relPath);
+    if (!norm || norm.startsWith("/") || norm.includes("..")) return;
+    if (byRelPath.has(norm)) return;
+    const segments = norm.split("/");
+    if (segments.slice(0, -1).some(seg => SKIPPED_DIRS.has(seg) || /^\.git$/i.test(seg))) return;
+    const mime = mimeFromImageExtension(norm);
+    if (!mime) return;
+    try {
+      const full = await workspacePath(wt.path, norm);
+      const stat = await lstat(full);
+      if (!stat.isFile() || stat.nlink > 1 || stat.size <= 0) return;
+      byRelPath.set(norm, {
+        id: `file:${norm}`,
+        source: "workspace",
+        relativePath: norm,
+        name: basename(norm),
+        mime,
+        sizeBytes: stat.size,
+        modifiedAt: stat.mtime.toISOString(),
+        changedInWorktree,
+        tooLarge: stat.size > UI_REVIEW_MAX_IMAGE_BYTES,
+      });
+    } catch {
+      // Ignore transient, deleted, symlinked, or unreadable files during scan.
+    }
+  }
 
   async function walk(relDir: string, depth: number): Promise<void> {
     if (depth > MAX_WALK_DEPTH || visited >= MAX_WALK_ENTRIES) {
@@ -255,7 +348,12 @@ export async function scanUiReviewArtifacts(
     }
   }
 
-  await walk("", 0);
+  if (scanFullWorkspace) {
+    await walk("", 0);
+  }
+  for (const relPath of changedPaths) {
+    await addWorkspaceCandidate(relPath, true);
+  }
 
   if (activeSession) {
     const messages = store.listSessionMessages(activeSession.id);

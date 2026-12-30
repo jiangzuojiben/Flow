@@ -736,6 +736,8 @@ export type FlowCommand =
       ticketId?: string;
       sessionId?: string;
       limit?: number;
+      /** When true, scan all workspace images (including unchanged static assets) instead of only ticket artifacts. */
+      includeAllWorkspace?: boolean;
     }
   | {
       type: "uiReview.artifact.read";
