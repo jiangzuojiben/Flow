@@ -23,7 +23,7 @@ import type {
   WorktreeRecord,
 } from "@flow/shared";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
-import { allowSelected, changeQueue, findSubmission, hasReceipt, nextPrompt, rememberSubmission, type QueueOperation, type Selection } from "../db/promptQueue.js";
+import { allowSelected, changeQueue, findSubmission, hasReceipt, nextPrompt, readQueuedPrompt, rememberSubmission, type QueueOperation, type Selection } from "../db/promptQueue.js";
 import { finishReviews, linkReviews } from "../db/reviewNotes.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
@@ -129,6 +129,7 @@ export function resolveIsolatedAutoPolicy(settings: AgentSettings, providerId: A
 }
 
 export interface SessionServiceEvents {
+  isConnected: (id: string) => boolean;
   assertAgentStart?: (worktreeId: string, policy: AgentPermission) => void;
   onTurnChanged: () => void;
   onStreamEvent: (sessionId: string, messageId: string, event: AgentStreamEvent, revision?: number) => void;
@@ -579,9 +580,18 @@ export class AgentSessionService {
     return { receipt, approvals };
   }
 
+  invalidateQueueEditsForApprovals() {
+    // Resolving a question must not revive an earlier permission to resume.
+    for (const { sessionId } of this.adapters.approvals.list()) {
+      const turn = this.activeTurns.get(sessionId);
+      if (turn) turn.queueEdit = undefined;
+    }
+  }
+
   async manageQueue(sessionId: string, operation: QueueOperation) {
     const session = this.store.getAgentSession(sessionId);
     if (this.stopping || !session || session.surface !== "chat" || session.activeTerminalId) throw new Error("请先打开对应的聊天。");
+    if (operation.action === "view") return readQueuedPrompt(this.store.db, sessionId, operation.id, operation.revision);
     const running = this.activeTurns.get(sessionId);
     if (operation.action === "add") {
       if (operation.requestId !== undefined && hasReceipt(this.store.db, sessionId, operation.requestId)) return { duplicate: true };
@@ -598,9 +608,37 @@ export class AgentSessionService {
       try { return await delivery; } finally { this.pending.delete(delivery); }
     }
     if (operation.action === "resume" && running?.controller.signal.aborted) throw new Error("正在停止，请稍后重试。");
-    const result = changeQueue(this.store, sessionId, operation, !!running && !running.controller.signal.aborted);
+    // A temporary pause belongs to one live turn and one connected editor.
+    // Its token never enters the snapshot, event log or persistent database.
+    const working = !!running && !running.controller.signal.aborted;
+    const edit = running?.queueEdit;
+    const resumingEdit = (operation.action === "save" || operation.action === "cancel") && operation.resume === true;
+    if (operation.action === "cancel" && !resumingEdit &&
+        (!edit || edit.token !== operation.editToken || edit.id !== operation.id)) return {};
+    const canContinue = (connectionId: string) => working && session.status === "running" &&
+      this.events.isConnected(connectionId) && running.settingsRevision === this.adapters.settings.settings.revision &&
+      !this.adapters.approvals.list().some(request => request.sessionId === sessionId);
+    const { pausedForEdit, ...result } = this.writerTransaction(() => {
+      if (resumingEdit) {
+        const current = this.store.getAgentSession(sessionId);
+        if (!edit || edit.token !== operation.editToken || edit.id !== operation.id || !canContinue(edit.connectionId) ||
+            !current || current.updatedAt !== edit.sessionVersion || current.surface !== "chat" || current.activeTerminalId ||
+            current.status !== "running") throw new Error("编辑期间状态已变化，不能继续原队列。");
+        this.assertNoChatWriter(current);
+        this.adapters.settings.assertAvailable(current.providerId, "chat", current.policy);
+        if (current.botId) assertBotPolicy(requireProjectBot(this.store, current.botId, current.projectId), current.policy);
+      }
+      return changeQueue(this.store, sessionId, operation, working);
+    }, resumingEdit ? session : undefined);
+    if (running && operation.action === "edit") {
+      const connectionId = operation.connectionId;
+      running.queueEdit = pausedForEdit && connectionId && canContinue(connectionId)
+        ? { id: operation.id, connectionId, token: randomUUID(), sessionVersion: session.updatedAt } : undefined;
+      return { ...result, editToken: running.queueEdit?.token };
+    }
+    if (running) running.queueEdit = undefined;
     if (operation.action === "resume" && !running) await this.startNext(sessionId);
-    return { prompt: result.prompt, queuedId: result.queuedId };
+    return result;
   }
 
   private async sendNow(session: AgentSessionRecord, operation: ImmediateOperation, turn?: RunningTurn) {
@@ -627,7 +665,7 @@ export class AgentSessionService {
       const sent = await this.sendMessage(sessionId, item.prompt, item.images, item, item.reviewRefs);
       return { requestId: sent.assistantMessage.id, userMessageId: sent.userMessage.id };
     } catch {
-      changeQueue(this.store, sessionId, { action: "pause" }, false);
+      changeQueue(this.store, sessionId, { action: "pause" }, false, "failed");
       return { deliveryError: "无法立即发送，消息已保留。请检查会话和智能体设置后重试。" };
     } finally {
       if (turn) {
@@ -643,7 +681,7 @@ export class AgentSessionService {
       const item = nextPrompt(this.store.db, sessionId);
       if (item) await this.sendMessage(sessionId, item.prompt, item.images, item.id, item.reviewRefs);
     } catch (error) {
-      changeQueue(this.store, sessionId, { action: "pause" }, false);
+      changeQueue(this.store, sessionId, { action: "pause" }, false, "failed");
       throw error;
     }
   }
@@ -947,7 +985,7 @@ export class AgentSessionService {
       .catch((err) => {
         if (!this.store.getAgentSession(sessionId)) return;
         const isAborted = controller.signal.aborted;
-        changeQueue(this.store, sessionId, { action: "pause" }, false);
+        changeQueue(this.store, sessionId, { action: "pause" }, false, isAborted ? "stopped" : "failed");
         const errMsg = diagnostic(err instanceof Error ? err.message : String(err), launchEnv);
         this.store.updateSessionMessage(assistantMessage.id, {
           content: isAborted ? accText : [accText, "请求失败 · " + errMsg].filter(Boolean).join("\n\n"),

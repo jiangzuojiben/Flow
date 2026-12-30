@@ -90,6 +90,7 @@ export function applyStreamEvent(
 export interface FlowUiState {
   serverUrl: string;
   connected: boolean;
+  connectionId?: string;
   snapshot: AppStateSnapshot;
   // The UI snapshot can also receive partial HTTP acknowledgements. Only the
   // current socket's initial state.snapshot can establish live capabilities.
@@ -190,7 +191,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       const wsUrl = resolvedUrl.replace(/^http/, "ws") + "/ws";
       const ws = new WebSocket(wsUrl);
       activeSocket = ws;
-      if (get().connected) set({ connected: false, socketSnapshot: undefined });
+      if (get().connected) set({ connected: false, socketSnapshot: undefined, connectionId: undefined });
 
       ws.onopen = () => {
         if (ws !== activeSocket) return;
@@ -232,6 +233,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
             set({
               snapshot: snap,
               socketSnapshot: snap,
+              ...(msg.kind === "state.snapshot" && msg.connectionId ? { connectionId: msg.connectionId } : {}),
               ...(cleanup ? {
                 messagesBySession: Object.fromEntries(Object.entries(get().messagesBySession)
                   .filter(([id]) => snap.agentSessions.some(s => s.id === id))),
@@ -305,6 +307,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         // show a stale reading if the model or turn changed while offline.
         set(({ snapshot }) => ({
           connected: false,
+          connectionId: undefined,
           socketSnapshot: undefined,
           snapshot: { ...snapshot, agentSessions: snapshot.agentSessions.map(session =>
             session.contextUsage ? { ...session, contextUsage: undefined } : session) },

@@ -47,6 +47,8 @@ export type Overlay =
       type: "ticketSplit";
       wt: WorktreeRecord;
       sessionId?: string;
+      bufferId?: string;
+      initialScope?: import("@flow/shared").TicketSplitScope;
       initialPrompt?: string;
       providerId?: AgentProviderId;
       model?: string;
@@ -229,7 +231,7 @@ export function openChat(wtId: string, id: string) {
 export function splitFromChat(wt: WorktreeRecord, chat: ChatConfig & { id: string; kind?: "draft" }) {
   show({
     type: "ticketSplit", wt, sessionId: chat.kind === "draft" ? undefined : chat.id,
-    initialPrompt: useBuffers.getState().prompts[chat.id]?.text.trim(),
+    bufferId: chat.id,
     providerId: chat.providerId, model: chat.model,
   });
 }

@@ -645,6 +645,9 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'unconfirmed'").get()) {
       this.db.exec("ALTER TABLE queued_prompts ADD COLUMN unconfirmed INTEGER NOT NULL DEFAULT 0");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queued_prompts') WHERE name = 'pause_reason'").get()) {
+      this.db.exec("ALTER TABLE queued_prompts ADD COLUMN pause_reason TEXT");
+    }
     for (const name of ["queued_id", "reply_id", "user_id", "input_hash"]) {
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('queue_receipts') WHERE name = ?").get(name))
         this.db.exec("ALTER TABLE queue_receipts ADD COLUMN " + name + " TEXT");
@@ -2007,7 +2010,7 @@ export class FlowSqliteStore {
     this.runInTx(() => {
       this.db.exec(`
         UPDATE session_messages SET status = 'aborted' WHERE status = 'streaming';
-        UPDATE queued_prompts SET paused = 1;
+        UPDATE queued_prompts SET paused = 1, pause_reason = 'restart';
         UPDATE agent_sessions SET status = 'idle', context_usage_json = NULL WHERE status = 'running';
         UPDATE team_rooms SET status = 'idle', current_round = max(0, current_round - 1) WHERE status = 'running';
       `);

@@ -13,6 +13,7 @@ export interface RunningTurn {
   settingsRevision: number;
   input?: "interrupt" | Steer;
   sendingId?: string;
+  queueEdit?: { id: string; token: string; connectionId: string; sessionVersion: string };
   steering?: Promise<{ deliveryError?: string }>;
   done?: Promise<void>;
   partial: () => Pick<SessionMessageRecord, "content" | "thinking" | "toolEvents" | "progress" | "streamRevision">;
@@ -81,7 +82,7 @@ export async function steerPrompt(
     if (response === "rejected") {
       turn.input = undefined;
       store.runInTx(() => {
-        changeQueue(store, sessionId, { action: "pause" }, false);
+        changeQueue(store, sessionId, { action: "pause" }, false, "failed");
         changeQueue(store, sessionId, { action: "requeue", id: item.id, revision: item.revision, confirmed: true }, false);
       });
       return { deliveryError: "智能体未接受补充指令。消息已保留，队列已暂停。" };
@@ -98,7 +99,7 @@ export async function steerPrompt(
     return {};
   } catch {
     turn.input = undefined;
-    changeQueue(store, sessionId, { action: "pause" }, false);
+    changeQueue(store, sessionId, { action: "pause" }, false, "failed");
     return { deliveryError: "无法确认补充指令的回执。消息已保留，请先核对聊天记录和执行结果，避免重复发送。" };
   }
 }
