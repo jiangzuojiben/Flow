@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -665,5 +666,136 @@ describe("local UI reviews", () => {
     })).rejects.toThrow(/格式/);
 
     expect(items()).toHaveLength(beforeCount);
+  });
+
+  it("excludes unchanged static assets by default in Git repos, detects committed branch images, and allows explicit includeAllWorkspace", async () => {
+    const run = server.executeCommand;
+    const repoPath = mkdtempSync(join(root, "git-artifacts-repo-"));
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Flow Test",
+        GIT_AUTHOR_EMAIL: "test@flow.local",
+        GIT_COMMITTER_NAME: "Flow Test",
+        GIT_COMMITTER_EMAIL: "test@flow.local",
+      },
+    });
+
+    // Initialize Git repo with historical static images on main
+    git(repoPath, "init", "-b", "main");
+    mkdirSync(join(repoPath, "assets"), { recursive: true });
+    mkdirSync(join(repoPath, "demo"), { recursive: true });
+    writeFileSync(join(repoPath, "assets", "bot-avatar.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(repoPath, "demo", "builtin.webp"), Buffer.from(webp.base64, "base64"));
+    git(repoPath, "add", ".");
+    git(repoPath, "commit", "-m", "initial static assets");
+
+    const imported = await run({ type: "project.import", repoPath });
+    const pid = imported.project.id;
+    const mainWt = imported.mainWorktree;
+
+    // 1. Clean main checkout: default scan must NOT return unchanged historical static images
+    const cleanMainScan = await run({ type: "uiReview.artifacts.scan", projectId: pid, worktreeId: mainWt.id });
+    expect(cleanMainScan.artifacts).toEqual([]);
+
+    // 2. Explicit includeAllWorkspace=true on clean repo browses all historical static images
+    const fullMainScan = await run({
+      type: "uiReview.artifacts.scan",
+      projectId: pid,
+      worktreeId: mainWt.id,
+      includeAllWorkspace: true,
+    });
+    expect(fullMainScan.artifacts.map(a => a.relativePath).sort()).toEqual([
+      "assets/bot-avatar.png",
+      "demo/builtin.webp",
+    ]);
+    expect(fullMainScan.artifacts.every(a => a.changedInWorktree === false)).toBe(true);
+
+    // 3. Create an isolated branch worktree
+    const { worktree: isoWt } = await run({
+      type: "worktree.create",
+      projectId: pid,
+      name: "epic-visual-scan",
+      baseRef: "main",
+    });
+
+    // Clean isolated worktree still excludes historical static images
+    const cleanIsoScan = await run({ type: "uiReview.artifacts.scan", projectId: pid, worktreeId: isoWt.id });
+    expect(cleanIsoScan.artifacts).toEqual([]);
+
+    // 4. Add a new screenshot and modify one historical image, then commit on the isolated branch (clean working tree)
+    mkdirSync(join(isoWt.path, "shots"), { recursive: true });
+    writeFileSync(join(isoWt.path, "shots", "committed-after.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(isoWt.path, "assets", "bot-avatar.png"), Buffer.concat([Buffer.from(png.base64, "base64"), Buffer.from([0])]));
+    git(isoWt.path, "add", "shots/committed-after.png", "assets/bot-avatar.png");
+    git(isoWt.path, "commit", "-m", "add ticket screenshot and update avatar");
+
+    // Also add an uncommitted untracked screenshot
+    writeFileSync(join(isoWt.path, "shots", "untracked-preview.jpg"), jpegBytes);
+
+    const branchScan = await run({ type: "uiReview.artifacts.scan", projectId: pid, worktreeId: isoWt.id });
+    expect(branchScan.artifacts.map(a => a.relativePath).sort()).toEqual([
+      "assets/bot-avatar.png",
+      "shots/committed-after.png",
+      "shots/untracked-preview.jpg",
+    ]);
+    expect(branchScan.artifacts.every(a => a.changedInWorktree === true)).toBe(true);
+    expect(branchScan.artifacts.some(a => a.relativePath === "demo/builtin.webp")).toBe(false);
+
+    // 5. Commit the untracked screenshot too (fully clean working tree, like auto-run commit) -> all branch images remain detected
+    git(isoWt.path, "add", "shots/untracked-preview.jpg");
+    git(isoWt.path, "commit", "-m", "commit preview shot");
+    const postCommitScan = await run({ type: "uiReview.artifacts.scan", projectId: pid, worktreeId: isoWt.id });
+    expect(postCommitScan.artifacts.map(a => a.relativePath).sort()).toEqual([
+      "assets/bot-avatar.png",
+      "shots/committed-after.png",
+      "shots/untracked-preview.jpg",
+    ]);
+    expect(postCommitScan.artifacts.every(a => a.changedInWorktree === true)).toBe(true);
+
+    // 6. Session-referenced unchanged file + embedded session image are included in default scan
+    const sessionId = "sess-git-visual";
+    const msgId = "msg-git-visual";
+    const now = new Date().toISOString();
+    server.store.insertAgentSession({
+      id: sessionId, projectId: pid, worktreeId: mainWt.id, title: "验收会话", providerId: "codex",
+      surface: "chat", policy: "worktree_write", status: "idle", createdAt: now, updatedAt: now,
+    });
+    server.store.insertSessionMessage({
+      id: msgId, sessionId, role: "assistant", source: "chat",
+      content: "请核对 `demo/builtin.webp` 的效果",
+      toolEvents: [],
+      status: "completed", createdAt: now,
+    }, [png]);
+
+    const sessionScan = await run({
+      type: "uiReview.artifacts.scan",
+      projectId: pid,
+      worktreeId: mainWt.id,
+      sessionId,
+    });
+    expect(sessionScan.artifacts.map(a => a.source).sort()).toEqual(["session_file", "session_image"]);
+    expect(sessionScan.artifacts.find(a => a.source === "session_file")?.relativePath).toBe("demo/builtin.webp");
+    expect(sessionScan.artifacts.some(a => a.relativePath === "assets/bot-avatar.png")).toBe(false);
+
+    // 7. Explicit includeAllWorkspace on isolated branch returns both changed and unchanged images, ranking changed first
+    const fullIsoScan = await run({
+      type: "uiReview.artifacts.scan",
+      projectId: pid,
+      worktreeId: isoWt.id,
+      includeAllWorkspace: true,
+    });
+    expect(fullIsoScan.artifacts.map(a => a.relativePath).sort()).toEqual([
+      "assets/bot-avatar.png",
+      "demo/builtin.webp",
+      "shots/committed-after.png",
+      "shots/untracked-preview.jpg",
+    ]);
+    const unchangedIdx = fullIsoScan.artifacts.findIndex(a => a.relativePath === "demo/builtin.webp");
+    expect(unchangedIdx).toBe(fullIsoScan.artifacts.length - 1);
+    expect(fullIsoScan.artifacts[unchangedIdx].changedInWorktree).toBe(false);
   });
 });

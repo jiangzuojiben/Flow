@@ -1,5 +1,6 @@
 /// <reference lib="dom.asynciterable" />
 // @vitest-environment happy-dom
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +43,66 @@ afterEach(async () => {
   await server?.close();
   rmSync(root, { recursive: true, force: true, maxRetries: 4 });
 });
+
+function runGitSync(cwd: string, ...args: string[]) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Flow Test",
+      GIT_AUTHOR_EMAIL: "test@flow.local",
+      GIT_COMMITTER_NAME: "Flow Test",
+      GIT_COMMITTER_EMAIL: "test@flow.local",
+    },
+  });
+}
+
+async function seedGitProjectTicket(options?: {
+  title?: string;
+  uiVerify?: { mode: "none" | "split_preview" | "diff_panel"; targetUrl?: string; baselineNote?: string };
+  isolated?: boolean;
+}) {
+  const repoPath = mkdtempSync(join(root, "git-project-"));
+  runGitSync(repoPath, "init", "-b", "main");
+  mkdirSync(join(repoPath, "assets"), { recursive: true });
+  writeFileSync(join(repoPath, "assets", "bot-avatar.png"), pngBytes);
+  runGitSync(repoPath, "add", ".");
+  runGitSync(repoPath, "commit", "-m", "initial static asset");
+
+  const imported = await server.executeCommand({
+    type: "project.import",
+    repoPath,
+  });
+  const projectId = imported.project.id;
+  let wt = imported.mainWorktree;
+  if (options?.isolated) {
+    const created = await server.executeCommand({
+      type: "worktree.create",
+      projectId,
+      name: "ticket-visual-iso",
+      baseRef: "main",
+    });
+    wt = created.worktree;
+  }
+  const { ticket } = await server.executeCommand({
+    type: "ticket.create",
+    projectId,
+    title: options?.title ?? "Git 视觉候选验收",
+    priority: "P0",
+    useCase: "仅扫描并预选本单真实截图",
+    acceptance: ["不误扫历史静态图"],
+    uiVerify: options?.uiVerify,
+  });
+  await server.executeCommand({
+    type: "ticket.update",
+    projectId,
+    ticketId: ticket.id,
+    status: "in_review",
+  });
+  return { wt, mainWorktree: imported.mainWorktree, projectId, ticketId: ticket.id };
+}
 
 async function seedProjectTicket(options?: {
   title?: string;
@@ -205,7 +266,7 @@ describe("TicketReview three-stage effect-first workbench", () => {
   });
 
   it("embeds multi-image gallery directly inside Visual stage and imports workspace screenshot candidates in one click without leaving workspace", async () => {
-    const { wt, ticketId } = await seedProjectTicket({ title: "工作区多图内嵌验收" });
+    const { wt, ticketId } = await seedGitProjectTicket({ title: "工作区多图内嵌验收" });
     mkdirSync(join(wt.path, "shots"), { recursive: true });
     writeFileSync(join(wt.path, "shots", "01-hero.png"), pngBytes);
     writeFileSync(join(wt.path, "shots", "02-modal.png"), pngBytes);
@@ -221,8 +282,10 @@ describe("TicketReview three-stage effect-first workbench", () => {
       expect(within(tray).getByLabelText("选择工作区截图 shots/01-hero.png")).toBeTruthy();
       expect(within(tray).getByLabelText("选择工作区截图 shots/02-modal.png")).toBeTruthy();
     });
+    // Historical unchanged static asset must NOT be included or pre-selected
+    expect(within(tray).queryByLabelText("选择工作区截图 assets/bot-avatar.png")).toBeNull();
 
-    // All valid candidates are pre-selected for one-click import
+    // Only real ticket artifacts are pre-selected for one-click import
     fireEvent.click(within(tray).getByRole("button", { name: "一键导入 (2)" }));
 
     // Embedded multi-image gallery mounts directly inside workspace (no jump to teamwork)
@@ -249,6 +312,55 @@ describe("TicketReview three-stage effect-first workbench", () => {
     await waitFor(() => {
       expect(useFlowStore.getState().snapshot.uiReviewItems[0]?.decision).toBe("approved");
     });
+  });
+
+  it("shows empty guidance on clean Git worktree without static images, keeps browse-all unchecked, and detects committed branch screenshots", async () => {
+    const { wt, ticketId } = await seedGitProjectTicket({
+      title: "隔离分支视觉扫描回归",
+      isolated: true,
+      uiVerify: { mode: "split_preview", targetUrl: "http://127.0.0.1:5174/preview" },
+    });
+    connectStore(wt.id);
+    useTicketReview.setState({ target: { wtId: wt.id, ticketId, stage: "visual" } });
+    const { unmount } = render(createElement(TicketReview, { wt }));
+
+    // 1. Clean isolated worktree: default scan shows empty guidance instead of assets/bot-avatar.png
+    fireEvent.click(screen.getByRole("button", { name: "导入工作区截图" }));
+    const tray = await screen.findByLabelText("工作区截图候选导入");
+    await waitFor(() => {
+      expect(within(tray).getByText("本单暂未发现新增或修改的截图候选")).toBeTruthy();
+    });
+    expect(within(tray).queryByLabelText("选择工作区截图 assets/bot-avatar.png")).toBeNull();
+    expect(within(tray).getByRole("button", { name: "粘贴 / 拖拽上传截图" })).toBeTruthy();
+    expect(within(tray).getByRole("button", { name: "主工程试玩" })).toBeTruthy();
+    expect(within(tray).getByRole("button", { name: "浏览器预览" })).toBeTruthy();
+    expect(within(tray).getByRole("button", { name: "一键导入 (0)" }).hasAttribute("disabled")).toBe(true);
+
+    // 2. Manual "浏览仓库全部图片" expands historical assets but leaves them UNCHECKED by default
+    fireEvent.click(within(tray).getByRole("button", { name: "浏览仓库全部图片" }));
+    const staticCheckbox = await within(tray).findByLabelText("选择工作区截图 assets/bot-avatar.png") as HTMLInputElement;
+    expect(staticCheckbox.checked).toBe(false);
+    expect(within(tray).getByRole("button", { name: "一键导入 (0)" }).hasAttribute("disabled")).toBe(true);
+
+    // Manual selection enables import
+    fireEvent.click(staticCheckbox);
+    expect(staticCheckbox.checked).toBe(true);
+    expect(within(tray).getByRole("button", { name: "一键导入 (1)" }).hasAttribute("disabled")).toBe(false);
+    unmount();
+
+    // 3. Commit a real screenshot on the isolated branch (clean working tree) -> default scan hits & pre-selects ONLY it
+    mkdirSync(join(wt.path, "shots"), { recursive: true });
+    writeFileSync(join(wt.path, "shots", "committed-ui.png"), pngBytes);
+    runGitSync(wt.path, "add", "shots/committed-ui.png");
+    runGitSync(wt.path, "commit", "-m", "commit real ticket screenshot");
+
+    render(createElement(TicketReview, { wt }));
+    fireEvent.click(screen.getByRole("button", { name: "导入工作区截图" }));
+    const nextTray = await screen.findByLabelText("工作区截图候选导入");
+    const realCheckbox = await within(nextTray).findByLabelText("选择工作区截图 shots/committed-ui.png") as HTMLInputElement;
+    expect(realCheckbox.checked).toBe(true);
+    expect(within(nextTray).queryByLabelText("选择工作区截图 assets/bot-avatar.png")).toBeNull();
+    expect(within(nextTray).getByRole("button", { name: "一键导入 (1)" }).hasAttribute("disabled")).toBe(false);
   });
 
   it("integrates checklist toggling and T3 verification runner with pass status and collapsible output log in Unit Acceptance stage", async () => {
