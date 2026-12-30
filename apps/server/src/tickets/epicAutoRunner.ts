@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { agentPolicy } from "@flow/shared";
+import { agentPolicy, buildEpicWorkspaceNaming } from "@flow/shared";
 import type {
   AgentPermission,
   AgentProviderId,
@@ -379,9 +379,11 @@ export class EpicAutoRunner {
       return { worktree: base, created: false };
     }
 
+    const naming = buildEpicWorkspaceNaming(epic, siblings);
     const worktree = await createTicketWorktree(this.store, this.worktrees, {
       project,
-      name: `epic-${epic.id.toLowerCase()}`,
+      name: naming.workspaceName,
+      branchSlug: naming.branchStem,
       parentWorktreeId: base.id,
       baseRef: base.branch,
       comment: `${epic.id} · ${epic.title}`,

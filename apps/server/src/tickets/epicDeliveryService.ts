@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { agentPolicy, buildEpicPrDraft, canLaunch, chooseAgent } from "@flow/shared";
+import { agentPolicy, buildEpicPrDraft, canLaunch, chooseAgent, isManagedEpicBranch } from "@flow/shared";
 import type {
   AgentProviderId,
   EpicAutoRunRecord,
@@ -694,8 +694,8 @@ export class EpicDeliveryService {
         snapshot.teamTickets.some(t => t.projectId === projectId && t.worktreeId === source.id && t.epicId !== epicId)) {
       throw new Error("母单工作树与单子记录不匹配或被其他母单占用，已保留。");
     }
-    if (source.isMainCheckout || !source.branch.startsWith("flow/epic-")) {
-      throw new Error("仅支持一键归档清理 flow/epic-* 隔离工作树与临时分支。");
+    if (source.isMainCheckout || !isManagedEpicBranch(source.branch)) {
+      throw new Error("仅支持一键归档清理 flow/(feature|bug)-e-* 或 flow/epic-* 隔离工作树与临时分支。");
     }
     if (this.store.listWorktreesForProject(project.id).some(w => w.parentWorktreeId === source.id)) {
       throw new Error("该工作树仍有子工作树依赖，请先清理子工作树。");
@@ -1053,7 +1053,7 @@ export class EpicDeliveryService {
       }
       if (!land || !base || !targetCheckout) {
         let detectedPr = pullRequest;
-        if (!land) {
+        if (!land && !auto) {
           try {
             const gitPolicy = resolveProjectGitPolicy(project);
             const { selectedRemoteInfo } = await selectProjectRemote(source.path, gitPolicy);
@@ -1992,11 +1992,13 @@ export class EpicDeliveryService {
     head: string,
     options?: { requireEpicPrefix?: boolean },
   ) {
-    const prefix = options?.requireEpicPrefix ? "flow/epic-" : "flow/";
-    if (!source.branch.startsWith(prefix) || this.store.listWorktreesForProject(project.id)
+    const branchAllowed = options?.requireEpicPrefix
+      ? isManagedEpicBranch(source.branch)
+      : source.branch.startsWith("flow/");
+    if (!branchAllowed || this.store.listWorktreesForProject(project.id)
       .some(w => w.parentWorktreeId === source.id)) {
       throw new Error(options?.requireEpicPrefix
-        ? "工作树不是 flow/epic-* 临时工作树或仍有子工作树。"
+        ? "工作树不是 flow/(feature|bug)-e-* 或 flow/epic-* 临时工作树或仍有子工作树。"
         : "工作树不是临时工作树或仍有子工作树。");
     }
     await this.hooks.beforeCleanup?.(source.id);

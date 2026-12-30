@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, AtSign, Check, Columns2, Copy, Eye, GitBranch, Link2, LoaderCircle, MessageSquare, PencilLine,
+  AlertTriangle, AtSign, Check, Columns2, Copy, Eye, GitBranch, Layers, Link2, LoaderCircle, MessageSquare, PencilLine,
   Plus, RotateCcw, Send, Trash2, Upload, UserCheck, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
@@ -10,6 +10,7 @@ import type {
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { copyText, flow, notice, report, show } from "../../workbench/actions";
+import { worktreeName } from "../../workbench/tabs";
 import { IconButton, relativeTime } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import {
@@ -641,9 +642,11 @@ export function TicketDrawer({
 }) {
   const hub = useFlowStore(s => s.snapshot.teamHub);
   const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === ticket.projectId));
-  const localCheckout = useFlowStore(s =>
-    s.snapshot.worktrees.some(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived")
+  const linkedWorktree = useFlowStore(s =>
+    s.snapshot.worktrees.find(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived")
   );
+  const localCheckout = Boolean(linkedWorktree);
+  const linkedWorkspaceLabel = linkedWorktree && !linkedWorktree.isMainCheckout ? worktreeName(linkedWorktree) : undefined;
   const mine = isAssignedTo(ticket.assignee, hub.self);
   const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
 
@@ -1624,14 +1627,20 @@ export function TicketDrawer({
         </section>
       )}
 
-      {(ticket.branch || ticket.linkedTempRef || (ticket.uiVerify && ticket.uiVerify.mode !== "none") || !!ticket.targetPaths?.length) && (
+      {(linkedWorkspaceLabel || ticket.branch || ticket.linkedTempRef || (ticket.uiVerify && ticket.uiVerify.mode !== "none") || !!ticket.targetPaths?.length) && (
         <section className="drawer-section">
           <div className="drawer-section-head"><span>研发上下文</span></div>
           <div className="drawer-context-list">
+            {linkedWorkspaceLabel && (
+              <div className="drawer-context-row">
+                <Layers size={13}/>
+                <span className="truncate" title={linkedWorkspaceLabel}>{linkedWorkspaceLabel}</span>
+              </div>
+            )}
             {ticket.branch && (
               <div className="drawer-context-row">
                 <GitBranch size={13}/>
-                <code>{ticket.branch}</code>
+                <code className="truncate" title={ticket.branch}>{ticket.branch}</code>
                 <IconButton label="复制分支名" onClick={() => copyText(ticket.branch!)}><Copy size={12}/></IconButton>
               </div>
             )}
