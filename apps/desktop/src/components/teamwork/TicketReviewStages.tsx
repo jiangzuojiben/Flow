@@ -62,6 +62,12 @@ function defaultFrameLabel(name: string): string {
   return base.replace(/\.(?:png|jpe?g|webp)$/i, "").trim() || base;
 }
 
+function isTicketVisualArtifact(candidate: UiReviewArtifactCandidate): boolean {
+  return candidate.source === "session_file" ||
+    candidate.source === "session_image" ||
+    Boolean(candidate.changedInWorktree);
+}
+
 function artifactToSource(candidate: UiReviewArtifactCandidate): UiReviewCaptureSource | undefined {
   if (candidate.relativePath) {
     return { relativePath: candidate.relativePath, label: defaultFrameLabel(candidate.name) };
@@ -144,6 +150,8 @@ export function VisualAcceptanceStage({
   const dispatch = useFlowStore(s => s.dispatchCommand);
 
   const previewWt = resolveTicketPreviewWorktree(ticket, snap, wt);
+  const project = snap.projects.find(p => p.id === wt.projectId);
+  const isGitWorktree = wt.baseCommit !== "NONE" && project?.isGitRepo !== false;
   const activePreview = previewWt ? findProjectPreview(snap, previewWt.projectId) : undefined;
   const isPreviewingThis = Boolean(previewWt && activePreview?.sourceWorktreeId === previewWt.id);
   const isPreviewingOther = Boolean(previewWt && activePreview && activePreview.sourceWorktreeId !== previewWt.id);
@@ -157,6 +165,7 @@ export function VisualAcceptanceStage({
 
   // Workspace screenshot candidate scan & one-click import state
   const [candidatesOpen, setCandidatesOpen] = useState(false);
+  const [browseAllWorkspace, setBrowseAllWorkspace] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [scanError, setScanError] = useState("");
   const [candidates, setCandidates] = useState<UiReviewArtifactCandidate[]>([]);
@@ -170,6 +179,7 @@ export function VisualAcceptanceStage({
   // Reset candidate tray when switching ticket/worktree
   useEffect(() => {
     setCandidatesOpen(false);
+    setBrowseAllWorkspace(false);
     setCandidates([]);
     setSelectedIds(new Set());
     setScanError("");
@@ -187,10 +197,11 @@ export function VisualAcceptanceStage({
     finally { setPreviewBusy(false); }
   };
 
-  async function scanCandidates() {
+  async function scanCandidates(includeAll = false) {
     if (scanning) return;
     setScanning(true);
     setScanError("");
+    setBrowseAllWorkspace(includeAll);
     try {
       const result = await dispatch({
         type: "uiReview.artifacts.scan",
@@ -198,11 +209,19 @@ export function VisualAcceptanceStage({
         worktreeId: wt.id,
         ticketId: ticket.id,
         sessionId: ticket.sessionId,
+        ...(includeAll ? { includeAllWorkspace: true } : {}),
       });
       setCandidates(result.artifacts);
-      const selectable = result.artifacts.filter(c => !c.tooLarge).slice(0, 12);
-      setSelectedIds(new Set(selectable.map(c => c.id)));
-      void Promise.all(selectable.slice(0, 8).map(async candidate => {
+      if (includeAll) {
+        setSelectedIds(new Set());
+      } else {
+        const autoSelectable = result.artifacts
+          .filter(c => !c.tooLarge && isTicketVisualArtifact(c))
+          .slice(0, 12);
+        setSelectedIds(new Set(autoSelectable.map(c => c.id)));
+      }
+      const previewTargets = result.artifacts.filter(c => !c.tooLarge).slice(0, 8);
+      void Promise.all(previewTargets.map(async candidate => {
         const source = artifactToSource(candidate);
         if (!source) return;
         try {
@@ -226,7 +245,7 @@ export function VisualAcceptanceStage({
 
   function openCandidateTray() {
     setCandidatesOpen(true);
-    if (!scanning) void scanCandidates();
+    if (!scanning) void scanCandidates(false);
   }
 
   function toggleCandidate(id: string) {
@@ -382,11 +401,34 @@ export function VisualAcceptanceStage({
         <div className="tr-candidate-head">
           <div className="tr-candidate-title">
             <Images size={14}/>
-            <strong>工作区截图候选</strong>
-            {candidates.length > 0 && <span className="tr-pill">{candidates.length} 张候选</span>}
+            <strong>{browseAllWorkspace ? "仓库全部图片" : "工作区截图候选"}</strong>
+            {candidates.length > 0 && (
+              <span className="tr-pill">{candidates.length} 张{browseAllWorkspace ? "图片" : "候选"}</span>
+            )}
+            {browseAllWorkspace && <span className="tr-candidate-hint">默认不勾选，请手动选择</span>}
           </div>
           <div className="tr-candidate-actions">
-            <button type="button" className="secondary" disabled={scanning} onClick={() => void scanCandidates()}>
+            {isGitWorktree && !browseAllWorkspace && candidates.length > 0 && (
+              <button
+                type="button"
+                className="secondary"
+                disabled={scanning || importing}
+                onClick={() => void scanCandidates(true)}
+              >
+                <FolderSearch size={12}/>浏览仓库全部图片
+              </button>
+            )}
+            {isGitWorktree && browseAllWorkspace && (
+              <button
+                type="button"
+                className="secondary"
+                disabled={scanning || importing}
+                onClick={() => void scanCandidates(false)}
+              >
+                仅看本单产物
+              </button>
+            )}
+            <button type="button" className="secondary" disabled={scanning} onClick={() => void scanCandidates(browseAllWorkspace)}>
               <RefreshCw size={12} className={scanning ? "animate-spin" : ""}/>重新扫描
             </button>
             <button
@@ -403,15 +445,69 @@ export function VisualAcceptanceStage({
         </div>
         {scanError && <p className="danger" role="alert">{scanError}</p>}
         {scanning ? (
-          <div className="tr-candidate-empty"><LoaderCircle size={14} className="animate-spin"/>正在扫描工作区和会话中的截图候选…</div>
+          <div className="tr-candidate-empty">
+            <LoaderCircle size={14} className="animate-spin"/>
+            {browseAllWorkspace ? "正在扫描仓库全部图片…" : "正在扫描本单会话与分支改动中的截图候选…"}
+          </div>
         ) : !candidates.length ? (
-          <div className="tr-candidate-empty">当前工作区和会话中暂未发现可用截图（支持 PNG / JPEG / WebP）。</div>
+          <div className="tr-candidate-empty is-guided">
+            <div className="tr-candidate-empty-copy">
+              <strong>{isGitWorktree && !browseAllWorkspace ? "本单暂未发现新增或修改的截图候选" : "当前工作区和会话中暂未发现可用截图"}</strong>
+              <p>
+                {isGitWorktree && !browseAllWorkspace
+                  ? "已自动过滤仓库未改动的历史静态图。你可以直接粘贴 / 拖拽截图上传，或在主工程试玩、浏览器预览后截图补充视觉证据。"
+                  : "支持 PNG / JPEG / WebP，可直接粘贴或拖拽截图上传创建画廊。"}
+              </p>
+            </div>
+            <div className="tr-candidate-empty-actions">
+              <button
+                type="button"
+                className="primary"
+                disabled={busy || !connected}
+                onClick={() => setCreateOpen(true)}
+              >
+                <Plus size={12}/>粘贴 / 拖拽上传截图
+              </button>
+              {previewWt && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={busy || previewBusy || missingWt}
+                  onClick={() => report(runPreview(() => isPreviewingThis ? refreshMainPreview(previewWt.projectId) : startMainPreview(previewWt)))}
+                >
+                  <Play size={12}/>{isPreviewingThis ? "刷新主工程试玩" : "主工程试玩"}
+                </button>
+              )}
+              {targetUrl && (
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => openTicketSplitPreview(wt.id, ticket)}
+                >
+                  <Globe size={12}/>浏览器预览
+                </button>
+              )}
+              {isGitWorktree && !browseAllWorkspace && (
+                <button
+                  type="button"
+                  className="secondary"
+                  disabled={scanning || importing || !connected}
+                  onClick={() => void scanCandidates(true)}
+                >
+                  <FolderSearch size={12}/>浏览仓库全部图片
+                </button>
+              )}
+            </div>
+          </div>
         ) : (
           <div className="tr-candidate-grid" role="list" aria-label="截图候选列表">
             {candidates.map(candidate => {
               const checked = selectedIds.has(candidate.id);
               const thumbSrc = resolveVisualImageSrc(thumbs[candidate.id]);
               const label = candidate.relativePath ?? candidate.name;
+              const sourceLabel = candidate.source === "workspace" && !candidate.changedInWorktree && isGitWorktree
+                ? "历史静态图"
+                : ARTIFACT_SOURCE_LABELS[candidate.source];
               return <label key={candidate.id} role="listitem" className="tr-candidate-item" data-selected={checked} data-disabled={candidate.tooLarge}>
                 <input
                   type="checkbox"
@@ -426,7 +522,7 @@ export function VisualAcceptanceStage({
                 <span className="tr-candidate-meta">
                   <span className="truncate" title={label}>{label}</span>
                   <small>
-                    <span>{ARTIFACT_SOURCE_LABELS[candidate.source]}</span>
+                    <span>{sourceLabel}</span>
                     {candidate.changedInWorktree && <span className="tr-candidate-changed">已变更</span>}
                     <span>{formatSizeKb(candidate.sizeBytes)}</span>
                     {candidate.tooLarge && <span className="danger">超过 6 MB</span>}

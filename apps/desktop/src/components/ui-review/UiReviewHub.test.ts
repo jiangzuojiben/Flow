@@ -1,5 +1,6 @@
 /// <reference lib="dom.asynciterable" />
 // @vitest-environment happy-dom
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -316,4 +317,55 @@ it("creates and edits a multi-image gallery via drag/drop, workspace candidates,
       { label: "pasted-shot" },
     ],
   });
+});
+
+it("filters unchanged static images in UiReviewFormDialog for Git repos and keeps manual browse-all unchecked", async () => {
+  const repoPath = mkdtempSync(join(root, "git-form-repo-"));
+  const git = (...args: string[]) => execFileSync("git", args, {
+    cwd: repoPath,
+    encoding: "utf8",
+    windowsHide: true,
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: "Flow Test",
+      GIT_AUTHOR_EMAIL: "test@flow.local",
+      GIT_COMMITTER_NAME: "Flow Test",
+      GIT_COMMITTER_EMAIL: "test@flow.local",
+    },
+  });
+  const pngBytes = Uint8Array.from(Buffer.from(image.base64, "base64"));
+  git("init", "-b", "main");
+  mkdirSync(join(repoPath, "assets"), { recursive: true });
+  writeFileSync(join(repoPath, "assets", "static-icon.png"), pngBytes);
+  git("add", ".");
+  git("commit", "-m", "add static icon");
+
+  const { mainWorktree: wt } = await server.executeCommand({ type: "project.import", repoPath });
+  mount(wt.id);
+  click("UI 评审 (0)");
+  click("新建评审项");
+  const form = within(screen.getByRole("dialog", { name: "新建 UI 评审项" }));
+  fireEvent.click(form.getByRole("button", { name: "多图画廊" }));
+  fireEvent.click(form.getByRole("button", { name: "从工作区截图候选勾选" }));
+
+  // Clean Git repo -> default scan hides static icon and offers browse-all secondary entry
+  await waitFor(() => {
+    expect(form.getByRole("button", { name: "浏览仓库全部图片" })).toBeTruthy();
+  });
+  expect(form.queryByLabelText("选择工作区截图 assets/static-icon.png")).toBeNull();
+
+  // Clicking browse-all displays historical asset unchecked by default
+  fireEvent.click(form.getByRole("button", { name: "浏览仓库全部图片" }));
+  const staticCheck = await form.findByLabelText("选择工作区截图 assets/static-icon.png") as HTMLInputElement;
+  expect(staticCheck.checked).toBe(false);
+  expect(form.getByRole("button", { name: "导入所选 (0)" }).hasAttribute("disabled")).toBe(true);
+
+  // Adding a new real screenshot and switching back to ticket-only mode pre-selects ONLY the new screenshot
+  mkdirSync(join(repoPath, "shots"), { recursive: true });
+  writeFileSync(join(repoPath, "shots", "new-ui.png"), pngBytes);
+  fireEvent.click(form.getByRole("button", { name: "仅看本单产物" }));
+  const newCheck = await form.findByLabelText("选择工作区截图 shots/new-ui.png") as HTMLInputElement;
+  expect(newCheck.checked).toBe(true);
+  expect(form.queryByLabelText("选择工作区截图 assets/static-icon.png")).toBeNull();
+  expect(form.getByRole("button", { name: "导入所选 (1)" }).hasAttribute("disabled")).toBe(false);
 });
