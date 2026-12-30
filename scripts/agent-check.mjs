@@ -247,7 +247,7 @@ async function questions(composer) {
   await form.waitFor();
   assert.equal(snap().agentApprovals.length, 1, "Navigating to a question must not submit an answer");
   await button("1 项待处理").click();
-  await page.locator(".activity-row").filter({ hasText: "等待回答" }).click();
+  await page.locator(".activity-item-btn").filter({ hasText: "待回答" }).click();
   const next = button("下一题", form);
   assert.ok(await next.isDisabled());
   await form.getByRole("checkbox", { name: /登录页面/ }).check();
@@ -433,7 +433,7 @@ async function approvals(window, composer) {
   assert.equal(session.surface, "chat");
   await shot("agents-approval");
   await button("1 项待审批").click();
-  await page.locator(".activity-row").filter({ hasText: "等待审批" }).click();
+  await page.locator(".activity-item-btn").filter({ hasText: "待审批" }).click();
   await button("允许一次", approval).click();
   await page.getByText("已读取 src/index.ts", { exact: true }).first().waitFor();
   await until(() => !snap().agentApprovals?.length, "approval was not resolved");

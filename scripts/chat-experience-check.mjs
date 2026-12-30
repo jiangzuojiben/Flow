@@ -87,7 +87,8 @@ export async function runChatExperienceSuite(failureName = "chat-experience-fail
     await composer.fill(prompt);
     await picker.setInputFiles([paths[0], join(project, "README.md"), movie, external]);
     await count(files, 4);
-    assert.ok(await button("发送").isDisabled());
+    await page.locator(".attachment").filter({ hasText: "外部.webm" }).filter({ hasText: "暂存" }).waitFor();
+    assert.ok(await button("发送").isEnabled());
     await button("预览附件 外部.webm").click();
     await play();
     await close();
@@ -158,10 +159,12 @@ export async function runChatExperienceSuite(failureName = "chat-experience-fail
       assert.equal(await pic.evaluate(img => img.naturalWidth), 960);
     }
     const clips = page.locator(".chat-media video");
-    await count(clips, 2);
+    await count(clips, 1);
     for (const clip of await clips.all()) {
       await until(() => clip.evaluate(el => el.videoWidth === 960), "Missing video thumbnail");
     }
+    const userVideoCard = page.locator(".from-user .user-attachment-card").filter({ hasText: "预览 录屏.webm" });
+    await userVideoCard.waitFor();
     const prediction = page.locator(".prompt-suggestion");
     await prediction.getByText(suggestion).waitFor();
     assert.equal(await composer.inputValue(), "");
@@ -169,8 +172,9 @@ export async function runChatExperienceSuite(failureName = "chat-experience-fail
     await fromAgent.scrollIntoViewIfNeeded();
     await shot("chat-previews");
     await page.locator(".from-user .message-images img").click();
-    await dialog.getByText("1 / 2").waitFor();
-    await press("ArrowRight");
+    await dialog.locator(".image-preview").waitFor();
+    await close();
+    await userVideoCard.click();
     await dialog.locator("video[controls]").waitFor();
     await close();
     await inline.nth(1).click();
