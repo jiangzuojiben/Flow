@@ -1,6 +1,6 @@
 {
   "name": "flow-ade",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "description": "Multi-Agent ADE combining Orca seamless Chat/CLI & TeamWork with T3 Code Event-Projected Runtime & Workflows",
   "type": "module",
