@@ -53,6 +53,20 @@ beforeEach(async () => {
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
+test("only keeps navigation metadata with remembered text, without displacing other drafts", async () => {
+  const origin = { kind: "session" as const, projectId: "project", worktreeId: "first",
+    conversationId: "source-id", messageId: "answer-id", revision: "version", from: 7, length: 2 };
+  const review = { ...draft("复核原文"), handoffs: [origin] };
+  const prompts = { a: review, b: draft("保留另一处") };
+  await saveDrafts(prompts, ids, textOnly);
+  expect(loadDrafts(textOnly)).toEqual(prompts);
+  await saveDrafts(prompts, ids, off);
+  expect([...data.values()].join("")).not.toMatch(/source-id|answer-id|复核原文/);
+  const large = draft("x".repeat(512 * 1024 - review.text.length));
+  await saveDrafts({ b: large, a: review }, ids, textOnly);
+  expect(loadDrafts(textOnly)).toEqual({ a: draft(review.text), b: large });
+});
+
 test("legacy text survives; the default persists no file names, data or discarded tabs", async () => {
   data.set(textKey, JSON.stringify({ a: "旧草稿", b: 3 }));
   expect(loadDrafts(textOnly)).toEqual({ a: draft("旧草稿") });

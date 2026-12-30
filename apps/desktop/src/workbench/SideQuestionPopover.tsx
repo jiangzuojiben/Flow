@@ -170,7 +170,7 @@ export function SideQuestionPopover({ initial, range, close, insert }: {
   return <div className="side-question" role="dialog" aria-label="选段只读追问" ref={box}>
     <header>
       <LockKeyhole size={13}/><strong>只读追问</strong>
-      <span className="truncate" title="仅本窗口暂存最近 12 处，每处最多 16 轮。收起 30 分钟后清除。">本窗口暂存 30 分钟</span>
+      <span className="truncate" title="Flow 仅在本窗口暂存最近 12 处，每处最多 16 轮。收起 30 分钟后清除。接收方按自身设置处理请求。">本窗口暂存 30 分钟</span>
       <span className="spacer"/>
       <IconButton label={last ? "引用最新回答" : "引用摘录"} disabled={busy}
         onClick={() => insert(last ? { ...quote, author: last.author, text: last.answer } : quote)}><Quote/></IconButton>

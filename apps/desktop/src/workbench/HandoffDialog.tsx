@@ -25,8 +25,9 @@ function ShortId({ target }: { target: HandoffTarget }) {
 }
 
 function readSource(source: HandoffSource) {
-  const { snapshot, messagesBySession, roomMessagesByRoom } = flow();
-  return handoffContext(snapshot, source, messagesBySession[source.id], roomMessagesByRoom[source.id]);
+  const { snapshot, selectedWorktreeId, messagesBySession, roomMessagesByRoom } = flow();
+  const context = handoffContext(snapshot, source, messagesBySession[source.id], roomMessagesByRoom[source.id]);
+  return context?.wt.id === selectedWorktreeId ? context : undefined;
 }
 
 export default function HandoffDialog({ source }: { source: HandoffSource }) {

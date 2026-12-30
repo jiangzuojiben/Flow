@@ -201,7 +201,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     // Claude's AskUserQuestion requires a bidirectional input stream even
     // when a read-only plan or a preset eliminates ordinary tool prompts.
     const interactive = this.approvals && (req.interactiveChat || req.images?.length || ["ask", "accept-edits", "auto"].includes(req.policy));
@@ -420,7 +420,7 @@ export class CodexCliAdapter implements AgentAdapter {
     paths: string[]
   ): Promise<AgentTurnResult> {
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     // Sandbox and approval flags belong to exec, before the optional resume subcommand.
     const args = [...program.base, "exec", ...program.custom, ...program.permissions];
     if (req.ephemeral) args.push("--ephemeral");
@@ -590,7 +590,7 @@ export class GeminiCliAdapter implements AgentAdapter {
         req.policy === "plan_readonly" || req.images?.length || req.effort))
       return new CatalogAdapter("gemini", this.settings, this.approvals).runTurn(req, onEvent, signal);
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     const args = [...program.base, ...program.custom, "-p", "", "-o", "stream-json", ...program.permissions];
     if (req.providerSessionId) {
       args.push("--resume", req.providerSessionId);
@@ -756,9 +756,6 @@ rl.on("line", (line) => {
     const providerSessionId = req.providerSessionId || `mock-${randomUUID().slice(0, 12)}`;
     const transcriptPath = this.getTranscriptPath(providerSessionId);
 
-    req.onInput?.("interrupt");
-    onEvent({ type: "session_init", providerSessionId, transcriptPath });
-
     const wait = (ms: number) =>
       new Promise<void>((res, rej) => {
         if (signal.aborted) {
@@ -789,6 +786,8 @@ rl.on("line", (line) => {
       return { outputText, exitCode: 0, durationMs };
     }
 
+    req.onInput?.("interrupt");
+    onEvent({ type: "session_init", providerSessionId, transcriptPath });
     // Load prior turns from JSONL so Chat truly remembers CLI turns!
     let priorTurns = 0;
     let lastCliSummary = "";

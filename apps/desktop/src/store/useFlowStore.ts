@@ -119,8 +119,8 @@ export interface FlowUiState {
   setSessionNotice: (notice: string | null) => void;
 
   dispatchCommand: <C extends FlowCommand>(cmd: C, signal?: AbortSignal) => Promise<FlowCommandResultMap[C["type"]]>;
-  fetchSessionMessages: (sessionId: string, verify?: boolean) => Promise<SessionMessageRecord[] | void>;
-  fetchRoomMessages: (roomId: string, verify?: boolean) => Promise<TeamRoomMessageRecord[] | void>;
+  fetchSessionMessages: (sessionId: string, verify?: (rows: SessionMessageRecord[]) => void) => Promise<void>;
+  fetchRoomMessages: (roomId: string, verify?: (rows: TeamRoomMessageRecord[]) => void) => Promise<void>;
   switchSessionSurface: (sessionId: string, targetSurface: SessionSurfaceMode,
     confirmClose?: (reason: CliReturnWarning["reason"]) => Promise<boolean | "retry">) => Promise<void>;
   syncSessionTranscript: (sessionId: string) => Promise<number>;
@@ -417,6 +417,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       const json = (await res.json()) as { ok: boolean; messages?: SessionMessageRecord[] };
       if (!res.ok || !json.ok || !Array.isArray(json.messages) || get().serverUrl !== server) throw new Error();
       if (verify && json.messages.some(m => m.sessionId !== sessionId)) throw new Error();
+      verify?.(json.messages);
       if (previous === get().messagesBySession[sessionId]) {
         set((state) => ({
           messagesBySession: {
@@ -425,7 +426,6 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
           },
         }));
       }
-      return json.messages;
     } catch {
       // A background refresh can keep cached rows. An explicit source link
       // must never trust a previously readable transcript after a failed read.
@@ -444,6 +444,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       const json = (await res.json()) as { ok: boolean; messages?: TeamRoomMessageRecord[] };
       if (!res.ok || !json.ok || !Array.isArray(json.messages) || get().serverUrl !== server) throw new Error();
       if (verify && json.messages.some(m => m.roomId !== roomId)) throw new Error();
+      verify?.(json.messages);
       if (previous === get().roomMessagesByRoom[roomId]) {
         set((state) => ({
           roomMessagesByRoom: {
@@ -452,7 +453,6 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
           },
         }));
       }
-      return json.messages;
     } catch {
       if (verify) throw new Error("暂时无法读取来源消息，请稍后重试。");
     }

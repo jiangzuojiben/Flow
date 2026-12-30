@@ -432,6 +432,7 @@ export class AgentSessionService {
   private sideContext(cmd: SideQuestionContext) {
     const { sessionId, messageId, excerpt, providerId, history, scope = "excerpt" } = cmd;
     if (this.stopping) throw new Error("服务正在退出。");
+    if (typeof sessionId !== "string" || typeof messageId !== "string") throw new Error("请在原聊天中重新选取摘录。");
     const source = this.store.getAgentSession(sessionId);
     const wt = source && this.store.getWorktree(source.worktreeId);
     if (!source || !wt || source.surface !== "chat" || source.activeTerminalId || wt.projectId !== source.projectId ||
@@ -442,15 +443,18 @@ export class AgentSessionService {
       throw new Error("该智能体不支持只读追问。");
     const settings = this.adapters.settings;
     settings.assertAvailable(providerId, "chat", "plan_readonly");
+    if (cmd.model !== undefined && typeof cmd.model !== "string") throw new Error("无效的模型名称");
     const model = validModel(cmd.model?.trim() || settings.settings.profiles[providerId]?.model);
     const valid = (s: unknown): s is string => typeof s === "string" && !!s.trim() && !s.includes("\0");
     if (!valid(excerpt) || excerpt.length > 60_000 || !Array.isArray(history) ||
         history.some(t => !valid(t?.question) || !valid(t?.answer) || t.scope !== undefined && t.scope !== scope) ||
         history.reduce((size, t) => size + t.question.length + t.answer.length, 0) > 512 * 1024)
       throw new Error("摘录或追问记录无效或过长。");
-    const messages = this.store.listSessionMessages(sessionId);
+    // Excerpt-only needs a single row to validate the selection, even for
+    // promotion. Do not load the transcript, tool payloads or reasoning.
+    const messages = scope === "history" ? this.store.listSessionMessages(sessionId) : [];
     const index = messages.findIndex(m => m.id === messageId);
-    const anchor = messages[index];
+    const anchor = scope === "history" ? messages[index] : this.store.getMessageText(sessionId, messageId);
     if (!anchor || anchor.role === "system" || anchor.status !== "completed" ||
         cmd.source && cmd.source.revision !== messageRevision(anchor) || !containsExcerpt(anchor.content, excerpt))
       throw new Error("原消息已变更，请重新选择。");

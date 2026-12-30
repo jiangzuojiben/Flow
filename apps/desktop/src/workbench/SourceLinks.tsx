@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { ArrowLeft, LocateFixed, X } from "lucide-react";
 import { create } from "zustand";
+import type { SessionMessageRecord, TeamRoomMessageRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, focusActiveSurface, notice, overlayOpen, selected, useMessageTarget } from "./actions";
 import { queueRequest, updatePrompt, useBuffers, useSending } from "./desk";
@@ -26,13 +27,18 @@ export async function verifyOrigin(origin: MessageOrigin, allowCli = false) {
   checkOwner(origin, allowCli);
   const { serverUrl, fetchSessionMessages, fetchRoomMessages } = flow();
   const { kind, conversationId, messageId } = origin;
-  const fresh = await (kind === "session" ? fetchSessionMessages : fetchRoomMessages)(conversationId, true);
+  let query: string | undefined;
+  const verify = (fresh: (SessionMessageRecord | TeamRoomMessageRecord)[]) => {
+    // Recheck ownership before a late response can populate another workspace.
+    checkOwner(origin, allowCli);
+    query = originalQuery(origin, fresh.find(m => m.id === messageId));
+  };
+  await (kind === "session" ? fetchSessionMessages : fetchRoomMessages)(conversationId, verify);
   checkOwner(origin, allowCli);
   const { messagesBySession, roomMessagesByRoom } = flow();
   const rows = kind === "session" ? messagesBySession[conversationId] : roomMessagesByRoom[conversationId];
   // A WebSocket update may have won the race against the HTTP response.
   // Both must still contain this exact revision, even if the text repeats.
-  const query = originalQuery(origin, fresh?.find(m => m.id === messageId));
   if (serverUrl !== flow().serverUrl || !query || originalQuery(origin, rows?.find(m => m.id === messageId)) !== query)
     throw new Error(missing);
   return { conversationId, messageId, query, occurrence: origin.occurrence };

@@ -96,7 +96,9 @@ it.each(["excerpt", "history"] as const)("uses %s for the first question, follow
     expect(text.includes("样本18")).toBe(scope === "history");
   };
   const first = { ...ask, scope, source, history: [], question: "第一问", draft: "主草稿" };
+  const loadTranscript = vi.spyOn(store, "listSessionMessages");
   const { answer } = await run(first);
+  if (scope === "excerpt") expect(loadTranscript).not.toHaveBeenCalledWith(session.id);
   check(calls.mock.calls[0][0].prompt);
   const history = [{ scope, question: first.question, answer }];
   await run({ ...ask, scope, source, history });
@@ -105,6 +107,7 @@ it.each(["excerpt", "history"] as const)("uses %s for the first question, follow
   expect(calls.mock.calls[0][0].sessionId).not.toBe(calls.mock.calls[1][0].sessionId);
   expect(readdirSync(join(root, "runtime", "mock-transcripts")).filter(file => file.endsWith(".jsonl"))).toEqual([]);
   const { session: child } = await run({ ...context, scope, source, history, type: "session.promoteSideQuestion" });
+  if (scope === "excerpt") expect(loadTranscript).not.toHaveBeenCalledWith(session.id);
   const records = store.listSessionMessages(child.id);
   check(records.map(m => m.content).join("\n"));
   expect(records.every(m => !m.thinking && !m.toolEvents.length && !m.imageCount)).toBe(true);
