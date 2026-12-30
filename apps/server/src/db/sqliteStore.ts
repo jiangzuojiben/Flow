@@ -1516,6 +1516,12 @@ export class FlowSqliteStore {
     return rows.map((r) => this.mapSessionMessage(r));
   }
 
+  getMessageText(sessionId: string, messageId: string) {
+    return this.db.prepare(`SELECT role, status, content, created_at AS createdAt FROM session_messages
+      WHERE session_id = ? AND id = ?`).get(sessionId, messageId) as
+      Pick<import("@flow/shared").SessionMessageRecord, "role" | "status" | "content" | "createdAt"> | undefined;
+  }
+
   getReply(messageId: string) {
     const row = this.db.prepare(`SELECT m.*, (SELECT count(*) FROM session_images i WHERE i.message_id = m.id) AS image_count
       FROM session_messages m WHERE id = ? AND role = 'assistant'`).get(messageId);

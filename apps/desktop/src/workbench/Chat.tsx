@@ -210,7 +210,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
   const target = useMessageTarget(s => s.target);
   const [back, setBack] = useState<NonNullable<typeof target>["back"]>();
   const server = useFlowStore(s => s.serverUrl);
-  const [search, setSearch] = useState({ query: "", index: 0 });
+  const [search, setSearch] = useState<{ query: string; index: number; occurrence?: number }>({ query: "", index: 0 });
   const { query, index } = search;
   const matches = useMemo(() => {
     const needle = query.toLowerCase();
@@ -218,7 +218,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
   }, [messages, find, query]);
   const highlighted = matches[index % matches.length]?.id;
   // Repeating Enter should reveal even a single match again after manual scrolling.
-  const hit = useMemo(() => highlighted ? { id: highlighted, query: search.query } : undefined, [highlighted, search]);
+  const hit = useMemo(() => highlighted ? { id: highlighted, query: search.query, occurrence: search.occurrence } : undefined, [highlighted, search]);
   const { first, end, before, after, jump, scrollToEnd, inspectActivity, onScroll, memory } =
     useTimelineWindow(ref, messages, conversation, find, hit);
   const closeFind = () => {
@@ -244,7 +244,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName }
       .findIndex(m => m.id === target.messageId);
     if (at < 0) return;
     setBack(target.back);
-    setSearch({ query: target.query, index: at });
+    setSearch({ query: target.query, index: at, occurrence: target.occurrence });
     setFind(true);
     field.current?.focus();
     useMessageTarget.setState({ target: undefined });

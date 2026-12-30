@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
-import type { AppStateSnapshot, SessionMessageRecord, TeamRoomMessageRecord } from "@flow/shared";
+import { formatReply, type AppStateSnapshot, type SessionMessageRecord, type TeamRoomMessageRecord } from "@flow/shared";
 import type { PromptDraft } from "./desk";
 import { filterHandoffTargets, handoffContext, handoffLayout, handoffTargets, prepareHandoff } from "./handoff";
-import { assignQueueRequest, draftTextLimit, queueRequest } from "./pastedText";
+import { assignQueueRequest, draftTextLimit, loadPromptTexts, queueRequest, savePromptTexts } from "./pastedText";
+import { originalQuery } from "./messageOrigin";
 import { emptyLayout, openTab, removeTab, splitTab, type DraftTab } from "./tabs";
 
 const wt = { projectId: "app", worktreeId: "work" };
@@ -40,11 +41,41 @@ describe("agent handoff", () => {
     expect(context?.single).not.toContain("turn 7");
     expect(context?.recent).toContain("turn 3");
     expect(context?.recent).not.toMatch(/turn 2|later|background|system|hidden|PRIVATE|secret/);
+    expect(context?.recentFour).toContain("最近 4 条消息");
+    expect(context?.recentFour).toContain("turn 5");
+    expect(context?.recentFour).not.toMatch(/turn 4|later|background|system|hidden|PRIVATE|secret/);
     const selected = handoffContext(snap, { ...source, selection: "校" }, messages);
     expect(selected?.single).toMatch(/> 校$/);
     expect(selected?.recent).toBeUndefined();
     expect(handoffContext(snap, { ...source, messageId: "hidden" }, messages)).toBeUndefined();
     expect(handoffContext(snap, { ...source, id: "missing" }, messages)).toBeUndefined();
+  });
+
+  it("keeps selection provenance separate from editable text and explicitly chosen evidence", () => {
+    const anchor = message("answer-id", { content: "前文 **样本17** 值得关注\n\n样本18" });
+    const before = message("before", { role: "user", content: "仅此证据\n\n附件 memo.txt\n不公开" });
+    const source = { id: chat.id, messageId: anchor.id, selection: "样本17 值得关注" };
+    const context = handoffContext(snap, source, [before, anchor, message("later")])!;
+    expect(context.single).not.toMatch(/前文|样本18|仅此证据|不公开|answer-id/);
+    expect(context.evidence?.map(e => e.id)).toEqual(["before"]);
+    expect(context.evidence![0].text).toContain("仅此证据");
+    expect(context.evidence![0].text).not.toMatch(/不公开|memo|PRIVATE|secret/);
+    const origin = context.origin!;
+    expect(originalQuery(origin, anchor)).toBe("样本17");
+    const changed = { ...anchor, content: anchor.content + "编辑了另一个段落" };
+    expect(handoffContext(snap, { ...source, origin }, [changed])).toBeUndefined();
+    expect(handoffContext(snap, { ...source, selection: "伪造内容" }, [anchor])).toBeUndefined();
+    expect(originalQuery(origin, changed)).toBeUndefined();
+    expect(originalQuery(origin, { ...anchor, sessionId: "wrong" })).toBeUndefined();
+    const [{ prompt }] = prepareHandoff(targets, ["session:check"], context.single, {}, new Set(), () => draft, "验收说明", origin);
+    expect(prompt.text).toBe(context.single + "\n\n验收说明");
+    const restored = loadPromptTexts(savePromptTexts([["check", prompt]], new Set(["check"])).serialized).check;
+    expect(restored.handoffs).toEqual([origin]);
+    expect(originalQuery(restored.handoffs![0], anchor)).toBe("样本17");
+    const outgoing = formatReply(restored.text, restored.quotes);
+    expect(outgoing).not.toMatch(/answer-id|original|样本18|conversationId|revision/);
+    expect(outgoing).toContain("验收说明");
+    expect(savePromptTexts([["check", prompt]], new Set()).empty).toBe(true);
   });
 
   it("keeps the actual room speaker and permits handing off the moderator's summary", () => {
@@ -61,6 +92,9 @@ describe("agent handoff", () => {
       .some(t => t.key === draft.id)).toBe(true);
     expect(handoffTargets(snap, "missing", chat.id, layout)).toEqual([]);
     expect(handoffTargets(snap, "work", room.id, layout).some(t => t.tab?.id === room.id)).toBe(false);
+    const limited = { ...snap, roleBots: [{ ...snap.roleBots[0], projectIds: ["other"] }],
+      agentSessions: snap.agentSessions.map(s => s.id === "check" ? { ...s, activeTerminalId: "t" } : s) };
+    expect(handoffTargets(limited, "work", chat.id, layout).map(t => t.key)).toEqual(["agent:mock", draft.id, "room:room"]);
   });
 
   it("disambiguates recipients by native or Flow ID, even when they have the same title", () => {

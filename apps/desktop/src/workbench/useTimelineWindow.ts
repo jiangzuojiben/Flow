@@ -15,12 +15,17 @@ function remember(key: string | undefined, memory: TimelineMemory, position?: Re
 
 // Read the rendered location without changing the user's selection or scrolling
 // ancestor panes. In a multi-screen reply the hit can be far from the row center.
-function hitRange(row: HTMLElement, query: string) {
+function hitRange(row: HTMLElement, query: string, occurrence = 0) {
   const body = row.querySelector(".message-body") ?? row;
   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
   const needle = query.toLowerCase();
   for (let text = walker.nextNode(); text; text = walker.nextNode()) {
-    const at = text.nodeValue!.toLowerCase().indexOf(needle);
+    const value = text.nodeValue!.toLowerCase();
+    let at = value.indexOf(needle);
+    while (at >= 0 && occurrence > 0) {
+      occurrence--;
+      at = value.indexOf(needle, at + needle.length);
+    }
     if (at < 0) continue;
     const range = document.createRange();
     // Lowercasing can expand a Unicode character into several code units.
@@ -30,7 +35,7 @@ function hitRange(row: HTMLElement, query: string) {
   }
 }
 
-type Hit = { id: string; query: string };
+type Hit = { id: string; query: string; occurrence?: number };
 type Rows = { id: string }[];
 const atEnd = (view: HTMLElement) => view.scrollHeight - view.clientHeight - view.scrollTop < 2;
 
@@ -120,7 +125,7 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
     const elements = Array.from(list.querySelectorAll<HTMLElement>(":scope > [data-message]"));
     layout.measure(range.first, elements.map(el => el.getBoundingClientRect().height));
     const row = hit && elements.find(el => el.dataset.message === hit.id);
-    const match = row && hit ? hitRange(row, hit.query) : undefined;
+    const match = row && hit ? hitRange(row, hit.query, hit.occurrence) : undefined;
     if (hit) highlight(match);
     const target = reveal.current;
     if (target) {

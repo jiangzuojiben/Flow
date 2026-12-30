@@ -5,7 +5,7 @@ import type { Attachment, PromptDraft } from "./desk";
 import { pruneCopies, readCopies, stageCopies } from "./draftCopies";
 import { DraftWriteError, ownersOf, prepareDraftCommit, readDraftSnapshot, sameOwners, type DraftSnapshot } from "./draftCommit";
 import { retainedTabs, withoutRemoved, type DraftTargets } from "./draftOwnership";
-import { copyQueueRequest, loadPromptTexts, pasteIndexKey, queueRequestsKey, quotesKey, savePromptTexts } from "./pastedText";
+import { copyQueueRequest, handoffsKey, loadPromptTexts, pasteIndexKey, queueRequestsKey, quotesKey, savePromptTexts } from "./pastedText";
 import type { Workbench } from "./workbenchStorage";
 
 type Prompts = Record<string, PromptDraft>;
@@ -178,7 +178,7 @@ function retainVersion(previous: DraftSnapshot, keepFiles: boolean, workbench: s
       (files.length > 0 && prefs.rememberDraftAttachments !== true) ||
       files.some(([, list]) => !Array.isArray(list) || !list.length ||
         list.some(slot => typeof slot?.key !== "string" || !slot.key)) ||
-      rawTexts.some(([id, value]) => ![pasteIndexKey, queueRequestsKey, quotesKey].includes(id) && (typeof value !== "string" || !value)) ||
+      rawTexts.some(([id, value]) => ![pasteIndexKey, queueRequestsKey, quotesKey, handoffsKey].includes(id) && (typeof value !== "string" || !value)) ||
       !sameOwners(ownersOf(layouts, allIds), previous.owners)) throw new Error("无法核验草稿版本");
   prefs.rememberDraftAttachments = keepFiles;
   const next = targets ? withoutRemoved(layouts, targets) : layouts;

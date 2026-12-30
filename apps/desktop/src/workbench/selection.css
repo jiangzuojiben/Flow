@@ -1,0 +1,37 @@
+.side-question .side-scope, .side-question .side-scope label, .side-resume, .side-resume button,
+.draft-sources, .draft-source, .source-link {
+  display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12px;
+}
+.side-question .side-scope, .side-question footer > span:first-child {
+  color: var(--secondary); flex: none; font-size: 12px;
+}
+.side-question .side-scope { flex-wrap: wrap; }
+.side-question .side-scope > span { flex: 1 1 140px; font-size: 11px; }
+.side-question .side-scope select, .side-resume select {
+  color: var(--text); background: var(--field); padding: 4px 6px; border: 1px solid var(--border); border-radius: 6px;
+}
+.side-question header > :is(svg, strong), .side-question footer { flex: none; }
+.side-question .side-thread:not(:empty) { min-height: 56px; }
+.side-resume {
+  position: absolute; z-index: 1; top: 26px; right: 14px; max-width: min(90%, 320px);
+  padding: 2px 6px; border-radius: 8px; border: 1px solid var(--border); background: var(--overlay);
+}
+.side-resume button { color: var(--link); white-space: nowrap; padding: 4px 2px; }
+.side-resume button svg { flex: none; }
+.side-resume button span { color: var(--secondary); }
+.side-resume select { width: 84px; flex: none; }
+.timeline-wrap:has(.inline-find) .side-resume { display: none; }
+.draft-sources { flex-wrap: wrap; max-height: 74px; overflow-y: auto; margin: 0 6px 6px; }
+.draft-source {
+  background: var(--hover); color: var(--secondary); padding-left: 8px; gap: 4px; border-radius: 6px; max-width: 100%;
+}
+.draft-source > span { max-width: 210px; }
+.source-link { color: var(--link); border-radius: 5px; padding: 4px 6px; white-space: nowrap; }
+.source-link:hover, .side-resume button:hover { background: var(--active); }
+.draft-source .source-link, .quote-preview .source-link { flex: none; }
+@container (max-width: 340px) {
+  .selection-reply button { padding-inline: 6px; gap: 3px; }
+  .quote-preview .source-link span { display: none; }
+  .side-question :is(header, footer) { gap: 4px; }
+  .side-question .side-model { flex: 1; }
+}

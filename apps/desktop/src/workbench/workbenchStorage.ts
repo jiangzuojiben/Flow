@@ -175,6 +175,7 @@ export function recoverEdits(saved: Workbench & { prompts: Buffers }, live: Work
         prompts[tab.id] = {
           ...edit, text: edit.text + "\n\n" + old.text,
           ...(old.quotes ? { quotes: [...edit.quotes ?? [], ...old.quotes] } : {}),
+          ...(old.handoffs ? { handoffs: [...edit.handoffs ?? [], ...old.handoffs] } : {}),
           ...(pastes.length ? { pastes } : {}),
           ...(pasteMissing ? { pasteMissing } : {}),
         };

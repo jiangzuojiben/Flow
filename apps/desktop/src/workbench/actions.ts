@@ -80,7 +80,7 @@ export type Overlay =
       alternate?: { label: string; run: () => void } };
 export const useOverlay = create<{ overlay: Overlay | null }>(() => ({ overlay: null }));
 export const useMessageTarget = create<{ target?: {
-  conversationId: string; messageId: string; query: string; back?: Extract<Overlay, { type: "search" }>;
+  conversationId: string; messageId: string; query: string; occurrence?: number; back?: Extract<Overlay, { type: "search" }>;
 } }>(() => ({}));
 export const useDiffTarget = create<{ target?: { wtId: string; path: string } }>(() => ({}));
 export const show = (overlay: Overlay | null) => useOverlay.setState({ overlay });
