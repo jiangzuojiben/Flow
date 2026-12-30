@@ -8,6 +8,7 @@ import type { AgentQuota } from "@flow/shared";
 import type { AgentSettingsService } from "./agentSettings.js";
 import { killProcessTree } from "./processTree.js";
 import { parseQuota, quotaProviders, record, text, type QuotaProvider } from "./quotaParsers.js";
+import { invalidateSystemProxyCache, isHttpProxyUrl, resolveProxyForUrl } from "./systemProxy.js";
 
 const ttl = 5 * 60_000;
 const maxBytes = 512 * 1024;
@@ -116,9 +117,9 @@ async function request(env: NodeJS.ProcessEnv, url: string, token: string | unde
   if (!token) throw new QuotaFailure("unauthenticated");
   // Keep proxy routing local to this agent. Never change the runtime's global dispatcher.
   const { fetch, EnvHttpProxyAgent } = await import("undici");
-  const proxy = env.https_proxy ?? env.HTTPS_PROXY ?? env.http_proxy ?? env.HTTP_PROXY;
-  const dispatcher = proxy ? new EnvHttpProxyAgent({
-    httpsProxy: proxy, httpProxy: "", noProxy: env.no_proxy ?? env.NO_PROXY ?? "",
+  const resolved = await resolveProxyForUrl(env, url, signal);
+  const dispatcher = isHttpProxyUrl(resolved.proxyUrl) ? new EnvHttpProxyAgent({
+    httpsProxy: resolved.proxyUrl, httpProxy: resolved.proxyUrl, noProxy: resolved.noProxy,
   }) : undefined;
   try {
     const response = await fetch(url, {
@@ -128,9 +129,93 @@ async function request(env: NodeJS.ProcessEnv, url: string, token: string | unde
       ...(body && { method: "POST", body: JSON.stringify(body) }),
     });
     return await readResponse(response);
+  } catch (error) {
+    if (resolved.fromSystem && !(error instanceof QuotaFailure)) invalidateSystemProxyCache();
+    throw error;
   } finally {
     await dispatcher?.destroy();
   }
+}
+
+async function codexRpcRateLimits(file: string, env: NodeJS.ProcessEnv, signal: AbortSignal) {
+  const rpcSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const resolved = await resolveProxyForUrl(env, "https://chatgpt.com/backend-api/wham/usage", rpcSignal);
+  const childEnv: NodeJS.ProcessEnv = { ...env };
+  if (resolved.proxyUrl && !childEnv.HTTPS_PROXY && !childEnv.https_proxy && !childEnv.ALL_PROXY && !childEnv.all_proxy) {
+    childEnv.HTTPS_PROXY = resolved.proxyUrl;
+    childEnv.HTTP_PROXY = resolved.proxyUrl;
+    if (resolved.noProxy && !childEnv.NO_PROXY && !childEnv.no_proxy) childEnv.NO_PROXY = resolved.noProxy;
+  }
+  rpcSignal.throwIfAborted();
+  return await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const child = spawn(file, ["app-server", "--listen", "stdio://"], {
+      cwd: homedir(), env: childEnv, shell: false, detached: process.platform !== "win32", windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let buffer = "", err = "", settled = false;
+    const finish = (outcome: { ok: Record<string, unknown> } | { err: QuotaFailure }) => {
+      if (settled) return;
+      settled = true;
+      rpcSignal.removeEventListener("abort", onAbort);
+      try { child.stdin?.destroy(); } catch { /* ignore */ }
+      if (child.exitCode === null && child.signalCode === null) killProcessTree(child.pid);
+      if ("ok" in outcome) resolve(outcome.ok);
+      else reject(outcome.err);
+    };
+    const onAbort = () => finish({ err: new QuotaFailure("error") });
+    rpcSignal.addEventListener("abort", onAbort, { once: true });
+    child.stderr?.setEncoding("utf8").on("data", chunk => {
+      if (err.length < 4096) err += chunk;
+    });
+    child.stdout?.setEncoding("utf8").on("data", chunk => {
+      if (buffer.length > maxBytes) return finish({ err: new QuotaFailure("error") });
+      buffer += chunk;
+      let idx: number;
+      while ((idx = buffer.indexOf("\n")) !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 1);
+        if (!line) continue;
+        let msg: Record<string, unknown>;
+        try { msg = record(JSON.parse(line)); } catch { continue; }
+        if (msg.id === 1) {
+          if (msg.error) {
+            return finish({ err: new QuotaFailure("error") });
+          }
+          try {
+            child.stdin?.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized", params: {} }) + "\n");
+            child.stdin?.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read", params: {} }) + "\n");
+          } catch {
+            return finish({ err: new QuotaFailure("error") });
+          }
+        } else if (msg.id === 2) {
+          if (msg.error) {
+            const message = text(record(msg.error).message) ?? "";
+            if (/\b429\b|rate limit/i.test(message)) return finish({ err: new QuotaFailure("rate_limited") });
+            if (/auth|login|sign in|unauthorized|401|token/i.test(message)) {
+              return finish({ err: new QuotaFailure("unauthenticated") });
+            }
+            return finish({ err: new QuotaFailure("error") });
+          }
+          return finish({ ok: record(msg.result) });
+        }
+      }
+    });
+    child.stdin?.on("error", () => finish({ err: new QuotaFailure("error") }));
+    child.once("error", () => finish({ err: new QuotaFailure("unavailable") }));
+    child.once("close", () => {
+      if (settled) return;
+      if (/\b429\b|too many requests|rate limit/i.test(err)) return finish({ err: new QuotaFailure("rate_limited") });
+      if (/login|sign in|unauthenticated|unauthorized|401/i.test(err)) return finish({ err: new QuotaFailure("unauthenticated") });
+      finish({ err: new QuotaFailure("error") });
+    });
+    try {
+      child.stdin?.write(JSON.stringify({
+        jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "flow", version: "1.0.0" } },
+      }) + "\n");
+    } catch {
+      finish({ err: new QuotaFailure("error") });
+    }
+  });
 }
 
 async function readResponse(response: import("undici").Response) {
@@ -187,9 +272,24 @@ async function collect(id: QuotaProvider, file: string | undefined, overrides: R
     case "codex": {
       const auth = await credentials(join(env.CODEX_HOME || join(home, ".codex"), "auth.json"));
       const tokens = record(auth.tokens);
+      const token = text(tokens.access_token);
       const account = text(tokens.account_id);
-      const data = await request(env, "https://chatgpt.com/backend-api/wham/usage", text(tokens.access_token), signal,
-        account ? { "ChatGPT-Account-Id": account } : {});
+      if (file) {
+        try {
+          const rpcData = await codexRpcRateLimits(file, env, signal);
+          const parsed = parseQuota(id, rpcData);
+          if (parsed.status === "ok") return parsed;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          // Fall back to ChatGPT backend usage API when app-server RPC fails or is unsupported.
+        }
+      }
+      const data = await request(env, "https://chatgpt.com/backend-api/wham/usage", token, signal, {
+        ...(account ? { "ChatGPT-Account-Id": account } : {}),
+        "User-Agent": "Flow-ADE",
+        "OpenAI-Beta": "codex-1",
+        originator: "flow",
+      });
       return parseQuota(id, data);
     }
     case "claude": {
@@ -292,11 +392,11 @@ export class QuotaService {
     if (!this.closed) this.publish();
   }
 
-  private async update(id: QuotaProvider, entry: Entry) {
+  private async update(id: QuotaProvider, entry: Entry, allowCommand: boolean) {
     const signal = AbortSignal.any([entry.controller.signal, AbortSignal.timeout(20_000)]);
     let value: AgentQuota;
     try {
-      value = await this.read(id, entry.file, entry.overrides, signal);
+      value = await this.read(id, allowCommand ? entry.file : undefined, entry.overrides, signal);
     } catch (error) {
       const failure = error instanceof QuotaFailure ? error : new QuotaFailure("error");
       value = { providerId: id, status: failure.status, buckets: [], usedPercent: null, planType: null,
@@ -324,8 +424,10 @@ export class QuotaService {
       }
       if (Date.now() < entry.expires && (!manual || entry.value?.retryAt)) continue;
       // Discovery alone must never execute a user-supplied command.
-      if (!manual && id === "antigravity" && this.settings.settings.profiles[id]?.command) continue;
-      entry.pending = this.update(id, entry).finally(() => { entry.pending = undefined; });
+      const hasCustomCommand = Boolean(this.settings.settings.profiles[id]?.command);
+      if (!manual && id === "antigravity" && hasCustomCommand) continue;
+      const allowCommand = manual || !hasCustomCommand;
+      entry.pending = this.update(id, entry, allowCommand).finally(() => { entry.pending = undefined; });
       jobs.push(entry.pending);
     }
     await Promise.all(jobs);

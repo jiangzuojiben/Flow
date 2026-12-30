@@ -8,6 +8,7 @@ import { AGENT_CATALOG, agentNames, type AgentProviderId } from "@flow/shared";
 import { UpdateAction, UpdateDetails, UpdateProgress, useAppUpdate } from "../AppUpdates";
 import { useFlowStore } from "../../store/useFlowStore";
 import { addProject, desk, flow, newBrowser, newTerminal, report, show } from "../actions";
+import { openActivitySidebar, openWorkspacesSidebar } from "../activity";
 import { useDesk, defaults } from "../desk";
 import { Action, AgentIcon, Avatar, IconButton, Popup } from "../ui";
 import { navigation } from "../Sidebar";
@@ -66,7 +67,11 @@ function SettingsRail({ onGo }: { onGo: (page: Page) => void }) {
   const unread = useFlowStore(s => s.snapshot.decisionGates.some(g => g.status === "needs_you") || !!s.snapshot.agentApprovals?.length);
   return <nav className="rail settings-rail" aria-label="应用工具">
     {navigation.map(({ key, icon: Icon, label }) =>
-      <IconButton key={key} label={label} onClick={() => leave(() => flow().setActiveNav(key))}>
+      <IconButton key={key} label={label} onClick={() => leave(() => {
+        if (key === "inbox") openActivitySidebar();
+        else if (key === "workspace") openWorkspacesSidebar();
+        else flow().setActiveNav(key);
+      })}>
         <Icon strokeWidth={1.7}/>{key === "inbox" && unread && <span className="unread"/>}
       </IconButton>)}
     <Popup label="更多工具" trigger={<Ellipsis/>}>
@@ -295,7 +300,7 @@ function Preferences({ page, go, projectId }: {
       <ToggleRow title="显示侧边栏" value={prefs.leftOpen} onChange={leftOpen => configure({ leftOpen })}/>
       <ToggleRow title="显示右侧面板" value={prefs.rightOpen} onChange={rightOpen => configure({ rightOpen })}/>
       <LinkRow name="重置布局" icon={<Settings2/>} onClick={() => configure({
-        leftOpen: true, leftWidth: defaults.leftWidth, rightOpen: false, rightWidth: defaults.rightWidth,
+        leftOpen: true, sidebarBody: "workspaces", leftWidth: defaults.leftWidth, rightOpen: false, rightWidth: defaults.rightWidth,
         panel: defaults.panel, collapsed: [], botsHeight: undefined, rail: true, zoom: 1,
         terminalFont: defaults.terminalFont, chatFont: defaults.chatFont, floatingHeight: defaults.floatingHeight,
       })}/>
@@ -322,6 +327,9 @@ function Preferences({ page, go, projectId }: {
         <select value={prefs.sendWithMod ? "mod" : "enter"} onChange={e => configure({ sendWithMod: e.target.value === "mod" })}>
           <option value="enter">Enter</option><option value="mod">Ctrl + Enter</option>
         </select></label>
+      <ToggleRow title="关闭对话标签时弹出提示" value={prefs.confirmSessionClose}
+        description="点击对话标签的 × 时选择仅关闭标签页或删除会话。运行中、CLI 或已置顶标签仍会提示。"
+        onChange={confirmSessionClose => configure({ confirmSessionClose })}/>
       <ToggleRow title="显示预测消息" value={prefs.showPromptSuggestions}
         description="根据对话内容预测你的下一条消息。按 Tab 键即可接受。"
         onChange={showPromptSuggestions => configure({ showPromptSuggestions })}/>
