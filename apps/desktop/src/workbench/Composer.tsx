@@ -44,7 +44,7 @@ import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
-import { nextPrompt } from "./nextPrompt";
+import { nextPrompt, readOnlyRequest } from "./nextPrompt";
 import { agentDeclares, choiceGroup, completionToken, mentionQuery, mentionText, slashChoices, type ComposerChoice } from "./composerChoices";
 import { useComposerCatalog } from "./useComposerCatalog";
 import { useFileMatches } from "./useFiles";
@@ -135,7 +135,7 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
     !queued && !approval && !sending && !reading && !isolated && !unavailable && !unsupportedPolicy &&
     !text && !prompt.attachments.length && !prompt.quotes?.length && !prompt.pasteMissing &&
     !composing && !showHints && !!source && source !== dismissed;
-  const prediction = useMemo(() => eligible ? nextPrompt(messages) : undefined, [eligible, messages]);
+  const prediction = useMemo(() => eligible ? nextPrompt(messages, chat.policy) : undefined, [eligible, messages, chat.policy]);
   const acceptPrediction = () => {
     if (!prediction || (useBuffers.getState().prompts[chat.id] ?? blankPrompt) !== prompt) return;
     insert(prediction);
@@ -236,10 +236,7 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
   const send = async (sendNow?: SendNow) => {
     if (catalog.loading && (split || token === text)) return;
     const declared = agentDeclares(text, catalog.entries);
-    if (!sendNow && split && !declared) {
-      update({ text: text.trim().replace(/^\/split\s*/i, "") });
-      return splitFromChat(wt, chat);
-    }
+    if (!sendNow && split && !declared) return splitFromChat(wt, chat);
     if (disabled || submitting.current) return;
     const builtin = choices.find(choice => choice.kind === "builtin" && choice.token === token && token === text);
     if (builtin && !declared) return choose(builtin);
@@ -280,7 +277,8 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
         await flow().dispatchCommand({
           type: "session.send", sessionId: id, prompt: content, images, reviewRefs,
           ...(providerId === "codex" && { nativeQuestions: true }),
-          ...(showPredictions && desk().prefs.sampleCodexSuggestions && providerId === "codex" && { sampleSuggestion: true }),
+          ...(showPredictions && desk().prefs.sampleCodexSuggestions && providerId === "codex" &&
+            !readOnlyRequest(content, chat.policy) && { sampleSuggestion: true }),
         });
         follow?.();
       }
@@ -338,7 +336,8 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
       e.preventDefault();
       if (e.repeat) return;
       if (!isolated && !draft && chat.queue?.paused && !hasContent && !prompt.pasteMissing && (e.ctrlKey || e.metaKey)) {
-        report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
+        if (connected && !revoked && !unavailable && !unsupportedPolicy && !chat.turn?.sendingId && !chat.queue.items.some(q => q.unconfirmed))
+          report(flow().dispatchCommand({ type: "session.queue", sessionId: chat.id, operation: { action: "resume" } }));
         return;
       }
       void send();
@@ -361,7 +360,7 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
   </div>;
   return <PromptDock request={approval} provider={chat.providerId} session={draft ? undefined : chat}
     input={input} focused={focused} hasDraft={hasContent || !!prompt.quotes?.length}>
-    {!draft && <PromptQueue session={chat} connected={connected} canSend={!revoked && !unavailable && !unsupportedPolicy}
+    {!draft && <PromptQueue key={chat.id} session={chat} connected={connected} canSend={!revoked && !unavailable && !unsupportedPolicy}
       allowImages={allowImages} beginSend={beginSend}/>}
     <DraftWarning id={chat.id}/>
     {revoked && <div className="composer-alert">当前项目已无法使用这个 Bot，请新建聊天。</div>}

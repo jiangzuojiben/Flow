@@ -1,17 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { LoaderCircle, Plus, Trash2 } from "lucide-react";
-import { DEFAULT_FORMAL_TICKET_KIND } from "@flow/shared";
+import { agentPermissions, canLaunch, DEFAULT_FORMAL_TICKET_KIND, ticketSplitContext } from "@flow/shared";
 import type {
-  AgentProviderId, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal, TicketUiVerifyMode,
+  AgentProviderId, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal, TicketSplitScope, TicketUiVerifyMode,
 } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, show, type Overlay } from "../../workbench/actions";
-import { agentForProject } from "../../workbench/desk";
+import { agentForProject, useBuffers } from "../../workbench/desk";
 import { providerNames } from "../../workbench/tabs";
 import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { openDispatchDraft } from "./dispatchDesk";
 import { splitDispatch } from "./dispatchPlan";
+import "./ticketSplit.css";
 import {
   resolveTicketKind, TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
   TicketPersonField, useProjectVerifyCommand, worktreeForProject,
@@ -124,10 +125,21 @@ export function TicketCriteria({ item, defaultVerifyCommand, update }: {
 }
 
 export function TicketSplitDialog({
-  wt, sessionId, initialPrompt, providerId, model, initialDraft,
+  wt, sessionId, bufferId, initialScope, initialPrompt, providerId, model, initialDraft,
 }: Extract<Overlay, { type: "ticketSplit" }>) {
   const snap = useFlowStore(s => s.snapshot);
   const { projects, installedAgents: agents } = snap;
+  const connected = useFlowStore(s => s.connected);
+  const session = sessionId ? snap.agentSessions.find(a => a.id === sessionId) : undefined;
+  const messages = useFlowStore(s => sessionId ? s.messagesBySession[sessionId] : undefined);
+  const [range, setRange] = useState<TicketSplitScope>(sessionId ? initialScope ?? "conversation" : "none");
+  const preview = useMemo(() => ticketSplitContext(messages ?? [], range), [messages, range]);
+  const missingHistory = !messages && !!session?.lastMessage && range !== "none";
+  // The chat buffer is never the editable supplement. Reopening a proposal
+  // (including from dispatch) always requires a fresh opt-in for this text.
+  const [unsent] = useState(() => bufferId
+    ? useBuffers.getState().prompts[bufferId]?.text.trim().replace(/^\/split(?:\s+|$)/i, "") : "");
+  const [includeUnsent, setIncludeUnsent] = useState(false);
   const selfName = snap.teamHub.self?.name?.trim() ?? "";
   const scope = useTicketScope(s => s.scope);
   const [projectId, setProjectId] = useState(wt.projectId);
@@ -148,27 +160,31 @@ export function TicketSplitDialog({
   );
   const [busy, setBusy] = useState<"propose" | "publish">();
   const [error, setError] = useState("");
-  const hasMessages = useFlowStore(s => sessionId && (s.messagesBySession[sessionId]?.length ||
-    s.snapshot.agentSessions.find(a => a.id === sessionId)?.lastMessage));
-  const [provider, setProvider] = useState(() => providerId && agents.some(a => a.providerId === providerId && a.installed)
-    ? providerId : desk().createDraft(flow().snapshot).providerId);
-  const started = useRef(Boolean(initialDraft));
+  const choices = agents.filter(a => canLaunch(a, "chat") && agentPermissions(a.providerId, "chat").includes("plan_readonly"));
+  const [provider, setProvider] = useState(() => providerId ?? session?.providerId ?? desk().createDraft(snap).providerId);
+  const recipient = choices.find(a => a.providerId === provider);
+  const targetModel = (provider === providerId ? model : undefined) ?? (provider === session?.providerId ? session.model : undefined);
+  const supplement = [prompt.trim(), includeUnsent && unsent].filter(Boolean).join("\n\n");
+  const canGenerate = connected && !!recipient && !missingHistory && (!!preview.text || !!supplement);
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
   const tickets = draft.tickets.map(item => ({
     ...item, agentSpec: agentForProject(snap, projectId, item.agentSpec),
   }));
   const close = () => { if (busy !== "publish") show(null); };
   const run = async (action: "propose" | "publish") => {
-    if (busy) return;
-    started.current = true;
+    if (pending.current || (action === "propose" && !canGenerate)) return;
+    const request = pending.current = new AbortController();
     setBusy(action);
     setError("");
     try {
       if (action === "propose") {
         if (!targetWt) throw new Error("找不到目标项目的工作区，请先打开该项目的工作区");
         const { proposal } = await flow().dispatchCommand({
-          type: "ticket.split.propose", projectId, worktreeId: targetWt.id, sessionId, prompt,
-          providerId: provider, model: provider === providerId ? model : undefined,
-        });
+          type: "ticket.split.propose", projectId, worktreeId: targetWt.id, sessionId,
+          context: { scope: range, text: preview.text }, prompt: supplement || undefined,
+          providerId: provider, model: targetModel,
+        }, request.signal);
         setDraft(hydrateProposal(proposal));
       } else {
         const missing = tickets.find(t => !t.assignee?.trim());
@@ -193,13 +209,12 @@ export function TicketSplitDialog({
         notice(`${result.epic.id} 已入池 · ${result.tickets.length} 张子单`);
       }
     } catch (err) {
+      if (request.signal.aborted) return;
       setError(err instanceof Error ? err.message : String(err));
       flow().clearError();
-    } finally { setBusy(undefined); }
+      if (sessionId && action === "propose") void flow().fetchSessionMessages(sessionId);
+    } finally { pending.current = null; setBusy(undefined); }
   };
-  useEffect(() => {
-    if (hasMessages && !started.current && !initialDraft) void run("propose");
-  }, [hasMessages]);
   const add = () => {
     const number = Math.max(0, ...tickets.map(t => Number(t.tempKey.slice(1)))) + 1;
     setDraft({ ...draft, tickets: [...tickets, {
@@ -214,7 +229,7 @@ export function TicketSplitDialog({
     }] });
   };
   return <Modal title="AI 拆单" width={700} close={close}>
-    <form className="form-body ticket-split" onSubmit={e => { e.preventDefault(); void run("publish"); }}>
+    <form className="form-body ticket-split" onSubmit={e => e.preventDefault()}>
       {!sessionId && (scope === "all" || projects.length > 1) && (
         <label>所属项目
           <select aria-label="所属项目" disabled={!!busy} value={projectId} onChange={e => {
@@ -229,20 +244,47 @@ export function TicketSplitDialog({
           </select>
         </label>
       )}
+      <section className="split-preview" aria-label="拆单发送预览">
+        <div className="split-options">
+          <label>接收方
+            <select aria-label="拆单智能体" disabled={!!busy} value={provider}
+              onChange={e => { setProvider(e.target.value as AgentProviderId); setIncludeUnsent(false); }}>
+              {!recipient && <option value={provider} disabled>{providerNames[provider]} 不可用</option>}
+              {choices.map(a => <option key={a.providerId} value={a.providerId}>{providerNames[a.providerId]}</option>)}
+            </select>
+          </label>
+          <span>{recipient ? (targetModel || "默认模型") + " · 只读规划" : "请选择支持只读规划的智能体"}</span>
+          {sessionId && <label>已发上下文
+            <select disabled={!!busy} value={range} onChange={e => setRange(e.target.value as TicketSplitScope)}>
+              <option value="conversation">全部已发对话</option>
+              <option value="lastTurn">最近一轮</option>
+              <option value="requests">仅已发需求</option>
+              <option value="none">不带对话</option>
+            </select>
+          </label>}
+        </div>
+        {missingHistory ? <span>对话未加载 <button type="button" className="underline" disabled={!connected}
+          onClick={() => void flow().fetchSessionMessages(sessionId!)}>重新加载</button></span> :
+          <span role="status">{range === "none" ? "不带对话" : preview.count
+            ? "已发正文 " + preview.count + " / " + preview.total + " 条 · " + (preview.truncated ? "已截断，保留最近内容" : "未截断")
+            : "此范围暂无已发正文"} · 附项目规则和可用智能体信息</span>}
+        {preview.text && <pre tabIndex={0} aria-label="将发送的对话正文">{preview.text}</pre>}
+        {unsent && <div className="split-options">
+          <label><input type="checkbox" checked={includeUnsent} disabled={!!busy}
+            onChange={e => setIncludeUnsent(e.target.checked)}/>带入未发送文字</label>
+          <details><summary>查看聊天草稿（{includeUnsent ? "仅发送文字" : "不发送"}）</summary><pre tabIndex={0}>{unsent}</pre></details>
+        </div>}
+      </section>
       <div className="ticket-row">
         <textarea data-autofocus aria-label="需求说明" rows={2} value={prompt} disabled={!!busy}
-          placeholder={hasMessages ? "补充需求（可选）" : "简述需求，按功能用例拆单"}
+          placeholder={preview.text || includeUnsent ? "补充需求（可选）" : "简述需求，按功能用例拆单"}
           onChange={e => setPrompt(e.target.value)}/>
-        <select aria-label="拆单智能体" disabled={!!busy} value={provider}
-          onChange={e => setProvider(e.target.value as AgentProviderId)}>
-          {agents.filter(a => a.installed && a.supportsStructuredChat).map(a =>
-            <option key={a.providerId} value={a.providerId}>{providerNames[a.providerId]}</option>)}
-        </select>
-        <button className="secondary" type="button" disabled={!!busy || (!hasMessages && !prompt.trim())}
-          onClick={() => void run("propose")}>
+        <button className="secondary" type="button" disabled={!!busy || !canGenerate}
+          onClick={e => { if (e.detail <= 1) void run("propose"); }}>
           {busy === "propose" ? <><LoaderCircle size={14} className="animate-spin"/>拆单中</> : tickets.length ? "重新拆单" : "生成草稿"}
         </button>
       </div>
+      <small className="modal-sub">{connected ? "点击生成才发送，确认入池后才创建单子。" : "已断开连接，暂时无法生成或入池。"}</small>
       {(!!tickets.length || !!draft.epicTitle) && <fieldset disabled={!!busy} className="ticket-stack">
         <div className="form-pair">
           <label>母单标题<input required placeholder="简短标题" value={draft.epicTitle}
@@ -263,14 +305,15 @@ export function TicketSplitDialog({
             try {
               const dispatchWt = targetWt ?? wt;
               const next = splitDispatch(dispatchWt, { ...draft, tickets }, flow().snapshot);
-              next.splitSource = { type: "ticketSplit", wt: dispatchWt, sessionId, initialPrompt: prompt, initialDraft: { ...draft, tickets },
-                providerId: provider, model: provider === providerId ? model : undefined };
+              next.splitSource = { type: "ticketSplit", wt: dispatchWt, sessionId, bufferId, initialScope: range,
+                initialPrompt: prompt, initialDraft: { ...draft, tickets }, providerId: provider, model: targetModel };
               openDispatchDraft(dispatchWt, next);
             } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
           }}>转为分派草稿</button>}
         <span className="spacer"/>
         {error && <span className="error-text" role="alert">{error}</span>}
-        <button className="primary" type="submit" disabled={!!busy || !tickets.length}>
+        <button className="primary" type="button" disabled={!!busy || !tickets.length || !connected}
+          onClick={e => { if (e.detail <= 1 && e.currentTarget.form?.reportValidity()) void run("publish"); }}>
           {busy === "publish" ? "发布中…" : "确认入池"}
         </button>
       </footer>

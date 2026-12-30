@@ -124,6 +124,60 @@ it("uses the latest completed reply, respects native suggestions and filters inv
 
 const field = () => screen.getByLabelText("聊天输入框") as HTMLTextAreaElement;
 const ghost = () => screen.queryByRole("button", { name: /^接受预测消息/ });
+it("keeps read-only requests ahead of native suggestions, offers, failures and implementation fallbacks", () => {
+  for (const content of ["只分析，不修改。请列出方案和回归步骤", "/plan 请列出方案", "请给出方案\n不要执行命令", "仅分析本次改动",
+    "暂缓执行，列出步骤", "先评审，等我确认后再动手", "请检查失败情况，先别动手"]) {
+    for (const reply of [
+      { ...answer, promptSuggestion: "请直接实施并写入文件" },
+      { ...answer, content: "下一步可以执行测试。" },
+      { ...answer, content: "测试失败" },
+      { ...answer, content: "建议分两步处理。" },
+    ]) {
+      expect(nextPrompt([{ ...question, content }, reply], "worktree_write")).toBe("请列出主要风险、验收标准和待确认事项");
+    }
+  }
+  expect(nextPrompt([{ ...question, content: "Plan only. Do not edit files." }, answer], "ask")).toContain("risks");
+  expect(nextPrompt([{ ...question, content: "Hold off on implementation." }, answer], "ask")).toContain("risks");
+  const initial = { ...question, content: "只分析，不修改" };
+  const steer = { ...question, id: "steer", content: "再补充回归步骤", steeredTo: answer.id };
+  expect(nextPrompt([initial, steer, answer], "worktree_write")).toContain("验收标准");
+  expect(nextPrompt([initial, answer, question, { ...answer, id: "next" }], "worktree_write")).toBe("请补充几个边界用例");
+  expect(nextPrompt([{ ...question, content: "请实现只读预览" }, { ...answer, promptSuggestion: "请运行测试" }], "worktree_write"))
+    .toBe("请运行测试");
+});
+
+it.each([
+  ["plan_readonly", "请列出方案", undefined],
+  ["worktree_write", "只分析，不修改", undefined],
+  ["worktree_write", "请修改代码", true],
+] as const)("requests optional native sampling only for eligible prompts (%s, %s)", async (policy, text, sample) => {
+  const dispatch = setup();
+  useDesk.getState().configure({ sampleCodexSuggestions: true });
+  updatePrompt(chat.id, { text });
+  render(createElement(Composer, { wt, chat: { ...chat, policy }, focused: true }));
+  await act(async () => { fireEvent.keyDown(field(), { key: "Enter", ctrlKey: true }); });
+  expect(dispatch).toHaveBeenCalledOnce();
+  expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "session.send", prompt: text }));
+  expect((dispatch.mock.calls[0] as unknown as [{ sampleSuggestion?: true }])[0].sampleSuggestion).toBe(sample);
+});
+
+it("rechecks native suggestions when permissions change, with Tab filling and Escape dismissing only", () => {
+  const dispatch = setup();
+  const native = { ...answer, promptSuggestion: "请执行修复" };
+  useFlowStore.setState({ messagesBySession: { chat: [question, native] } });
+  const view = render(createElement(Composer, { wt, chat, focused: true }));
+  expect(ghost()?.getAttribute("aria-label")).toContain("执行修复");
+  view.rerender(createElement(Composer, { wt, chat: { ...chat, policy: "plan_readonly" }, focused: true }));
+  expect(ghost()?.getAttribute("aria-label")).toContain("待确认");
+  fireEvent.keyDown(field(), { key: "Escape" });
+  expect(ghost()).toBeNull();
+  expect(field().value).toBe("");
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [question, { ...native, id: "new" }] } }));
+  fireEvent.keyDown(field(), { key: "Tab" });
+  expect(field().value).toBe("请列出主要风险、验收标准和待确认事项");
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
 it("keeps a prediction outside the input until plain Tab, then places the caret without sending", () => {
   const dispatch = setup();
   render(createElement(Composer, { wt, chat, focused: true }));
