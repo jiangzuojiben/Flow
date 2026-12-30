@@ -46,6 +46,8 @@ try {
   const second = await chat(b.mainWorktree);
   app = await electron.launch({ executablePath: electronPath,
     args: [resolve("apps/desktop/dist-electron/main.cjs"), "--user-data-dir=" + join(home, "profile"),
+      // In a hidden window, an animated End scroll can stall before its first frame.
+      "--disable-smooth-scrolling",
       "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"],
     env: { ...process.env, FLOW_SERVER_URL: "http://127.0.0.1:" + server.port }, timeout: 20000 });
   const page = await app.firstWindow();
