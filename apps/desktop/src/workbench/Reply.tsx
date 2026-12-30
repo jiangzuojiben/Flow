@@ -1,12 +1,12 @@
-import { Children, isValidElement, useMemo, useState, type ReactNode } from "react";
+import { Children, isValidElement, lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import { DEFAULT_FORMAL_TICKET_KIND, isAgentId } from "@flow/shared";
 import type {
-  AgentProviderId, TicketAgentSpec, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
+  AgentProviderId, SessionVisualArtifact, TicketAgentSpec, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
   TicketUiVerifySlot, WorktreeRecord,
 } from "@flow/shared";
 import remarkGfm from "remark-gfm";
-import { ArrowRight, Check, Copy, LoaderCircle, MessageSquareCode, SlidersHorizontal, Tickets, Zap } from "lucide-react";
+import { ArrowRight, Check, Copy, Globe, LoaderCircle, MessageSquareCode, RefreshCw, SlidersHorizontal, Tickets, Zap } from "lucide-react";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import {
   normalizeTicketKindAlias, parseTagsInput, resolveTicketKind, TICKET_KIND_KEYS, TICKET_KIND_LABELS,
@@ -16,10 +16,265 @@ import { IconButton } from "./ui";
 import { copyText, flow, notice, openChat, openFileAt, show } from "./actions";
 import { fileLocation } from "./fileSearch";
 import { fileLink } from "./fileLink";
-import { resolveMedia } from "./media";
+import { inlineHtmlMedia, resolveMedia, sessionScratchMedia, type MediaItem } from "./media";
 import { ChatMedia } from "./ChatMedia";
+import { MediaViewer } from "./MediaViewer";
 import { openDispatchDraft } from "../components/teamwork/dispatchDesk";
 import { splitDispatch } from "../components/teamwork/dispatchPlan";
+
+const HtmlVisualViewer = lazy(() => import("./viewers/HtmlVisualViewer"));
+
+export type ReplySegment =
+  | { kind: "markdown"; text: string }
+  | { kind: "visual"; file: string; title?: string; raw: string };
+
+const FLOW_VISUAL_LINE_RE = /^::flow-visual\{([^}\r\n]+)\}$/;
+const FLOW_VISUAL_ATTR_RE = /([a-zA-Z_][\w-]*)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s"'=<>`]+))/g;
+
+function unescapeAttrValue(raw: string): string {
+  return raw.replace(/\\(["'\\])/g, "$1");
+}
+
+export function parseFlowVisualDirective(line: string): { file: string; title?: string } | null {
+  const match = FLOW_VISUAL_LINE_RE.exec(line.trim());
+  if (!match) return null;
+  const attrs: Record<string, string> = {};
+  FLOW_VISUAL_ATTR_RE.lastIndex = 0;
+  let attrMatch: RegExpExecArray | null;
+  while ((attrMatch = FLOW_VISUAL_ATTR_RE.exec(match[1])) !== null) {
+    const key = attrMatch[1].toLowerCase();
+    const rawVal = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? "";
+    attrs[key] = attrMatch[4] !== undefined ? rawVal : unescapeAttrValue(rawVal);
+  }
+  const file = attrs.file?.trim();
+  if (!file) return null;
+  const title = attrs.title?.trim() || undefined;
+  return { file, ...(title ? { title } : {}) };
+}
+
+export function splitFlowVisualSegments(content: string): ReplySegment[] {
+  if (!content.includes("::flow-visual{")) {
+    return [{ kind: "markdown", text: content }];
+  }
+  const lines = content.split("\n");
+  const segments: ReplySegment[] = [];
+  let buffer: string[] = [];
+  let fence: { char: string; length: number } | null = null;
+
+  const flushMarkdown = () => {
+    if (!buffer.length) return;
+    segments.push({ kind: "markdown", text: buffer.join("\n") });
+    buffer = [];
+  };
+
+  for (const line of lines) {
+    const trimmed = line.trimEnd();
+    if (fence) {
+      buffer.push(line);
+      const closeMatch = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(trimmed);
+      if (closeMatch && closeMatch[1][0] === fence.char && closeMatch[1].length >= fence.length) {
+        fence = null;
+      }
+      continue;
+    }
+    const openMatch = /^\s{0,3}(`{3,}|~{3,})/.exec(trimmed);
+    if (openMatch) {
+      const marker = openMatch[1];
+      // Backtick info strings cannot contain backticks.
+      if (marker[0] !== "`" || !trimmed.slice(openMatch[0].length).includes("`")) {
+        fence = { char: marker[0], length: marker.length };
+      }
+      buffer.push(line);
+      continue;
+    }
+    const directive = parseFlowVisualDirective(trimmed);
+    if (directive) {
+      flushMarkdown();
+      segments.push({ kind: "visual", file: directive.file, title: directive.title, raw: line });
+    } else {
+      buffer.push(line);
+    }
+  }
+  flushMarkdown();
+  return segments;
+}
+
+function extractHtmlTitle(html: string): string {
+  const match = /<title[^>]*>([\s\S]{1,120}?)<\/title>/i.exec(html);
+  const cleaned = match?.[1].replace(/\s+/g, " ").trim();
+  return cleaned || "HTML 视觉预览";
+}
+
+function isRichMediaKind(kind: MediaItem["kind"]): boolean {
+  return kind === "model3d" || kind === "texture" || kind === "html" || kind === "pdf";
+}
+
+function InlineHtmlBlock({ html, streaming }: { html: string; streaming?: boolean }) {
+  const [modalOpen, setModalOpen] = useState(false);
+  const title = useMemo(() => extractHtmlTitle(html), [html]);
+  const item = useMemo(() => inlineHtmlMedia(html, title), [html, title]);
+
+  if (streaming) {
+    return <div className="chat-media-card" data-kind="html" data-expanded="true" aria-live="polite">
+      <div className="chat-media-card-head">
+        <span className="chat-media-card-icon" data-kind="html"><LoaderCircle size={15} className="animate-spin"/></span>
+        <span className="chat-media-card-info">
+          <span className="chat-media-card-title">
+            <strong className="truncate">正在生成 HTML 视觉预览…</strong>
+            <span className="chat-media-card-badge" data-kind="html">HTML</span>
+          </span>
+          <small>输出完成后将自动在安全沙箱中渲染</small>
+        </span>
+      </div>
+      {html && <pre className="flow-html-source"><code>{html}</code></pre>}
+    </div>;
+  }
+
+  return <>
+    <div className="chat-media-card" data-kind="html" data-expanded="true">
+      {!modalOpen && (
+        <Suspense fallback={<div className="chat-media-inline-loading"><LoaderCircle size={16} className="animate-spin"/><span>正在加载 HTML 沙箱…</span></div>}>
+          <HtmlVisualViewer item={item} mode="inline" onExpand={() => setModalOpen(true)}/>
+        </Suspense>
+      )}
+    </div>
+    {modalOpen && <MediaViewer items={[item]} close={() => setModalOpen(false)}/>}
+  </>;
+}
+
+function SessionVisualBlock({
+  file,
+  title,
+  sessionId,
+  streaming,
+}: {
+  file: string;
+  title?: string;
+  sessionId?: string;
+  streaming?: boolean;
+}) {
+  const server = useFlowStore(s => s.serverUrl);
+  const [artifact, setArtifact] = useState<SessionVisualArtifact>();
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string>();
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [modalOpen, setModalOpen] = useState(false);
+
+  const isSingleLayerHtml = !/[/\\]/.test(file) && /\.html?$/i.test(file);
+
+  useEffect(() => {
+    if (!sessionId || !isSingleLayerHtml) return;
+    let active = true;
+    setLoading(true);
+    setError(undefined);
+    flow()
+      .dispatchCommand({ type: "session.visual.read", sessionId, file })
+      .then(result => {
+        if (!active) return;
+        setArtifact(result);
+        setLoading(false);
+      })
+      .catch(err => {
+        if (!active) return;
+        setLoading(false);
+        setError(err instanceof Error ? err.message : "无法读取视觉预览文件");
+      });
+    return () => { active = false; };
+  }, [sessionId, file, isSingleLayerHtml, streaming, reloadNonce]);
+
+  const displayName = title || file;
+
+  if (!sessionId) {
+    return <div className="chat-media-card" data-kind="html" data-expanded="false">
+      <div className="chat-media-card-head">
+        <span className="chat-media-card-icon" data-kind="html"><Globe size={16}/></span>
+        <span className="chat-media-card-info">
+          <span className="chat-media-card-title">
+            <strong className="truncate">{displayName}</strong>
+            <span className="chat-media-card-badge" data-kind="html">HTML</span>
+          </span>
+          <small>当前视图缺少会话上下文，无法加载会话视觉文件 {file}</small>
+        </span>
+      </div>
+    </div>;
+  }
+
+  if (!isSingleLayerHtml) {
+    const scratchItem = sessionScratchMedia(server, sessionId, file, title);
+    if (!scratchItem) {
+      return <div className="chat-media-card" data-kind="html" data-expanded="false">
+        <div className="chat-media-card-head">
+          <span className="chat-media-card-icon" data-kind="html"><Globe size={16}/></span>
+          <span className="chat-media-card-info">
+            <span className="chat-media-card-title">
+              <strong className="truncate">{displayName}</strong>
+            </span>
+            <small>视觉文件路径无效或暂不支持该格式：{file}</small>
+          </span>
+        </div>
+      </div>;
+    }
+    if (scratchItem.kind === "html") {
+      return <>
+        <div className="chat-media-card" data-kind="html" data-expanded="true">
+          {!modalOpen && (
+            <Suspense fallback={<div className="chat-media-inline-loading"><LoaderCircle size={16} className="animate-spin"/><span>正在加载 HTML 沙箱…</span></div>}>
+              <HtmlVisualViewer item={scratchItem} mode="inline" onExpand={() => setModalOpen(true)}/>
+            </Suspense>
+          )}
+        </div>
+        {modalOpen && <MediaViewer items={[scratchItem]} close={() => setModalOpen(false)}/>}
+      </>;
+    }
+    return <ChatMedia item={scratchItem} defaultExpanded/>;
+  }
+
+  if (artifact) {
+    const item: MediaItem = {
+      ...inlineHtmlMedia(artifact.html, displayName),
+      sessionId,
+      workspacePath: artifact.file,
+    };
+    return <>
+      <div className="chat-media-card" data-kind="html" data-expanded="true">
+        {!modalOpen && (
+          <Suspense fallback={<div className="chat-media-inline-loading"><LoaderCircle size={16} className="animate-spin"/><span>正在加载 HTML 沙箱…</span></div>}>
+            <HtmlVisualViewer item={item} mode="inline" onExpand={() => setModalOpen(true)}/>
+          </Suspense>
+        )}
+      </div>
+      {modalOpen && <MediaViewer items={[item]} close={() => setModalOpen(false)}/>}
+    </>;
+  }
+
+  return <div className="chat-media-card" data-kind="html" data-expanded="false">
+    <div className="chat-media-card-head">
+      <span className="chat-media-card-icon" data-kind="html">
+        {loading || streaming ? <LoaderCircle size={16} className="animate-spin"/> : <Globe size={16}/>}
+      </span>
+      <span className="chat-media-card-info">
+        <span className="chat-media-card-title">
+          <strong className="truncate">{displayName}</strong>
+          <span className="chat-media-card-badge" data-kind="html">HTML</span>
+        </span>
+        <small>
+          {streaming
+            ? `正在等待视觉产物 ${file} 写入完成…`
+            : loading
+              ? `正在加载 ${file}…`
+              : error || `无法读取 ${file}`}
+        </small>
+      </span>
+      {!loading && !streaming && (
+        <div className="chat-media-card-actions">
+          <button type="button" className="chat-media-card-btn" onClick={() => setReloadNonce(n => n + 1)}>
+            <RefreshCw size={12}/><span>重试</span>
+          </button>
+        </div>
+      )}
+    </div>
+  </div>;
+}
 
 function extractText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
@@ -601,23 +856,39 @@ export default function Reply({
   streaming?: boolean;
 }) {
   const server = useFlowStore(s => s.serverUrl);
+  const segments = useMemo(() => splitFlowVisualSegments(content), [content]);
   // Stable component identities avoid restarting media on every text delta.
   const components = useMemo<Components>(() => ({
       p: ({ node, children }) => {
         // A row of screenshot links often has " · " separators. Keep prose
         // intact, but let a pure media row wrap without orphaned separators.
         let count = 0;
+        let hasRichBlock = false;
         const gallery = node?.children.every(child => {
           if (child.type === "text") return /^[\s·•|、]*$/.test(child.value);
           if (child.type !== "element" || !["a", "img"].includes(child.tagName)) return false;
           const url = child.properties.href ?? child.properties.src;
-          if (typeof url !== "string" || !resolveMedia(url, server, wt, path, child.tagName === "img")) return false;
+          const resolved = typeof url === "string" ? resolveMedia(url, server, wt, path, child.tagName === "img") : undefined;
+          if (!resolved) return false;
+          if (isRichMediaKind(resolved.kind)) hasRichBlock = true;
           count++;
           return true;
         });
-        return gallery && count > 1
-          ? <p className="chat-gallery">{Children.toArray(children).filter(isValidElement)}</p>
-          : <p>{children}</p>;
+        if (!hasRichBlock && node?.children) {
+          for (const child of node.children) {
+            if (child.type !== "element" || !["a", "img"].includes(child.tagName)) continue;
+            const url = child.properties.href ?? child.properties.src;
+            const resolved = typeof url === "string" ? resolveMedia(url, server, wt, path, child.tagName === "img") : undefined;
+            if (resolved && isRichMediaKind(resolved.kind)) {
+              hasRichBlock = true;
+              break;
+            }
+          }
+        }
+        if (gallery && count > 1) {
+          return <div className="chat-gallery">{Children.toArray(children).filter(isValidElement)}</div>;
+        }
+        return hasRichBlock ? <div className="chat-media-paragraph">{children}</div> : <p>{children}</p>;
       },
       a: ({ href, children, node }) => {
         if (node?.children.some(child => child.type === "element" && child.tagName === "img")) return <>{children}</>;
@@ -652,6 +923,10 @@ export default function Reply({
               </div>;
             }
           }
+          if (/\blanguage-(?:html-preview|flow-visual)\b/i.test(cls)) {
+            const raw = extractText(children.props.children);
+            return <InlineHtmlBlock html={raw} streaming={streaming}/>;
+          }
         }
         return <div className="code-block">
           <IconButton label="复制代码" onClick={e => copyText(e.currentTarget.nextElementSibling?.textContent ?? "")}><Copy/></IconButton>
@@ -659,10 +934,24 @@ export default function Reply({
         </div>;
       },
     }), [wt?.id, wt?.path, path, sessionId, streaming, server]);
-  return <Markdown
-    remarkPlugins={[remarkGfm]}
-    urlTransform={(url, key) => (key === "src" || key === "href") &&
-      (wt && fileLink(url, wt.path, path) || resolveMedia(url, server, wt, path, key === "src")) ? url : defaultUrlTransform(url)}
-    components={components}
-  >{content}</Markdown>;
+  const urlTransform = (url: string, key: string) => (key === "src" || key === "href") &&
+    (wt && fileLink(url, wt.path, path) || resolveMedia(url, server, wt, path, key === "src")) ? url : defaultUrlTransform(url);
+
+  if (segments.length === 1 && segments[0].kind === "markdown") {
+    return <Markdown remarkPlugins={[remarkGfm]} urlTransform={urlTransform} components={components}>{segments[0].text}</Markdown>;
+  }
+
+  return <>
+    {segments.map((segment, index) =>
+      segment.kind === "visual"
+        ? <SessionVisualBlock
+            key={`visual:${segment.file}:${index}`}
+            file={segment.file}
+            title={segment.title}
+            sessionId={sessionId}
+            streaming={streaming}
+          />
+        : <Markdown key={`md:${index}`} remarkPlugins={[remarkGfm]} urlTransform={urlTransform} components={components}>{segment.text}</Markdown>
+    )}
+  </>;
 }

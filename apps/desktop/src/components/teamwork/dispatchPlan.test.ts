@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
-  dispatchAttempt, dispatchChanges, dispatchReport, normalizeDispatch, type AppStateSnapshot,
-  type DispatchTask, type TaskDispatch, type TicketSplitProposal, type WorktreeRecord,
+  dispatchAttempt, dispatchChanges, dispatchReport, dispatchSessionPolicy, normalizeDispatch, supportsDispatchPolicy,
+  type AppStateSnapshot, type DispatchTask, type TaskDispatch, type TicketSplitProposal, type WorktreeRecord,
 } from "@flow/shared";
 import {
   dispatchAgents, dispatchPreviewModel, dispatchProblem, duplicateDispatch, newDispatch, replaceTasks, reviewDraft,
@@ -104,5 +104,32 @@ describe("task planning and result handoff", () => {
     tasks[0].stoppedBeforeStart = true;
     expect(dispatchChanges(run).overlaps).toHaveLength(0);
     expect(dispatchReport(run)).not.toContain("branch-0");
+  });
+
+  it("maps ACP providers with controlled automation modes (e.g. Antigravity) for task dispatch while excluding ask-only ACP agents", () => {
+    expect(dispatchSessionPolicy("antigravity", "worktree_write")).toBe("auto");
+    expect(dispatchSessionPolicy("antigravity", "plan_readonly")).toBe("ask");
+    expect(dispatchSessionPolicy("hermes", "worktree_write")).toBe("accept-edits");
+    expect(dispatchSessionPolicy("hermes", "plan_readonly")).toBe("ask");
+    expect(dispatchSessionPolicy("cursor", "worktree_write")).toBeUndefined();
+    expect(dispatchSessionPolicy("cursor", "plan_readonly")).toBeUndefined();
+    expect(dispatchSessionPolicy("pi", "plan_readonly")).toBe("plan_readonly");
+    expect(dispatchSessionPolicy("pi", "worktree_write")).toBeUndefined();
+    expect(supportsDispatchPolicy("antigravity", "worktree_write")).toBe(true);
+    expect(supportsDispatchPolicy("cursor", "plan_readonly")).toBe(false);
+
+    const withAgy = {
+      ...snapshot,
+      installedAgents: [
+        ...snapshot.installedAgents,
+        { providerId: "antigravity", installed: true, supportsStructuredChat: true },
+      ],
+    } as unknown as AppStateSnapshot;
+    expect(dispatchAgents(withAgy).map(a => a.providerId)).toEqual(["mock", "gemini", "antigravity"]);
+    const draft = newDispatch(wt, [
+      { ...taskSpec("实现", "修改代码", "antigravity"), policy: "worktree_write", model: "gemini-4-neon", effort: "high" },
+      { ...taskSpec("复核", "检查改动", "antigravity"), policy: "plan_readonly", model: "gemini-4-neon", effort: "high" },
+    ], "AGY 编排", "测试 ACP 编排");
+    expect(dispatchProblem(draft, withAgy)).toBeUndefined();
   });
 });

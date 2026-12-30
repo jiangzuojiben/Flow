@@ -19,6 +19,7 @@ import { inputMethodActive } from "../inputMethod";
 import { ShortcutSettings } from "./ShortcutSettings";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
 import { AppearancePage, FontRow, SizeRow } from "./AppearancePage";
+import { ProxyPage } from "./ProxyPage";
 import { DraftReadWarning, DraftWarning } from "../DraftWarning";
 import { useDraftStatus } from "../promptDrafts";
 import { pages, type Page } from "./pages";
@@ -207,8 +208,9 @@ export function SettingsPage({ target, initialPage }: { target?: AgentProviderId
           <IconButton label="关闭设置" onClick={close}><X/></IconButton></header>
         <section className="settings-scroll" ref={scroller}>
           <div className="pref-content">
-            <header className="pref-intro"><h1>{title}</h1>{page === "agents" && <p>管理智能体、默认项与命令</p>}</header>
+            <header className="pref-intro"><h1>{title}</h1>{page === "agents" && <p>管理智能体、默认项与命令</p>}{page === "proxy" && <p>管理全局网络代理、回环绕过与连通性测试</p>}</header>
             {page === "agents" ? <AgentsPage focus={focus}/> : page === "appearance" ? <AppearancePage/> :
+              page === "proxy" ? <ProxyPage/> :
               page === "shortcuts" ? <ShortcutSettings openChat={() => go("chat")}/> : page === "checklist" ?
               <div className="pref-card">
                 <LinkRow icon={<Sparkles/>} name="运行首次设置引导" detail="按步骤配置外观、智能体、终端与首个项目"

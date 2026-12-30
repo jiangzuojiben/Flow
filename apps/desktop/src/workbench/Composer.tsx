@@ -3,14 +3,23 @@ import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
 } from "lucide-react";
-import { agentPermissions, canLaunch, formatReply, permissionLabels, supportsImages, type AgentSessionRecord, type SendNow, type WorktreeRecord } from "@flow/shared";
+import { agentAttachmentCapabilities, agentPermissions, canLaunch, formatReply, permissionLabels, type AgentSessionRecord, type SendNow, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk, blankPrompt, markReading, markSending, queueRequest, reserveQueueRequest, updatePrompt, useSending, type Attachment } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { DraftWarning } from "./DraftWarning";
 import { useDraftStatus } from "./promptDrafts";
 import { DraftAttachments } from "./DraftAttachment";
-import { attachmentText, checkLimits, readAttachments } from "./attachments";
+import {
+  attachmentCapabilitySummary,
+  attachmentText,
+  checkLimits,
+  extractLocationMentions,
+  readAttachments,
+  type LocationMention,
+  type StageAttachmentFn,
+} from "./attachments";
+import { LocationChip } from "./AttachmentChips";
 import {
   changeChat, copyText, desk, fail, flow, materialize, newChat, newTerminal,
   notice, report, show, splitFromChat,
@@ -72,19 +81,25 @@ export function Composer({ wt, chat, focused }: Props) {
   const autoRefreshQuotas = useDesk(s => s.prefs.autoRefreshQuotas);
   const quota = connected && autoRefreshQuotas ? quotaFor(agent, snapshot.agentQuotas) : undefined;
   const unavailable = agent && !canLaunch(agent, "chat");
-  const allowImages = recoveryOnly || supportsImages(chat.providerId, agent);
+  const capabilities = useMemo(() => agentAttachmentCapabilities(chat.providerId, agent), [chat.providerId, agent]);
+  const allowImages = recoveryOnly || capabilities.inlineImages;
+  const capabilityHint = useMemo(
+    () => attachmentCapabilitySummary(providerNames[chat.providerId], capabilities),
+    [chat.providerId, capabilities],
+  );
   const permissions = agentPermissions(chat.providerId, "chat");
   const unsupportedPolicy = !permissions.includes(chat.policy);
   const target = useNoticeTarget(s => s.target && "sessionId" in s.target && s.target.sessionId === chat.id ? s.target : undefined);
   const approval = (target && snapshot.agentApprovals?.find(item => item.sessionId === chat.id && item.id === target.id))
     ?? snapshot.agentApprovals?.find(item => item.sessionId === chat.id);
   const unsupported = !allowImages && prompt.attachments.some(a => a.image);
-  const previewOnly = prompt.attachments.some(a => a.media && !a.text);
+  const previewOnly = prompt.attachments.some(a => a.media && !a.text && !a.stagedPath);
   const incomplete = prompt.attachments.some(a => a.unavailable);
   const isolated = useDraftStatus(s => s.readError) || recoveryOnly;
   const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete || previewOnly || prompt.pasteMissing;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
+  const locationMentions = useMemo(() => extractLocationMentions(text), [text]);
   const update = (next: Partial<typeof prompt>) => updatePrompt(chat.id, next);
   const change = (config: Parameters<typeof changeChat>[2]) => changeChat(wt.id, tab, config);
 
@@ -134,16 +149,56 @@ export function Composer({ wt, chat, focused }: Props) {
     suggestions.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
   }, [selected, token]);
 
+  const stageFiles: StageAttachmentFn | undefined = connected
+    ? async filesToStage => {
+      const result = await flow().dispatchCommand({
+        type: "session.attachments.stage",
+        sessionId: chat.id,
+        files: filesToStage,
+      });
+      return result.files;
+    }
+    : undefined;
+
+  const removeLocationMention = (mention: LocationMention) => {
+    const current = useBuffers.getState().prompts[chat.id]?.text ?? "";
+    if (current.slice(mention.start, mention.end) !== mention.raw) return;
+    const before = current.slice(0, mention.start);
+    const after = current.slice(mention.end);
+    const nextText = before.endsWith(" ") && after.startsWith(" ")
+      ? before + after.slice(1)
+      : !before && after.startsWith(" ")
+        ? after.slice(1)
+        : before + after;
+    update({ text: nextText });
+    input.current?.focus();
+  };
+
   const attach = async (list: FileList, replace?: Attachment) => {
     if (useFlowStore.getState().switchingSessionId === chat.id) return;
     markReading(chat.id, true);
     try {
-      const next = await readAttachments([...list], allowImages, wt.path);
       const current = useBuffers.getState().prompts[chat.id]?.attachments ?? [];
       if (replace && !current.includes(replace)) return;
-      const attachments = replace ? current.map(file => file === replace ? next[0] : file) : [...current, ...next];
-      checkLimits(attachments);
+      const existing = replace ? current.filter(file => file !== replace) : current;
+      const next = await readAttachments([...list], {
+        capabilities,
+        workspace: wt.path,
+        existing,
+        stage: stageFiles,
+      });
+      const latest = useBuffers.getState().prompts[chat.id]?.attachments ?? [];
+      if (replace && !latest.includes(replace)) return;
+      const attachments = replace ? latest.map(file => file === replace ? next[0] : file) : [...latest, ...next];
+      checkLimits(attachments, capabilities);
       update({ attachments });
+      const compressedCount = next.filter(a => a.delivery === "compressed").length;
+      const stagedCount = next.filter(a => a.delivery === "staged_ref").length;
+      if (compressedCount > 0) {
+        notice(`已自动压缩 ${compressedCount} 张图片以适配 ${providerNames[chat.providerId]} 限额`);
+      } else if (stagedCount > 0) {
+        notice(`已暂存 ${stagedCount} 个工作区外文件并通过安全路径引用`);
+      }
       input.current?.focus();
     } finally { markReading(chat.id, false); }
   };
@@ -339,6 +394,21 @@ export function Composer({ wt, chat, focused }: Props) {
       </div>}
       <QuotePreview id={chat.id} quotes={prompt.quotes} input={input}/>
       {attachments}
+      {locationMentions.length > 0 && (
+        <div className="composer-location-strip" aria-label="已引用代码位置">
+          {locationMentions.map((item, idx) => (
+            <LocationChip
+              key={`${item.path}:${item.rangeLabel}:${idx}`}
+              mention={item}
+              worktreeId={wt.id}
+              onRemove={() => removeLocationMention(item)}
+            />
+          ))}
+        </div>
+      )}
+      {(prompt.attachments.length > 0 || locationMentions.length > 0) && (
+        <div className="composer-cap-hint" title={capabilityHint}>{capabilityHint}</div>
+      )}
       <div className="composer-field">
         <ComposerInput aria-label="聊天输入框" {...fieldProps} readOnly={sending} placeholder={prediction ? "" : "有问题尽管问，@ 或 /"}
           clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
@@ -356,9 +426,10 @@ export function Composer({ wt, chat, focused }: Props) {
           e.target.value = "";
         }}/>
         <Popup label="附加文件" trigger={<Plus/>} above>
-          <Action icon={<FilePlus/>} onClick={() => pickFiles()}>{allowImages ? "添加图片或文本文件" : "添加文本或代码文件"}</Action>
-          <Action icon={<File/>} onClick={() => pickFiles(".mp4,.webm,.mov,.m4v,.ogv,.mp3,.wav,.m4a,.flac,.ogg")}>引用工作区音视频</Action>
-          <Action icon={<AtSign/>} hint="@" onClick={() => insert("@")}>引用工作区文件</Action>
+          <div className="menu-title composer-cap-menu-title" title={capabilityHint}>{capabilityHint}</div>
+          <Action icon={<FilePlus/>} onClick={() => pickFiles()}>{allowImages ? "添加图片、媒体或代码文件" : "添加文件（自动转为路径引用）"}</Action>
+          <Action icon={<File/>} onClick={() => pickFiles(".fbx,.obj,.glb,.gltf,.stl,.ply,.tga,.hdr,.exr,.mp4,.webm,.mov,.m4v,.ogv,.mp3,.wav,.m4a,.flac,.ogg,.html,.htm,.pdf")}>引用 3D / 贴图 / 音视频 / HTML / PDF</Action>
+          <Action icon={<AtSign/>} hint="@" onClick={() => insert("@")}>引用工作区文件或行号</Action>
           <Action icon={<Slash/>} hint="/" onClick={() => insert("/")}>快捷命令</Action>
         </Popup>
         <PermissionPicker config={chat} change={change} busy={running || sending}/>

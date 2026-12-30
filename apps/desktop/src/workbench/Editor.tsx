@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EditorView, highlightActiveLine, highlightActiveLineGutter, keymap, lineNumbers } from "@codemirror/view";
 import { defaultKeymap, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { Compartment, EditorSelection, EditorState, MapMode, Transaction, type Extension } from "@codemirror/state";
@@ -6,10 +6,11 @@ import { diff } from "@codemirror/merge";
 import { bracketMatching, defaultHighlightStyle, foldGutter, indentOnInput, syntaxHighlighting } from "@codemirror/language";
 import { openSearchPanel, searchKeymap } from "@codemirror/search";
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
-import { CodeXml, Copy, Eye, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
+import { CodeXml, Copy, Eye, LoaderCircle, MessageSquarePlus, RefreshCw, Save, WrapText } from "lucide-react";
 import { mediaType, type WorktreeRecord } from "@flow/shared";
-import { workspaceMedia } from "./media";
+import { inlineHtmlMedia, workspaceMedia, type MediaItem } from "./media";
 import { ChatMedia } from "./ChatMedia";
+import { PdfViewer } from "./MediaViewer";
 import { copyText, flow, notice, overlayOpen, report, selected, show } from "./actions";
 import { matchShortcut } from "./keybindings";
 import { shortcutBlocked } from "./shortcuts";
@@ -100,6 +101,70 @@ useDesk.subscribe(() => {
   for (const key of recent.keys()) if (!isOpen(key)) recent.delete(key);
 });
 
+const Model3DViewer = lazy(() => import("./viewers/Model3DViewer"));
+const TextureViewer = lazy(() => import("./viewers/TextureViewer"));
+const HtmlVisualViewer = lazy(() => import("./viewers/HtmlVisualViewer"));
+
+const TEXT_PREVIEW_MEDIA_RE = /\.(?:html?|svg|obj|gltf)$/i;
+type TextPreviewKind = "markdown" | "html" | "svg" | "model3d";
+
+function textPreviewKind(path: string): TextPreviewKind | undefined {
+  if (/\.(?:md|markdown)$/i.test(path)) return "markdown";
+  if (/\.html?$/i.test(path)) return "html";
+  if (/\.svg$/i.test(path)) return "svg";
+  if (/\.(?:obj|gltf)$/i.test(path)) return "model3d";
+  return undefined;
+}
+
+const PREVIEW_LABELS: Record<TextPreviewKind, string> = {
+  markdown: "预览 Markdown",
+  html: "预览 HTML",
+  svg: "预览 SVG",
+  model3d: "预览 3D 模型",
+};
+
+function EditorViewerFallback({ label }: { label: string }) {
+  return <div className="flow-viewer-status">
+    <LoaderCircle size={18} className="animate-spin"/>
+    <span>{label}</span>
+  </div>;
+}
+
+function SvgEditorPreview({ svg, name }: { svg: string; name: string }) {
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    const objectUrl = URL.createObjectURL(blob);
+    setUrl(objectUrl);
+    return () => URL.revokeObjectURL(objectUrl);
+  }, [svg]);
+  return <div className="media-file editor-svg-preview">
+    {url && <img src={url} alt={name} className="editor-svg-image"/>}
+  </div>;
+}
+
+function DirectMediaView({ item }: { item: MediaItem }) {
+  if (item.kind === "model3d") {
+    return <Suspense fallback={<EditorViewerFallback label="正在初始化 3D 预览器…"/>}>
+      <Model3DViewer item={item} mode="modal"/>
+    </Suspense>;
+  }
+  if (item.kind === "texture") {
+    return <Suspense fallback={<EditorViewerFallback label="正在初始化贴图预览器…"/>}>
+      <TextureViewer item={item} mode="modal"/>
+    </Suspense>;
+  }
+  if (item.kind === "pdf") {
+    return <PdfViewer item={item} mode="modal"/>;
+  }
+  if (item.kind === "html") {
+    return <Suspense fallback={<EditorViewerFallback label="正在加载 HTML 沙箱预览…"/>}>
+      <HtmlVisualViewer item={item} mode="modal"/>
+    </Suspense>;
+  }
+  return <ChatMedia item={item} defaultExpanded/>;
+}
+
 type EditorProps = {
   wt: WorktreeRecord; tab: Extract<Tab, { kind: "file" }>; focused: boolean;
 };
@@ -108,9 +173,11 @@ export function Editor(props: EditorProps) {
   const { wt, tab } = props;
   const [revision, reload] = useState(0);
   const mime = mediaType(tab.path);
-  // SVG source remains editable as text.
-  const item = mime && mime !== "image/svg+xml" && workspaceMedia(flow().serverUrl, wt.id, tab.path);
+  // Text-based previewable formats (.html/.htm/.svg/.obj/.gltf) stay editable in TextEditor with a source/preview toggle.
+  const textPreviewable = TEXT_PREVIEW_MEDIA_RE.test(tab.path);
+  const item = mime && !textPreviewable && workspaceMedia(flow().serverUrl, wt.id, tab.path);
   if (!item) return <TextEditor {...props}/>;
+  const fullPane = item.kind === "model3d" || item.kind === "texture" || item.kind === "pdf" || item.kind === "html";
   return <div className="editor-pane">
     <div className="editor-header">
       <span className="truncate">{tab.path}</span>
@@ -118,7 +185,9 @@ export function Editor(props: EditorProps) {
       <IconButton label="复制相对路径" onClick={() => copyText(tab.path)}><Copy/></IconButton>
       <IconButton label="重新加载文件" onClick={() => reload(i => i + 1)}><RefreshCw/></IconButton>
     </div>
-    <div className="media-file"><ChatMedia key={item.src + revision} item={item}/></div>
+    <div className="media-file" data-full={fullPane ? "true" : undefined}>
+      <DirectMediaView key={item.src + ":" + revision} item={item}/>
+    </div>
   </div>;
 }
 
@@ -133,8 +202,13 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
   const scheme = useColorScheme();
   const font = useDesk(s => s.prefs.codeFontFamily);
   const size = useDesk(s => s.prefs.editorFont);
-  const markdown = /\.(md|markdown)$/i.test(tab.path);
+  const previewKind = textPreviewKind(tab.path);
   const [preview, setPreview] = useState(false);
+  const [previewNonce, setPreviewNonce] = useState(0);
+  const modelPreviewItem = useMemo(
+    () => previewKind === "model3d" ? workspaceMedia(flow().serverUrl, wt.id, tab.path) : undefined,
+    [previewKind, wt.id, tab.path],
+  );
   const toggleWrap = () => useDesk.getState().configure({ wrapLines: !useDesk.getState().prefs.wrapLines });
   const context = () => {
     const { doc, selection } = view.current!.state;
@@ -218,7 +292,10 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
         check: async version => (await flow().dispatchCommand({ type: "files.check", ...target, version })).file,
         save: async file => {
           const result = await flow().dispatchCommand({ type: "files.save", worktreeId: wt.id, file });
-          if (!stale) notice("已保存 " + tab.path);
+          if (!stale) {
+            setPreviewNonce(n => n + 1);
+            notice("已保存 " + tab.path);
+          }
           return result.file;
         },
       }, disk, error);
@@ -333,7 +410,7 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
       const action = matchShortcut(event, "editor", useDesk.getState().prefs.shortcuts);
       if (!action || shortcutBlocked(event)) return;
       let run: (() => void) | undefined;
-      if (action === "preview" && markdown) run = () => setPreview(v => !v);
+      if (action === "preview" && previewKind) run = () => setPreview(v => !v);
       if (action === "save") run = () => report(save());
       if (action === "replace") run = find;
       if (action === "wrap") run = toggleWrap;
@@ -352,6 +429,7 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
     };
   }, [focused, loaded, preview]);
   const refresh = () => {
+    setPreviewNonce(n => n + 1);
     const current = session.current;
     if (!current) return setReload(i => i + 1);
     // The native confirmation dialog returns focus to its opener on close.
@@ -362,26 +440,40 @@ function TextEditor({ wt, tab, focused }: EditorProps) {
       run: () => current.run("reload", status.conflict?.version),
     });
   };
+  const fallbackModelPreview = Boolean(!loaded && error && previewKind === "model3d" && modelPreviewItem);
+  const showingPreview = preview || fallbackModelPreview;
+  const docText = loaded ? (view.current?.state.doc.toString() ?? "") : "";
   return <div className="editor-pane">
     <div className="editor-header">
       <span className="truncate">{tab.path}</span>
       <div className="spacer"/>
-      {markdown && <IconButton label={preview ? "返回编辑" : "预览 Markdown"} shortcut="preview"
+      {previewKind && !fallbackModelPreview && <IconButton label={preview ? "返回源码" : PREVIEW_LABELS[previewKind]} shortcut="preview"
         disabled={!loaded} aria-pressed={preview} onClick={() => setPreview(v => !v)}>{preview ? <CodeXml/> : <Eye/>}</IconButton>}
-      {!preview && <>
+      {!showingPreview && <>
         <IconButton label="添加评审意见" shortcut="review" disabled={!loaded} onClick={review}><MessageSquarePlus/></IconButton>
         <IconButton label="自动换行" shortcut="wrap" aria-pressed={wrap} onClick={toggleWrap}><WrapText/></IconButton>
       </>}
       <IconButton label="复制相对路径" onClick={() => copyText(tab.path)}><Copy/></IconButton>
       <IconButton label="重新加载文件" disabled={status.busy} onClick={refresh}><RefreshCw/></IconButton>
-      <IconButton label="保存文件" shortcut="save" disabled={!dirty || status.busy} onClick={() => report(save())}><Save/></IconButton>
+      {!fallbackModelPreview && <IconButton label="保存文件" shortcut="save" disabled={!dirty || status.busy} onClick={() => report(save())}><Save/></IconButton>}
     </div>
-    {error && <div className="empty-note">{error}</div>}
+    {error && !fallbackModelPreview && <div className="empty-note">{error}</div>}
     {loaded && session.current && <ExternalFileChange status={status} session={session.current}
       text={useBuffers.getState().files[key]?.text ?? ""} reload={refresh}/>}
-    {preview && <article tabIndex={0} className="markdown-preview message-body">
-      <Reply content={view.current?.state.doc.toString() ?? ""} wt={wt} path={tab.path}/>
+    {showingPreview && previewKind === "markdown" && <article tabIndex={0} className="markdown-preview message-body">
+      <Reply content={docText} wt={wt} path={tab.path}/>
     </article>}
-    <div ref={host} className="editor-content" hidden={preview}/>
+    {showingPreview && previewKind === "html" && <div className="media-file" data-full="true">
+      <Suspense fallback={<EditorViewerFallback label="正在加载 HTML 沙箱预览…"/>}>
+        <HtmlVisualViewer item={inlineHtmlMedia(docText, tab.path)} mode="modal"/>
+      </Suspense>
+    </div>}
+    {showingPreview && previewKind === "svg" && <SvgEditorPreview svg={docText} name={tab.path}/>}
+    {showingPreview && previewKind === "model3d" && modelPreviewItem && <div className="media-file" data-full="true">
+      <Suspense fallback={<EditorViewerFallback label="正在初始化 3D 预览器…"/>}>
+        <Model3DViewer key={modelPreviewItem.src + ":" + previewNonce} item={modelPreviewItem} mode="modal"/>
+      </Suspense>
+    </div>}
+    <div ref={host} className="editor-content" hidden={showingPreview}/>
   </div>;
 }

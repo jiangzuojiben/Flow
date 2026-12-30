@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { DEFAULT_AGENTS, type AgentSettings, type TerminalShellId } from "@flow/shared";
+import { DEFAULT_AGENTS, type AgentSettings, type MediaKind, type TerminalShellId } from "@flow/shared";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { defaultWorkspaceView, stageGroups, statusGroups, type WorkspaceView } from "./workspaceList";
@@ -132,10 +132,16 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
 }
 
 // Keep file contents and attachment data out of persistent preferences.
+export type AttachmentDelivery = "inline" | "compressed" | "workspace_ref" | "staged_ref";
 export type Attachment = {
   name: string; text: string; image?: ChatImage;
   /** Media references carry a relative workspace path in text. File-only previews stay in memory. */
   media?: boolean;
+  delivery?: AttachmentDelivery;
+  sizeBytes?: number;
+  originalSizeBytes?: number;
+  stagedPath?: string;
+  mediaKind?: MediaKind;
   unavailable?: "loading" | "missing";
 };
 export type PromptDraft = PasteDraft & { attachments: Attachment[]; reviewRefs?: ReviewRef[] };

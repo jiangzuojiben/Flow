@@ -64,7 +64,16 @@ import type {
   WorktreeDiffSnapshot,
   WorktreeRecord,
 } from "./domain.js";
-import type { AgentApproval, AgentCliRelease, AgentMutation, AgentPermission, AgentSettings } from "./agents.js";
+import type {
+  AgentApproval,
+  AgentCliRelease,
+  AgentMutation,
+  AgentPermission,
+  AgentSettings,
+  NetworkProxySettings,
+  NetworkProxySummary,
+  ProxyTestResult,
+} from "./agents.js";
 import type { TerminalShellId, TerminalShellOption } from "./terminalShells.js";
 import type { ReviewNote, ReviewOperation, ReviewRef } from "./reviewNotes.js";
 import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory.js";
@@ -139,6 +148,29 @@ export interface DesktopResult {
   png?: string;
 }
 
+export interface StagedAttachmentInput {
+  name: string;
+  mime?: string;
+  base64: string;
+}
+
+export interface StagedAttachmentRecord {
+  name: string;
+  /** Path relative to the session scratch directory (forward slashes). */
+  relativePath: string;
+  /** Absolute path on disk inside the session scratch directory for Agent tool access. */
+  path: string;
+  mime?: string;
+  sizeBytes: number;
+}
+
+export interface SessionVisualArtifact {
+  file: string;
+  html: string;
+  sizeBytes: number;
+  updatedAt?: string;
+}
+
 export interface SessionReceipt {
   sessionId: string;
   /** Client nonce for recovering a lost response without sending again. */
@@ -164,6 +196,9 @@ export type FlowCommand =
   | { type: "system.preflight" }
   | { type: "system.events"; since?: number; limit?: number }
   | { type: "system.memory" }
+  | { type: "network.proxy.get" }
+  | { type: "network.proxy.update"; settings: Partial<NetworkProxySettings> }
+  | { type: "network.proxy.test"; settings?: Partial<NetworkProxySettings>; targetUrl?: string }
   | { type: "review.notes"; worktreeId: string; operation: ReviewOperation }
   | { type: "agents.update"; change: AgentMutation; confirmFullAccess?: boolean }
   | { type: "agents.refresh" }
@@ -446,6 +481,16 @@ export type FlowCommand =
   | {
       type: "session.images";
       messageId: string;
+    }
+  | {
+      type: "session.attachments.stage";
+      sessionId: string;
+      files: StagedAttachmentInput[];
+    }
+  | {
+      type: "session.visual.read";
+      sessionId: string;
+      file: string;
     }
   | {
       type: "session.abort";
@@ -762,6 +807,36 @@ export type FlowCommand =
       attachments?: TicketAttachmentInput[];
     }
   | {
+      type: "ticket.epic.update";
+      projectId: string;
+      epicId: string;
+      title?: string;
+      summary?: string;
+    }
+  | {
+      type: "ticket.epic.delete";
+      projectId: string;
+      epicId: string;
+      cascade?: boolean;
+    }
+  | {
+      type: "ticket.batch.update";
+      projectId: string;
+      ticketIds: string[];
+      status?: TicketStatus;
+      priority?: TicketPriority;
+      kind?: TicketKind;
+      assignee?: string;
+      reviewer?: string;
+      addTags?: string[];
+      removeTags?: string[];
+    }
+  | {
+      type: "ticket.batch.delete";
+      projectId: string;
+      ticketIds: string[];
+    }
+  | {
       type: "ticket.epic.delivery.inspect";
       projectId: string;
       epicId: string;
@@ -1027,6 +1102,9 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
     server: { pid: number; rss: number; heapTotal: number; heapUsed: number; external: number; arrayBuffers: number };
     terminals: { id: string; pid?: number; status: string; scrollbackBytes: number }[];
   };
+  "network.proxy.get": { proxy: NetworkProxySummary };
+  "network.proxy.update": { proxy: NetworkProxySummary };
+  "network.proxy.test": ProxyTestResult;
   "terminal.create": { terminal: TerminalSessionRecord };
   "terminal.close": { closedId: string };
   "services.list": LocalServiceScan;
@@ -1048,6 +1126,8 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
     deliveryError?: string; duplicate?: boolean;
   };
   "session.images": { images: ChatImage[] };
+  "session.attachments.stage": { scratchDir: string; files: StagedAttachmentRecord[] };
+  "session.visual.read": SessionVisualArtifact;
   "messages.search": { matches: MessageMatch[]; nextCursor?: MessageCursor };
   "session.abort": { aborted: boolean };
   "session.switchSurface": {
@@ -1104,6 +1184,17 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "ticket.split.propose": { proposal: TicketSplitProposal };
   "ticket.split.publish": { epic: TicketEpicRecord; tickets: TeamTicketRecord[] };
   "ticket.create": { epic: TicketEpicRecord; ticket: TeamTicketRecord };
+  "ticket.epic.update": { epic: TicketEpicRecord };
+  "ticket.epic.delete": { deletedEpicId: string; deletedTicketIds: string[] };
+  "ticket.batch.update": {
+    updated: TeamTicketRecord[];
+    skipped: Array<{ ticketId: string; reason: string }>;
+  };
+  "ticket.batch.delete": {
+    deletedIds: string[];
+    skipped: Array<{ ticketId: string; reason: string }>;
+    cleanedDependentIds: string[];
+  };
   "ticket.epic.autorun": { autoRun?: EpicAutoRunRecord };
   "ticket.epic.delivery.inspect": { delivery: EpicDeliveryState };
   "ticket.epic.land": { delivery: EpicDeliveryState };

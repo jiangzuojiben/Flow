@@ -1,5 +1,5 @@
-import { agentNames, isAgentId, type AgentProviderId } from "./agentCatalog.ts";
-import { agentPermissions, supportsEffort } from "./agents.ts";
+import { AGENT_CATALOG, agentNames, isAgentId, type AgentProviderId } from "./agentCatalog.ts";
+import { agentPermissions, supportsEffort, type AgentPermission } from "./agents.ts";
 import type { PermissionPolicy } from "./domain.js";
 
 export const dispatchLimits = { tasks: 12, concurrency: 4, title: 96, goal: 4000, prompt: 4000, excerpt: 3000 } as const;
@@ -114,6 +114,28 @@ function key(value: unknown) {
   return value;
 }
 
+export function dispatchSessionPolicy(providerId: AgentProviderId, policy: PermissionPolicy): AgentPermission | undefined {
+  const perms = agentPermissions(providerId, "chat");
+  if (perms.includes(policy)) return policy;
+  if (AGENT_CATALOG[providerId]?.chat !== "acp") return undefined;
+  // Only ACP providers with an explicit controlled automation mode ("auto" or
+  // "accept-edits", e.g. Antigravity, Kimi, Copilot, Qwen Code, Goose, Droid,
+  // Devin, CodeBuddy, Hermes) participate in task dispatch.
+  const writePolicy: AgentPermission | undefined = perms.includes("auto")
+    ? "auto"
+    : perms.includes("accept-edits")
+      ? "accept-edits"
+      : undefined;
+  if (!writePolicy) return undefined;
+  if (policy === "worktree_write") return writePolicy;
+  if (policy === "plan_readonly" && perms.includes("ask")) return "ask";
+  return undefined;
+}
+
+export function supportsDispatchPolicy(providerId: AgentProviderId, policy: PermissionPolicy): boolean {
+  return dispatchSessionPolicy(providerId, policy) !== undefined;
+}
+
 // Read a whitelist of fields on both sides of the RPC boundary. Never spread a
 // client-supplied object into a run, session launch, or retry.
 export function normalizeDispatch(plan: DispatchPlan): DispatchPlan {
@@ -130,7 +152,7 @@ export function normalizeDispatch(plan: DispatchPlan): DispatchPlan {
     const prompt = required(task.prompt, label + " 的具体要求", dispatchLimits.prompt);
     if (!isAgentId(task.providerId) ||
         (task.policy !== "plan_readonly" && task.policy !== "worktree_write") ||
-        !agentPermissions(task.providerId, "chat").includes(task.policy))
+        !supportsDispatchPolicy(task.providerId, task.policy))
       throw new Error(label + " 需要选择支持此权限的聊天智能体");
     if (!Array.isArray(task.dependsOn) || task.dependsOn.length >= dispatchLimits.tasks ||
         new Set(task.dependsOn).size !== task.dependsOn.length) throw new Error(label + " 的依赖无效或重复");

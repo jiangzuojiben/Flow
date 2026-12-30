@@ -5,7 +5,7 @@ import type { Steer } from "../adapters/types.js";
 import { allowSelected, changeQueue, claimPrompt, nextPrompt, type QueueOperation } from "../db/promptQueue.js";
 import { linkReviews } from "../db/reviewNotes.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
-import { validateImages } from "./chatImages.js";
+import { imageValidationForProvider, validateImages } from "./chatImages.js";
 
 export interface RunningTurn {
   id: string;
@@ -28,9 +28,9 @@ export function liveTurn(adapters: AgentAdapterRegistry, sessionId: string, turn
 }
 
 export function validatePrompt(adapters: AgentAdapterRegistry, session: AgentSessionRecord, prompt: string, images: ChatImage[]) {
-  validateImages(images);
   const agent = adapters.settings.assertAvailable(session.providerId, "chat", session.policy);
   if (images.length && !supportsImages(session.providerId, agent)) throw new Error("当前智能体不支持图片附件。");
+  validateImages(images, 0, imageValidationForProvider(session.providerId, agent));
   if (typeof prompt !== "string" || !prompt.trim() && !images.length) throw new Error("消息不能为空。");
   return prompt.trim() ? prompt : "请查看附图。";
 }

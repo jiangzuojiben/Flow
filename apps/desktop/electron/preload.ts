@@ -55,6 +55,7 @@ const bridge: FlowDesktopBridge = {
   pickDirectory: () => ipcRenderer.invoke("flow:pick-directory"),
   pickAgentExecutable: () => ipcRenderer.invoke("flow:pick-agent-executable"),
   setSettingsChrome: (frame, scheme) => ipcRenderer.invoke("flow:settings-chrome", frame, scheme),
+  applyProxy: settings => ipcRenderer.invoke("flow:apply-proxy", settings),
   listOrcaProjects: () => ipcRenderer.invoke("flow:list-orca-projects"),
   pickPreviewElement: (id, x, y, detail) => ipcRenderer.invoke("flow:pick-preview-element", id, x, y, detail),
   openInExplorer: (targetPath: string) => ipcRenderer.invoke("flow:open-in-explorer", targetPath),
