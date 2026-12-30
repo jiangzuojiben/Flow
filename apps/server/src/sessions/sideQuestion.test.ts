@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { messageRevision } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
+import { PluginAgentBridge } from "../plugins/agentBridge.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 
 let runtime: FlowServerHandle | undefined;
@@ -48,6 +49,7 @@ async function setup() {
 it("requires an explicit scope on the dedicated endpoint before invoking an adapter", async () => {
   const { server, ask, context, session, store } = await setup();
   const calls = vi.spyOn(MockAgentAdapter.prototype, "runTurn");
+  const openPlugins = vi.spyOn(PluginAgentBridge.prototype, "open");
   const post = (command: object) => fetch("http://127.0.0.1:" + server.port + "/api/command/scoped", {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(command),
   });
@@ -64,6 +66,8 @@ it("requires an explicit scope on the dedicated endpoint before invoking an adap
   expect(valid.status).toBe(200);
   expect(await valid.json()).toMatchObject({ ok: true });
   expect(calls).toHaveBeenCalledOnce();
+  expect(openPlugins).not.toHaveBeenCalled();
+  expect(calls.mock.calls[0][0].pluginMcp).toBeUndefined();
   expect(calls.mock.calls[0][0].prompt).not.toMatch(/前文|样本18|后文/);
 });
 

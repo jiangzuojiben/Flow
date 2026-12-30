@@ -17,11 +17,15 @@ function contains(root: string, path: string) {
   return !isAbsolute(suffix) && suffix !== ".." && !suffix.startsWith(".." + sep);
 }
 
-export function current(state: AppStateSnapshot, cwd = process.cwd(), inherited = process.env.FLOW_WORKTREE_ID) {
+export function optionalCurrent(state: AppStateSnapshot, cwd = process.cwd(), inherited = process.env.FLOW_WORKTREE_ID) {
   const matches = state.worktrees.filter(w => contains(w.path, cwd)).sort((a, b) => b.path.length - a.path.length);
   if (matches.length) return only(matches.filter(w => w.path.length === matches[0].path.length), "工作区", cwd);
-  const fromTerminal = state.worktrees.find(w => w.id === inherited);
-  if (fromTerminal) return fromTerminal;
+  return state.worktrees.find(w => w.id === inherited);
+}
+
+export function current(state: AppStateSnapshot, cwd = process.cwd(), inherited = process.env.FLOW_WORKTREE_ID) {
+  const tree = optionalCurrent(state, cwd, inherited);
+  if (tree) return tree;
   throw new CliError("no_current_workspace", "当前目录不属于 Flow 工作区。请指定 --worktree、--project 或先运行 flow repo add .");
 }
 

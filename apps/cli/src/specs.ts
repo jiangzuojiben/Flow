@@ -32,6 +32,11 @@ export const selectors: Record<string, string> = {
 };
 
 const positions: Partial<Record<Method, string[]>> = {
+  "plugin.catalog.inspect": ["source"], "plugin.catalog.add": ["source"], "plugin.catalog.remove": ["id"],
+  "plugin.inspect": ["path"], "plugin.install": ["path"], "plugin.uninstall": ["id"],
+  "plugin.enable": ["id"], "plugin.disable": ["id"], "plugin.settings": ["id"],
+  "plugin.login": ["id"], "plugin.cancelLogin": ["id"], "plugin.disconnect": ["id"],
+  "plugin.refresh": ["id"], "plugin.tools": ["id"], "plugin.logs": ["id"], "plugin.call": ["id", "tool"],
   "files.create": ["path"], "files.mkdir": ["path"], "files.rename": ["path", "name"],
   "files.check": ["path", "version"], "terminal.resize": ["terminal", "cols", "rows"],
   "worktree.switchBranch": ["branch"], "worktree.compare": ["source"], "worktree.stage": ["path"],
@@ -66,6 +71,10 @@ const launch = "agent surface model effort fast no-fast bot policy confirm-full-
 const prompt = "prompt prompt-file stdin images image native-questions sample-suggestion wait stream";
 const filter = "limit " + wt;
 const custom = [
+  spec("plugin create", "在指定目录创建一个可运行的本地插件，不覆盖清单", "path id name", "path",
+    "flow plugin create ./prop-brief --name 道具简报"),
+  spec("plugin validate", "离线校验 flow-plugin.json，显示清单与指纹", "path", "path"),
+  spec("plugin update", "从原目录或已保存的插件源检查更新，传入 --approve 后应用", "id approve", "id"),
   spec("version", "显示 CLI 版本"),
   spec("cli path", "显示 Flow 命令的完整路径"),
   spec("cli status", "检查 Flow 命令与用户 PATH"),
@@ -196,6 +205,7 @@ for (const path of Object.keys(lists) as (keyof typeof lists)[]) {
 }
 
 export const aliases: Record<string, string> = {
+  "plugin catalog rm": "plugin catalog remove", "plugin check": "plugin validate",
   "diagnostics memory": "system memory",
   "orchestration run-list": "orchestration list", "orchestration run-show": "orchestration show",
   "orchestration gate-list": "gate list",

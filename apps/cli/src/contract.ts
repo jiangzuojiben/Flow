@@ -34,6 +34,7 @@ export function validateCommand(command: unknown, method: Method): asserts comma
 
 // A destructive path has the same guard whether invoked by alias, direct verb or RPC.
 const confirmed = new Set<Method>([
+  "plugin.uninstall", "plugin.disconnect", "plugin.catalog.remove",
   "project.remove", "project.flow.apply", "worktree.remove", "session.delete", "session.rewind", "terminal.close",
   "plan.delete", "workflow.delete", "bot.delete", "team.room.delete", "team.hub.disconnect",
   "ticket.split.publish", "ticket.create",
@@ -43,8 +44,9 @@ const confirmed = new Set<Method>([
 ]);
 export function needsConfirmation(method: Method, command?: FlowCommand) {
   if (confirmed.has(method)) return true;
-  if (!command) return method === "review.notes" || method === "team.tasks.control" || method === "session.queue";
+  if (!command) return method === "review.notes" || method === "team.tasks.control" || method === "session.queue" || method === "plugin.settings";
   switch (command.type) {
+    case "plugin.settings": return command.region !== undefined;
     case "review.notes": return command.operation.action === "remove";
     case "team.tasks.control": return ["cancel", "stop"].includes(command.command.action);
     case "session.queue": {

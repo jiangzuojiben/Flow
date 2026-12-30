@@ -33,3 +33,5 @@ export * from "./taskDispatch.ts";
 export * from "./integration.ts";
 export * from "./delivery.ts";
 export * from "./projectSpace.ts";
+export type * from "./plugins.js";
+export * from "./meshy.ts";

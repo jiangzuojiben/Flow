@@ -1,4 +1,4 @@
-import type { SessionToolEvent } from "@flow/shared";
+import { meshyActions, type SessionToolEvent } from "@flow/shared";
 
 const names: Record<string, string> = {
   shell: "运行命令", file_change: "更改文件", write_file: "写入文件", list_workspace: "浏览工作区",
@@ -8,13 +8,21 @@ const names: Record<string, string> = {
   Read: "读取", Write: "写入", Edit: "编辑", MultiEdit: "编辑", Bash: "运行命令",
 };
 
+function describeTool(tool: SessionToolEvent, includeSummary: boolean) {
+  const action = tool.name.startsWith("mcp__flow_plugins__meshy__") ? tool.name.slice("mcp__flow_plugins__meshy__".length)
+    : ["mcp_tool_call", "mcpToolCall"].includes(tool.name) && tool.summary.startsWith("flow_plugins · meshy__")
+      ? tool.summary.slice("flow_plugins · meshy__".length) : undefined;
+  if (action && Object.hasOwn(meshyActions, action)) return "Meshy 3D · " + meshyActions[action as keyof typeof meshyActions];
+  const label = Object.hasOwn(names, tool.name) ? names[tool.name] : tool.name;
+  return includeSummary && tool.summary && label !== tool.summary ? label + " · " + tool.summary : label;
+}
+
 export function toolLabel(tool: SessionToolEvent) {
-  return Object.hasOwn(names, tool.name) ? names[tool.name] : tool.name;
+  return describeTool(tool, false);
 }
 
 export function toolSummary(tool: SessionToolEvent) {
-  const label = toolLabel(tool);
-  return tool.summary && label !== tool.summary ? label + " · " + tool.summary : label;
+  return describeTool(tool, true);
 }
 
 // Keep navigation in display order, including long-running commands that

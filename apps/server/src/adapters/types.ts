@@ -20,6 +20,8 @@ export interface TaskAssignment {
 }
 
 export interface AgentTurnRequest {
+  /** Short-lived tools for a direct, user-initiated chat only. */
+  pluginMcp?: import("../plugins/agentBridge.js").PluginMcp;
   sessionId: string;
   providerId: AgentProviderId;
   model?: string;

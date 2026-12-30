@@ -8,6 +8,7 @@ import type {
   CliReturnWarning,
   FlowCommand,
   FlowCommandResultMap,
+  PluginConsent,
   SessionMessageRecord,
   SessionSurfaceMode,
   TeamRoomMessageRecord,
@@ -96,6 +97,8 @@ export interface FlowUiState {
   serverUrl: string;
   connected: boolean;
   connectionId?: string;
+  pluginRevision: number;
+  pluginConfirmations: PluginConsent[];
   snapshot: AppStateSnapshot;
   // The UI snapshot can also receive partial HTTP acknowledgements. Only the
   // current socket's initial state.snapshot can establish live capabilities.
@@ -158,6 +161,8 @@ const EMPTY_SNAPSHOT: AppStateSnapshot = {
 export const useFlowStore = create<FlowUiState>((set, get) => ({
   serverUrl: "http://127.0.0.1:4317",
   connected: false,
+  pluginRevision: 0,
+  pluginConfirmations: [],
   snapshot: EMPTY_SNAPSHOT,
   activeNav: "workspace",
   selectedProjectId: null,
@@ -208,7 +213,13 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         if (ws !== activeSocket || ws.readyState !== WebSocket.OPEN) return;
         try {
           const msg = JSON.parse(String(ev.data)) as WsServerMessage;
-          if (msg.kind === "files.changed") {
+          if (msg.kind === "plugin.changed") {
+            set(s => ({ pluginRevision: s.pluginRevision + 1 }));
+          } else if (msg.kind === "plugin.confirm" && window.flowDesktop) {
+            set(s => ({ pluginConfirmations: [...s.pluginConfirmations, msg.request] }));
+          } else if (msg.kind === "plugin.dismiss") {
+            set(s => ({ pluginConfirmations: s.pluginConfirmations.filter(request => request.id !== msg.id) }));
+          } else if (msg.kind === "files.changed") {
             invalidateFiles(msg.worktreeId);
           } else if (msg.kind === "state.snapshot" || msg.kind === "domain.event") {
             if (msg.kind === "domain.event" && !get().socketSnapshot) return;
@@ -313,6 +324,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
         set(({ snapshot }) => ({
           connected: false,
           connectionId: undefined,
+          pluginConfirmations: [],
           socketSnapshot: undefined,
           snapshot: { ...snapshot, agentSessions: snapshot.agentSessions.map(session =>
             session.contextUsage ? { ...session, contextUsage: undefined } : session) },
@@ -384,7 +396,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       if (cmd.type === "session.fork" && get().snapshot.agentSessions.some(s => s.id === cmd.sessionId && s.providerId === "codex"))
         throw new Error("未收到分叉结果。Codex 可能已创建副本，请先核对会话历史中的最后一轮回答。重新点击分叉会先检查上次请求。");
       const message = "无法连接本地运行时，请稍后重试。";
-      if ((localGitError || panelQuery) && !signal?.aborted) throw new Error(message);
+      if ((localGitError || panelQuery || cmd.type.startsWith("plugin.")) && !signal?.aborted) throw new Error(message);
       const localFileError = ["files.list", "files.find", "files.read", "files.search", "files.check", "files.checkOpen", "files.symbols"].includes(cmd.type);
       if (!localFileError && !localUiArtifactError && cmd.type !== "review.notes" && cmd.type !== "terminal.shells" && cmd.type !== "services.list" && cmd.type !== "agents.discover" && cmd.type !== "system.preflight" && !signal?.aborted) {
         set({ lastError: message, surfaceError: null });
@@ -402,7 +414,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
     if (!res.ok || !payload.ok || payload.result === undefined) {
       if (cmd.type === "session.fork" && payload.forkReview) throw new ForkReviewRequired(payload.forkReview);
       const errMsg = payload.error || `Command ${cmd.type} failed (${res.status})`;
-      if (panelQuery) throw new Error(errMsg);
+      if (panelQuery || cmd.type.startsWith("plugin.")) throw new Error(errMsg);
       if (cmd.type === "session.fork" && payload.code === "history-fork") throw new HistoryForkRequired(errMsg);
       if (cmd.type === "session.rewind" || cmd.type === "session.rewind.preview") throw new Error(errMsg);
       if (cmd.type === "terminal.create" && payload.code === TerminalShellError.code) throw new TerminalShellError(errMsg);

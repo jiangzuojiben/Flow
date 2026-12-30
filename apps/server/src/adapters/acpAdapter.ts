@@ -13,6 +13,7 @@ import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
 import { acpInitialize, agyVariant, effortOption, readCatalog, valuesOf } from "./acpCatalog.js";
 import { setTimeout as pause } from "node:timers/promises";
 import { planActivity } from "./turnActivity.js";
+import { acpMcp } from "../plugins/agentBridge.js";
 
 type ConfigValues = Partial<Record<AgentPermission, string>>;
 const permissionValues: Partial<Record<AgentProviderId, ConfigValues>> = {
@@ -351,7 +352,7 @@ export class CatalogAdapter implements AgentAdapter {
       this.settings.observeImageInput(this.providerId, revision, imagesAllowed);
       if (req.images?.length && !imagesAllowed)
         throw new Error("此 CLI 版本不支持图片，请移除附件");
-      const common = { cwd: req.cwd, mcpServers: [] };
+      const common = { cwd: req.cwd, mcpServers: acpMcp(req.pluginMcp) };
       const resume = record(capabilities.sessionCapabilities).resume != null;
       const preferResume = ["antigravity", "dsh", "droid"].includes(req.providerId);
       if (sessionId && !resume && !capabilities.loadSession)

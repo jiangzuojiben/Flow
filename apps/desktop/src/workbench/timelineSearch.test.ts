@@ -71,6 +71,20 @@ describe("in-conversation search", () => {
     expect(originalQuery(messageOrigin(owner, "session", file), file)).toBe("memo.txt");
   });
 
+  it("finds Meshy actions by the displayed label for both MCP formats", () => {
+    const messages = [reply("", "m", [
+      { id: "claude", name: "mcp__flow_plugins__meshy__get_balance", summary: "opaque input", status: "done" },
+      { id: "codex", name: "mcpToolCall", summary: "flow_plugins · meshy__get_balance", status: "done" },
+      { id: "other", name: "mcp_tool_call", summary: "other · meshy__get_balance", status: "done" },
+    ])];
+    const hits = timelineSearch("Meshy 3D · 查询余额")(messages);
+    expect(hits.total).toBe(2);
+    expect(hits.at(0)).toMatchObject({ part: "summary", toolId: "claude" });
+    expect(hits.at(1)).toMatchObject({ part: "summary", toolId: "codex" });
+    expect(timelineSearch("opaque input")(messages).total).toBe(0);
+    expect(timelineSearch("meshy__get_balance")(messages).at(0)?.toolId).toBe("other");
+  });
+
   it("indexes only public fields in display order and keeps the active tool across regrouping", () => {
     const tools: SessionToolEvent[] = [
       { id: "running", name: "shell", summary: "run QFAIL-709", status: "running" },

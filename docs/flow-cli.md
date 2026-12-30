@@ -96,6 +96,12 @@ flow browser wait --timeout 10
 - `file open` 和 `file open-changed` 默认在后台打开标签，加 `--focus` 会切换到新标签。批量打开支持 `edit`、`diff` 和 `both`，默认处理前 50 个文件，可用 `--limit` 指定 1 至 200。`file diff <路径> --focus` 在工作台打开该文件的改动。
 - 浏览器命令使用 `browser list` 返回的标签 ID。`flow browser switch <标签ID>` 切换到指定标签页。省略 ID 时使用当前打开的浏览器标签。`flow browser screenshot <标签ID> --output .\page.png` 保存截图，目标文件必须尚未存在。`back`、`forward`、`reload` 和 `close` 使用同一个 ID。
 
+## 插件
+
+`flow plugin list --json` 查看插件、站点与连接状态。用 `flow plugin tools meshy --json` 查看当前可用工具，再运行 `flow plugin call meshy get_balance --json` 验证余额查询。API Key 只在桌面设置中填写。
+
+文件操作支持 `--worktree`。生成、文件传输和外部工具请求需在已连接的 Flow 桌面端逐次确认。调用超时先用 `flow plugin logs meshy --json` 和 `list_tasks` 核查已有任务。安装、更新和权限控制见[插件指南](plugins.md)。
+
 ## 任务和协作
 
 `flow ticket list`、`flow plan list`、`flow workflow list`、`flow bot list`、`flow room list`、`flow pipeline list` 和 `flow gate list` 可查看工作台中的记录。使用 `flow <命令组> --help` 查看创建、更新和执行选项。

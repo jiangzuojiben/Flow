@@ -1,0 +1,23 @@
+{
+  "catalogVersion": 1,
+  "name": "Flow 建模工具示例",
+  "plugins": [
+    {
+      "manifestVersion": 1,
+      "execution": "declarative",
+      "id": "asset-review",
+      "name": "模型验收清单",
+      "version": "1.0.0",
+      "description": "根据交付平台和模型文件整理验收步骤。只生成文字。",
+      "contributes": {
+        "prompts": [
+          {
+            "name": "review",
+            "description": "为指定平台生成 3D 模型验收步骤。",
+            "template": "在 {{platform}} 中导入 {{file}}。先确认尺寸、朝向和轴心，再检查面数、法线、UV 接缝、材质与透明区域，最后记录运行时内存与加载耗时。"
+          }
+        ]
+      }
+    }
+  ]
+}
