@@ -85,6 +85,7 @@ import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory
 import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
 import type { IntegrationCommand, IntegrationResults } from "./integration.js";
 import type { DeliveryCommand, DeliveryResults } from "./delivery.js";
+import type { PluginCommand, PluginConsent, PluginResults } from "./plugins.js";
 import type { FlowConfigFile, ProjectConfig, WorktreeSetup } from "./projectSpace.js";
 
 export type FlowPreviewFile = Pick<FlowConfigFile, "relativePath" | "contentHash"> & {
@@ -223,6 +224,7 @@ export type FlowCommand =
   | { type: "desktop.request"; worktreeId: string; request: DesktopRequest }
   | IntegrationCommand
   | DeliveryCommand
+  | PluginCommand
   | { type: "team.tasks.start"; plan: DispatchPlan }
   | { type: "team.tasks.control"; command: DispatchControl }
   | { type: "team.tasks.get"; runId: string }
@@ -1112,7 +1114,7 @@ export type MainPreviewStopResult =
   | { status: "stopped"; projectId: string; restoredBranch?: string; restoredHead: string }
   | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
 
-export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
+export type FlowCommandResultMap = IntegrationResults & DeliveryResults & PluginResults & {
   "desktop.request": DesktopResult;
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
@@ -1321,6 +1323,7 @@ export type PlanExportResponse = {
 
 // WebSocket Client -> Server Messages
 export type WsClientMessage =
+  | { kind: "plugin.answer"; id: string; allow: boolean }
   | { kind: "desktop.ready"; activeWorktreeId?: string }
   | { kind: "desktop.response"; id: string; result?: DesktopResult; error?: string }
   | { kind: "ping" }
@@ -1332,6 +1335,9 @@ export type WsClientMessage =
 
 // WebSocket Server -> Client Messages
 export type WsServerMessage =
+  | { kind: "plugin.confirm"; request: PluginConsent }
+  | { kind: "plugin.dismiss"; id: string }
+  | { kind: "plugin.changed" }
   | { kind: "events.updated" }
   | ({ kind: "turn.snapshot" } & FlowCommandResultMap["session.turn"])
   | { kind: "desktop.request"; id: string; worktreeId: string; request: DesktopNavigation }

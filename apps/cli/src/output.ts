@@ -7,6 +7,7 @@ import { aliases, globals, registry, type Spec } from "./specs.js";
 import { objectValue } from "./errors.js";
 
 const groups: Record<string, string> = {
+  plugin: "插件、Meshy 连接与工具调用",
   cli: "命令行位置与用户 PATH",
   project: "项目和本地文件夹", worktree: "工作区、Git、预览与合并", agent: "智能体、聊天和原生 CLI",
   agents: "模型、偏好与配额接口", terminal: "终端、输入输出和等待", session: "会话接口、分叉和回退",
@@ -18,6 +19,12 @@ const groups: Record<string, string> = {
 };
 
 const guidance: Record<string, string> = {
+  "plugin call": "先用 flow plugin tools <插件> --json 查看参数。传输本地文件请指定 --worktree。\n" +
+    "示例  flow plugin call meshy get_balance --json\n" +
+    "付费与传输操作需在 Flow 桌面端逐次确认。超时请先查任务和调用记录，避免重复扣费。",
+  "plugin install": "先运行 flow plugin inspect <目录或 catalog: 引用> --json，核对清单和权限后传 --approve <fingerprint>。",
+  "plugin catalog add": "先用 flow plugin catalog inspect <目录或 HTTPS 地址> --json 检查插件源，再指定 --approve <fingerprint>。",
+  "plugin settings": "切换 Meshy 站点会移除原凭据，需要 --yes。禁用工具用 --blocked-tools 指定 JSON 数组。",
   "agent launch": "聊天用 --surface chat，原生 CLI 用 --surface terminal。--focus 在桌面端打开。\n" +
     "聊天输入可用 --prompt、--prompt-file 或 --stdin，图片可用 --image <文件> 或 --images <JSON 数组>。",
   "agent send": "会话忙碌时自动排队。--queue 追加待发消息，--now 向支持补充输入的回合发送。\n" +

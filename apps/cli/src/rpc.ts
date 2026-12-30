@@ -3,7 +3,7 @@ import { readText } from "./args.js";
 import { kebab, schemas, validateCommand, type Method } from "./contract.js";
 import type { Runtime } from "./client.js";
 import { check, jsonValue, objectValue } from "./errors.js";
-import { project, session, terminal, worktree } from "./selectors.js";
+import { optionalCurrent, project, session, terminal, worktree } from "./selectors.js";
 import { selectors } from "./specs.js";
 
 /** The explicit rpc form uses exact field names. Native verbs also resolve the caller's workspace. */
@@ -39,6 +39,15 @@ export async function invoke(runtime: Runtime, method: Method) {
   if (method === "project.import" && typeof command.repoPath === "string") {
     check(command.repoPath.trim(), "项目路径不能为空。");
     command.repoPath = resolve(command.repoPath);
+  }
+  if ((method === "plugin.inspect" || method === "plugin.install") && typeof command.path === "string" &&
+    command.path.trim() && !command.path.startsWith("catalog:"))
+    command.path = resolve(command.path);
+  if ((method === "plugin.catalog.inspect" || method === "plugin.catalog.add") && typeof command.source === "string" &&
+    command.source.trim() && !/^https?:/i.test(command.source)) command.source = resolve(command.source);
+  if (method === "plugin.call" && !Object.hasOwn(command, "worktreeId") && !args.path.startsWith("rpc ")) {
+    const tree = optionalCurrent(await runtime.state());
+    if (tree) command.worktreeId = tree.id;
   }
   validateCommand(command, method);
   return runtime.command(command);

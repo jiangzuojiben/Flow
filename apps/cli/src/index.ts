@@ -12,6 +12,7 @@ import { browser, records } from "./team.js";
 import { events, open, serve, status } from "./system.js";
 import { installation } from "./installation.js";
 import { manageSkill } from "./skills.js";
+import { localPlugin, updatePlugin } from "./plugins.js";
 import { stripVTControlCharacters } from "node:util";
 
 async function run(args: Args): Promise<unknown> {
@@ -19,6 +20,7 @@ async function run(args: Args): Promise<unknown> {
   if (args.path === "version" || args.bool("version")) return version;
   if (args.path.startsWith("cli ")) return installation(args);
   switch (args.path) {
+    case "plugin create": case "plugin validate": return localPlugin(args);
     case "agent-context": return discovery();
     case "completion": return completion(args.require("shell"));
     case "skills list": return { skills: ["flow-cli"] };
@@ -34,6 +36,7 @@ async function run(args: Args): Promise<unknown> {
     }
   }
   const runtime = new Runtime(args);
+  if (args.path === "plugin update") return updatePlugin(runtime);
   if (args.spec?.method) return invoke(runtime, args.spec.method);
   switch (args.path) {
     case "status": return status(runtime);

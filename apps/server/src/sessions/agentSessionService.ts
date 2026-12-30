@@ -129,6 +129,8 @@ export function resolveIsolatedAutoPolicy(settings: AgentSettings, providerId: A
 }
 
 export interface SessionServiceEvents {
+  openPlugins?: (session: AgentSessionRecord, signal: AbortSignal, saved: (path: string) => void) =>
+    import("../plugins/agentBridge.js").PluginLease | undefined;
   assertAgentStart?: (worktreeId: string, policy: AgentPermission) => void;
   onTurnChanged: () => void;
   onStreamEvent: (sessionId: string, messageId: string, event: AgentStreamEvent, revision?: number) => void;
@@ -785,6 +787,13 @@ export class AgentSessionService {
         controller.signal.throwIfAborted();
         publish({ type: "turn_progress", progress: startup });
       }
+      const plugins = !bot && !assignment ? this.events.openPlugins?.(currentSession, controller.signal, path => {
+        const tool: SessionToolEvent = {
+          id: randomUUID(), name: "file_change", summary: path, status: "done", files: [{ path, action: "add" }],
+        };
+        toolMap.set(tool.id, tool);
+        publish({ type: "tool_activity", tool });
+      }) : undefined;
       return adapter.runTurn(
         {
           sessionId,
@@ -792,7 +801,8 @@ export class AgentSessionService {
           model: currentSession.model,
           effort: currentSession.effort,
           ...(currentSession.fast !== undefined ? { fast: currentSession.fast } : {}),
-          systemPrompt,
+          systemPrompt: plugins ? [systemPrompt, plugins.mcp.instructions].filter(Boolean).join("\n\n") : systemPrompt,
+          ...(plugins && { pluginMcp: plugins.mcp }),
           interactiveChat: !bot || !!assignment,
           nativeQuestions: options.nativeQuestions && !assignment && !bot && !queued,
           sampleSuggestion: options.sampleSuggestion && !assignment && !bot && !queued,
@@ -873,7 +883,7 @@ export class AgentSessionService {
           publish(ev);
         },
         controller.signal
-      );
+      ).finally(() => plugins?.release());
     };
     const done = run()
       .finally(async () => {

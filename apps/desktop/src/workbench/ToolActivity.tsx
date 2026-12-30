@@ -3,7 +3,7 @@ import {
   Check, CircleAlert, ExternalLink, FileCode, GitCompare, ImageOff, Images,
   ListChecks, LoaderCircle, Plus, Terminal, Wrench,
 } from "lucide-react";
-import type { ChatImage, SessionToolEvent, UiReviewItemRecord, WorktreeRecord } from "@flow/shared";
+import { meshyActions, type ChatImage, type SessionToolEvent, type UiReviewItemRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useTicketReview } from "../components/teamwork/TicketReview";
 import { UiGalleryLightbox, type UiVisualFrame } from "../components/ui-review/UiVisualReviewStage";
@@ -114,6 +114,10 @@ export function activityState(expanded: Set<string>, messageId: string) {
 export type Details = ReturnType<typeof activityState>;
 
 export function toolLabel(tool: SessionToolEvent) {
+  const action = tool.name.startsWith("mcp__flow_plugins__meshy__") ? tool.name.slice("mcp__flow_plugins__meshy__".length)
+    : ["mcp_tool_call", "mcpToolCall"].includes(tool.name) && tool.summary.startsWith("flow_plugins · meshy__")
+      ? tool.summary.slice("flow_plugins · meshy__".length) : undefined;
+  if (action && Object.hasOwn(meshyActions, action)) return "Meshy 3D · " + meshyActions[action as keyof typeof meshyActions];
   return Object.hasOwn(names, tool.name) ? names[tool.name] : tool.name;
 }
 
@@ -123,7 +127,8 @@ function Tool({ tool, wt, details }: { tool: SessionToolEvent; wt?: Checkout; de
     tool.files?.length || ["read", "Read", "edit", "Edit"].includes(tool.name) ? FileCode : Wrench;
   return <details className="activity-detail" data-tool-state={tool.status} {...details("tool:" + tool.id)}>
     <summary>
-      <Icon size={13}/><span className="truncate" title={tool.summary}>{label}{tool.summary && label !== tool.summary && " · " + tool.summary}</span>
+      <Icon size={13}/><span className="truncate" title={tool.summary}>{label}{tool.summary && label !== tool.summary &&
+        !label.startsWith("Meshy 3D · ") && " · " + tool.summary}</span>
       {tool.status === "running" ? <span className="tool-running" role="img" aria-label="进行中"/> :
         tool.status === "error" ? <CircleAlert className="danger" size={13}/> : <Check size={13}/>}
     </summary>

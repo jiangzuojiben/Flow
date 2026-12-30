@@ -143,6 +143,14 @@ Flow 的目录包含 46 个本机智能体和单独列出的 Flow Mock。支持�
 
 环境变量仅用于相应智能体的子进程。值保存在本机 Flow 数据目录的 SQLite 数据库中，未单独加密。设置页只显示变量名。不要把密钥放在启动参数中，优先使用各 CLI 自己的登录方式。仅运行可信程序，程序本身仍可访问其进程环境。
 
+### 插件与 Meshy 3D
+
+在「设置 → 插件」启用 Meshy 3D，选择国际站或中国站，登录账号或填写 API Key。先在「工具台」运行 `get_balance` 测试连接，也可点「在对话中试用」创建一份只查询额度的聊天草稿。Flow 不会自动发送草稿。
+
+在支持的 Codex、Claude Code 或 ACP 聊天中，可以让智能体先规划建模、说明费用，再按任务进度下载到当前工作区。生成、上传、下载和第三方工具均需在桌面逐次确认。下载默认保存在 `assets/meshy/`，GLB 可用 Flow 自带的 3D 查看器预览。
+
+也可以从文件夹安装声明式插件，或在「插件源」中检查本地与 HTTPS 清单。[插件使用与开发指南](docs/plugins.md)包含权限说明、CLI、示例和离线验证步骤。
+
 ### 从本机 Orca 添加项目
 
 保持 Orca 运行，在欢迎页、应用菜单或「项目」旁的「＋」选择「从 Orca 添加项目」。Flow 此时才会调用本机的 `orca repo list --environment local --json`。窗口只接收项目名、路径和目录是否可用。隐藏项目和远程项目会被过滤，已添加或找不到目录的项目不能重复选择。
@@ -326,6 +334,7 @@ node scripts/start-check.mjs --dev
 node scripts/services-check.mjs
 npm run test:desktop
 npm run test:agents
+npm run test:plugins
 node scripts/appearance-check.mjs
 node scripts/context-usage-check.mjs
 node scripts/workspace-list-check.mjs

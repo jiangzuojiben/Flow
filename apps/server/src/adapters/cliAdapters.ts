@@ -13,6 +13,7 @@ import { CatalogAdapter } from "./acpAdapter.js";
 import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
+import { claudeMcp, codexMcp } from "../plugins/agentBridge.js";
 import { forkCodex } from "./codexFork.js";
 import { forkClaude } from "./claudeFork.js";
 import { ClaudeContext } from "./contextUsage.js";
@@ -354,7 +355,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
         outputText += (outputText ? "\n" : "") + line;
         onEvent({ type: "text_delta", text: line + "\n" });
       },
-    }));
+    }), process.platform, claudeMcp(req.pluginMcp, program.env));
 
     const durationMs = Date.now() - start;
     if (exitCode !== 0 || failure) {
@@ -421,7 +422,7 @@ export class CodexCliAdapter implements AgentAdapter {
     const start = Date.now();
     const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
     // Sandbox and approval flags belong to exec, before the optional resume subcommand.
-    const args = [...program.base, "exec", ...program.custom, ...program.permissions];
+    const args = [...program.base, "exec", ...program.custom, ...codexMcp(req.pluginMcp, program.env), ...program.permissions];
     if (req.providerSessionId) args.push("resume");
     for (const image of paths) args.push("--image", image);
     args.push("--json", "--skip-git-repo-check");

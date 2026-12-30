@@ -118,7 +118,8 @@ export class Runtime {
     if (!health.cliProtocol && (["terminal.send", "terminal.read", "terminal.rename", "terminal.resize", "session.turn", "desktop.request"].includes(command.type)
       || command.type === "session.create" && command.initialPrompt))
       throw new CliError("runtime_outdated", "当前服务缺少这个接口，请使用同版本的 Flow 服务。");
-    const response = await this.fetch("/api/command", command);
+    const response = await this.fetch("/api/command", command, command.type === "plugin.call" ? 420_000 :
+      command.type === "plugin.refresh" ? 180_000 : undefined);
     if (response.ok !== true) throw new CliError("command_failed", "Flow 未确认操作成功。");
     this.snapshot = undefined;
     return response.result as FlowCommandResultMap[C["type"]];

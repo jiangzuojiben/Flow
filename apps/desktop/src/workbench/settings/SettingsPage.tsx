@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft, Bot, CalendarClock, Check, ChevronRight, CircleUserRound,
-  ClipboardCheck, Ellipsis, FileStack, Folder, Folders, GitBranch, Globe, Keyboard, LayoutGrid, MessageSquare,
+  ClipboardCheck, Ellipsis, FileStack, Folder, Folders, GitBranch, Globe, Keyboard, MessageSquare,
   Network, Search, Server, Settings2, Sparkles, SquareTerminal, X,
 } from "lucide-react";
 import { AGENT_CATALOG, agentNames, type AgentProviderId } from "@flow/shared";
@@ -20,6 +20,7 @@ import { ShortcutSettings } from "./ShortcutSettings";
 import { AgentsPage, ToggleRow, type AgentFocus } from "./AgentsPage";
 import { AppearancePage, FontRow, SizeRow } from "./AppearancePage";
 import { ProxyPage } from "./ProxyPage";
+import { PluginsPage } from "../plugins/PluginsPage";
 import { DraftReadWarning, DraftWarning } from "../DraftWarning";
 import { useDraftStatus } from "../promptDrafts";
 import { pages, type Page } from "./pages";
@@ -211,6 +212,7 @@ export function SettingsPage({ target, initialPage }: { target?: AgentProviderId
             <header className="pref-intro"><h1>{title}</h1>{page === "agents" && <p>管理智能体、默认项与命令</p>}{page === "proxy" && <p>管理全局网络代理、回环绕过与连通性测试</p>}</header>
             {page === "agents" ? <AgentsPage focus={focus}/> : page === "appearance" ? <AppearancePage/> :
               page === "proxy" ? <ProxyPage/> :
+              page === "plugins" ? <PluginsPage openAgents={() => go("agents")}/> :
               page === "shortcuts" ? <ShortcutSettings openChat={() => go("chat")}/> : page === "checklist" ?
               <div className="pref-card">
                 <LinkRow icon={<Sparkles/>} name="运行首次设置引导" detail="按步骤配置外观、智能体、终端与首个项目"
@@ -306,18 +308,6 @@ function Preferences({ page, go, projectId }: {
         panel: defaults.panel, collapsed: [], botsHeight: undefined, rail: true, zoom: 1,
         terminalFont: defaults.terminalFont, chatFont: defaults.chatFont, floatingHeight: defaults.floatingHeight,
       })}/>
-    </>}
-    {page === "plugins" && <>
-      <div className="pref-row"><p>本机智能体集成可在聊天或终端中使用。选择一项可查看命令、管理权限或停用它。</p></div>
-      {installed.map(a => {
-        const chat = AGENT_CATALOG[a.providerId].chat === "acp" ? "ACP 聊天" : "原生聊天";
-        const capabilities = [a.supportsStructuredChat && chat, a.supportsInteractiveCli && "终端",
-          a.enabled === false && "已停用"].filter(Boolean).join(" · ");
-        return <LinkRow icon={<AgentIcon id={a.providerId}/>} key={a.providerId} name={a.displayName}
-          detail={capabilities} onClick={() => go("agents", a.providerId)}/>;
-      })}
-      <LinkRow name="查看所有可安装的智能体" icon={<LayoutGrid/>} onClick={() => go("agents",
-        snap.installedAgents.find(a => !a.installed)?.providerId)}/>
     </>}
     {page === "workspace" && <ToggleRow title="编辑器自动换行"
       value={prefs.wrapLines} onChange={wrapLines => configure({ wrapLines })}/>}

@@ -40,6 +40,9 @@ import { createServiceScanner } from "./services/localServices.js";
 import { runSystemPreflight } from "./system/preflight.js";
 import { CliRuntime, runtimeVersion } from "./system/cliRuntime.js";
 import { DesktopBridge } from "./system/desktopBridge.js";
+import { PluginAgentBridge } from "./plugins/agentBridge.js";
+import { PluginNetwork } from "./plugins/network.js";
+import { PluginService } from "./plugins/pluginService.js";
 import { ProxySettingsService } from "./system/proxySettings.js";
 import { TurnFeed } from "./system/turnFeed.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
@@ -67,6 +70,8 @@ export interface FlowServerOptions {
   dataDir: string;
   /** Only supplied in-process by the offline integration fixtures. */
   githubApi?: GithubApi;
+  /** In-process transport for offline plugin integration tests. */
+  pluginFetch?: typeof fetch;
   port?: number;
   host?: string;
 }
@@ -197,6 +202,18 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     broadcastState();
   });
   store.setNetworkProxyProvider(() => proxySettings.getSummary());
+  const plugins = new PluginService(store.db, {
+    changed: () => broadcastWs({ kind: "plugin.changed" }),
+    worktree: id => store.getWorktree(id),
+    assertWritable: id => { ensureGitIdle(id); integrations.assertWritable(id); },
+    filesChanged: id => {
+      indexes.invalidate(id);
+      broadcastWs({ kind: "files.changed", worktreeId: id });
+      refreshWorktree(id);
+    },
+    confirm: (request, signal) => desktop.confirmPlugin(request, signal),
+  }, new PluginNetwork(proxySettings, options.pluginFetch));
+  const pluginBridge = new PluginAgentBridge(plugins);
 
   const ptys = new PtySessionManager({
     onOutput: (terminalId, data) => {
@@ -250,6 +267,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   });
   const projectSpace = new ProjectSpaceService(store, workflows, teamwork);
   const sessions = new AgentSessionService(store, ptys, adapters, dataDir, {
+    openPlugins: (session, signal, saved) => pluginBridge.open(session, actualPort, signal, saved),
     assertAgentStart: (id, policy) => {
       ensureGitIdle(id);
       if (policy !== "plan_readonly") integrations.assertWritable(id);
@@ -431,6 +449,12 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
+      case "plugin.list": case "plugin.system": case "plugin.inspect": case "plugin.install":
+      case "plugin.catalog.list": case "plugin.catalog.inspect": case "plugin.catalog.add": case "plugin.catalog.remove":
+      case "plugin.uninstall": case "plugin.enable": case "plugin.disable": case "plugin.settings":
+      case "plugin.login": case "plugin.cancelLogin": case "plugin.disconnect": case "plugin.refresh":
+      case "plugin.tools": case "plugin.logs": case "plugin.call":
+        return await plugins.execute(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "desktop.request": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区。");
@@ -1563,6 +1587,32 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return;
       }
 
+      if (req.method === "POST" && ["/api/plugins/key", "/api/plugins/agent", "/api/plugins/image"].includes(url.pathname)) {
+        if (req.headers["content-type"]?.split(";")[0] !== "application/json") {
+          sendJson(res, 415, { ok: false, error: "需要 JSON 请求。" });
+          return;
+        }
+        const controller = new AbortController();
+        res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+        const signal = AbortSignal.any([shutdown.signal, controller.signal]);
+        let body: unknown;
+        try { body = await readJsonBody(req); }
+        catch { throw new Error("插件请求内容无效。"); }
+        if (url.pathname === "/api/plugins/image") {
+          const { bytes, type } = await plugins.preview(body, signal);
+          setCors(res);
+          res.writeHead(200, { "Content-Type": type, "Content-Length": bytes.length,
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" });
+          res.end(bytes);
+          return;
+        }
+        // Secrets never enter the CLI schema, snapshots or event journal.
+        const result = url.pathname === "/api/plugins/key" ? await plugins.connections.key(body, signal)
+          : await pluginBridge.handle(req.headers.authorization, body, signal);
+        sendJson(res, 200, { ok: true, result });
+        return;
+      }
+
       if (req.method === "POST" && url.pathname === "/api/command") {
         const cmd = await readJsonBody<FlowCommand>(req);
         const isClaim = cmd.type === "ticket.claim" || cmd.type === "ticket.claim.batch";
@@ -1571,6 +1621,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           cmd.type === "files.find" ||
           cmd.type === "files.search" ||
           cmd.type === "session.sideQuestion" ||
+          cmd.type === "plugin.call" || cmd.type === "plugin.refresh" || cmd.type.startsWith("plugin.catalog.") ||
           cmd.type === "ticket.verify.run" ||
           isClaim
             ? new AbortController()
@@ -1666,6 +1717,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       try {
         const msg = JSON.parse(String(raw)) as WsClientMessage;
         switch (msg.kind) {
+          case "plugin.answer":
+            desktop.answerPlugin(ws, msg.id, msg.allow);
+            break;
           case "desktop.ready":
             desktop.connect(ws, typeof msg.activeWorktreeId === "string" && store.getWorktree(msg.activeWorktreeId)
               ? msg.activeWorktreeId : undefined);
@@ -1741,6 +1795,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     close: async () => {
       closing = true;
       shutdown.abort(new Error("服务正在关闭"));
+      plugins.close();
       indexes.close();
       await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);

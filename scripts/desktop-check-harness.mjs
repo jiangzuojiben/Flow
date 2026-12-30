@@ -14,7 +14,7 @@ import { bindTestPort } from "./test-port.mjs";
 // Shared isolated harness for desktop E2E suites: real Electron renderer,
 // private user profile, temporary Git repository, offline-only provider guard,
 // and isolated local preview HTTP server.
-export async function withDesktopHarness({ failureName = "failure", githubApi, offlineAgents = false, cliProfile = false } = {}, run) {
+export async function withDesktopHarness({ failureName = "failure", githubApi, pluginFetch, offlineAgents = false, cliProfile = false } = {}, run) {
   const output = resolve("output/playwright");
   mkdirSync(output, { recursive: true });
   const dir = mkdtempSync(join(tmpdir(), "flow-window-check-"));
@@ -43,7 +43,7 @@ export async function withDesktopHarness({ failureName = "failure", githubApi, o
   const reservation = createServer();
   const port = await bindTestPort(reservation);
   await new Promise(resolve => reservation.close(resolve));
-  const server = await createFlowServer({ port, dataDir: join(dir, "runtime"), githubApi });
+  const server = await createFlowServer({ port, dataDir: join(dir, "runtime"), githubApi, pluginFetch });
   // The isolated Mock profile must not start quota polling for installed
   // providers on the host. Keep the live approval stream and agent picker.
   const { settings, approvals } = server.sessions.adapters;
@@ -56,13 +56,14 @@ export async function withDesktopHarness({ failureName = "failure", githubApi, o
   const win = process.platform === "win32";
   const offlineAgent = join(dir, win ? "Offline Agent.cmd" : "Offline Agent");
   if (offlineAgents) {
-    const script = resolve("scripts/fixtures/agent.mjs");
+    const script = resolve(offlineAgents === "plugins" ? "scripts/fixtures/plugin-agent.mjs" : "scripts/fixtures/agent.mjs");
     writeFileSync(offlineAgent, win
       ? `@echo off\r\nsetlocal DisableDelayedExpansion\r\n"${process.execPath}" "${script}" %*\r\n`
       : `#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`, { mode: 0o755 });
   }
   server.sessions.createSession = request => {
-    if (offlineAgents && request.surface === "chat" && ["codex", "antigravity"].includes(request.providerId)) {
+    const fixtures = offlineAgents === "plugins" ? ["antigravity", "claude"] : ["codex", "antigravity"];
+    if (offlineAgents && request.surface === "chat" && fixtures.includes(request.providerId)) {
       const agent = server.store.getSnapshot().installedAgents.find(a => a.providerId === request.providerId);
       assert.equal(agent.chatBinaryPath || agent.binaryPath, offlineAgent, "Only use the offline RPC fixtures");
     } else assert.equal(request.providerId, "mock", "Desktop checks must use Flow Mock");
