@@ -96,16 +96,10 @@ jobs:
             let shouldPublish = false;
             let publishLive = false;
 
-            if (context.eventName === 'push') {
-              tag = context.ref.replace(/^refs\/tags\//, '');
-              if (!semverTagRe.test(tag)) {
-                return core.setFailed(`Tag "${tag}" is not valid SemVer (expected vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N).`);
-              }
-              shouldPublish = true;
-              publishLive = false;
-            } else if (context.eventName === 'workflow_call') {
+            const explicitTag = (process.env.INPUT_TAG || '').trim();
+            if (context.eventName === 'workflow_call' || (explicitTag && !context.ref.startsWith('refs/tags/'))) {
               mode = 'auto-ship';
-              tag = (process.env.INPUT_TAG || '').trim();
+              tag = explicitTag;
               sha = (process.env.INPUT_SHA || context.sha).trim();
               if (!semverTagRe.test(tag)) {
                 return core.setFailed(`Invalid workflow_call tag "${tag}".`);
@@ -113,6 +107,13 @@ jobs:
               createTag = process.env.INPUT_CREATE_TAG === 'true';
               shouldPublish = true;
               publishLive = process.env.INPUT_PUBLISH === 'true';
+            } else if (context.eventName === 'push') {
+              tag = context.ref.replace(/^refs\/tags\//, '');
+              if (!semverTagRe.test(tag)) {
+                return core.setFailed(`Tag "${tag}" is not valid SemVer (expected vX.Y.Z or vX.Y.Z-(alpha|beta|rc).N).`);
+              }
+              shouldPublish = true;
+              publishLive = false;
             } else {
               mode = process.env.INPUT_MODE || 'dry-run';
               if (mode === 'dry-run') {

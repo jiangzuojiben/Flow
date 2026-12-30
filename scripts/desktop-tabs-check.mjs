@@ -144,6 +144,10 @@ export async function checkTabNavigation(page, shot, resize) {
   await current("开发");
   await resize(1460, 920);
   await keys.press("Control+w");
+  const confirmClose = page.getByRole("dialog", { name: "关闭已置顶标签页？" });
+  await confirmClose.waitFor();
+  await confirmClose.getByRole("button", { name: "关闭标签页" }).click();
+  await confirmClose.waitFor({ state: "hidden" });
   await current("需求");
   await keys.press("Control+Shift+t");
   await current("开发");

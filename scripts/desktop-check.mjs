@@ -212,7 +212,10 @@ async function runCoreSuite() {
     const session = snapshot().agentSessions[0];
     assert.equal(session.policy, "plan_readonly");
     assert.equal(session.providerId, "mock");
-    assert.match(await page.locator(".from-user .message-body").innerText(), /检查这段代码.*# Flow/s);
+    const userBody = await page.locator(".from-user .message-body").innerText();
+    assert.match(userBody, /README\.md/s);
+    assert.match(userBody, /检查这段代码/s);
+    assert.match(server.sessions.listMessages(session.id)[0]?.content ?? "", /检查这段代码.*# Flow/s);
     await page.locator(".message-images img").click();
     await dialog.locator(".image-preview").waitFor();
     await press("Escape");
@@ -722,7 +725,13 @@ async function runCollabWorkspacesSuite() {
     assert.equal(await composer.inputValue(), "保留在左侧窗格");
     await page.locator(".message-images img").waitFor();
 
-    for (const [section, name] of [["活动 · 需要你", "inbox"], ["任务 · 多方案评审", "plans"], ["自动化 · 工作流", "workflows"], ["团队协作", "teams"]]) {
+    await page.getByRole("button", { name: /^活动/ }).click();
+    await page.locator(".activity-list").waitFor();
+    await shot("inbox");
+    await button("工作区").click();
+    await composer.waitFor();
+
+    for (const [section, name] of [["任务 · 多方案评审", "plans"], ["自动化 · 工作流", "workflows"], ["团队协作", "teams"]]) {
       await button(section).click();
       await page.locator(".tab-bar").filter({ hasText: section }).waitFor();
       await page.locator(".feature-host > :not(.chat-empty)").first().waitFor();
@@ -829,11 +838,13 @@ async function runCollabWorkspacesSuite() {
     const background = snapshot().agentSessions.find(s => s.botId === bot.id);
     await server.executeCommand({ type: "session.send", sessionId: background.id, prompt: "后台检查完成" });
     await page.locator(".bot-main").filter({ hasText: "本地评审助手" }).locator(".message-dot").waitFor();
-    await button("活动 · 需要你").click();
-    await page.locator(".activity-row").filter({ hasText: "后台检查完成" }).waitFor();
+    await page.getByRole("button", { name: /^活动/ }).click();
+    await page.locator(".activity-item-btn").filter({ hasText: "后台检查完成" }).waitFor();
     await shot("activity");
-    await page.locator(".activity-row").filter({ hasText: "后台检查完成" }).click();
+    await page.locator(".activity-item-btn").filter({ hasText: "后台检查完成" }).click();
     await page.locator(".from-agent").filter({ hasText: "后台检查完成" }).waitFor();
+    await button("工作区").click();
+    await page.locator(".bot-main").filter({ hasText: "本地评审助手" }).waitFor();
     await count(page.locator(".bot-main").filter({ hasText: "本地评审助手" }).locator(".message-dot"), 0);
     await press("Control+/");
     await dialog.waitFor();
@@ -862,6 +873,12 @@ async function runCollabWorkspacesSuite() {
     await button("从 Orca 添加项目").click();
     await button("全选", dialog).click();
     await button("添加所选项目 (2)", dialog).click();
+    await page.getByRole("dialog", { name: "从 Orca 添加项目" }).waitFor({ state: "hidden" });
+    const flowConfigDialog = page.getByRole("dialog", { name: "导入 .flow 项目配置" });
+    if (await flowConfigDialog.waitFor({ state: "visible", timeout: 2000 }).then(() => true, () => false)) {
+      await press("Escape");
+      await flowConfigDialog.waitFor({ state: "hidden" });
+    }
     await dialog.waitFor({ state: "hidden" });
     await count(page.locator(".project-title"), 2);
     assert.deepEqual(snapshot().projects.map(p => p.name).sort(), ["Flow", "项目笔记"]);
