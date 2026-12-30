@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { Ajv } from "ajv";
 import { commandSchemas } from "./cli-schema.mjs";
@@ -116,11 +117,22 @@ describe("Flow CLI discovery", () => {
   it("protects destructive nested operations even through raw RPC", () => {
     const guarded = command => contract.needsConfirmation(command.type, command);
     expect(guarded({ type: "terminal.close" })).toBe(true);
+    expect(guarded({ type: "ticket.split.publish" })).toBe(true);
+    expect(guarded({ type: "ticket.create" })).toBe(true);
     expect(guarded({ type: "review.notes", operation: { action: "remove" } })).toBe(true);
     expect(guarded({ type: "review.notes", operation: { action: "list" } })).toBe(false);
     expect(guarded({ type: "session.queue", operation: { action: "sendNow", sendNow: { kind: "interrupt" } } })).toBe(true);
     expect(guarded({ type: "team.tasks.control", command: { action: "stop" } })).toBe(true);
     expect(guarded({ type: "team.tasks.control", command: { action: "pause" } })).toBe(false);
+  });
+
+  it("documents flow-tickets proposal cards in the shipped flow-cli skill", () => {
+    const skill = readFileSync(resolve(import.meta.dirname, "../apps/cli/skills/flow-cli/SKILL.md"), "utf8");
+    expect(skill).toContain("```flow-tickets");
+    expect(skill).toContain("flow ticket split publish");
+    expect(skill).toContain("--yes");
+    expect(specs.registry.get("ticket split publish")?.flags.yes).toBe("boolean");
+    expect(specs.registry.get("ticket create")?.flags.yes).toBe("boolean");
   });
 });
 
