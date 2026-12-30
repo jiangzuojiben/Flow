@@ -256,6 +256,11 @@ describe("ProxySettingsService", () => {
     const agentSettings = new AgentSettingsService(store.db, vi.fn(), proxyService);
     await agentSettings.refresh();
     await agentSettings.update({
+      kind: "profile",
+      id: "codex",
+      patch: { command: process.execPath },
+    });
+    await agentSettings.update({
       kind: "environment",
       id: "codex",
       name: "HTTPS_PROXY",
