@@ -1,6 +1,7 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { dirname, join, relative, resolve } from "node:path";
 import type { AgentCliHealth, AgentCliRelease, AgentProviderId } from "@flow/shared";
+import type { ProxySettingsService } from "../system/proxySettings.js";
 
 // Fixed distribution names. A program's name or its user-provided arguments
 // must never determine the URL, executable or upgrade command.
@@ -56,13 +57,12 @@ function newer(stable: string, installed: string) {
   return !!b[4];
 }
 
-async function latest(name: string, signal: AbortSignal) {
-  const url = "https://registry.npmjs.org/" + encodeURIComponent(name).replace(/^%40/, "@") + "/latest";
-  const response = await fetch(url, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(7000)]), credentials: "omit", redirect: "error",
-  });
+async function readLatestResponse(
+  name: string,
+  response: { ok: boolean; body: AsyncIterable<Uint8Array> | null & { cancel?: () => Promise<unknown> } | null },
+) {
   if (!response.ok || !response.body) {
-    await response.body?.cancel();
+    await (response.body as { cancel?: () => Promise<unknown> } | null)?.cancel?.();
     return;
   }
   const chunks: Uint8Array[] = [];
@@ -75,10 +75,33 @@ async function latest(name: string, signal: AbortSignal) {
   if (data?.name === name && typeof data.version === "string" && version.test(data.version)) return data.version as string;
 }
 
+async function latest(name: string, signal: AbortSignal, proxySettings?: ProxySettingsService) {
+  const url = "https://registry.npmjs.org/" + encodeURIComponent(name).replace(/^%40/, "@") + "/latest";
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(7000)]);
+  const dispatcher = proxySettings?.createUndiciDispatcher(url);
+  if (dispatcher) {
+    const { fetch: undiciFetch } = await import("undici");
+    try {
+      const response = await undiciFetch(url, {
+        signal: requestSignal, credentials: "omit", redirect: "error", dispatcher,
+      });
+      return await readLatestResponse(name, response);
+    } finally {
+      await dispatcher.destroy().catch(() => {});
+    }
+  }
+  const response = await fetch(url, {
+    signal: requestSignal, credentials: "omit", redirect: "error",
+  });
+  return await readLatestResponse(name, response);
+}
+
 export class CliUpdates {
   private cache = new Map<string, { expires: number; value: string }>();
   private pending = new Map<string, Promise<string | undefined>>();
   private controller = new AbortController();
+
+  constructor(private readonly proxySettings?: ProxySettingsService) {}
 
   private lookup(name: string, manual: boolean) {
     const saved = this.cache.get(name);
@@ -86,7 +109,7 @@ export class CliUpdates {
     const pending = this.pending.get(name);
     if (pending) return pending;
     const signal = this.controller.signal;
-    const job = latest(name, signal).catch(() => undefined).then(value => {
+    const job = latest(name, signal, this.proxySettings).catch(() => undefined).then(value => {
       if (signal.aborted) return;
       if (value) this.cache.set(name, { value, expires: Date.now() + 86_400_000 });
       this.pending.delete(name);

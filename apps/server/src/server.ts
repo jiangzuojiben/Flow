@@ -30,7 +30,7 @@ import {
 import { searchSymbols } from "./git/workspaceSymbols.js";
 import { WorkspaceIndexes } from "./git/workspaceIndex.js";
 import { createFile, listFiles, readOrSaveFile, searchFiles } from "./git/workspaceFiles.js";
-import { checkWorkspaceMedia, serveWorkspaceMedia } from "./git/workspaceMedia.js";
+import { checkWorkspaceMedia, serveSessionScratchMedia, serveWorkspaceMedia } from "./git/workspaceMedia.js";
 import { createDirectory, renameEntry } from "./git/workspaceTree.js";
 import { PtySessionManager } from "./pty/ptyManager.js";
 import { terminalDirectory } from "./pty/terminalDirectory.js";
@@ -40,12 +40,14 @@ import { createServiceScanner } from "./services/localServices.js";
 import { runSystemPreflight } from "./system/preflight.js";
 import { CliRuntime, runtimeVersion } from "./system/cliRuntime.js";
 import { DesktopBridge } from "./system/desktopBridge.js";
+import { ProxySettingsService } from "./system/proxySettings.js";
 import { TurnFeed } from "./system/turnFeed.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
 import { QuotaService } from "./adapters/quotaService.js";
 import { AgentApprovals } from "./adapters/agentApprovals.js";
 import { AgentAdapterRegistry } from "./adapters/cliAdapters.js";
 import { AgentSessionService } from "./sessions/agentSessionService.js";
+import { readSessionVisualHtml, sessionScratchDir, stageSessionAttachment } from "./sessions/chatImages.js";
 import { SessionForks } from "./sessions/sessionFork.js";
 import { SessionRewinds } from "./sessions/sessionRewind.js";
 import { PlanService } from "./plans/planService.js";
@@ -186,6 +188,16 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       .finally(() => { pendingDiffs.delete(id); refreshAgain.delete(id); }));
   };
 
+  const broadcastState = () => {
+    if (!closing && clients.size) broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
+  };
+  let syncQuotas: (() => void) | undefined;
+  const proxySettings = new ProxySettingsService(store, () => {
+    syncQuotas?.();
+    broadcastState();
+  });
+  store.setNetworkProxyProvider(() => proxySettings.getSummary());
+
   const ptys = new PtySessionManager({
     onOutput: (terminalId, data) => {
       const subs = terminalSubscribers.get(terminalId);
@@ -202,23 +214,22 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       }
     },
     onLifecycleChange: () => {
-      broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
+      broadcastState();
     },
-  }, new CliWriters(store), runtime);
+  }, new CliWriters(store), runtime, baseEnv => proxySettings.buildEnvForTerminal(baseEnv));
 
   store.setLiveTerminalsProvider(() => ptys.listSessions());
-  const publishAgents = () => {
-    if (!closing && clients.size) broadcastWs({ kind: "state.snapshot", snapshot: store.getSnapshot() });
-  };
+  const publishAgents = broadcastState;
   const agents = new AgentSettingsService(store.db, () => {
-    quotas.sync();
+    syncQuotas?.();
     publishAgents();
-  });
+  }, proxySettings);
   agents.cliEnvironment = (env, sessionId) => {
     const session = store.getAgentSession(sessionId);
     return runtime.environment(env, session?.id, session?.worktreeId);
   };
-  const quotas = new QuotaService(agents, publishAgents);
+  const quotas = new QuotaService(agents, publishAgents, undefined, proxySettings);
+  syncQuotas = () => quotas.sync();
   const turnFeed: TurnFeed = new TurnFeed(id => sessions.readTurn(id));
   const approvals = new AgentApprovals(() => {
     publishAgents();
@@ -372,6 +383,19 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     adapters,
   });
   store.setMergeTrainsProvider(() => delivery.listMergeTrain());
+  tickets.setEpicHooks({
+    isEpicAutoRunning: (projectId, epicId) => {
+      const rec = epicRunner.list().find(r => r.projectId === projectId && r.epicId === epicId);
+      if (!rec) return false;
+      return rec.status === "running" || Boolean(rec.worktreeId && epicRunner.isWorktreeBusy(rec.worktreeId));
+    },
+    isEpicLanding: (projectId, epicId) => Boolean(delivery.getTrainEntry({ projectId, epicId })),
+    isTicketVerifyRunning: (projectId, ticketId) => ticketVerify.isTicketBusy(projectId, ticketId),
+    inspectEpicDelivery: target => delivery.inspect(target),
+    onEpicDeleted: () => {
+      epicRunner.reloadFromStore();
+    },
+  });
 
   function assertMainNotInPreview(wt: WorktreeRecord, actionLabel: string) {
     if (!wt.isMainCheckout) return;
@@ -653,11 +677,23 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           return result as FlowCommandResultMap[C["type"]];
         }
         if (cmd.type === "files.checkOpen") {
-          // Match Editor: SVG opens as editable source. Only the eventual
-          // editor or viewer should receive the file contents.
+          // Match Editor: SVG, HTML, OBJ, GLTF and MTL open as editable source (with preview toggle).
+          // Large text 3D models (>1 MB) still remain previewable via workspace media.
           const mime = mediaType(cmd.path);
-          if (mime && mime !== "image/svg+xml") await checkWorkspaceMedia(wt.path, cmd.path);
-          else await readOrSaveFile(wt.path, cmd.path);
+          const textMedia = mime === "image/svg+xml" || mime === "text/html" ||
+            mime === "model/obj" || mime === "model/gltf+json" || mime === "model/mtl";
+          if (mime && !textMedia) await checkWorkspaceMedia(wt.path, cmd.path);
+          else {
+            try {
+              await readOrSaveFile(wt.path, cmd.path);
+            } catch (error) {
+              if (mime && mime !== "image/svg+xml" && mime !== "model/mtl") {
+                await checkWorkspaceMedia(wt.path, cmd.path);
+              } else {
+                throw error;
+              }
+            }
+          }
           return { readable: true } as FlowCommandResultMap[C["type"]];
         }
         if (cmd.type === "files.check") {
@@ -767,6 +803,12 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           port: actualPort,
           installedAgents: store.getSnapshot().installedAgents,
         }) as FlowCommandResultMap[C["type"]];
+      case "network.proxy.get":
+        return { proxy: proxySettings.getSummary() } as FlowCommandResultMap[C["type"]];
+      case "network.proxy.update":
+        return { proxy: proxySettings.update(cmd.settings) } as FlowCommandResultMap[C["type"]];
+      case "network.proxy.test":
+        return await proxySettings.testConnection(cmd.settings, cmd.targetUrl) as FlowCommandResultMap[C["type"]];
       case "terminal.shells":
         return { shells: await detectTerminalShells() } as FlowCommandResultMap[C["type"]];
 
@@ -1065,6 +1107,29 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "session.images": {
         return { images: store.getMessageImages(cmd.messageId) } as FlowCommandResultMap[C["type"]];
       }
+      case "session.attachments.stage": {
+        const isDraftScope = typeof cmd.sessionId === "string" && /^draft:[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}$/.test(cmd.sessionId);
+        if (!isDraftScope && !store.getAgentSession(cmd.sessionId)) {
+          throw new Error("找不到这个会话。");
+        }
+        if (!Array.isArray(cmd.files) || !cmd.files.length || cmd.files.length > 20) {
+          throw new Error("请提供 1 至 20 个有效附件。");
+        }
+        const files = [];
+        for (const item of cmd.files) {
+          if (!item || typeof item.name !== "string" || typeof item.base64 !== "string") {
+            throw new Error("附件参数无效。");
+          }
+          files.push(await stageSessionAttachment(dataDir, cmd.sessionId, item.name, item.base64, item.mime));
+        }
+        return { scratchDir: sessionScratchDir(dataDir, cmd.sessionId), files } as FlowCommandResultMap[C["type"]];
+      }
+      case "session.visual.read": {
+        if (!store.getAgentSession(cmd.sessionId)) {
+          throw new Error("找不到这个会话。");
+        }
+        return await readSessionVisualHtml(dataDir, cmd.sessionId, cmd.file) as FlowCommandResultMap[C["type"]];
+      }
 
       case "session.abort": {
         return { aborted: sessions.abortTurn(cmd.sessionId, cmd.turnId) } as FlowCommandResultMap[C["type"]];
@@ -1209,6 +1274,14 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.claimTicket(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "ticket.claim.batch":
         return await tickets.claimTicketsBatch(cmd, signal) as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.update":
+        return await tickets.updateEpic(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.epic.delete":
+        return await tickets.deleteEpic(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.batch.update":
+        return await tickets.batchUpdateTickets(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.batch.delete":
+        return await tickets.batchDeleteTickets(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.update":
         return await tickets.updateTicket(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.delete":
@@ -1387,20 +1460,33 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
       const url = new URL(req.url || "/", "http://127.0.0.1");
 
-      if (req.method === "GET" && url.pathname === "/api/media") {
-        // Electron's file:// renderer omits Origin on CORS media loads.
+      if (req.method === "GET" && (url.pathname === "/api/media" || url.pathname === "/api/session-media")) {
+        // Electron's file:// renderer omits Origin on CORS media/fetch loads.
         // A plain third-party embed uses no-cors. Cross-origin CORS requests
         // from web pages carry an Origin and are checked by localOrigin above.
         const destination = req.headers["sec-fetch-dest"];
-        if (!req.headers.origin && (req.headers["sec-fetch-mode"] !== "cors" ||
-            (destination !== "image" && destination !== "video" && destination !== "audio"))) {
+        const allowedDest = destination === "image" || destination === "video" || destination === "audio" || destination === "empty";
+        if (!req.headers.origin && (req.headers["sec-fetch-mode"] !== "cors" || !allowedDest)) {
           return sendJson(res, 403, { ok: false });
+        }
+        const sessionId = url.searchParams.get("sessionId");
+        const mediaPath = url.searchParams.get("path") ?? "";
+        if (url.pathname === "/api/session-media" || (sessionId && !url.searchParams.get("worktreeId"))) {
+          if (!sessionId || !store.getAgentSession(sessionId)) return sendJson(res, 404, { ok: false });
+          setCors(res);
+          try {
+            await serveSessionScratchMedia(sessionScratchDir(dataDir, sessionId), mediaPath, res);
+          } catch {
+            if (!res.headersSent && !res.destroyed) sendJson(res, 404, { ok: false });
+            else if (!res.destroyed) res.destroy();
+          }
+          return;
         }
         const wt = store.getWorktree(url.searchParams.get("worktreeId") ?? "");
         if (!wt) return sendJson(res, 404, { ok: false });
         setCors(res);
         try {
-          await serveWorkspaceMedia(wt.path, url.searchParams.get("path") ?? "", res);
+          await serveWorkspaceMedia(wt.path, mediaPath, res);
         } catch {
           if (!res.headersSent && !res.destroyed) sendJson(res, 404, { ok: false });
           else if (!res.destroyed) res.destroy();

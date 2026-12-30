@@ -3,6 +3,7 @@ import { botsForProject, roomParticipants, type WorktreeRecord } from "@flow/sha
 import { ArrowUp, AtSign, Ellipsis, LoaderCircle, Plus, Search, Square, Trash2, Users } from "lucide-react";
 import { useFlowStore } from "../store/useFlowStore";
 import { createRoom, deleteRoom, desk, flow, overlayOpen, report, show } from "./actions";
+import { openActivitySidebar } from "./activity";
 import { Timeline, type DisplayMessage } from "./Chat";
 import { blankPrompt, markSending, updatePrompt, useBuffers, useDesk, useSending } from "./desk";
 import { inputMethodActive } from "./inputMethod";
@@ -105,7 +106,7 @@ export function Room({ id, wt, focused }: { id: string; wt: WorktreeRecord; focu
         {running && <><LoaderCircle size={13} className="animate-spin"/>正在讨论</>}
         {preview && <span className="truncate" title={preview} aria-label="本次讨论安排">{preview}</span>}
         {room.deliverablePlanId && <button className="secondary" onClick={() => flow().setActiveNav("plans")}>查看计划</button>}
-        {pending && <button className="primary" onClick={() => flow().setActiveNav("inbox")}>处理待决事项</button>}
+        {pending && <button className="primary" onClick={() => openActivitySidebar()}>处理待决事项</button>}
         <div className="spacer"/>{room.currentRound} / {room.maxRounds} 轮
       </div>
       <DraftWarning id={id}/>

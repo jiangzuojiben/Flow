@@ -1,12 +1,85 @@
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { ChevronLeft, ChevronRight, Maximize, Minimize, ZoomIn, ZoomOut } from "lucide-react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ChevronLeft, ChevronRight, FileText, LoaderCircle, Maximize, Minimize, ZoomIn, ZoomOut } from "lucide-react";
 import { inputMethodActive } from "./inputMethod";
-import type { PreviewItem } from "./media";
+import type { MediaItem, PreviewItem } from "./media";
 import { useDismissOnNotice } from "./notifications";
 import { IconButton, Modal } from "./ui";
 import "./media.css";
+import "./viewers/viewers.css";
+
+const Model3DViewer = lazy(() => import("./viewers/Model3DViewer"));
+const TextureViewer = lazy(() => import("./viewers/TextureViewer"));
+const HtmlVisualViewer = lazy(() => import("./viewers/HtmlVisualViewer"));
 
 type Size = { width: number; height: number };
+
+export function PdfViewer({ item, mode = "modal" }: { item: MediaItem; mode?: "inline" | "modal" }) {
+  const [blobUrl, setBlobUrl] = useState<string>();
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string>();
+
+  useEffect(() => {
+    let cancelled = false;
+    let objectUrl: string | undefined;
+    const abort = new AbortController();
+    setLoading(true);
+    setError(undefined);
+    setBlobUrl(undefined);
+
+    fetch(item.src, { mode: "cors", signal: abort.signal })
+      .then(async res => {
+        if (!res.ok) throw new Error(`PDF 加载失败 (HTTP ${res.status})`);
+        const buffer = await res.arrayBuffer();
+        return new Blob([buffer], { type: "application/pdf" });
+      })
+      .then(blob => {
+        if (cancelled) return;
+        objectUrl = URL.createObjectURL(blob);
+        setBlobUrl(objectUrl);
+        setLoading(false);
+      })
+      .catch(err => {
+        if (cancelled || abort.signal.aborted) return;
+        setLoading(false);
+        setError(err instanceof Error ? err.message : "PDF 预览不可用");
+      });
+
+    return () => {
+      cancelled = true;
+      abort.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [item.src]);
+
+  return (
+    <div className="flow-pdf-viewer" data-mode={mode}>
+      {loading && (
+        <div className="flow-viewer-status">
+          <LoaderCircle size={18} className="animate-spin"/>
+          <span>正在加载 PDF 文档…</span>
+        </div>
+      )}
+      {error && (
+        <div className="flow-viewer-status is-error" role="alert">
+          <FileText size={18}/>
+          <span>{error}</span>
+        </div>
+      )}
+      {blobUrl && !error && (
+        <iframe className="flow-pdf-iframe" src={blobUrl} title={item.name}/>
+      )}
+    </div>
+  );
+}
+
+function ViewerFallback({ label }: { label: string }) {
+  return (
+    <div className="flow-viewer-status">
+      <LoaderCircle size={18} className="animate-spin"/>
+      <span>{label}</span>
+    </div>
+  );
+}
 
 export function MediaViewer({ items, initial = 0, close }: {
   items: PreviewItem[]; initial?: number; close: () => void;
@@ -91,7 +164,11 @@ function MediaStage({ item, navigation, move }: {
 
   return <div className="media-viewer" onKeyDown={e => {
     if (inputMethodActive(e.nativeEvent) || e.ctrlKey || e.altKey || e.metaKey ||
-        e.target instanceof HTMLMediaElement) return;
+        e.target instanceof HTMLMediaElement ||
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLSelectElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLIFrameElement) return;
     if (move && (e.key === "ArrowLeft" || e.key === "ArrowRight")) move(e.key === "ArrowLeft" ? -1 : 1);
     else if (ready && (e.key === "+" || e.key === "=")) change(zoom * 1.25);
     else if (ready && e.key === "-") change(zoom / 1.25);
@@ -122,6 +199,16 @@ function MediaStage({ item, navigation, move }: {
           crossOrigin={crossOrigin} src={item.src} onError={() => setFailed(true)}/> :
         item.kind === "audio" ? <audio controls preload="metadata" aria-label={item.name}
           crossOrigin={crossOrigin} src={item.src} onError={() => setFailed(true)}/> :
+        item.kind === "model3d" ? <Suspense fallback={<ViewerFallback label="正在初始化 3D 预览器…"/>}>
+          <Model3DViewer item={item} mode="modal"/>
+        </Suspense> :
+        item.kind === "texture" ? <Suspense fallback={<ViewerFallback label="正在初始化贴图预览器…"/>}>
+          <TextureViewer item={item} mode="modal"/>
+        </Suspense> :
+        item.kind === "html" ? <Suspense fallback={<ViewerFallback label="正在加载 HTML 沙箱预览…"/>}>
+          <HtmlVisualViewer item={item} mode="modal"/>
+        </Suspense> :
+        item.kind === "pdf" ? <PdfViewer item={item} mode="modal"/> :
         item.kind === "text" && <pre>{item.text || "空文件"}</pre>}
     </div>
     {(navigation || ready) && <div className="media-toolbar">

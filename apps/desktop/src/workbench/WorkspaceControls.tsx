@@ -2,6 +2,8 @@ import { useState, type ReactNode } from "react";
 import { Activity, ArrowDownWideNarrow, Bell, Check, Eye, EyeOff, Flag, Folder, GitBranch, Layers, ListFilter, Search } from "lucide-react";
 import type { AppStateSnapshot, ProjectRecord } from "@flow/shared";
 import { desk, flow } from "./actions";
+import { openActivitySidebar } from "./activity";
+import { useRevealHighlight } from "./revealHighlight";
 import { Action, Popup } from "./ui";
 import type { WorkspaceView } from "./workspaceList";
 import "./workspaceControls.css";
@@ -26,6 +28,7 @@ export function setProjectHidden(id: string, hide: boolean) {
 }
 
 export function HiddenProjects({ snapshot, ids }: { snapshot: AppStateSnapshot; ids: string[] }) {
+  const highlighted = useRevealHighlight(s => s.hiddenProjects);
   const hidden = new Set(ids);
   const projects = snapshot.projects.filter(p => hidden.has(p.id));
   const sessions = new Set(snapshot.agentSessions.filter(s => hidden.has(s.projectId)).map(s => s.id));
@@ -33,14 +36,15 @@ export function HiddenProjects({ snapshot, ids }: { snapshot: AppStateSnapshot; 
     snapshot.decisionGates.filter(g => g.status === "needs_you" && hidden.has(g.projectId)).length;
   if (!projects.length) return null;
   return <div className="workspace-filter-summary">
-    <Popup label="已隐藏项目" className="hidden-projects" trigger={<><EyeOff size={13}/>已隐藏项目 · {projects.length}</>}
+    <Popup label="已隐藏项目" className={"hidden-projects" + (highlighted ? " reveal-highlight" : "")}
+      trigger={<><EyeOff size={13}/>已隐藏项目 · {projects.length}</>}
       width={264}>
       <div className="menu-title">仅从侧栏隐藏 · 选择项目恢复</div>
       {projects.map(p => <Action key={p.id} icon={<Eye/>} title={p.repoPath} onClick={() => setProjectHidden(p.id, false)}>
         恢复 {p.name}<small className="workspace-path truncate">{p.repoPath}</small>
       </Action>)}
     </Popup>
-    {pending > 0 && <button type="button" onClick={() => flow().setActiveNav("inbox")}>
+    {pending > 0 && <button type="button" onClick={() => openActivitySidebar()}>
       <Bell size={12}/>{pending} 项待处理
     </button>}
   </div>;

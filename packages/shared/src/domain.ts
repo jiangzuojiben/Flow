@@ -2,7 +2,7 @@
 // and T3 Code (Event-Projected State, Provider Adapters, Plans, JSON + .ts Workflows)
 
 import type { AgentProviderId } from "./agentCatalog.js";
-import type { AgentApproval, AgentPermission, AgentSettings } from "./agents.js";
+import type { AgentApproval, AgentPermission, AgentSettings, NetworkProxySummary } from "./agents.js";
 import type { BotShareState, ProjectConfig, ProjectConfigSyncState } from "./projectSpace.js";
 export type { AgentProviderId } from "./agentCatalog.js";
 export type SessionSurfaceMode = "chat" | "cli";
@@ -1022,5 +1022,6 @@ export interface AppStateSnapshot {
   agentQuotas?: AgentQuota[];
   agentSettings?: AgentSettings;
   agentApprovals?: AgentApproval[];
+  networkProxy?: NetworkProxySummary;
   recentEvents: DomainEventRecord[];
 }

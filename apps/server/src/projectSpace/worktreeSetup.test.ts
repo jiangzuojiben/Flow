@@ -41,6 +41,8 @@ afterEach(async () => {
 
 async function gitProject() {
   await git("init", "-b", "main");
+  await git("config", "user.name", "Flow Test");
+  await git("config", "user.email", "flow-test@example.com");
   const imported = await run({ type: "project.import", repoPath: repo });
   // Use an empty ticket snapshot as the temporary repository's initial tree.
   const empty = { epics: [], tickets: [] };

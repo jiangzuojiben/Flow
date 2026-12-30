@@ -1,5 +1,5 @@
 import {
-  agentPermissions, canLaunch, dispatchLimits, normalizeDispatch, type AgentProviderId, type AppStateSnapshot,
+  canLaunch, dispatchLimits, normalizeDispatch, supportsDispatchPolicy, type AgentProviderId, type AppStateSnapshot,
   type DispatchPlan, type DispatchTaskSpec, type TaskDispatch, type TicketSplitProposal, type WorktreeRecord,
 } from "@flow/shared";
 import type { Overlay } from "../../workbench/actions";
@@ -43,7 +43,7 @@ export function withSummary(draft: DispatchDraft, snap: AppStateSnapshot): Dispa
   const tasks = draft.plan.tasks;
   // Keep an all-Mock exercise offline. Never introduce another provider only
   // to summarize, as that would share all of the upstream answers with it.
-  const providers = tasks.filter(t => agentPermissions(t.providerId, "chat").includes("plan_readonly")).map(t => t.providerId);
+  const providers = tasks.filter(t => supportsDispatchPolicy(t.providerId, "plan_readonly")).map(t => t.providerId);
   const providerId = providers.find(p => p !== "mock") ?? "mock";
   const summary = task.providerId === providerId ? task : taskSpec(task.title, task.prompt, providerId);
   return { ...draft, plan: { ...draft.plan, summaryId: summary.id, tasks: [...tasks, { ...summary, dependsOn: tasks.map(t => t.id) }] } };
@@ -94,7 +94,7 @@ export function splitDispatch(wt: WorktreeRecord, proposal: TicketSplitProposal,
 }
 
 export function dispatchAgents(snap: AppStateSnapshot) {
-  return snap.installedAgents.filter(a => canLaunch(a, "chat") && agentPermissions(a.providerId, "chat").includes("plan_readonly"));
+  return snap.installedAgents.filter(a => canLaunch(a, "chat") && supportsDispatchPolicy(a.providerId, "plan_readonly"));
 }
 
 export function dispatchProblem(draft: DispatchDraft, snap: AppStateSnapshot): string | undefined {

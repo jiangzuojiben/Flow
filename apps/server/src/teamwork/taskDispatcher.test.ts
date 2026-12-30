@@ -8,6 +8,7 @@ import {
   dispatchReport, normalizeDispatch, type DispatchControl, type DispatchPlan, type DispatchTaskSpec, type TaskDispatch,
 } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
+import { CatalogAdapter } from "../adapters/acpAdapter.js";
 import type { AgentTurnRequest } from "../adapters/types.js";
 import { runGit } from "../git/runGit.js";
 import { GitWorktreeManager } from "../git/worktreeManager.js";
@@ -342,5 +343,33 @@ describe("parallel task dispatch", () => {
     expect(restored.run.tasks[0].attempts[0].output).toBe("answer-a");
     expect(restored.run.tasks[1].attempts[0].error).toContain("中断");
     expect(calls).toHaveLength(2);
+  });
+
+  it("maps ACP agents such as Antigravity to auto (worktree_write) and guarded read-only ask (plan_readonly)", async () => {
+    const { server, plan, launch, wait } = await setup(true);
+    const agy = server.store.getSnapshot().installedAgents.find(a => a.providerId === "antigravity");
+    if (agy) {
+      agy.installed = true;
+      agy.enabled = true;
+      agy.supportsStructuredChat = true;
+    }
+    const seen: AgentTurnRequest[] = [];
+    vi.spyOn(CatalogAdapter.prototype, "runTurn").mockImplementation(async (req, onEvent) => {
+      seen.push(req);
+      onEvent({ type: "text_delta", text: "agy-ok" });
+      return { outputText: "agy-ok", outputImages: [], thinkingText: "", providerSessionId: "agy-sess-" + seen.length, exitCode: 0, durationMs: 5 };
+    });
+    const { id } = await launch(plan([
+      { ...task("write-agy", [], true), providerId: "antigravity", model: "gemini-4-neon", effort: "high" },
+      { ...task("read-agy", ["write-agy"], false), providerId: "antigravity", model: "gemini-4-neon", effort: "high" },
+    ], 1));
+    const done = await wait(id, r => r.state === "completed");
+    expect(done.tasks.map(t => t.state)).toEqual(["succeeded", "succeeded"]);
+    expect(done.tasks[0].attempts[0].branch).toBeTruthy();
+    expect(done.tasks[1].attempts[0].branch).toBeUndefined();
+    expect(seen).toHaveLength(2);
+    expect(seen[0]).toMatchObject({ providerId: "antigravity", policy: "auto", model: "gemini-4-neon", effort: "high" });
+    expect(seen[0].readOnly).toBeUndefined();
+    expect(seen[1]).toMatchObject({ providerId: "antigravity", policy: "ask", readOnly: true, model: "gemini-4-neon", effort: "high" });
   });
 });

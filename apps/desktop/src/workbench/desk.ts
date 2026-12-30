@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { botsForProject, DEFAULT_AGENTS, isBotVisibleInProject, type AgentSettings, type TerminalShellId, type TicketAgentSpec } from "@flow/shared";
+import { botsForProject, DEFAULT_AGENTS, isBotVisibleInProject, type AgentSettings, type MediaKind, type TerminalShellId, type TicketAgentSpec } from "@flow/shared";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { defaultWorkspaceView, stageGroups, statusGroups, type WorkspaceView } from "./workspaceList";
@@ -14,8 +14,14 @@ import { draftOwnersMatch, readWorkbench, recoverEdits, splitLegacyAttachments, 
 import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeldDrafts, type DraftTargets, type HeldDrafts } from "./draftOwnership";
 
 export type Panel = "files" | "search" | "diff" | "events" | "services";
+export type SidebarBody = "workspaces" | "activity";
+export type ActivityStatusFilter = "all" | "attention" | "done" | "failed";
 export type Preferences = Appearance & {
   leftOpen: boolean;
+  sidebarBody: SidebarBody;
+  activityUnreadOnly: boolean;
+  activityStatusFilter: ActivityStatusFilter;
+  confirmSessionClose: boolean;
   leftWidth: number;
   rightWidth: number;
   rightOpen: boolean;
@@ -58,7 +64,8 @@ export type Preferences = Appearance & {
 };
 
 export const defaults: Preferences = {
-  leftOpen: true, leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
+  leftOpen: true, sidebarBody: "workspaces", activityUnreadOnly: false, activityStatusFilter: "all", confirmSessionClose: true,
+  leftWidth: 344, rightWidth: 344, rightOpen: false, panel: "diff",
   collapsed: [], pinned: [], workspaceView: defaultWorkspaceView, roomModes: {}, avatars: {}, preferred: "codex", policy: "worktree_write",
   followUp: [], hiddenProjectIds: [], mutedUntil: {},
   ...restoreAppearance(),
@@ -143,10 +150,16 @@ export function agentForProject(snap: AppStateSnapshot, projectId: string, spec?
 }
 
 // Keep file contents and attachment data out of persistent preferences.
+export type AttachmentDelivery = "inline" | "compressed" | "workspace_ref" | "staged_ref";
 export type Attachment = {
   name: string; text: string; image?: ChatImage;
   /** Media references carry a relative workspace path in text. File-only previews stay in memory. */
   media?: boolean;
+  delivery?: AttachmentDelivery;
+  sizeBytes?: number;
+  originalSizeBytes?: number;
+  stagedPath?: string;
+  mediaKind?: MediaKind;
   unavailable?: "loading" | "missing";
 };
 export type PromptDraft = PasteDraft & { attachments: Attachment[]; reviewRefs?: ReviewRef[] };

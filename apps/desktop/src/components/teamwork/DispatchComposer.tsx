@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { ArrowRight, Check, ChevronDown, Copy, GitBranch, ListTree, Plus, ShieldCheck, Trash2 } from "lucide-react";
 import {
-  agentNames, agentPermissions, dispatchLimits, dispatchModel, type AgentProviderId, type DispatchPlan, type DispatchTaskSpec,
+  agentNames, dispatchLimits, dispatchModel, supportsDispatchPolicy, type AgentProviderId, type DispatchPlan, type DispatchTaskSpec,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { show } from "../../workbench/actions";
@@ -18,7 +18,7 @@ function TaskFields({ draft, task, index, git }: {
   const summary = task.id === draft.plan.summaryId;
   const agents = dispatchAgents(snap);
   const bots = snap.roleBots.filter(b => (b.policy === "plan_readonly" || !summary && git && b.policy === "worktree_write") &&
-    agents.some(a => a.providerId === b.providerId) && agentPermissions(b.providerId, "chat").includes(b.policy));
+    agents.some(a => a.providerId === b.providerId) && supportsDispatchPolicy(b.providerId, b.policy));
   const label = "任务 " + (index + 1);
   const bot = bots.find(b => b.id === task.botId);
   const agent = agents.find(a => a.providerId === task.providerId);
@@ -36,7 +36,7 @@ function TaskFields({ draft, task, index, git }: {
     else {
       const providerId = id as AgentProviderId;
       const write = git && !summary && !task.botId && task.policy === "worktree_write" &&
-        agentPermissions(providerId, "chat").includes("worktree_write");
+        supportsDispatchPolicy(providerId, "worktree_write");
       update({ botId: undefined, providerId, policy: write ? "worktree_write" : "plan_readonly", model: undefined,
         effort: undefined, fast: undefined });
     }
@@ -61,7 +61,7 @@ function TaskFields({ draft, task, index, git }: {
         value={task.policy} disabled={summary || !!task.botId} data-write={task.policy === "worktree_write"}
         onChange={e => update({ policy: e.target.value as DispatchTaskSpec["policy"] })}>
         <option value="plan_readonly">只读</option>
-        <option disabled={!git || !agentPermissions(task.providerId, "chat").includes("worktree_write")} value="worktree_write">独立写入</option>
+        <option disabled={!git || !supportsDispatchPolicy(task.providerId, "worktree_write")} value="worktree_write">独立写入</option>
       </select>
       {!summary && <IconButton label={"复制" + label} disabled={tasks.length >= dispatchLimits.tasks}
         onClick={() => setTasks([...tasks, { ...task, title: (task.title + " 副本").slice(0, dispatchLimits.title), id: crypto.randomUUID() }])}>

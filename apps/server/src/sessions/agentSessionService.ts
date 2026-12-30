@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { AGENT_CATALOG, agentPermissions, agentPolicy, agentSurface, canLaunch, formatReply, isAgentId, nextProgress, promptSuggestion, supportsEffort } from "@flow/shared";
 import type {
   AgentProviderId,
@@ -31,6 +33,7 @@ import type { InteractiveCliLaunchSpec, TaskAssignment } from "../adapters/types
 import { TranscriptResolver } from "./transcriptResolver.js";
 import { legacyChatText } from "./nativePrompt.js";
 import { captureCheckpoint } from "./workspaceCheckpoint.js";
+import { imageValidationForProvider, sessionScratchDir, validateImages } from "./chatImages.js";
 import {
   liveTurn, prepareImmediate, steerPrompt, userInput, validatePrompt, type ImmediateOperation, type RunningTurn,
 } from "./followUp.js";
@@ -150,11 +153,28 @@ export class AgentSessionService {
     private readonly store: FlowSqliteStore,
     private readonly ptys: PtySessionManager,
     private readonly adapters: AgentAdapterRegistry,
-    dataDir: string,
+    private readonly dataDir: string,
     private readonly events: SessionServiceEvents
   ) {
     this.transcriptResolver = new TranscriptResolver(dataDir);
     store.setLiveTurnProvider(id => liveTurn(adapters, id, this.activeTurns.get(id)));
+    const prevCliEnv = adapters.settings.cliEnvironment;
+    adapters.settings.cliEnvironment = (env, sessionId) => {
+      const base = prevCliEnv ? prevCliEnv(env, sessionId) : {};
+      if (!this.store.getAgentSession(sessionId)) return base;
+      const scratchDir = this.prepareScratchDir(sessionId);
+      return scratchDir ? { ...base, FLOW_CHAT_SCRATCH_DIR: scratchDir } : base;
+    };
+  }
+
+  prepareScratchDir(sessionId: string): string | undefined {
+    try {
+      const dir = sessionScratchDir(this.dataDir, sessionId);
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      return dir;
+    } catch {
+      return undefined;
+    }
   }
 
   async discover({ worktreeId, providerId, sessionId }: Extract<FlowCommand, { type: "agents.discover" }>) {
@@ -265,6 +285,7 @@ export class AgentSessionService {
       updatedAt: now,
     };
 
+    const scratchDir = this.prepareScratchDir(sessionId);
     if (surface !== "cli") {
       this.store.insertAgentSession(session);
       return { session, warning: runtime?.warning };
@@ -272,6 +293,9 @@ export class AgentSessionService {
     const launch = adapter.buildInteractiveCliCommand({
       providerSessionId: initialProviderSessionId, model, effort, ...(fast !== undefined ? { fast } : {}), policy, cwd: wt.path,
     });
+    if (launch.executable && scratchDir) {
+      launch.executable.env.FLOW_CHAT_SCRATCH_DIR = scratchDir;
+    }
     const launchWarning = await this.prepareTerminal(providerId, launch, wt.id);
     if (params.initialPrompt) {
       // Keep the prompt out of the display command, event journal and shell history.
@@ -645,6 +669,9 @@ export class AgentSessionService {
     }
     const originalPrompt = prompt;
     prompt = validatePrompt(this.adapters, session, prompt, images);
+    const providerAgent = this.adapters.settings.getAgent(session.providerId);
+    validateImages(images, 0, imageValidationForProvider(session.providerId, providerAgent));
+    this.prepareScratchDir(sessionId);
     if (session.surface === "cli") {
       // Automatically adopt CLI transcript and switch to chat before executing structured turn
       const switched = await this.switchSurface(sessionId, "chat");
@@ -718,7 +745,7 @@ export class AgentSessionService {
     let checkpoint = project?.isGitRepo;
     try {
       lease = this.admitWriter(currentSession, () => {
-        this.events.assertAgentStart?.(wt.id, currentSession.policy);
+        this.events.assertAgentStart?.(wt.id, assignment?.readOnly ? "plan_readonly" : currentSession.policy);
         if (checkpoint && this.store.hasRunningTasks(wt.id)) {
           // Neither overlapping turn can claim exclusive ownership of edits.
           checkpoint = false;
@@ -770,6 +797,7 @@ export class AgentSessionService {
           nativeQuestions: options.nativeQuestions && !assignment && !bot && !queued,
           sampleSuggestion: options.sampleSuggestion && !assignment && !bot && !queued,
           ...(currentSession.providerId === "mock" && assignment ? { mockAssignment: assignment } : {}),
+          ...(assignment?.readOnly ? { readOnly: true } : {}),
           cachedCommands: prompt.startsWith("/") ? this.adapters.settings.cachedCommands(currentSession.providerId, catalogScope) : undefined,
           onInput: input => {
             if (this.activeTurns.get(sessionId) !== turn || controller.signal.aborted || turn.input === input) return;
@@ -1052,6 +1080,10 @@ export class AgentSessionService {
         policy: session.policy,
         cwd: wt.path,
       });
+      const scratchDir = this.prepareScratchDir(sessionId);
+      if (launch.executable && scratchDir) {
+        launch.executable.env.FLOW_CHAT_SCRATCH_DIR = scratchDir;
+      }
 
       const launchWarning = existingTerminal ? undefined : await this.prepareTerminal(session.providerId, launch, wt.id);
       if (session.botId) assertBotPolicy(requireProjectBot(this.store, session.botId, wt.projectId), session.policy);
@@ -1283,6 +1315,11 @@ export class AgentSessionService {
     this.store.deleteAgentSession(sessionId);
     this.clearSuggestion(sessionId);
     this.catalogs.delete(sessionId);
+    try {
+      void rm(sessionScratchDir(this.dataDir, sessionId), { recursive: true, force: true, maxRetries: 2 }).catch(() => {});
+    } catch {
+      // ignore invalid ids
+    }
   }
 
   async disposeAll(): Promise<void> {

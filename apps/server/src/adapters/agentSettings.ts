@@ -10,6 +10,7 @@ import { commandParts, detectInstalledAgentClis, readAntigravityModels } from ".
 import { probeAcpCatalog } from "./acpCatalog.js";
 import { probeVersion, supportsCodexIsolation } from "./cliProbe.js";
 import { CliUpdates } from "./cliUpdates.js";
+import type { ProxySettingsService } from "../system/proxySettings.js";
 
 type PrivateEnvironment = Partial<Record<AgentProviderId, Record<string, string>>>;
 
@@ -201,9 +202,10 @@ export class AgentSettingsService {
   private lastProbe = new Map<AgentProviderId, number>();
   private codexProbe?: { file: string; time: number; pending: Promise<boolean> };
   private lifetime = new AbortController();
-  private releases = new CliUpdates();
+  private releases: CliUpdates;
 
-  constructor(private db: DatabaseSync, private notify: () => void) {
+  constructor(private db: DatabaseSync, private notify: () => void, readonly proxySettings?: ProxySettingsService) {
+    this.releases = new CliUpdates(proxySettings);
     this.load();
   }
 

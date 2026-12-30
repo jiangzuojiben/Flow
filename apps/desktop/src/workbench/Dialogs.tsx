@@ -538,6 +538,68 @@ function MainPreviewDirtyDialog({
   </Modal>;
 }
 
+function CloseSessionDialog({
+  title, pinned, running, isCli, onCloseTab, onDeleteSession,
+}: Extract<Overlay, { type: "closeSession" }>) {
+  const [dontAskAgain, setDontAskAgain] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const canOptOut = !pinned && !running && !isCli;
+  const heading = running
+    ? `关闭运行中的对话“${title}”？`
+    : pinned
+      ? `关闭已置顶对话“${title}”？`
+      : `关闭对话“${title}”？`;
+  const handleDelete = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await onDeleteSession();
+      close();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      flow().clearError();
+    } finally {
+      setBusy(false);
+    }
+  };
+  const handleCloseTab = () => {
+    if (busy) return;
+    onCloseTab(canOptOut && dontAskAgain);
+    close();
+  };
+  return <Modal title={heading} width={472} close={() => { if (!busy) close(); }}>
+    <div className="form-body close-session-dialog">
+      {(pinned || running || isCli) && <div className="close-session-badges">
+        {pinned && <span className="close-session-badge">已置顶</span>}
+        {running && <span className="close-session-badge is-warning">运行中</span>}
+        {isCli && <span className="close-session-badge">CLI 终端</span>}
+      </div>}
+      <p className="confirm-copy">
+        {running
+          ? "当前会话正在运行中。仅关闭标签页会让任务在后台继续执行，稍后可按 Ctrl+Shift+T 或在会话历史中重新打开；删除会话会先停止当前回合，再删除记录并关闭关联终端。"
+          : isCli
+            ? "仅关闭标签页会保留 CLI 会话并在后台运行，稍后可按 Ctrl+Shift+T 或在会话历史中重新打开；删除会话将移除聊天记录并关闭关联终端。"
+            : "仅关闭标签页会保留聊天记录，可按 Ctrl+Shift+T 或在会话历史中重新打开；删除会话将彻底移除聊天记录并关闭关联终端。"}
+      </p>
+      {canOptOut && <label className="close-session-optout">
+        <input type="checkbox" checked={dontAskAgain} disabled={busy}
+          onChange={e => setDontAskAgain(e.target.checked)}/>
+        <span>下次不再提示（默认仅关闭标签页）</span>
+      </label>}
+      {error && <p className="error-text" role="alert">{error}</p>}
+      <footer>
+        <button type="button" className="secondary" data-autofocus disabled={busy} onClick={close}>取消</button>
+        <button type="button" className="secondary" disabled={busy} onClick={handleCloseTab}>仅关闭标签页</button>
+        <button type="button" className="destructive" disabled={busy} onClick={() => void handleDelete()}>
+          {busy ? "处理中…" : running ? "停止并删除会话" : "删除会话"}
+        </button>
+      </footer>
+    </div>
+  </Modal>;
+}
+
 export function Dialogs() {
   const overlay = useOverlay(s => s.overlay);
   if (!overlay) return null;
@@ -579,6 +641,7 @@ export function Dialogs() {
     }
     case "rename": return <Rename {...overlay}/>;
     case "mainPreviewDirty": return <MainPreviewDirtyDialog {...overlay}/>;
+    case "closeSession": return <CloseSessionDialog {...overlay}/>;
     case "confirm": return <Form title={overlay.title} accept={overlay.accept} submit={overlay.run} danger={!overlay.neutral}
       alternate={overlay.alternate}>
       <p className="confirm-copy">{overlay.message}</p>

@@ -3,7 +3,7 @@ import {
   ArrowDown, ArrowLeft, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
-import { formatTurnDuration, isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
+import { agentAttachmentCapabilities, formatTurnDuration, isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
   type RoleBotRecord, type SessionMessageRecord, type WorktreeRecord } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/teamwork/ticketShared";
@@ -22,7 +22,8 @@ import { activityState, ToolActivity } from "./ToolActivity";
 import { Thinking, TurnStatus } from "./TurnStatus";
 import { checkLimits, imageSource } from "./attachments";
 import { openDispatch } from "./notifications";
-import { ChatMedia, UserMedia } from "./ChatMedia";
+import { ChatMedia } from "./ChatMedia";
+import { UserAttachmentStrip } from "./AttachmentChips";
 
 const Reply = lazy(() => import("./Reply"));
 
@@ -63,11 +64,19 @@ async function editAgain(message: SessionMessageRecord) {
   refill(message, images);
 }
 
+function sessionCapabilities(sessionId: string) {
+  const snap = flow().snapshot;
+  const session = snap.agentSessions.find(s => s.id === sessionId);
+  if (!session) return undefined;
+  const agent = snap.installedAgents.find(a => a.providerId === session.providerId);
+  return agentAttachmentCapabilities(session.providerId, agent);
+}
+
 function refill(message: SessionMessageRecord, images: ChatImage[]) {
   const buffers = useBuffers.getState();
   const draft = buffers.prompts[message.sessionId];
-  const attachments = [...(draft?.attachments ?? []), ...images.map(image => ({ name: image.name, image, text: "" }))];
-  checkLimits(attachments);
+  const attachments = [...(draft?.attachments ?? []), ...images.map(image => ({ name: image.name, image, text: "", delivery: "inline" as const, mediaKind: "image" as const }))];
+  checkLimits(attachments, sessionCapabilities(message.sessionId));
   buffers.setPrompt(message.sessionId, {
     ...draft, text: [draft?.text, message.content].filter(Boolean).join("\n"), attachments,
   });
@@ -107,7 +116,7 @@ export function RewindDialog({ message, worktreeId, close }: {
       if (images.length !== (message.imageCount ?? 0)) throw new Error("无法取回原问题的图片，请重新打开聊天。");
       originalImages.current = images;
       checkLimits([...(useBuffers.getState().prompts[sessionId]?.attachments ?? []),
-        ...images.map(image => ({ image, name: image.name, text: "" }))]);
+        ...images.map(image => ({ image, name: image.name, text: "" }))], sessionCapabilities(sessionId));
       if (request.current?.restore !== restore) request.current = { id: crypto.randomUUID(), restore };
       const result = await flow().dispatchCommand({
         type: "session.rewind", sessionId, messageId, requestId: request.current.id,
@@ -166,8 +175,7 @@ const Message = memo(function Message({ message, highlighted, wt, memory }: {
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
     {message.content && <div className={"message-body " + message.status}>
-      {user ? (wt && message.content.includes("工作区资源 @")
-        ? <UserMedia text={message.content} worktreeId={wt.id}/> : message.content) : <Suspense fallback={message.content}>
+      {user ? <UserAttachmentStrip text={message.content} worktreeId={wt?.id}/> : <Suspense fallback={message.content}>
         <Reply content={message.content} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
       </Suspense>}
     </div>}

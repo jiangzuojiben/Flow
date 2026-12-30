@@ -10,6 +10,14 @@ import * as cliHealth from "./cliHealth.js";
 import { createFlowServer } from "../server.js";
 import { parseQuota, quotaProviders } from "./quotaParsers.js";
 import { QuotaService } from "./quotaService.js";
+import {
+  invalidateSystemProxyCache,
+  parseMacScutilOutput,
+  parseWindowsProxyOverride,
+  parseWindowsProxyServer,
+  parseWindowsRegistryOutput,
+  resolveProxyForUrl,
+} from "./systemProxy.js";
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock("cross-spawn", () => ({ spawn }));
@@ -48,6 +56,35 @@ describe("account usage formats", () => {
       { label: "5 小时", usedPercent: 1, resetAt: later }, { label: "7 天", resetAt: later },
       { label: "Spark · 主窗口", usedPercent: 59 },
     ] });
+  });
+
+  it("parses Codex app-server RPC rateLimits and individual spend limits", () => {
+    const rpcQuota = parseQuota("codex", {
+      rateLimits: {
+        limitId: "codex",
+        planType: "prolite",
+        primary: { usedPercent: 78, windowDurationMins: 10080, resetsAt: Date.parse(later) / 1000 },
+        secondary: { usedPercent: 12, windowDurationMins: 300, resetsAt: Date.parse(later) / 1000 },
+      },
+      rateLimitsByLimitId: {
+        codex: { limitId: "codex", primary: { usedPercent: 78, windowDurationMins: 10080 } },
+        spark: { limitId: "spark", limitName: "Spark", primary: { usedPercent: 30, windowDurationMins: 300 } },
+      },
+    }, undefined, now);
+    expect(rpcQuota).toMatchObject({
+      status: "ok",
+      planType: "prolite",
+      usedPercent: 78,
+      buckets: [
+        { label: "7 天", usedPercent: 78, resetAt: later },
+        { label: "5 小时", usedPercent: 12, resetAt: later },
+        { label: "Spark · 5 小时", usedPercent: 30 },
+      ],
+    });
+    const capped = parseQuota("codex", {
+      rateLimits: { individualLimit: { remainingPercent: 25, resetsAt: Date.parse(later) / 1000 } },
+    }, undefined, now);
+    expect(capped).toMatchObject({ status: "ok", usedPercent: 75, buckets: [{ label: "月度额度", usedPercent: 75, resetAt: later }] });
   });
 
   it("handles optional Claude model windows without treating disabled extra usage as a limit", () => {
@@ -355,6 +392,106 @@ describe("quota polling", () => {
       socket.close();
       await runtime.close();
       rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  it("parses Windows/macOS system proxy settings and resolves fallback precedence", async () => {
+    invalidateSystemProxyCache();
+    expect(parseWindowsProxyServer("127.0.0.1:7897")).toEqual({
+      httpProxy: "http://127.0.0.1:7897",
+      httpsProxy: "http://127.0.0.1:7897",
+    });
+    expect(parseWindowsProxyServer("http=127.0.0.1:8080;https=127.0.0.1:8443")).toEqual({
+      httpProxy: "http://127.0.0.1:8080",
+      httpsProxy: "http://127.0.0.1:8443",
+    });
+    expect(parseWindowsProxyOverride("*.local;<local>;10.*")).toBe("*.local,localhost,127.0.0.1,::1,10.*");
+    expect(parseWindowsRegistryOutput(
+      "    ProxyEnable    REG_DWORD    0x1\r\n    ProxyServer    REG_SZ    127.0.0.1:7897\r\n    ProxyOverride    REG_SZ    <local>\r\n",
+    )).toEqual({
+      httpProxy: "http://127.0.0.1:7897",
+      httpsProxy: "http://127.0.0.1:7897",
+      noProxy: "localhost,127.0.0.1,::1",
+    });
+    expect(parseWindowsRegistryOutput("    ProxyEnable    REG_DWORD    0x0\r\n    ProxyServer    REG_SZ    127.0.0.1:7897\r\n")).toBeNull();
+    expect(parseMacScutilOutput("  HTTPSEnable : 1\n  HTTPSProxy : 127.0.0.1\n  HTTPSPort : 7890\n")).toEqual({
+      httpProxy: "http://127.0.0.1:7890",
+      httpsProxy: "http://127.0.0.1:7890",
+      noProxy: "",
+    });
+    const fakeSystem = async () => ({ httpProxy: "http://127.0.0.1:7897", httpsProxy: "http://127.0.0.1:7897", noProxy: "localhost" });
+    expect(await resolveProxyForUrl({}, "https://chatgpt.com/backend-api/wham/usage", undefined, fakeSystem)).toEqual({
+      proxyUrl: "http://127.0.0.1:7897",
+      noProxy: "localhost",
+      fromSystem: true,
+    });
+    expect(await resolveProxyForUrl({ HTTPS_PROXY: "http://127.0.0.1:9999" }, "https://chatgpt.com/backend-api/wham/usage", undefined, fakeSystem)).toEqual({
+      proxyUrl: "http://127.0.0.1:9999",
+      noProxy: "",
+      fromSystem: false,
+    });
+    expect(await resolveProxyForUrl({ HTTPS_PROXY: "" }, "https://chatgpt.com/backend-api/wham/usage", undefined, fakeSystem)).toEqual({
+      noProxy: "",
+      fromSystem: false,
+    });
+  });
+
+  it("reads Codex quota via app-server RPC first and falls back to wham/usage HTTP on RPC failure", async () => {
+    const home = mkdtempSync(join(tmpdir(), "flow-codex-rpc-"));
+    writeFileSync(join(home, "auth.json"), JSON.stringify({ tokens: { access_token: "tok", account_id: "acct" } }));
+    const settings = {
+      settings: DEFAULT_AGENTS,
+      agents: [{ ...installed("codex"), binaryPath: "codex" }],
+      getEnv: () => ({ CODEX_HOME: home, HTTPS_PROXY: "" }),
+    };
+    const service = new QuotaService(settings, vi.fn());
+    try {
+      // 1. Primary path: codex app-server RPC succeeds without hitting HTTP
+      spawn.mockImplementationOnce(() => {
+        const stdin = new PassThrough();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        const proc = Object.assign(new EventEmitter(), { stdin, stdout, stderr, exitCode: null, signalCode: null, pid: 0 });
+        stdin.on("data", chunk => {
+          for (const line of String(chunk).split("\n").filter(Boolean)) {
+            const msg = JSON.parse(line);
+            if (msg.method === "initialize") stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {} }) + "\n");
+            if (msg.method === "account/rateLimits/read") {
+              stdout.write(JSON.stringify({
+                jsonrpc: "2.0", id: msg.id,
+                result: { rateLimits: { planType: "prolite", primary: { usedPercent: 78, windowDurationMins: 10080 } } },
+              }) + "\n");
+            }
+          }
+        });
+        return proc;
+      });
+      expect((await service.refresh()).quotas).toMatchObject([{ providerId: "codex", status: "ok", planType: "prolite", usedPercent: 78 }]);
+      expect(fetcher).not.toHaveBeenCalled();
+
+      // 2. Fallback path: RPC exits with error -> falls back to wham/usage with Codex headers
+      spawn.mockImplementationOnce(() => {
+        const proc = Object.assign(new EventEmitter(), {
+          stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, pid: 0,
+        });
+        queueMicrotask(() => {
+          proc.stderr.end("rpc unavailable");
+          proc.emit("close", 1);
+        });
+        return proc;
+      });
+      fetcher.mockResolvedValueOnce(Response.json({
+        plan_type: "plus",
+        rate_limit: { primary_window: { used_percent: 42, limit_window_seconds: 18000 } },
+      }));
+      expect((await service.refresh(true)).quotas).toMatchObject([{ providerId: "codex", status: "ok", planType: "plus", usedPercent: 42 }]);
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      const headers = new Headers(fetcher.mock.calls[0][1].headers);
+      expect(headers.get("openai-beta")).toBe("codex-1");
+      expect(headers.get("chatgpt-account-id")).toBe("acct");
+    } finally {
+      await service.close();
+      rmSync(home, { recursive: true, force: true });
     }
   });
 });

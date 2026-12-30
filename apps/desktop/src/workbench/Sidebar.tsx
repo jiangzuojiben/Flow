@@ -11,7 +11,9 @@ import { useFlowStore, useTicketScope, type NavSection } from "../store/useFlowS
 import { botScopeLabel, botsForWorktree, useDesk } from "./desk";
 import { shortcutLabel, shortcutTitle } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
-import { useActivity } from "./activity";
+import { useActivity, openActivitySidebar, openWorkspacesSidebar } from "./activity";
+import { ActivityInbox } from "./ActivityInbox";
+import { flashHiddenProjectsReveal, flashWorktreeReveal, useRevealHighlight } from "./revealHighlight";
 import { useMuteLabel, WorkspaceReminders } from "./WorkspaceReminders";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
@@ -28,7 +30,7 @@ import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandl
 
 export const navigation = [
   { key: "workspace", label: "工作区", icon: Layers },
-  { key: "inbox", label: "活动 · 需要你", icon: Bell },
+  { key: "inbox", label: "活动", icon: Bell },
   { key: "plans", label: "任务 · 多方案评审", icon: List },
   { key: "workflows", label: "自动化 · 工作流", icon: CalendarClock },
   { key: "teamwork", label: "团队协作", icon: Users },
@@ -40,7 +42,7 @@ export function AppMenu({ compact = false }: { compact?: boolean }) {
     <div className="menu-title">Flow</div>
     {!prefs.rail && <>
       {navigation.map(({ key, icon: Icon, label }) => <Action key={key} icon={<Icon/>}
-        onClick={() => flow().setActiveNav(key)}>{label}</Action>)}
+        onClick={() => navigateTo(key)}>{label}</Action>)}
       <hr/>
     </>}
     <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加项目</Action>
@@ -86,27 +88,49 @@ export function SideHeader() {
 }
 
 function navigateTo(key: NavSection) {
-  if (key === "workspace" && flow().activeNav === key) {
-    desk().configure({ leftOpen: !desk().prefs.leftOpen });
-  } else {
-    flow().setActiveNav(key);
+  if (key === "workspace") {
+    if (flow().activeNav === "workspace" && desk().prefs.sidebarBody === "workspaces") {
+      desk().configure({ leftOpen: !desk().prefs.leftOpen });
+    } else {
+      openWorkspacesSidebar();
+    }
+    return;
   }
+  if (key === "inbox") {
+    if (flow().activeNav === "workspace" && desk().prefs.sidebarBody === "activity") {
+      desk().configure({ leftOpen: !desk().prefs.leftOpen });
+    } else {
+      openActivitySidebar();
+    }
+    return;
+  }
+  flow().setActiveNav(key);
 }
 
 export function revealWorktree(wt: WorktreeRecord | undefined, focus = false, clear = false) {
   if (wt && desk().prefs.hiddenProjectIds.includes(wt.projectId) && !clear) {
-    desk().configure({ leftOpen: true });
-    requestAnimationFrame(() => document.querySelector<HTMLButtonElement>(".hidden-projects")?.focus());
+    desk().configure({ leftOpen: true, sidebarBody: "workspaces" });
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLButtonElement>(".hidden-projects")?.focus();
+      flashHiddenProjectsReveal();
+    });
     return;
   }
-  desk().configure(revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, wt?.id ?? null, clear));
-  if (wt) scrollToWorktree(wt, focus);
+  desk().configure({
+    ...revealWorkspace(flow().snapshot, desk().prefs, useActivity.getState().unread, wt?.id ?? null, clear),
+    sidebarBody: "workspaces",
+  });
+  if (wt) scrollToWorktree(wt, focus, true);
 }
 
-export function scrollToWorktree(wt: WorktreeRecord, focus = false) {
+export function scrollToWorktree(wt: WorktreeRecord, focus = false, highlight = false) {
   requestAnimationFrame(() => {
-    const target = document.getElementById("wt-" + wt.id)?.querySelector<HTMLButtonElement>(".wt-top");
-    target?.scrollIntoView({ block: "nearest" });
+    const card = document.getElementById("wt-" + wt.id);
+    const target = card?.querySelector<HTMLButtonElement>(".wt-top");
+    const reduced = typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    (card ?? target)?.scrollIntoView({ block: "center", behavior: reduced ? "auto" : "smooth" });
+    if (highlight) flashWorktreeReveal(wt.id);
     if (focus) target?.focus({ preventScroll: true });
   });
 }
@@ -114,22 +138,42 @@ export function scrollToWorktree(wt: WorktreeRecord, focus = false) {
 export function Rail() {
   const hub = useFlowStore(s => s.snapshot.teamHub);
   const active = useFlowStore(s => s.activeNav);
+  const sidebarBody = useDesk(s => s.prefs.sidebarBody);
+  const leftOpen = useDesk(s => s.prefs.leftOpen);
   const unread = useActivity(s => s.unread.length);
   const pending = useFlowStore(s => s.snapshot.decisionGates.filter(g => g.status === "needs_you").length +
     (s.snapshot.agentApprovals?.length ?? 0));
   const selectedId = useFlowStore(s => s.selectedWorktreeId);
+  const selectedWt = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === selectedId));
+  const revealUnavailable = !selectedWt ? "当前没有打开的工作区" : null;
+  const activityLabel = pending + unread > 0
+    ? `活动 · ${[pending && `${pending} 项待处理`, unread && `${unread} 条未读`].filter(Boolean).join(" · ")}`
+    : "活动";
   const reveal = () => {
-    const wt = flow().snapshot.worktrees.find(w => w.id === selectedId);
-    if (!wt) return;
-    flow().selectWorktree(wt.id);
-    revealWorktree(wt);
+    if (!selectedWt) return;
+    if (flow().activeNav !== "workspace") flow().setActiveNav("workspace");
+    flow().selectWorktree(selectedWt.id);
+    revealWorktree(selectedWt);
   };
   return <nav className="rail" aria-label="应用工具">
-    {navigation.map(({ key, icon: Icon, label }) =>
-      <IconButton key={key} label={label} aria-pressed={key === active} onClick={() => navigateTo(key)}>
+    {navigation.map(({ key, icon: Icon, label }) => {
+      const pressed = key === "workspace"
+        ? active === "workspace" && sidebarBody === "workspaces"
+        : key === "inbox"
+          ? (active === "workspace" && sidebarBody === "activity") || active === "inbox"
+          : key === active;
+      const expanded = (key === "workspace" || key === "inbox") ? (pressed && leftOpen) : undefined;
+      return <IconButton
+        key={key}
+        label={key === "inbox" ? activityLabel : label}
+        aria-pressed={pressed}
+        aria-expanded={expanded}
+        onClick={() => navigateTo(key)}
+      >
         <Icon strokeWidth={1.7}/>
         {key === "inbox" && pending + unread > 0 && <span className="unread" aria-label={pending + " 项待处理，" + unread + " 条未读"}/>}
-      </IconButton>)}
+      </IconButton>;
+    })}
     <Popup label="更多工具" trigger={<Ellipsis/>}>
       <Action icon={<FolderClosed/>} shortcut="files" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("files"); }}>资源管理器</Action>
       <Action icon={<GitBranch/>} shortcut="sourceControl" onClick={() => { flow().setActiveNav("workspace"); desk().showPanel("diff"); }}>源代码管理</Action>
@@ -141,7 +185,12 @@ export function Rail() {
     </Popup>
     <div className="spacer"/>
     <IconButton label="工作区看板" shortcut="workspaceBoard" onClick={() => show({ type: "workspaceBoard" })}><Kanban/></IconButton>
-    <IconButton label="显示当前项" onClick={reveal}><Crosshair/></IconButton>
+    <IconButton
+      label={revealUnavailable ? "显示当前项 · " + revealUnavailable : "显示当前项"}
+      aria-disabled={revealUnavailable ? true : undefined}
+      className={revealUnavailable ? "is-unavailable" : undefined}
+      onClick={reveal}
+    ><Crosshair/></IconButton>
     <IconButton label="团队服务器与成员" onClick={() => show({ type: "teamHub" })}>
       {hub.paired ? <Avatar index={hub.self?.avatarIndex} size={22}/> : <Users strokeWidth={1.7}/>}
     </IconButton>
@@ -225,6 +274,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
   const { wt, sessions, terminals, pinned } = row;
   const mute = useMuteLabel(wt.id);
   const selected = useFlowStore(s => s.selectedWorktreeId === wt.id);
+  const highlighted = useRevealHighlight(s => s.worktreeId === wt.id);
   const layout = useDesk(s => s.layouts[wt.id]);
   const drafts = layout?.groups.flatMap(g => g.tabs).filter((t): t is DraftTab => t.kind === "draft") ?? [];
   const snap = useFlowStore(s => s.snapshot);
@@ -246,7 +296,9 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     return keep;
   };
   const editRow = () => show({ type: "editWorktree", wt });
-  return <div id={"wt-" + wt.id} ref={ref} className={"wt-card hover-row" + (selected ? " selected" : "") + (isMainPreviewing ? " is-previewing" : "")}
+  return <div id={"wt-" + wt.id} ref={ref}
+    data-reveal-highlight={highlighted ? "true" : undefined}
+    className={"wt-card hover-row" + (selected ? " selected" : "") + (highlighted ? " reveal-highlight" : "") + (isMainPreviewing ? " is-previewing" : "")}
     onClick={e => {
       if (!(e.target instanceof Element) || !e.currentTarget.contains(e.target)) return;
       if (e.target.closest("button, a, input, select, textarea, .row-tools, .stage-menu")) return;
@@ -455,7 +507,7 @@ export function Sidebar() {
   const wtId = useFlowStore(s => s.selectedWorktreeId);
   const layout = useDesk(s => s.layouts[wtId ?? ""]);
   const active = layout?.groups[layout.focused]?.active;
-  const { collapsed, botsHeight, pinned, workspaceView, shortcuts, followUp, hiddenProjectIds } = useDesk(s => s.prefs);
+  const { collapsed, botsHeight, pinned, workspaceView, shortcuts, followUp, hiddenProjectIds, sidebarBody } = useDesk(s => s.prefs);
   const searchKeys = shortcutLabel("search", shortcuts, true);
   const visibleProjects = snap.projects.filter(p => !hiddenProjectIds.includes(p.id));
   const groups = useMemo(() => workspaceGroups(snap, { collapsed, pinned, workspaceView, followUp, hiddenProjectIds }, unread),
@@ -469,6 +521,11 @@ export function Sidebar() {
     const timer = setInterval(() => tick(n => n + 1), 60_000);
     return () => clearInterval(timer);
   }, []);
+  if (sidebarBody === "activity") {
+    return <aside className="sidebar" aria-label="活动侧边栏">
+      <ActivityInbox/>
+    </aside>;
+  }
   const botsOpen = !collapsed.includes("bots");
   const projectsOpen = !collapsed.includes("projects");
   const bots = botsForWorktree(snap, wtId)

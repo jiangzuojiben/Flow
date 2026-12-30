@@ -27,6 +27,8 @@ function validPreferences(prefs: Preferences, defaults: Preferences) {
     strings(prefs.collapsed) && strings(prefs.pinned) && record(prefs.avatars) && Object.values(prefs.avatars).every(Number.isFinite) &&
     Object.hasOwn(agentNames, prefs.preferred) && ["plan_readonly", "worktree_write"].includes(prefs.policy) &&
     ["used", "remaining"].includes(prefs.quotaDisplay) &&
+    ["workspaces", "activity"].includes(prefs.sidebarBody) &&
+    ["all", "attention", "done", "failed"].includes(prefs.activityStatusFilter) &&
     ["diff", "files", "search", "events", "services"].includes(prefs.panel);
 }
 
@@ -87,6 +89,12 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
         { providerId: side.providerId, model: typeof side.model === "string" ? side.model : undefined } : undefined,
       ...restoreAppearance(state.prefs as Partial<Appearance>),
       quotaDisplay: (state.prefs.quotaDisplay === "remaining" ? "remaining" : "used") as Preferences["quotaDisplay"],
+      sidebarBody: (state.prefs.sidebarBody === "activity" ? "activity" : "workspaces") as Preferences["sidebarBody"],
+      activityUnreadOnly: state.prefs.activityUnreadOnly === true,
+      activityStatusFilter: (["attention", "done", "failed"].includes(String(state.prefs.activityStatusFilter))
+        ? state.prefs.activityStatusFilter : "all") as Preferences["activityStatusFilter"],
+      confirmSessionClose: typeof state.prefs.confirmSessionClose === "boolean"
+        ? state.prefs.confirmSessionClose : defaults.confirmSessionClose,
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),
       followUp: readIds(state.prefs.followUp),
       savedBoard: readBoardSelection(state.prefs.savedBoard),

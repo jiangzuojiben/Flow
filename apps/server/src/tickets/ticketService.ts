@@ -10,7 +10,7 @@ import {
   operationNames,
 } from "@flow/shared";
 import type {
-  AgentProviderId, AgentSessionRecord, FlowCommand, ProjectRecord, TeamTicketRecord,
+  AgentProviderId, AgentSessionRecord, EpicDeliveryState, FlowCommand, ProjectRecord, TeamTicketRecord,
   TicketCommentRecord, TicketEpicRecord, TicketGitDeliveryRecord, WorktreeRecord, LocalTempTicketRecord,
 } from "@flow/shared";
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
@@ -25,7 +25,7 @@ import type { AgentSessionService } from "../sessions/agentSessionService.js";
 import type { TicketData, TicketRepository } from "./ticketRepository.js";
 import {
   cleanAgentSpec, exampleProposal, normalizeProposal, optionalPerson, parseProposal, priority, required,
-  requiredPerson, strings, ticketCommentBody, ticketCommentKind, ticketKind, validateDependencies, validateTicket,
+  requiredPerson, strings, ticketCommentBody, ticketCommentKind, ticketKind, ticketTags, validateDependencies, validateTicket,
 } from "./ticketData.js";
 import { metadata, prepareAttachments } from "./attachments.js";
 
@@ -33,6 +33,14 @@ type Command<T extends FlowCommand["type"]> = Extract<FlowCommand, { type: T }>;
 
 function verifyCommandFor(project: ProjectRecord, explicit?: string) {
   return explicit?.trim() || project.defaultVerifyCommand?.trim() || undefined;
+}
+
+export interface TicketServiceEpicHooks {
+  isEpicAutoRunning?: (projectId: string, epicId: string) => boolean;
+  isEpicLanding?: (projectId: string, epicId: string) => boolean;
+  isTicketVerifyRunning?: (projectId: string, ticketId: string) => boolean;
+  inspectEpicDelivery?: (target: { projectId: string; epicId: string }) => Promise<EpicDeliveryState>;
+  onEpicDeleted?: (projectId: string, epicId: string) => void;
 }
 
 function nextEpicId(data: TicketData) {
@@ -88,6 +96,7 @@ export class TicketService {
   private dirtyRemoteProjects = new Set<string>();
   private switching = false;
   private remote?: TicketRepository;
+  private epicHooks: TicketServiceEpicHooks = {};
 
   constructor(
     private readonly store: FlowSqliteStore,
@@ -96,6 +105,10 @@ export class TicketService {
     private readonly sessions: AgentSessionService,
     private readonly adapters: AgentAdapterRegistry,
   ) {}
+
+  setEpicHooks(hooks: TicketServiceEpicHooks) {
+    this.epicHooks = { ...this.epicHooks, ...hooks };
+  }
 
   get currentMemberName(): string {
     return this.store.teamHub.self?.name?.trim() || "local";
@@ -1296,6 +1309,402 @@ export class TicketService {
       }
       await this.persist(project, data, this.withTicket(data, ticket), "ticket.updated", ticket.id);
       return { ticket };
+    });
+  }
+
+  updateEpic(cmd: Command<"ticket.epic.update">) {
+    return this.serial(cmd.projectId, async project => {
+      if (cmd.title === undefined && cmd.summary === undefined) {
+        throw new Error("请至少填写要修改的母单标题或总目标");
+      }
+      const data = await this.loadWithLocalAgents(project);
+      const current = data.epics.find(e => e.id === cmd.epicId);
+      if (!current) throw new Error(`找不到母单 ${cmd.epicId}`);
+      const title = cmd.title !== undefined ? required(cmd.title, "母单标题") : current.title;
+      const summary = cmd.summary !== undefined ? required(cmd.summary, "母单目标") : current.summary;
+      const epic: TicketEpicRecord = {
+        ...current,
+        title,
+        summary,
+        updatedAt: new Date().toISOString(),
+      };
+      const epics = data.epics.map(e => (e.id === epic.id ? epic : e));
+      await this.persist(project, data, { epics, tickets: data.tickets }, "ticket.epic.updated", epic.id);
+      return { epic };
+    });
+  }
+
+  private async assertWorktreeNotUnlanded(
+    project: ProjectRecord,
+    epicId: string,
+    wt: WorktreeRecord,
+  ): Promise<void> {
+    if (!existsSync(wt.path)) return;
+    const gitDir = resolveWorktreeGitDir(wt.path);
+    const activeOp = gitDir ? operationAt(gitDir) : undefined;
+    if (activeOp) {
+      throw new Error(`母单 ${epicId} 的隔离工作树（${wt.branch}）处于未完成的${operationNames[activeOp]}状态，已拦截删除，请先完成或中止后再删除`);
+    }
+    let from: Awaited<ReturnType<GitWorktreeManager["deliveryCheckout"]>>;
+    try {
+      from = await this.worktrees.deliveryCheckout(wt);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(`母单 ${epicId} 的隔离工作树（${wt.branch}）处于受保护或异常状态（${detail}），已拦截删除`);
+    }
+    if (from.dirty) {
+      throw new Error(`母单 ${epicId} 的隔离工作树（${wt.branch}）存在未提交的本地改动，已拦截删除，请先提交、合入或清理工作树`);
+    }
+    const baseBranch = wt.baseRef?.trim() || project.defaultBranch;
+    if (!baseBranch || baseBranch.startsWith("-") || baseBranch === "flow-tickets" || wt.branch === baseBranch) {
+      return;
+    }
+    let target: { head: string; tree: string; commonDir: string };
+    try {
+      target = await this.worktrees.deliveryRef(project.repoPath, baseBranch);
+    } catch {
+      if (await this.worktrees.hasCommitsSinceBase(wt.path, wt.baseCommit, from.head, from.tree)) {
+        throw new Error(`母单 ${epicId} 的隔离工作树（${wt.branch}）存在未合入的代码提交，已拦截删除，请先合入或清理工作树`);
+      }
+      return;
+    }
+    const hasCommits = await this.worktrees.hasCommitsSinceBase(wt.path, wt.baseCommit, from.head, from.tree);
+    if (!hasCommits) return;
+    if (await this.worktrees.arePatchesAbsorbed(wt.path, target.head, from.head)) return;
+    try {
+      const preview = await this.worktrees.previewDelivery({ path: project.repoPath }, wt, target, from);
+      if (preview.tree === target.tree) return;
+    } catch {
+      throw new Error(`母单 ${epicId} 的隔离工作树（${wt.branch}）存在未解决冲突或未合入的代码提交，已拦截删除，请先合入或清理工作树`);
+    }
+    throw new Error(`母单 ${epicId} 的隔离工作树（${wt.branch}）存在未合入的代码提交，已拦截删除，请先合入或清理工作树`);
+  }
+
+  private async assertEpicDeletable(
+    project: ProjectRecord,
+    epic: TicketEpicRecord,
+    childTickets: TeamTicketRecord[],
+  ): Promise<void> {
+    const snapshot = this.store.getSnapshot();
+    const childIds = new Set(childTickets.map(t => t.id));
+    const autoRun =
+      snapshot.epicAutoRuns?.find(r => r.projectId === project.id && r.epicId === epic.id) ??
+      this.store.listEpicAutoRuns().find(r => r.projectId === project.id && r.epicId === epic.id);
+
+    if (autoRun?.status === "running" || this.epicHooks.isEpicAutoRunning?.(project.id, epic.id)) {
+      throw new Error(`母单 ${epic.id} 正在自动连跑中，请先停止连跑后再删除`);
+    }
+
+    if (
+      snapshot.mergeTrains?.some(m => m.projectId === project.id && m.epicId === epic.id) ||
+      this.epicHooks.isEpicLanding?.(project.id, epic.id)
+    ) {
+      throw new Error(`母单 ${epic.id} 正在合入列车中，请等待合入完成后再删除`);
+    }
+
+    const runningVerify = snapshot.ticketVerifications?.find(
+      v => v.projectId === project.id && childIds.has(v.ticketId) && v.status === "running",
+    );
+    const busyVerifyTicketId =
+      runningVerify?.ticketId ??
+      childTickets.find(t => this.epicHooks.isTicketVerifyRunning?.(project.id, t.id))?.id;
+    if (busyVerifyTicketId) {
+      throw new Error(`母单 ${epic.id} 下子单 ${busyVerifyTicketId} 正在执行验收命令，请先取消验收后再删除`);
+    }
+
+    const wtIds = new Set<string>();
+    if (autoRun?.worktreeId) wtIds.add(autoRun.worktreeId);
+    for (const t of childTickets) {
+      if (t.worktreeId) wtIds.add(t.worktreeId);
+    }
+    const epicWorktrees = snapshot.worktrees.filter(
+      w => w.projectId === project.id && !w.isMainCheckout && w.status !== "archived" && wtIds.has(w.id),
+    );
+
+    for (const wt of epicWorktrees) {
+      if (this.store.hasRunningTasks(wt.id)) {
+        throw new Error(`母单 ${epic.id} 关联的隔离工作树（${wt.branch}）仍有正在进行的任务，请先停止后再删除`);
+      }
+      if (snapshot.mainPreviews?.some(p => p.projectId === project.id && p.sourceWorktreeId === wt.id)) {
+        throw new Error(`母单 ${epic.id} 关联的隔离工作树（${wt.branch}）正用于主工程临时试玩，请先停止试玩后再删除`);
+      }
+    }
+
+    if (!project.isGitRepo || !epicWorktrees.length) return;
+
+    const hasEpicInSnapshot = snapshot.ticketEpics.some(e => e.projectId === project.id && e.id === epic.id);
+    if (epicWorktrees.length === 1 && hasEpicInSnapshot && this.epicHooks.inspectEpicDelivery) {
+      const state = await this.epicHooks.inspectEpicDelivery({ projectId: project.id, epicId: epic.id });
+      const branchLabel = state.branch ?? epicWorktrees[0].branch;
+      if (state.hasUncommittedChanges) {
+        throw new Error(`母单 ${epic.id} 的隔离工作树（${branchLabel}）存在未提交的本地改动，已拦截删除，请先提交、合入或清理工作树`);
+      }
+      if (state.status === "landed" || state.status === "no_changes") {
+        return;
+      }
+      if (state.status === "conflict") {
+        throw new Error(`母单 ${epic.id} 的隔离工作树（${branchLabel}）存在未解决的合入冲突，已拦截删除，请先处理冲突后再删除`);
+      }
+      if (state.status === "ready" || state.status === "base_dirty") {
+        throw new Error(`母单 ${epic.id} 的隔离工作树（${branchLabel}）存在未合入的代码改动，已拦截删除，请先合入或清理工作树`);
+      }
+      if (state.status === "blocked") {
+        throw new Error(`母单 ${epic.id} 当前处于受保护状态（${state.reason || "存在未合入改动或进行中的操作"}），已拦截删除`);
+      }
+    }
+
+    for (const wt of epicWorktrees) {
+      await this.assertWorktreeNotUnlanded(project, epic.id, wt);
+    }
+  }
+
+  deleteEpic(cmd: Command<"ticket.epic.delete">) {
+    return this.serial(cmd.projectId, async project => {
+      const data = await this.loadWithLocalAgents(project);
+      const epic = data.epics.find(e => e.id === cmd.epicId);
+      if (!epic) throw new Error(`找不到母单 ${cmd.epicId}`);
+      const childTickets = data.tickets.filter(t => t.epicId === epic.id);
+
+      await this.assertEpicDeletable(project, epic, childTickets);
+
+      if (childTickets.length > 0 && cmd.cascade !== true) {
+        throw new Error(`母单 ${epic.id} 下仍有 ${childTickets.length} 张子单，请先清理子单或确认级联删除`);
+      }
+
+      const deletedTicketIds = childTickets.map(t => t.id);
+      const deletedSet = new Set(deletedTicketIds);
+      const now = new Date().toISOString();
+      const epics = data.epics.filter(e => e.id !== epic.id);
+      const tickets = data.tickets
+        .filter(t => t.epicId !== epic.id)
+        .map(t =>
+          t.dependsOn.some(dep => deletedSet.has(dep))
+            ? { ...t, dependsOn: t.dependsOn.filter(dep => !deletedSet.has(dep)), updatedAt: now }
+            : t,
+        );
+
+      await this.persist(project, data, { epics, tickets }, "ticket.epic.deleted", epic.id);
+      this.store.db
+        .prepare("DELETE FROM epic_auto_runs WHERE project_id = ? AND epic_id = ?")
+        .run(project.id, epic.id);
+      this.epicHooks.onEpicDeleted?.(project.id, epic.id);
+      return { deletedEpicId: epic.id, deletedTicketIds };
+    });
+  }
+
+  batchUpdateTickets(cmd: Command<"ticket.batch.update">) {
+    const ticketIds = Array.isArray(cmd.ticketIds)
+      ? [...new Set(cmd.ticketIds.map(id => (typeof id === "string" ? id.trim() : "")).filter(Boolean))]
+      : [];
+    if (!ticketIds.length) return Promise.reject(new Error("请至少选择一张要更新的单子"));
+
+    let nextStatus: TeamTicketRecord["status"] | undefined;
+    let nextPriority: TeamTicketRecord["priority"] | undefined;
+    let nextKind: TeamTicketRecord["kind"] | undefined;
+    let nextAssignee: string | undefined;
+    let nextReviewer: string | undefined;
+    let addTags: string[] = [];
+    let removeTags: string[] = [];
+    try {
+      if (cmd.status !== undefined) {
+        if (!["open", "in_progress", "in_review", "done"].includes(cmd.status)) {
+          throw new Error("无效的单子状态");
+        }
+        nextStatus = cmd.status;
+      }
+      if (cmd.priority !== undefined) nextPriority = priority(cmd.priority);
+      if (cmd.kind !== undefined) nextKind = ticketKind(cmd.kind);
+      if (cmd.assignee !== undefined) nextAssignee = requiredPerson(cmd.assignee, "负责人");
+      if (cmd.reviewer !== undefined) nextReviewer = requiredPerson(cmd.reviewer, "验收人");
+      if (cmd.addTags !== undefined) addTags = ticketTags(cmd.addTags) ?? [];
+      if (cmd.removeTags !== undefined) {
+        if (!Array.isArray(cmd.removeTags)) throw new Error("标签格式无效");
+        removeTags = [...new Set(cmd.removeTags.map(tag => required(tag, "标签")))];
+      }
+      if (
+        nextStatus === undefined &&
+        nextPriority === undefined &&
+        nextKind === undefined &&
+        nextAssignee === undefined &&
+        nextReviewer === undefined &&
+        addTags.length === 0 &&
+        removeTags.length === 0
+      ) {
+        throw new Error("请至少指定一项要批量修改的字段");
+      }
+    } catch (err) {
+      return Promise.reject(err);
+    }
+
+    return this.serial(cmd.projectId, async project => {
+      const data = await this.loadWithLocalAgents(project);
+      const requestedSet = new Set(ticketIds);
+      const indexById = new Map(ticketIds.map((id, idx) => [id, idx]));
+      const byId = new Map(data.tickets.map(t => [t.id, t]));
+
+      // Process prerequisites before dependents when batch-marking done so valid chains succeed atomically.
+      const orderedIds: string[] = [];
+      if (nextStatus === "done") {
+        const visited = new Set<string>();
+        const visiting = new Set<string>();
+        const visit = (id: string) => {
+          if (visited.has(id) || visiting.has(id)) return;
+          visiting.add(id);
+          const item = byId.get(id);
+          if (item) {
+            for (const dep of item.dependsOn) {
+              if (requestedSet.has(dep)) visit(dep);
+            }
+          }
+          visiting.delete(id);
+          visited.add(id);
+          orderedIds.push(id);
+        };
+        for (const id of ticketIds) visit(id);
+      } else {
+        orderedIds.push(...ticketIds);
+      }
+
+      const removeTagSet = new Set(removeTags);
+      const now = new Date().toISOString();
+      let workingData = data;
+      const updatedMap = new Map<string, TeamTicketRecord>();
+      const skippedMap = new Map<string, { ticketId: string; reason: string }>();
+
+      for (const ticketId of orderedIds) {
+        try {
+          const current = findTicket(workingData, ticketId);
+          let nextTags = current.tags;
+          if (removeTagSet.size || addTags.length) {
+            const filtered = (current.tags ?? []).filter(tag => !removeTagSet.has(tag));
+            const seen = new Set(filtered);
+            for (const tag of addTags) {
+              if (!seen.has(tag)) {
+                seen.add(tag);
+                filtered.push(tag);
+              }
+            }
+            nextTags = filtered.length ? filtered : undefined;
+          }
+
+          const candidate = validateTicket({
+            ...current,
+            status: nextStatus ?? current.status,
+            priority: nextPriority ?? current.priority,
+            kind: nextKind ?? current.kind,
+            assignee: nextAssignee ?? current.assignee,
+            reviewer: nextReviewer ?? current.reviewer,
+            tags: nextTags,
+            updatedAt: now,
+          });
+
+          if (this.remote || current.linkedTempRef || nextAssignee !== undefined) {
+            required(candidate.assignee, "负责人");
+          }
+          if (candidate.status !== "open" && candidate.status !== current.status) {
+            assertDependenciesDone(workingData, candidate.dependsOn);
+          }
+
+          workingData = this.withTicket(workingData, candidate);
+          updatedMap.set(ticketId, candidate);
+        } catch (error) {
+          skippedMap.set(ticketId, {
+            ticketId,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+
+      const updated = [...updatedMap.values()].sort(
+        (a, b) => (indexById.get(a.id) ?? 0) - (indexById.get(b.id) ?? 0),
+      );
+      const skipped = [...skippedMap.values()].sort(
+        (a, b) => (indexById.get(a.ticketId) ?? 0) - (indexById.get(b.ticketId) ?? 0),
+      );
+
+      if (!updated.length) {
+        return { updated, skipped };
+      }
+
+      await this.persist(
+        project,
+        data,
+        workingData,
+        "ticket.batch.updated",
+        updated.length === 1 ? updated[0].id : project.id,
+      );
+      return { updated, skipped };
+    });
+  }
+
+  batchDeleteTickets(cmd: Command<"ticket.batch.delete">) {
+    const ticketIds = Array.isArray(cmd.ticketIds)
+      ? [...new Set(cmd.ticketIds.map(id => (typeof id === "string" ? id.trim() : "")).filter(Boolean))]
+      : [];
+    if (!ticketIds.length) return Promise.reject(new Error("请至少选择一张要删除的单子"));
+
+    return this.serial(cmd.projectId, async project => {
+      const data = await this.loadWithLocalAgents(project);
+      const snapshot = this.store.getSnapshot();
+      const byId = new Map(data.tickets.map(t => [t.id, t]));
+      const activeAutoTicketIds = new Set(
+        [...(snapshot.epicAutoRuns ?? []), ...this.store.listEpicAutoRuns()]
+          .filter(r => r.projectId === project.id && r.status === "running" && r.activeTicketId)
+          .map(r => r.activeTicketId!),
+      );
+      const runningVerifyIds = new Set(
+        (snapshot.ticketVerifications ?? [])
+          .filter(v => v.projectId === project.id && v.status === "running")
+          .map(v => v.ticketId),
+      );
+
+      const deletedIds: string[] = [];
+      const skipped: Array<{ ticketId: string; reason: string }> = [];
+
+      for (const ticketId of ticketIds) {
+        const current = byId.get(ticketId);
+        if (!current) {
+          skipped.push({ ticketId, reason: `找不到单子 ${ticketId}` });
+          continue;
+        }
+        if (activeAutoTicketIds.has(ticketId)) {
+          skipped.push({ ticketId, reason: "该单子正在自动连跑执行中，请先停止连跑后再删除" });
+          continue;
+        }
+        if (runningVerifyIds.has(ticketId) || this.epicHooks.isTicketVerifyRunning?.(project.id, ticketId)) {
+          skipped.push({ ticketId, reason: "该单子正在执行验收命令，请先取消验收后再删除" });
+          continue;
+        }
+        deletedIds.push(ticketId);
+      }
+
+      if (!deletedIds.length) {
+        return { deletedIds, skipped, cleanedDependentIds: [] };
+      }
+
+      const deletedSet = new Set(deletedIds);
+      const now = new Date().toISOString();
+      const cleanedDependentIds: string[] = [];
+      const tickets = data.tickets
+        .filter(t => !deletedSet.has(t.id))
+        .map(t => {
+          if (!t.dependsOn.some(dep => deletedSet.has(dep))) return t;
+          cleanedDependentIds.push(t.id);
+          return {
+            ...t,
+            dependsOn: t.dependsOn.filter(dep => !deletedSet.has(dep)),
+            updatedAt: now,
+          };
+        });
+
+      await this.persist(
+        project,
+        data,
+        { epics: data.epics, tickets },
+        "ticket.batch.deleted",
+        deletedIds.length === 1 ? deletedIds[0] : project.id,
+      );
+      return { deletedIds, skipped, cleanedDependentIds };
     });
   }
 

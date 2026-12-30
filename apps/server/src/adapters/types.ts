@@ -15,6 +15,8 @@ export interface TaskAssignment {
   title: string;
   dependencies: string[];
   summary: boolean;
+  /** Enforces unattended read-only guard for ACP agents mapped from plan_readonly. */
+  readOnly?: boolean;
 }
 
 export interface AgentTurnRequest {
@@ -40,6 +42,8 @@ export interface AgentTurnRequest {
   /** Only supplied for an existing Flow chat, never for background tasks. */
   onCatalog?: (providerSessionId: string, entries: ComposerEntry[]) => void;
   policy: AgentPermission;
+  /** Auto-denies tool permission prompts during read-only background dispatches. */
+  readOnly?: boolean;
   providerSessionId?: string;
   /** Set by the local dispatcher only. Mock must never interpret evidence as test commands. */
   mockAssignment?: TaskAssignment;

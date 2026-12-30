@@ -5,6 +5,7 @@ import { dispatchActive, dispatchCounts, dispatchLabels, operationNames, type Ag
 import { openDispatch } from "./notifications";
 import { useFlowStore } from "../store/useFlowStore";
 import { desk, flow, report, show, showChange, toggleFloating } from "./actions";
+import { openActivitySidebar } from "./activity";
 import { useDesk } from "./desk";
 import { Action, AgentIcon, IconButton, Popup } from "./ui";
 import { QuotaDisplayToggle, QuotaPanel, quotaLevel, quotaRows, RefreshQuotaIcon, RefreshQuotas } from "./QuotaPanel";
@@ -158,7 +159,7 @@ export function StatusBar() {
       <TestTubeDiagonal/>测试中 {activeTests.length}
     </button>}
     {!!snap.agentApprovals?.length && <button className="status-item" title="查看智能体提问和工具审批"
-      onClick={() => flow().setActiveNav("inbox")}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
+      onClick={() => openActivitySidebar()}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
     {current && <IconButton label="浮动终端" shortcut="floating" className="icon-btn floating-toggle"
       aria-pressed={!!floating?.visible} onClick={() => report(toggleFloating())}><SquareTerminal/></IconButton>}
     {diff?.gitOperation && diff.worktreeId === current ? <button className="status-item status-operation"
