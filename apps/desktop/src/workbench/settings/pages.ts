@@ -12,6 +12,7 @@ export const pages = [
   { id: "workflows", title: "自动化", icon: CalendarClock, group: "智能体", keywords: "工作流 DAG" },
   { id: "browser", title: "浏览器", icon: Globe, group: "智能体", keywords: "网页 预览" },
   { id: "runtime", title: "本机运行时", icon: Server, group: "连接", keywords: "主机 连接 本机 事件" },
+  { id: "proxy", title: "网络与代理", icon: Globe, group: "连接", keywords: "代理 proxy http https socks5 no_proxy clash v2ray 网络 连接 测速" },
   { id: "workspace", title: "工作区与输入", icon: PanelLeft, group: "工作区", keywords: "面板 布局 编辑器" },
   { id: "terminal", title: "终端", icon: SquareTerminal, group: "工作区", keywords: "终端字号 命令行 Flow CLI PATH 默认 Shell PowerShell pwsh CMD Git Bash 程序路径" },
   { id: "git", title: "Git 与代码审查", icon: GitBranch, group: "工作区", keywords: "源代码管理 变更" },

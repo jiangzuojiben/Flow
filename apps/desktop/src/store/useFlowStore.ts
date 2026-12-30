@@ -586,8 +586,34 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
   },
 }));
 
+let lastSyncedProxyKey: string | null = null;
+
+function proxySyncKey(proxy: NonNullable<AppStateSnapshot["networkProxy"]>): string {
+  return JSON.stringify([
+    proxy.mode,
+    proxy.httpProxy,
+    proxy.httpsProxy,
+    proxy.allProxy,
+    proxy.noProxy,
+    proxy.applyToAgents,
+    proxy.applyToTerminals,
+    proxy.applyToServerRequests,
+    proxy.applyToBrowser,
+    proxy.updatedAt ?? "",
+  ]);
+}
+
 useFlowStore.subscribe((state, previous) => {
   if (state.connected && state.selectedWorktreeId !== previous.selectedWorktreeId &&
       typeof window !== "undefined" && window.flowDesktop)
     sendWsFrame({ kind: "desktop.ready", activeWorktreeId: state.selectedWorktreeId ?? undefined });
+
+  const proxy = state.snapshot.networkProxy;
+  if (proxy && typeof window !== "undefined" && window.flowDesktop?.applyProxy) {
+    const key = proxySyncKey(proxy);
+    if (key !== lastSyncedProxyKey) {
+      lastSyncedProxyKey = key;
+      void window.flowDesktop.applyProxy(proxy).catch(() => {});
+    }
+  }
 });

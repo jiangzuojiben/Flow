@@ -14,6 +14,7 @@ import type {
   FlowCommandResultMap,
   MainPreviewRecord,
   MergeTrainEntry,
+  NetworkProxySummary,
   PlanRecord,
   ProjectRecord,
   RoleBotRecord,
@@ -133,6 +134,7 @@ export class FlowSqliteStore {
   private epicAutoRunsProvider: () => EpicAutoRunRecord[] = () => [];
   private mergeTrainsProvider: () => MergeTrainEntry[] = () => [];
   private dispatchesProvider: () => NonNullable<AppStateSnapshot["dispatches"]> = () => [];
+  private networkProxyProvider: () => NetworkProxySummary | undefined = () => undefined;
   private liveTurn: (sessionId: string) => AgentSessionRecord["turn"] = () => undefined;
 
   constructor(dbPath: string) {
@@ -152,6 +154,12 @@ export class FlowSqliteStore {
         revision INTEGER NOT NULL,
         prefs TEXT NOT NULL,
         environment TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
       );
 
       CREATE TABLE IF NOT EXISTS agent_catalog (
@@ -740,6 +748,50 @@ export class FlowSqliteStore {
 
   setDispatchesProvider(provider: FlowSqliteStore["dispatchesProvider"]): void {
     this.dispatchesProvider = provider;
+  }
+
+  setNetworkProxyProvider(provider: FlowSqliteStore["networkProxyProvider"]): void {
+    this.networkProxyProvider = provider;
+  }
+
+  getAppSetting<T>(key: string): T | undefined {
+    const row = this.db
+      .prepare("SELECT value FROM app_settings WHERE key = ?")
+      .get(key) as { value?: unknown } | undefined;
+    if (typeof row?.value !== "string") return undefined;
+    try {
+      return JSON.parse(row.value) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  getAppSettingRecord<T>(key: string): { value: T; updatedAt: string } | undefined {
+    const row = this.db
+      .prepare("SELECT value, updated_at FROM app_settings WHERE key = ?")
+      .get(key) as { value?: unknown; updated_at?: unknown } | undefined;
+    if (typeof row?.value !== "string") return undefined;
+    try {
+      return { value: JSON.parse(row.value) as T, updatedAt: String(row.updated_at ?? "") };
+    } catch {
+      return undefined;
+    }
+  }
+
+  setAppSetting(key: string, value: unknown): string {
+    const updatedAt = new Date().toISOString();
+    this.db
+      .prepare(
+        `INSERT INTO app_settings (key, value, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+      )
+      .run(key, JSON.stringify(value), updatedAt);
+    return updatedAt;
+  }
+
+  deleteAppSetting(key: string): void {
+    this.db.prepare("DELETE FROM app_settings WHERE key = ?").run(key);
   }
 
   setLiveTurnProvider(provider: FlowSqliteStore["liveTurn"]): void {
@@ -3273,6 +3325,7 @@ export class FlowSqliteStore {
     const epicAutoRuns = this.epicAutoRunsProvider();
     const mergeTrains = this.mergeTrainsProvider();
     const dispatches = this.dispatchesProvider();
+    const networkProxy = this.networkProxyProvider();
     return {
       projects: projectRows.map((r) => this.mapProject(r)),
       worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
@@ -3307,6 +3360,7 @@ export class FlowSqliteStore {
         }),
       decisionGates: gateRows.map((r) => this.mapGate(r)),
       ...this.agentState(),
+      ...(networkProxy ? { networkProxy } : {}),
       recentEvents: this.listEvents(undefined, 40).events.reverse(),
     };
   }

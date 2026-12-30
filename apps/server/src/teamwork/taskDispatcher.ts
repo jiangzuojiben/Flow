@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
-  dispatchActive, dispatchCounts, dispatchLimits, normalizeDispatch, unfinishedParents,
+  dispatchActive, dispatchCounts, dispatchLimits, dispatchSessionPolicy, normalizeDispatch, unfinishedParents,
   type DispatchAttempt, type DispatchControl, type DispatchPlan, type DispatchTask, type DispatchTaskSpec,
   type TaskDispatch, type WorktreeRecord,
 } from "@flow/shared";
@@ -56,8 +56,10 @@ export class TaskDispatcher {
     const bot = task.botId ? this.store.getRoleBot(task.botId) : undefined;
     if (task.botId && (!bot || bot.providerId !== task.providerId || bot.policy !== task.policy))
       throw new Error("「" + task.title + "」的角色或权限已变更，请重新选择");
-    this.agents.assertAvailable(task.providerId, "chat", task.policy);
-    return bot;
+    const sessionPolicy = dispatchSessionPolicy(task.providerId, task.policy);
+    if (!sessionPolicy) throw new Error("「" + task.title + "」的智能体不支持此权限，请重新选择");
+    this.agents.assertAvailable(task.providerId, "chat", sessionPolicy);
+    return { bot, sessionPolicy };
   }
 
   async start(input: DispatchPlan) {
@@ -80,7 +82,7 @@ export class TaskDispatcher {
   private async prepare(plan: DispatchPlan, fingerprint: string) {
     const wt = this.source(plan.worktreeId);
     const tasks = plan.tasks.map((task): DispatchTask => {
-      const bot = this.checkAgent(task);
+      const { bot } = this.checkAgent(task);
       return { ...task, botName: bot?.name, state: "queued", attempts: [] };
     });
     let baseCommit: string | undefined;
@@ -234,11 +236,11 @@ export class TaskDispatcher {
       attempt.worktreeId = wt.id;
       if (task.policy === "worktree_write") attempt.branch = wt.branch;
       if (stopping()) return;
-      this.checkAgent(task);
+      const { sessionPolicy } = this.checkAgent(task);
       const { session } = await this.sessions.createSession({
         worktreeId: wt.id, providerId: task.providerId, botId: task.botId, model: task.model,
         effort: task.effort, fast: task.fast,
-        policy: task.policy, surface: "chat", title: task.title + " · " + run.title,
+        policy: sessionPolicy, surface: "chat", title: task.title + " · " + run.title,
       });
       attempt.sessionId = session.id;
       attempt.model = session.model;
@@ -247,6 +249,7 @@ export class TaskDispatcher {
       if (stopping()) return;
       const { assistantMessage } = await this.sessions.sendMessage(session.id, dispatchPrompt(run, task), [], undefined, undefined, {
         runId: run.id, title: task.title, summary: task.id === run.summaryId,
+        readOnly: task.policy === "plan_readonly",
         dependencies: run.tasks.filter(t => task.dependsOn.includes(t.id)).map(t => t.title),
       });
       attempt.messageId = assistantMessage.id;

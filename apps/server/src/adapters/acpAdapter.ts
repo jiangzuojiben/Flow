@@ -325,7 +325,7 @@ export class CatalogAdapter implements AgentAdapter {
           const choice = options.find(o => o.name === answers?.["0"]);
           return choice ? { outcome: { outcome: "selected", optionId: choice.optionId } } : cancelled;
         }
-        if (req.policy === "plan_readonly") return cancelled;
+        if (req.policy === "plan_readonly" || req.readOnly) return cancelled;
         // Never record a permanent grant on behalf of the user.
         const once = req.policy === "full-access" && options.find(o => o.kind === "allow_once");
         const detail = approvalDetail(tool);

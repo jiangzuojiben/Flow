@@ -1,6 +1,7 @@
 import { session, type WebContents } from "electron";
 import { matchShortcut, readShortcuts, type ShortcutOverrides } from "../src/workbench/keybindings.js";
 import { previewPickScript } from "./previewPick.js";
+import { syncPreviewPartitionProxy } from "./proxy.js";
 import { webPort } from "../src/previewAddress.js";
 
 // Preview pages must not share the renderer's cookies, permissions, preload,
@@ -66,6 +67,9 @@ export function configureBrowserTabs(host: WebContents, serverUrl: string, devUr
     preview.on("will-download", e => e.preventDefault());
     preview.webRequest.onBeforeRequest((details, done) => {
       done({ cancel: !allowed(details.url, details.resourceType === "mainFrame") });
+    });
+    void syncPreviewPartitionProxy(partition, preview).catch(err => {
+      console.warn("[flow-desktop] failed to apply proxy to preview partition:", err);
     });
     configured.add(partition);
   });

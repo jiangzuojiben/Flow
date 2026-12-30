@@ -1,5 +1,19 @@
 import type { ShortcutOverrides } from "../workbench/keybindings.js";
 
+export type DesktopProxyMode = "system" | "manual" | "direct";
+
+export interface DesktopProxySettings {
+  mode: DesktopProxyMode;
+  httpProxy: string;
+  httpsProxy: string;
+  allProxy: string;
+  noProxy: string;
+  applyToAgents: boolean;
+  applyToTerminals: boolean;
+  applyToServerRequests: boolean;
+  applyToBrowser: boolean;
+}
+
 export type PreviewShortcut = {
   id: number; type: "keydown" | "keyup"; code: string; ctrlKey: boolean; metaKey: boolean;
   altKey: boolean; shiftKey: boolean; repeat: boolean;
@@ -112,6 +126,7 @@ export interface FlowDesktopBridge {
   pickDirectory: () => Promise<string | null>;
   pickAgentExecutable: () => Promise<string | null>;
   setSettingsChrome: (frame: boolean, scheme?: "dark" | "light") => Promise<void>;
+  applyProxy?: (settings: DesktopProxySettings) => Promise<boolean>;
   listOrcaProjects: () => Promise<OrcaProject[]>;
   pickPreviewElement: (id: number, x: number, y: number, detail: boolean) => Promise<PreviewElement | null>;
   openInExplorer: (targetPath: string) => Promise<void>;
