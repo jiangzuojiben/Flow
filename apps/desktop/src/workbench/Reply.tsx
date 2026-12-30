@@ -1,12 +1,14 @@
 import { Children, isValidElement, lazy, Suspense, useEffect, useMemo, useState, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
-import { DEFAULT_FORMAL_TICKET_KIND, isAgentId } from "@flow/shared";
+import {
+  BRANCH_SLUG_MAX_LENGTH, DEFAULT_FORMAL_TICKET_KIND, isAgentId, sanitizeBranchSlug, validateBranchSlug,
+} from "@flow/shared";
 import type {
   AgentProviderId, SessionVisualArtifact, TicketAgentSpec, TicketKind, TicketPriority, TicketSplitDraftItem, TicketSplitProposal,
   TicketUiVerifySlot, WorktreeRecord,
 } from "@flow/shared";
 import remarkGfm from "remark-gfm";
-import { ArrowRight, Check, Copy, Globe, LoaderCircle, MessageSquareCode, RefreshCw, SlidersHorizontal, Tickets, Zap } from "lucide-react";
+import { ArrowRight, Check, Copy, GitBranch, Globe, LoaderCircle, MessageSquareCode, RefreshCw, SlidersHorizontal, Tickets, Zap } from "lucide-react";
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import {
   normalizeTicketKindAlias, parseTagsInput, resolveTicketKind, TICKET_KIND_KEYS, TICKET_KIND_LABELS,
@@ -401,7 +403,7 @@ function parseJsonPayload(trimmed: string): unknown {
   return null;
 }
 
-function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
+export function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
   const parsed = parseJsonPayload(rawText.trim());
   if (!parsed || typeof parsed !== "object") return null;
   const isTopArray = Array.isArray(parsed);
@@ -453,6 +455,7 @@ function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
     const kind: TicketKind =
       normalizeTicketKindAlias(rec.kind ?? rec.type ?? rec.category ?? rec.ticketKind)
       ?? DEFAULT_FORMAL_TICKET_KIND;
+    const branchSlug = sanitizeBranchSlug(rec.branchSlug ?? rec.branch_slug ?? rec.slug);
     const prioUpper = typeof rec.priority === "string" ? rec.priority.trim().toUpperCase() : "";
     const priority: TicketPriority =
       prioUpper === "P0" || prioUpper === "P1" || prioUpper === "P2" || prioUpper === "P3"
@@ -511,6 +514,7 @@ function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
       tempKey,
       title,
       kind,
+      ...(branchSlug ? { branchSlug } : {}),
       priority,
       ...(assignee ? { assignee } : {}),
       ...(reporter ? { reporter } : {}),
@@ -559,8 +563,11 @@ function parseFlowTicketsProposal(rawText: string): TicketSplitProposal | null {
     draftItems.map(t => t.title).join("；"),
     160
   );
+  const branchSlug = obj
+    ? sanitizeBranchSlug(obj.branchSlug ?? obj.branch_slug ?? obj.epicBranchSlug ?? obj.slug)
+    : undefined;
 
-  return { epicTitle, epicSummary, tickets: draftItems };
+  return { epicTitle, epicSummary, ...(branchSlug ? { branchSlug } : {}), tickets: draftItems };
 }
 
 function FlowTicketProposalCard({
@@ -585,6 +592,7 @@ function FlowTicketProposalCard({
       : undefined
   );
 
+  const [epicSlugEdit, setEpicSlugEdit] = useState<string>();
   const [itemEdits, setItemEdits] = useState<Record<string, { kind?: TicketKind; reporter?: string; reviewer?: string }>>({});
   const [publishing, setPublishing] = useState(false);
   const [publishedId, setPublishedId] = useState<string>();
@@ -614,8 +622,12 @@ function FlowTicketProposalCard({
     };
   });
 
+  const epicBranchSlugValue = epicSlugEdit !== undefined ? epicSlugEdit : (proposal.branchSlug ?? "");
+  const cleanEpicBranchSlug = epicBranchSlugValue.trim() || undefined;
+  const { branchSlug: _proposalBranchSlug, ...proposalRest } = proposal;
   const effectiveProposal: TicketSplitProposal = {
-    ...proposal,
+    ...proposalRest,
+    ...(cleanEpicBranchSlug ? { branchSlug: cleanEpicBranchSlug } : {}),
     tickets: effectiveTickets,
   };
 
@@ -631,21 +643,28 @@ function FlowTicketProposalCard({
     setPublishing(true);
     setError("");
     try {
+      const epicBranchSlug = validateBranchSlug(epicBranchSlugValue, "母单分支别名");
       const fallbackOwner = selfName || undefined;
-      const tickets = effectiveTickets.map(t => ({
-        ...t,
-        kind: resolveTicketKind(t.kind),
-        assignee: t.assignee?.trim() || fallbackOwner,
-        reporter: t.reporter?.trim() || fallbackOwner,
-        reviewer: t.reviewer?.trim() || t.reporter?.trim() || fallbackOwner,
-        acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
-      }));
+      const tickets = effectiveTickets.map(t => {
+        const { branchSlug: rawTicketSlug, ...ticketRest } = t;
+        const ticketBranchSlug = validateBranchSlug(rawTicketSlug, `${t.tempKey} 分支别名`);
+        return {
+          ...ticketRest,
+          ...(ticketBranchSlug ? { branchSlug: ticketBranchSlug } : {}),
+          kind: resolveTicketKind(t.kind),
+          assignee: t.assignee?.trim() || fallbackOwner,
+          reporter: t.reporter?.trim() || fallbackOwner,
+          reviewer: t.reviewer?.trim() || t.reporter?.trim() || fallbackOwner,
+          acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
+        };
+      });
       const result = await flow().dispatchCommand({
         type: "ticket.split.publish",
         projectId: fullWt.projectId,
         sourceSessionId: sessionId,
         epicTitle: proposal.epicTitle,
         epicSummary: proposal.epicSummary,
+        ...(epicBranchSlug ? { branchSlug: epicBranchSlug } : {}),
         tickets,
       });
       setPublishedId(result.epic.id);
@@ -709,6 +728,29 @@ function FlowTicketProposalCard({
 
     <p className="flow-proposal-summary">{proposal.epicSummary}</p>
 
+    {(!activeEpicId && fullWt) ? (
+      <div className="flow-proposal-meta-row">
+        <label className="flow-proposal-person-chip flow-proposal-slug-chip" title="可选短英文小写连字符标识（如 login-auth，≤32 字符），留空由服务端自动推断">
+          <GitBranch size={11}/>
+          <span>分支别名</span>
+          <input
+            aria-label="母单分支别名"
+            disabled={publishing}
+            maxLength={BRANCH_SLUG_MAX_LENGTH}
+            placeholder="留空自动推断（如 login-auth）"
+            value={epicBranchSlugValue}
+            onChange={e => setEpicSlugEdit(e.target.value)}
+          />
+        </label>
+      </div>
+    ) : cleanEpicBranchSlug ? (
+      <div className="flow-proposal-meta-row">
+        <span className="flow-proposal-tag is-slug" title={`母单分支别名：${cleanEpicBranchSlug}`}>
+          <GitBranch size={10}/>{cleanEpicBranchSlug}
+        </span>
+      </div>
+    ) : null}
+
     <div className="flow-proposal-list">
       {effectiveTickets.map(t => {
         const edit = itemEdits[t.tempKey];
@@ -735,6 +777,11 @@ function FlowTicketProposalCard({
             )}
             <span className="ticket-priority" data-priority={t.priority}>{t.priority}</span>
             <strong className="flow-proposal-title">{t.title}</strong>
+            {t.branchSlug && (
+              <span className="flow-proposal-tag is-slug" title={`子单分支别名：${t.branchSlug}`}>
+                <GitBranch size={10}/>{t.branchSlug}
+              </span>
+            )}
             {t.agentSpec && <TicketAgentBadge spec={t.agentSpec}/>}
             {t.assignee && <span className="flow-proposal-tag is-owner">@{t.assignee}</span>}
             {t.tags?.map(tag => <span key={tag} className="ticket-tag-pill">#{tag}</span>)}

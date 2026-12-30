@@ -1,16 +1,36 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { DEFAULT_AGENTS } from "@flow/shared";
+import {
+  BRANCH_SLUG_MAX_LENGTH,
+  BRANCH_STEM_MAX_LENGTH,
+  buildEpicWorkspaceNaming,
+  buildTicketWorkspaceNaming,
+  DEFAULT_AGENTS,
+  formatTicketBranchName,
+  isValidBranchSlug,
+  sanitizeBranchSlug,
+  validateBranchSlug,
+  WORKSPACE_TITLE_MAX_LENGTH,
+  type ProjectRecord,
+  type WorktreeRecord,
+} from "@flow/shared";
+import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
+import { FlowSqliteStore } from "../db/sqliteStore.js";
+import { GitWorktreeManager } from "../git/worktreeManager.js";
 import { createFlowServer } from "../server.js";
-import { resolveIsolatedAutoPolicy } from "../sessions/agentSessionService.js";
+import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions/agentSessionService.js";
 import {
   EpicAutoRunner,
   formatVerifyFailureLog,
   isWindowsCodexSandboxed,
   summarizeVerifyFailure,
 } from "./epicAutoRunner.js";
+import { parseProposal } from "./ticketData.js";
+import type { TicketData, TicketRepository } from "./ticketRepository.js";
+import { TicketService } from "./ticketService.js";
 
 describe("summarizeVerifyFailure", () => {
   it("strips ANSI color codes and extracts failing Vitest details", () => {
@@ -345,4 +365,405 @@ describe("isolated worktree permissions & verify self-healing", () => {
       rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
   });
+});
+
+function gitExec(cwd: string, ...args: string[]) {
+  return execFileSync("git", args, { cwd, windowsHide: true, encoding: "utf8", stdio: "pipe" }).trim();
+}
+
+describe("semantic branch and workspace naming", () => {
+  it("validates and truncates branchSlug safely to protect Windows paths", () => {
+    expect(isValidBranchSlug("login-auth")).toBe(true);
+    expect(isValidBranchSlug("oauth2-v2")).toBe(true);
+    expect(isValidBranchSlug("Login-Auth")).toBe(false);
+    expect(isValidBranchSlug("bad_slug")).toBe(false);
+    expect(isValidBranchSlug("中文")).toBe(false);
+    expect(isValidBranchSlug("-leading")).toBe(false);
+    expect(isValidBranchSlug("trailing-")).toBe(false);
+    expect(isValidBranchSlug("double--dash")).toBe(false);
+    expect(isValidBranchSlug("a".repeat(BRANCH_SLUG_MAX_LENGTH + 1))).toBe(false);
+
+    expect(validateBranchSlug("  login-auth  ")).toBe("login-auth");
+    expect(validateBranchSlug("")).toBeUndefined();
+    expect(validateBranchSlug(undefined)).toBeUndefined();
+    expect(() => validateBranchSlug("Invalid_Slug!")).toThrow(/仅允许小写字母、数字和连字符/);
+    expect(() => validateBranchSlug("a".repeat(BRANCH_SLUG_MAX_LENGTH + 1))).toThrow(/不能超过/);
+
+    const sanitized = sanitizeBranchSlug("Semantic_Branch_Naming_For_Very_Long_Windows_Path_Protection");
+    expect(sanitized).toBeDefined();
+    expect(sanitized!.length).toBeLessThanOrEqual(BRANCH_SLUG_MAX_LENGTH);
+    expect(isValidBranchSlug(sanitized)).toBe(true);
+
+    const parsed = parseProposal(JSON.stringify({
+      epicTitle: "超长分支名规范",
+      epicSummary: "校验自动清洗与截断",
+      branchSlug: "Semantic_Branch_And_Worktree_Naming_Convention_Overflow_Test",
+      tickets: [
+        {
+          tempKey: "T1",
+          title: "子单",
+          kind: "bug",
+          branchSlug: "Fix_Auth_Token_Refresh_Timeout_Error_On_Windows_Platform",
+          priority: "P1",
+          useCase: "测试",
+          dependsOn: [],
+          acceptance: ["A", "B"],
+        },
+        {
+          tempKey: "T2",
+          title: "纯中文子单",
+          branchSlug: "纯中文无英文",
+          priority: "P2",
+          useCase: "测试",
+          dependsOn: [],
+          acceptance: ["A", "B"],
+        },
+      ],
+    }));
+    expect(isValidBranchSlug(parsed.branchSlug)).toBe(true);
+    expect(parsed.branchSlug!.length).toBeLessThanOrEqual(BRANCH_SLUG_MAX_LENGTH);
+    expect(isValidBranchSlug(parsed.tickets[0].branchSlug)).toBe(true);
+    expect(parsed.tickets[0].branchSlug!.length).toBeLessThanOrEqual(BRANCH_SLUG_MAX_LENGTH);
+    expect(parsed.tickets[1].branchSlug).toBeUndefined();
+  });
+
+  it("infers epic category for all-bug vs mixed epics, handles Chinese fallback and truncates long titles", () => {
+    const allBugChinese = buildEpicWorkspaceNaming(
+      { id: "E-05", title: "修复登录白屏问题" },
+      [{ kind: "bug" }, { kind: "bug" }],
+    );
+    expect(allBugChinese).toEqual({
+      category: "bug",
+      workspaceName: "bug/E-05 · 修复登录白屏问题",
+      branchStem: "bug-e-05",
+    });
+    expect(formatTicketBranchName(allBugChinese.branchStem, "a1b2c3")).toBe("flow/bug-e-05-a1b2c3");
+
+    const mixedEpic = buildEpicWorkspaceNaming(
+      { id: "E-03", title: "支持 OAuth2 登录与 SSO 退出" },
+      [{ kind: "bug" }, { kind: "feature" }],
+    );
+    expect(mixedEpic).toEqual({
+      category: "feature",
+      workspaceName: "feature/E-03 · 支持 OAuth2 登录与 SSO 退出",
+      branchStem: "feature-e-03-oauth2-sso",
+      slug: "oauth2-sso",
+    });
+    expect(formatTicketBranchName(mixedEpic.branchStem, "f9e8d7")).toBe(
+      "flow/feature-e-03-oauth2-sso-f9e8d7",
+    );
+
+    const bugAndPolishEpic = buildEpicWorkspaceNaming(
+      { id: "E-04", title: "修复 3 个样式问题" },
+      [{ kind: "bug" }, { kind: "polish" }],
+    );
+    expect(bugAndPolishEpic).toEqual({
+      category: "feature",
+      workspaceName: "feature/E-04 · 修复 3 个样式问题",
+      branchStem: "feature-e-04",
+    });
+
+    const emptyEpic = buildEpicWorkspaceNaming({ id: "E-06", title: "空母单" }, []);
+    expect(emptyEpic.category).toBe("feature");
+
+    const explicitSlugEpic = buildEpicWorkspaceNaming(
+      { id: "E-07", title: "登录鉴权重构", branchSlug: "auth-refactor" },
+      [{ kind: "feature" }],
+    );
+    expect(explicitSlugEpic).toEqual({
+      category: "feature",
+      workspaceName: "feature/E-07 · 登录鉴权重构",
+      branchStem: "feature-e-07-auth-refactor",
+      slug: "auth-refactor",
+    });
+
+    const longChineseTitle = "超长中文母单标题测试".repeat(8);
+    const longChineseNaming = buildEpicWorkspaceNaming(
+      { id: "E-08", title: longChineseTitle },
+      [{ kind: "bug" }],
+    );
+    expect(longChineseNaming.branchStem).toBe("bug-e-08");
+    const displayedChinese = longChineseNaming.workspaceName.split(" · ")[1];
+    expect(Array.from(displayedChinese).length).toBeLessThanOrEqual(WORKSPACE_TITLE_MAX_LENGTH);
+    expect(displayedChinese.endsWith("…")).toBe(true);
+
+    const longEnglishTitle =
+      "Implement semantic branch and worktree naming normalization with Windows path overflow protection";
+    const longEnglishNaming = buildTicketWorkspaceNaming({
+      id: "E-09-T12",
+      title: longEnglishTitle,
+      kind: "bug",
+    });
+    expect(longEnglishNaming.category).toBe("bug");
+    expect(longEnglishNaming.slug).toBeDefined();
+    expect(longEnglishNaming.slug!.length).toBeLessThanOrEqual(BRANCH_SLUG_MAX_LENGTH);
+    expect(longEnglishNaming.branchStem.length).toBeLessThanOrEqual(BRANCH_STEM_MAX_LENGTH);
+    expect(longEnglishNaming.branchStem).toMatch(/^bug-e-09-t12-[a-z0-9-]+$/);
+    const displayedEnglish = longEnglishNaming.workspaceName.split(" · ")[1];
+    expect(Array.from(displayedEnglish).length).toBeLessThanOrEqual(WORKSPACE_TITLE_MAX_LENGTH);
+    expect(displayedEnglish.endsWith("…")).toBe(true);
+
+    const polishTicket = buildTicketWorkspaceNaming({
+      id: "E-05-T2",
+      title: "E-05-T2 优化列表动画",
+      kind: "polish",
+    });
+    expect(polishTicket).toEqual({
+      category: "feature",
+      workspaceName: "feature/E-05-T2 · E-05-T2 优化列表动画",
+      branchStem: "feature-e-05-t2",
+    });
+  });
+
+  it("creates semantically named worktrees and branches in epic auto-run and ticket claim, and validates RPC branchSlug", async () => {
+    const root = mkdtempSync(join(tmpdir(), "flow-semantic-naming-"));
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    gitExec(repoDir, "init", "-b", "main");
+    writeFileSync(join(repoDir, "README.md"), "# demo\n");
+    gitExec(repoDir, "add", "-A");
+    gitExec(
+      repoDir,
+      "-c", "user.name=Flow Test",
+      "-c", "user.email=test@flow.local",
+      "-c", "commit.gpgSign=false",
+      "-c", "core.hooksPath=" + join(root, "no-hooks"),
+      "commit", "-m", "initial",
+    );
+    const head = gitExec(repoDir, "rev-parse", "HEAD");
+
+    const store = new FlowSqliteStore(":memory:");
+    const worktrees = new GitWorktreeManager(join(root, "trees"));
+    const now = new Date().toISOString();
+    const projectId = "proj-naming";
+    const project: ProjectRecord = {
+      id: projectId,
+      name: "NamingDemo",
+      repoPath: repoDir,
+      defaultBranch: "main",
+      isGitRepo: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const mainWt: WorktreeRecord = {
+      id: "wt-main",
+      projectId,
+      name: "main",
+      branch: "main",
+      path: repoDir,
+      baseRef: "main",
+      baseCommit: head,
+      isMainCheckout: true,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.upsertProjectWithMainWorktree(project, mainWt);
+    store.teamHub = {
+      paired: false,
+      connected: false,
+      self: { id: "local", name: "local", handle: "local", online: true, lastSeenAt: now },
+      members: [],
+    };
+
+    let memData: TicketData = { epics: [], tickets: [] };
+    const memRepo: TicketRepository = {
+      load: async () => structuredClone(memData),
+      save: async (_project, _before, after) => {
+        memData = structuredClone(after);
+      },
+      sync: async () => ({ data: structuredClone(memData), remoteSynced: false, note: "mem" }),
+    };
+
+    let sessionSeq = 0;
+    const sessions = {
+      createSession: async () => ({ session: { id: `sess-${++sessionSeq}` } }),
+      sendMessage: async () => {},
+      waitForTurnIdle: async () => ({ status: "idle" }),
+      listMessages: () => [{ role: "assistant", status: "completed" }],
+      abortTurn: () => false,
+      isTurnRunning: () => false,
+    } as unknown as AgentSessionService;
+    const adapters = {
+      settings: { settings: DEFAULT_AGENTS, agents: [] },
+    } as unknown as AgentAdapterRegistry;
+    const tickets = new TicketService(store, memRepo, worktrees, sessions, adapters);
+    const runner = new EpicAutoRunner(
+      store,
+      tickets,
+      worktrees,
+      sessions,
+      adapters,
+      { onStateChanged: () => {} },
+      {
+        maxVerifyRetries: 0,
+        delivery: {
+          getPolicy: () => ({ autoLand: false, mode: "squash", cleanupWorktree: false }),
+          finishAutoRun: async ({ run, policy }) => ({
+            projectId: run.projectId,
+            epicId: run.epicId,
+            policy,
+            status: "no_changes",
+            conflictFiles: [],
+          }),
+        },
+      },
+    );
+
+    try {
+      // RPC branchSlug validation
+      await expect(
+        tickets.createTicket({
+          type: "ticket.create",
+          projectId,
+          title: "非法别名",
+          branchSlug: "Invalid_Slug",
+          priority: "P1",
+          useCase: "应被校验拦截",
+          acceptance: ["拦截"],
+        }),
+      ).rejects.toThrow(/仅允许小写字母、数字和连字符/);
+
+      await expect(
+        tickets.publishSplit({
+          type: "ticket.split.publish",
+          projectId,
+          epicTitle: "超长别名",
+          epicSummary: "校验长度拦截",
+          branchSlug: "a".repeat(BRANCH_SLUG_MAX_LENGTH + 1),
+          tickets: [
+            {
+              tempKey: "T1",
+              title: "子单",
+              priority: "P1",
+              useCase: "测试",
+              dependsOn: [],
+              acceptance: ["通过"],
+            },
+          ],
+        }),
+      ).rejects.toThrow(/不能超过/);
+
+      // 1. All-bug epic with pure Chinese title -> bug/E-01 · ... & flow/bug-e-01-<6hex>
+      const bugEpic = await tickets.publishSplit({
+        type: "ticket.split.publish",
+        projectId,
+        epicTitle: "修复登录白屏",
+        epicSummary: "全缺陷母单",
+        tickets: [
+          {
+            tempKey: "T1",
+            title: "修复空指针",
+            kind: "bug",
+            priority: "P0",
+            useCase: "修复登录空指针",
+            dependsOn: [],
+            acceptance: ["修复完成"],
+          },
+        ],
+      });
+
+      // 2. Mixed epic with explicit branchSlug -> feature/E-02 · ... & flow/feature-e-02-auth-refactor-<6hex>
+      const mixedEpic = await tickets.publishSplit({
+        type: "ticket.split.publish",
+        projectId,
+        epicTitle: "登录鉴权重构",
+        epicSummary: "混合类别母单",
+        branchSlug: "auth-refactor",
+        tickets: [
+          {
+            tempKey: "T1",
+            title: "重构鉴权中间件",
+            kind: "feature",
+            priority: "P0",
+            useCase: "重构鉴权",
+            dependsOn: [],
+            acceptance: ["完成"],
+          },
+          {
+            tempKey: "T2",
+            title: "修复退出缓存残留",
+            kind: "bug",
+            assignee: "teammate",
+            priority: "P1",
+            useCase: "清理缓存",
+            dependsOn: ["T1"],
+            acceptance: ["完成"],
+          },
+        ],
+      });
+      expect(mixedEpic.epic.branchSlug).toBe("auth-refactor");
+
+      for (const epicId of [bugEpic.epic.id, mixedEpic.epic.id]) {
+        runner.start({ projectId, epicId });
+        await vi.waitFor(
+          () => {
+            const current = runner.list().find(r => r.epicId === epicId);
+            expect(current?.status).not.toBe("running");
+          },
+          { timeout: 30_000, interval: 20 },
+        );
+      }
+      const bugRun = runner.list().find(r => r.epicId === bugEpic.epic.id);
+      const bugWt = bugRun?.worktreeId ? store.getWorktree(bugRun.worktreeId) : undefined;
+      expect(bugRun?.status).toBe("completed");
+      expect(bugWt?.name).toBe("bug/E-01 · 修复登录白屏");
+      expect(bugWt?.branch).toMatch(/^flow\/bug-e-01-[a-f0-9]{6}$/);
+
+      const mixedRun = runner.list().find(r => r.epicId === mixedEpic.epic.id);
+      const mixedWt = mixedRun?.worktreeId ? store.getWorktree(mixedRun.worktreeId) : undefined;
+      expect(mixedRun?.status).toBe("completed");
+      expect(mixedWt?.name).toBe("feature/E-02 · 登录鉴权重构");
+      expect(mixedWt?.branch).toMatch(/^flow\/feature-e-02-auth-refactor-[a-f0-9]{6}$/);
+
+      // 3. Single ticket claim naming (bug with English title word & feature with explicit branchSlug)
+      const createdBug = await tickets.createTicket({
+        type: "ticket.create",
+        projectId,
+        epicTitle: "单子认领测试",
+        title: "修复 OAuth 回调超时",
+        kind: "bug",
+        priority: "P0",
+        useCase: "测试 bug 子单认领命名",
+        acceptance: ["通过"],
+      });
+      const claimedBug = await tickets.claimTicket({
+        type: "ticket.claim",
+        projectId,
+        ticketId: createdBug.ticket.id,
+        startChat: false,
+      });
+      expect(claimedBug.worktree?.name).toBe(`bug/${createdBug.ticket.id} · 修复 OAuth 回调超时`);
+      expect(claimedBug.worktree?.branch).toMatch(
+        new RegExp(`^flow/bug-${createdBug.ticket.id.toLowerCase()}-oauth-[a-f0-9]{6}$`),
+      );
+
+      const createdFeature = await tickets.createTicket({
+        type: "ticket.create",
+        projectId,
+        epicId: createdBug.epic.id,
+        title: "新增语义化分支命名",
+        kind: "feature",
+        branchSlug: "semantic-naming",
+        priority: "P1",
+        useCase: "测试 feature 子单显式 slug 认领命名",
+        acceptance: ["通过"],
+      });
+      expect(createdFeature.ticket.branchSlug).toBe("semantic-naming");
+      const claimedFeature = await tickets.claimTicket({
+        type: "ticket.claim",
+        projectId,
+        ticketId: createdFeature.ticket.id,
+        startChat: false,
+      });
+      expect(claimedFeature.worktree?.name).toBe(`feature/${createdFeature.ticket.id} · 新增语义化分支命名`);
+      expect(claimedFeature.worktree?.branch).toMatch(
+        new RegExp(`^flow/feature-${createdFeature.ticket.id.toLowerCase()}-semantic-naming-[a-f0-9]{6}$`),
+      );
+    } finally {
+      await runner.close();
+      store.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 45_000);
 });

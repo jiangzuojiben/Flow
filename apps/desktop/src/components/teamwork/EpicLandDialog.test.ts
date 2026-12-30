@@ -6,9 +6,13 @@ import type {
   EpicAutoRunRecord, EpicDeliveryState, EpicGitStatusSnapshot, MergeTrainEntry, TeamTicketRecord, TicketEpicRecord, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
+import { useOverlay } from "../../workbench/actions";
 import { useDesk } from "../../workbench/desk";
+import Reply, { parseFlowTicketsProposal } from "../../workbench/Reply";
+import { Sidebar } from "../../workbench/Sidebar";
 import { EpicDeliveryControls, EpicLandDialog } from "./EpicLandDialog";
 import { TicketBoard } from "./TicketBoard";
+import { TicketSplitDialog } from "./TicketSplitDialog";
 
 const dates = { createdAt: "2026-01-01", updatedAt: "2026-01-01" };
 
@@ -55,6 +59,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   useFlowStore.setState(useFlowStore.getInitialState(), true);
   useDesk.setState(useDesk.getInitialState(), true);
+  useOverlay.setState(useOverlay.getInitialState(), true);
 });
 
 it("opens a conflict chat in the epic checkout and sends the pinned base and literal paths without landing", async () => {
@@ -556,4 +561,350 @@ it("uses unified ticket.epic.git.status and ticket.epic.git.push RPCs instead of
 
   const prLink = await screen.findByRole("link", { name: /一键创建 PR/ });
   expect(prLink.getAttribute("href")).toBe("https://github.com/acme/flow/compare/main...feat/e-10?expand=1");
+});
+
+it("recognizes flow/feature-e-*, flow/bug-e-* and legacy flow/epic-* for archive button while rejecting non-managed branches", async () => {
+  const cases = [
+    {
+      epicId: "E-20",
+      wtName: "feature/E-20 · 单子工作区与分支语义化命名规范",
+      branch: "flow/feature-e-20-semantic-naming-a82434",
+      expectedArchive: true,
+    },
+    {
+      epicId: "E-21",
+      wtName: "bug/E-21 · 修复登录页白屏",
+      branch: "flow/bug-e-21-fix-login-b2c3d4",
+      expectedArchive: true,
+    },
+    {
+      epicId: "E-16",
+      wtName: "epic-e-16",
+      branch: "flow/epic-e-16-abc123",
+      expectedArchive: true,
+    },
+    {
+      epicId: "E-22",
+      wtName: "manual-branch",
+      branch: "flow/manual-test",
+      expectedArchive: false,
+    },
+    {
+      epicId: "E-23",
+      wtName: "custom-main",
+      branch: "feature/custom-e-23",
+      expectedArchive: false,
+    },
+  ];
+
+  for (const c of cases) {
+    cleanup();
+    const epic = makeEpic(c.epicId);
+    const wt = makeWorktree({ id: `wt-${c.epicId}`, name: c.wtName, branch: c.branch });
+    const delivery: EpicDeliveryState = {
+      projectId: epic.projectId,
+      epicId: epic.id,
+      status: "landed",
+      landedSource: "squash_equivalent",
+      landedCommit: "abcdef123456",
+      cleanedUp: false,
+      hasUncommittedChanges: false,
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      worktreeId: wt.id,
+      branch: c.branch,
+      baseBranch: "main",
+      conflictFiles: [],
+    };
+    const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+      if (cmd.type === "ticket.epic.delivery.inspect") return { delivery };
+      if (cmd.type === "ticket.epic.cleanup") return { delivery: { ...delivery, cleanedUp: true } };
+      return {};
+    });
+    useFlowStore.setState({
+      activeNav: "teamwork",
+      selectedWorktreeId: "main",
+      dispatchCommand,
+      refreshDiff: vi.fn(),
+      snapshot: {
+        ...useFlowStore.getState().snapshot,
+        worktrees: [wt],
+      },
+    });
+
+    render(createElement(EpicDeliveryControls, {
+      epic,
+      siblings: [makeTicket({ id: `${c.epicId}-T1`, epicId: c.epicId, worktreeId: wt.id, branch: c.branch })],
+      syncing: false,
+    }));
+
+    expect(await screen.findByRole("button", { name: /Squash 已合入 · 待归档/ })).toBeTruthy();
+    const archiveBtn = screen.queryByRole("button", { name: /一键归档工作树/ });
+    expect(Boolean(archiveBtn)).toBe(c.expectedArchive);
+
+    if (c.expectedArchive && archiveBtn) {
+      fireEvent.click(archiveBtn);
+      await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith({
+        type: "ticket.epic.cleanup",
+        projectId: epic.projectId,
+        epicId: epic.id,
+      }));
+    }
+
+    cleanup();
+    render(createElement(EpicLandDialog, {
+      epic,
+      siblings: [makeTicket({ id: `${c.epicId}-T1`, epicId: c.epicId, worktreeId: wt.id, branch: c.branch })],
+      delivery,
+      action: "合入主分支",
+      status: "Squash 已合入 · 待归档",
+      pr: false,
+      checking: false,
+      error: "",
+      canSubmit: true,
+      refresh: vi.fn(),
+      close: vi.fn(),
+      onResult: vi.fn(),
+    }));
+    expect(Boolean(screen.queryByRole("button", { name: /一键归档清理工作树/ }))).toBe(c.expectedArchive);
+  }
+});
+
+it("parses, edits, and forwards optional branchSlug in Reply proposal card and TicketSplitDialog", async () => {
+  const parsed = parseFlowTicketsProposal(JSON.stringify({
+    epicTitle: "单子工作区语义化命名",
+    epicSummary: "按类别与短英文 slug 命名工作区与分支",
+    branchSlug: "Semantic_Naming_V2",
+    tickets: [
+      {
+        tempKey: "T1",
+        title: "核心命名工具",
+        kind: "feature",
+        branch_slug: "Core_Naming",
+        priority: "P1",
+        useCase: "生成 feature/bug 语义化命名",
+        dependsOn: [],
+        acceptance: ["测试通过"],
+      },
+      {
+        tempKey: "T2",
+        title: "前端对齐",
+        kind: "bug",
+        branchSlug: "纯中文无英文",
+        priority: "P2",
+        useCase: "兼容新旧归档护栏",
+        dependsOn: ["T1"],
+        acceptance: ["单测通过"],
+      },
+    ],
+  }));
+
+  expect(parsed).toMatchObject({
+    epicTitle: "单子工作区语义化命名",
+    branchSlug: "semantic-naming-v2",
+  });
+  expect(parsed?.tickets[0].branchSlug).toBe("core-naming");
+  expect(parsed?.tickets[1].branchSlug).toBeUndefined();
+
+  const mainWt = makeWorktree({ id: "main", name: "main", branch: "main", isMainCheckout: true, path: "/repo" });
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.split.publish") {
+      return { epic: makeEpic("E-20"), tickets: [makeTicket({ id: "E-20-T1", epicId: "E-20" })] };
+    }
+    return {};
+  });
+  useFlowStore.setState({
+    connected: true,
+    activeNav: "workspace",
+    selectedWorktreeId: mainWt.id,
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      projects: [{ ...dates, id: "project", name: "Flow", repoPath: "/repo", defaultBranch: "main", isGitRepo: true }],
+      worktrees: [mainWt],
+      installedAgents: [{
+        providerId: "codex", displayName: "Codex", installed: true,
+        supportsStructuredChat: true, supportsInteractiveCli: true, supportsSessionResume: true,
+      }],
+    },
+  });
+
+  const markdown = [
+    "```flow-tickets",
+    JSON.stringify({
+      epicTitle: "单子语义化命名",
+      epicSummary: "统一分支与工作区命名",
+      branchSlug: "semantic-naming",
+      tickets: [
+        {
+          tempKey: "T1",
+          title: "前端对齐",
+          kind: "feature",
+          branchSlug: "ui-align",
+          priority: "P2",
+          useCase: "透传并编辑 branchSlug",
+          dependsOn: [],
+          acceptance: ["测试通过"],
+        },
+      ],
+    }),
+    "```",
+  ].join("\n");
+
+  render(createElement(Reply, { content: markdown, wt: mainWt, sessionId: "sess-1" }));
+
+  const cardSlugInput = screen.getByLabelText("母单分支别名") as HTMLInputElement;
+  expect(cardSlugInput.value).toBe("semantic-naming");
+  fireEvent.change(cardSlugInput, { target: { value: "custom-epic-slug" } });
+
+  // Forward edited slug into TicketSplitDialog overlay
+  fireEvent.click(screen.getByRole("button", { name: /审阅并调整入池/ }));
+  const overlay = useOverlay.getState().overlay;
+  expect(overlay?.type).toBe("ticketSplit");
+  if (overlay?.type === "ticketSplit") {
+    expect(overlay.initialDraft?.branchSlug).toBe("custom-epic-slug");
+    expect(overlay.initialDraft?.tickets[0].branchSlug).toBe("ui-align");
+  }
+
+  // Publish directly from Reply card with edited slug
+  fireEvent.click(screen.getByRole("button", { name: /一键直接入池/ }));
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledWith(expect.objectContaining({
+    type: "ticket.split.publish",
+    branchSlug: "custom-epic-slug",
+    tickets: [expect.objectContaining({ tempKey: "T1", branchSlug: "ui-align" })],
+  })));
+
+  // Now test TicketSplitDialog editing and clearing branchSlug (blank -> omitted so server infers)
+  cleanup();
+  dispatchCommand.mockClear();
+  render(createElement(TicketSplitDialog, {
+    type: "ticketSplit",
+    wt: mainWt,
+    sessionId: "sess-1",
+    initialDraft: {
+      epicTitle: "单子语义化命名",
+      epicSummary: "统一分支与工作区命名",
+      branchSlug: "custom-epic-slug",
+      tickets: [
+        {
+          tempKey: "T1",
+          title: "前端对齐",
+          kind: "feature",
+          branchSlug: "ui-align",
+          priority: "P2",
+          useCase: "透传并编辑 branchSlug",
+          dependsOn: [],
+          acceptance: ["测试通过"],
+        },
+      ],
+    },
+  }));
+
+  const dialogEpicSlug = screen.getByLabelText("母单分支别名") as HTMLInputElement;
+  const dialogTicketSlug = screen.getByLabelText("T1 分支别名") as HTMLInputElement;
+  expect(dialogEpicSlug.value).toBe("custom-epic-slug");
+  expect(dialogTicketSlug.value).toBe("ui-align");
+
+  // Reject invalid branchSlug with clear validation message
+  fireEvent.change(dialogEpicSlug, { target: { value: "Invalid_Slug" } });
+  fireEvent.click(screen.getByRole("button", { name: "确认入池" }));
+  expect((await screen.findByRole("alert")).textContent).toMatch(/小写字母、数字和连字符/);
+  expect(dispatchCommand).not.toHaveBeenCalled();
+
+  // Clear both slugs -> publish omits branchSlug so server infers automatically
+  fireEvent.change(dialogEpicSlug, { target: { value: "" } });
+  fireEvent.change(dialogTicketSlug, { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "确认入池" }));
+  await waitFor(() => expect(dispatchCommand).toHaveBeenCalledTimes(1));
+  const publishCall = dispatchCommand.mock.calls[0][0] as Record<string, unknown>;
+  expect(publishCall.type).toBe("ticket.split.publish");
+  expect("branchSlug" in publishCall).toBe(false);
+  expect("branchSlug" in ((publishCall.tickets as Record<string, unknown>[])[0])).toBe(false);
+});
+
+it("displays semantic feature/bug workspace names and branches cleanly in Sidebar and TicketBoard", async () => {
+  const mainWt = makeWorktree({ id: "main", name: "main", branch: "main", isMainCheckout: true, path: "/repo" });
+  const featureWt = makeWorktree({
+    id: "wt-feature",
+    name: "feature/E-20 · 单子工作区与分支语义化命名规范",
+    branch: "flow/feature-e-20-semantic-naming-a82434",
+    path: "/wt/feature-e-20",
+  });
+  const bugWt = makeWorktree({
+    id: "wt-bug",
+    name: "bug/E-21 · 修复登录页偶发白屏问题",
+    branch: "flow/bug-e-21-login-blank-b2c3d4",
+    path: "/wt/bug-e-21",
+  });
+  const epicFeature = makeEpic("E-20");
+  const epicBug = makeEpic("E-21");
+  const tFeature = makeTicket({
+    id: "E-20-T1",
+    epicId: "E-20",
+    title: "实现语义化命名",
+    kind: "feature",
+    status: "in_progress",
+    worktreeId: featureWt.id,
+    branch: featureWt.branch,
+  });
+  const tBug = makeTicket({
+    id: "E-21-T1",
+    epicId: "E-21",
+    title: "修复白屏",
+    kind: "bug",
+    status: "in_progress",
+    worktreeId: bugWt.id,
+    branch: bugWt.branch,
+  });
+
+  const dispatchCommand = vi.fn().mockResolvedValue({
+    delivery: {
+      projectId: "project",
+      epicId: "E-20",
+      status: "unavailable",
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      conflictFiles: [],
+    },
+  });
+
+  useFlowStore.setState({
+    activeNav: "workspace",
+    selectedWorktreeId: featureWt.id,
+    dispatchCommand,
+    refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      projects: [{ ...dates, id: "project", name: "Flow", repoPath: "/repo", defaultBranch: "main", isGitRepo: true }],
+      worktrees: [mainWt, featureWt, bugWt],
+      ticketEpics: [epicFeature, epicBug],
+      teamTickets: [tFeature, tBug],
+    },
+  });
+
+  const { unmount } = render(createElement(Sidebar));
+  expect(screen.getByText("feature/E-20 · 单子工作区与分支语义化命名规范")).toBeTruthy();
+  expect(screen.getByText("bug/E-21 · 修复登录页偶发白屏问题")).toBeTruthy();
+  const featureBranchEl = screen.getByText("flow/feature-e-20-semantic-naming-a82434");
+  const bugBranchEl = screen.getByText("flow/bug-e-21-login-blank-b2c3d4");
+  expect(featureBranchEl.getAttribute("title")).toBe("flow/feature-e-20-semantic-naming-a82434");
+  expect(bugBranchEl.getAttribute("title")).toBe("flow/bug-e-21-login-blank-b2c3d4");
+  unmount();
+
+  render(createElement(TicketBoard, {
+    wt: mainWt,
+    scope: "project",
+    epics: [epicFeature, epicBug],
+    tickets: [tFeature, tBug],
+    temps: [],
+  }));
+
+  expect(screen.getByText("feature/E-20 · 单子工作区与分支语义化命名规范")).toBeTruthy();
+  expect(screen.getByText("bug/E-21 · 修复登录页偶发白屏问题")).toBeTruthy();
+
+  // Switch to kanban view and verify both semantic workspace name & branch render with truncation
+  fireEvent.click(screen.getByRole("button", { name: /看板/ }));
+  expect(screen.getByText("feature/E-20 · 单子工作区与分支语义化命名规范")).toBeTruthy();
+  expect(screen.getByText("flow/feature-e-20-semantic-naming-a82434")).toBeTruthy();
+  expect(screen.getByText("bug/E-21 · 修复登录页偶发白屏问题")).toBeTruthy();
+  expect(screen.getByText("flow/bug-e-21-login-blank-b2c3d4")).toBeTruthy();
 });

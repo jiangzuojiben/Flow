@@ -750,11 +750,11 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 }
 :is(.epic-delivery-chip, .epic-land-check)[data-status="conflict"] { --tone: #ffb6ae; --tint: #452425; }
 .epic-delivery-chip {
-  display: inline-flex; align-items: center; gap: 5px; height: 23px; max-width: 100%; padding: 0 8px;
-  border-radius: 99px; white-space: nowrap; font-size: inherit; font-weight: 550;
+  display: inline-flex; align-items: center; gap: 5px; height: 23px; max-width: 100%; min-width: 0; padding: 0 8px;
+  border-radius: 99px; white-space: nowrap; overflow: hidden; font-size: inherit; font-weight: 550;
 }
 .epic-delivery-chip:hover, .epic-delivery-policy:hover { filter: brightness(1.18); }
-.epic-delivery-chip .truncate { max-width: 170px; font: 11px var(--font-mono); }
+.epic-delivery-chip .truncate { max-width: 200px; min-width: 0; font: 11px var(--font-mono); }
 .epic-land { font-size: 12px; line-height: 1.55; overflow-wrap: anywhere; user-select: text; }
 .epic-land strong { font-size: 14px; }
 .epic-land-branches, .epic-land h3, .epic-land-list li {
@@ -909,6 +909,11 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   border-radius: 4px; font-size: 10.5px; color: #a8b0bc; background: #272a30;
 }
 .bitable-meta-tag.is-temp { color: #f6c47b; background: #3d2e1a; }
+.bitable-meta-tag.is-branch {
+  max-width: 176px; min-width: 0; flex: 0 1 auto; overflow: hidden;
+  color: #a9c6ee; background: #1e2838; font-family: var(--font-mono);
+}
+.bitable-meta-tag.is-branch > .truncate { min-width: 0; }
 
 /* Inline Pill Selects (Priority / Status / Assignee) */
 .bitable-priority-select, .bitable-status-select {
@@ -1487,8 +1492,10 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 
 .drawer-context-list { display: grid; gap: 6px; font-size: 11.5px; color: #c4cad4; }
 .drawer-context-row {
-  display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: 6px; background: #23252b;
+  display: flex; align-items: center; gap: 6px; min-width: 0; padding: 5px 8px; border-radius: 6px; background: #23252b;
 }
+.drawer-context-row > svg, .drawer-context-row > .icon-btn { flex: none; }
+.drawer-context-row > .truncate { flex: 1; min-width: 0; }
 .drawer-context-row code { font-family: var(--font-mono); color: #a7c7f7; user-select: text; }
 
 /* Drawer Comment Stream, Reject Highlight & @Mention Autocomplete */
@@ -2416,6 +2423,33 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .flow-proposal-person-chip select option {
   background: light-dark(#fff, #22262f); color: light-dark(#1f2937, #eee);
 }
+.flow-proposal-meta-row {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0;
+}
+.flow-proposal-slug-chip input {
+  min-width: 150px; max-width: 220px; font-family: var(--font-mono);
+}
+.flow-proposal-tag.is-slug {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 190px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); color: light-dark(#1e40af, #a8cbff);
+  background: light-dark(#e8f1ff, #1d2b40);
+}
+.ticket-slug-row { font-size: 12px; }
+.ticket-slug-input {
+  flex: 1; min-width: 0; font-family: var(--font-mono);
+}
+.ticket-epic-slug-field > input { flex: 1; min-width: 0; }
+.kanban-card-workspace {
+  display: flex; align-items: center; gap: 5px; min-width: 0; padding: 3px 6px;
+  border-radius: 5px; font-size: 10.5px; color: #a8b7cc; background: #1a202a;
+  border: 1px solid #2b3545;
+}
+.kanban-card-workspace > svg { flex: none; color: #7da9e6; }
+.kanban-workspace-name { flex: 1 1 auto; min-width: 0; font-weight: 520; color: #d5e2f5; }
+.kanban-workspace-branch {
+  flex: 0 1 52%; min-width: 0; font: 500 10px var(--font-mono); color: #8da6c8;
+}
 .handoff-note { color: #c5d9f7; padding: 10px 12px; font-size: 12px; line-height: 1.65; border-radius: 8px; background: #2c3540; }
 .ticket-drop {
   display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 6px; padding: 13px;
@@ -2880,6 +2914,13 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 :root[data-theme=light] .bitable-id-cell code { color: #4b5563; }
 :root[data-theme=light] .bitable-title-text { color: #111827; }
 :root[data-theme=light] .bitable-meta-tag { color: #475569; background: #eef2f6; }
+:root[data-theme=light] .bitable-meta-tag.is-branch { color: #1d4ed8; background: #e8f1ff; }
+:root[data-theme=light] .kanban-card-workspace {
+  color: #475569; background: #f1f5fb; border-color: #d6e2f2;
+}
+:root[data-theme=light] .kanban-card-workspace > svg { color: #2563eb; }
+:root[data-theme=light] .kanban-workspace-name { color: #1e293b; }
+:root[data-theme=light] .kanban-workspace-branch { color: #3b63a8; }
 :root[data-theme=light] .bitable-priority-select {
   background: color-mix(in srgb, var(--priority) 12%, #ffffff);
 }

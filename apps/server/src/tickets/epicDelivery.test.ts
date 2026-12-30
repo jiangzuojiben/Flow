@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ProjectRecord, WorktreeRecord } from "@flow/shared";
+import { isManagedEpicBranch, type ProjectRecord, type WorktreeRecord } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
 import { FlowSqliteStore } from "../db/sqliteStore.js";
 import { GitWorktreeManager } from "../git/worktreeManager.js";
@@ -102,7 +102,11 @@ afterEach(async () => {
   else store?.close();
   vi.restoreAllMocks();
   server = undefined;
-  if (root) rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+  store = undefined as unknown as FlowSqliteStore;
+  if (root) {
+    rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+    root = "";
+  }
 });
 
 describe("Epic delivery", () => {
@@ -1185,4 +1189,162 @@ describe("Epic remote upload and clean PR extraction (E-10-T3)", () => {
     expect(conflictPreflight.conflictFiles).toEqual([file]);
     expect(conflictPreflight.blockReason).toMatch(/冲突/);
   }, 120_000);
+});
+
+describe("semantic epic branch guard (E-20-T1)", () => {
+  it("allows archiving both legacy flow/epic-* and semantic flow/(feature|bug)-e-* branches while rejecting unmanaged branches", async () => {
+    expect(isManagedEpicBranch("flow/feature-e-03-auth-login-a1b2c3")).toBe(true);
+    expect(isManagedEpicBranch("flow/bug-e-05-a1b2c3")).toBe(true);
+    expect(isManagedEpicBranch("flow/bug-e-05-t1-fix-crash-a1b2c3")).toBe(true);
+    expect(isManagedEpicBranch("flow/epic-e-03-a1b2c3")).toBe(true);
+    expect(isManagedEpicBranch("flow/epic-e-15")).toBe(true);
+
+    expect(isManagedEpicBranch("main")).toBe(false);
+    expect(isManagedEpicBranch("feature/e-03-login")).toBe(false);
+    expect(isManagedEpicBranch("bug/e-05-fix")).toBe(false);
+    expect(isManagedEpicBranch("flow-tickets")).toBe(false);
+    expect(isManagedEpicBranch("flow/manual-branch")).toBe(false);
+    expect(isManagedEpicBranch("flow/feature-custom-a1b2c3")).toBe(false);
+    expect(isManagedEpicBranch("flow/bug-other-a1b2c3")).toBe(false);
+    expect(isManagedEpicBranch("flow/epic-")).toBe(false);
+    expect(isManagedEpicBranch("flow/feature-e-03--bad")).toBe(false);
+    expect(isManagedEpicBranch("flow/feature-e-03/nested")).toBe(false);
+    expect(isManagedEpicBranch("flow/epic-e-03..bad")).toBe(false);
+
+    const memStore = new FlowSqliteStore(":memory:");
+    try {
+      const now = new Date().toISOString();
+      const dates = { createdAt: now, updatedAt: now };
+      const project: ProjectRecord = {
+        id: "proj-guard",
+        name: "guard-test",
+        defaultBranch: "main",
+        isGitRepo: true,
+        repoPath: "/repo",
+        ...dates,
+      };
+      const base: WorktreeRecord = {
+        id: "base",
+        projectId: project.id,
+        name: "main",
+        branch: "main",
+        baseRef: "main",
+        baseCommit: "base-sha",
+        path: "/repo",
+        isMainCheckout: true,
+        status: "ready",
+        ...dates,
+      };
+      memStore.upsertProjectWithMainWorktree(project, base);
+
+      const makeWt = (id: string, name: string, branch: string): WorktreeRecord => ({
+        id,
+        projectId: project.id,
+        name,
+        branch,
+        baseRef: "main",
+        baseCommit: "base-sha",
+        path: `/trees/${id}`,
+        isMainCheckout: false,
+        parentWorktreeId: base.id,
+        status: "ready",
+        ...dates,
+      });
+
+      const legacyWt = makeWt("wt-legacy", "epic-e-03", "flow/epic-e-03-a1b2c3");
+      const featureWt = makeWt("wt-feature", "feature/E-04 · 鉴权重构", "flow/feature-e-04-auth-b2c3d4");
+      const bugWt = makeWt("wt-bug", "bug/E-05-T1 · 修复白屏", "flow/bug-e-05-t1-c3d4e5");
+      const unmanagedFlowWt = makeWt("wt-unmanaged", "manual-sandbox", "flow/manual-sandbox-d4e5f6");
+      const nonFlowWt = makeWt("wt-nonflow", "external-feature", "feature/e-07-external");
+
+      for (const item of [legacyWt, featureWt, bugWt, unmanagedFlowWt, nonFlowWt]) {
+        memStore.insertWorktree(item);
+      }
+
+      const epicBase = { projectId: project.id, summary: "归档护栏", createdBy: "me", ...dates };
+      const ticketBase = {
+        projectId: project.id,
+        title: "子单",
+        priority: "P1" as const,
+        status: "done" as const,
+        useCase: "归档护栏",
+        dependsOn: [] as string[],
+        acceptance: [],
+        ...dates,
+      };
+      memStore.replaceTickets(
+        project.id,
+        [
+          { ...epicBase, id: "E-03", title: "历史母单" },
+          { ...epicBase, id: "E-04", title: "鉴权重构" },
+          { ...epicBase, id: "E-05", title: "修复白屏" },
+          { ...epicBase, id: "E-06", title: "非托管流分支" },
+          { ...epicBase, id: "E-07", title: "非 Flow 分支" },
+        ],
+        [
+          { ...ticketBase, epicId: "E-03", id: "E-03-T1", worktreeId: legacyWt.id, branch: legacyWt.branch },
+          { ...ticketBase, epicId: "E-04", id: "E-04-T1", worktreeId: featureWt.id, branch: featureWt.branch },
+          { ...ticketBase, epicId: "E-05", id: "E-05-T1", worktreeId: bugWt.id, branch: bugWt.branch },
+          { ...ticketBase, epicId: "E-06", id: "E-06-T1", worktreeId: unmanagedFlowWt.id, branch: unmanagedFlowWt.branch },
+          { ...ticketBase, epicId: "E-07", id: "E-07-T1", worktreeId: nonFlowWt.id, branch: nonFlowWt.branch },
+        ],
+        "test.setup",
+      );
+
+      const removeIsolatedWorktree = vi.fn(async () => {});
+      const deleteLandedBranch = vi.fn(async () => {});
+      const mockManager = {
+        assertManagedPath: vi.fn(),
+        deliveryRef: vi.fn(async () => ({
+          ref: "refs/heads/main",
+          branch: "main",
+          head: "main-head",
+          tree: "main-tree",
+          commonDir: "/repo/.git",
+        })),
+        deliveryCheckout: vi.fn(async (w: WorktreeRecord) => ({
+          head: `${w.id}-head`,
+          tree: `${w.id}-tree`,
+          gitDir: `/repo/.git/worktrees/${w.id}`,
+          commonDir: "/repo/.git",
+          dirty: false,
+        })),
+        hasCommitsSinceBase: vi.fn(async () => true),
+        arePatchesAbsorbed: vi.fn(async () => true),
+        removeIsolatedWorktree,
+        deleteLandedBranch,
+      } as unknown as GitWorktreeManager;
+      const guardService = new EpicDeliveryService(memStore, mockManager);
+
+      const legacyArchived = await guardService.cleanupEpic({ projectId: project.id, epicId: "E-03" });
+      expect(legacyArchived).toMatchObject({ status: "landed", cleanedUp: true, branch: legacyWt.branch });
+      expect(memStore.getWorktree(legacyWt.id)).toBeUndefined();
+
+      const featureArchived = await guardService.cleanupEpic({ projectId: project.id, epicId: "E-04" });
+      expect(featureArchived).toMatchObject({ status: "landed", cleanedUp: true, branch: featureWt.branch });
+      expect(memStore.getWorktree(featureWt.id)).toBeUndefined();
+
+      const bugArchived = await guardService.cleanupEpic({ projectId: project.id, epicId: "E-05" });
+      expect(bugArchived).toMatchObject({ status: "landed", cleanedUp: true, branch: bugWt.branch });
+      expect(memStore.getWorktree(bugWt.id)).toBeUndefined();
+
+      expect(removeIsolatedWorktree).toHaveBeenCalledTimes(3);
+      expect(deleteLandedBranch).toHaveBeenCalledTimes(3);
+
+      await expect(guardService.cleanupEpic({ projectId: project.id, epicId: "E-06" })).rejects.toThrow(
+        /仅支持一键归档清理/,
+      );
+      expect(memStore.getWorktree(unmanagedFlowWt.id)).toBeDefined();
+
+      await expect(guardService.cleanupEpic({ projectId: project.id, epicId: "E-07" })).rejects.toThrow(
+        /仅支持一键归档清理/,
+      );
+      expect(memStore.getWorktree(nonFlowWt.id)).toBeDefined();
+
+      expect(removeIsolatedWorktree).toHaveBeenCalledTimes(3);
+      expect(deleteLandedBranch).toHaveBeenCalledTimes(3);
+    } finally {
+      memStore.close();
+    }
+  });
 });

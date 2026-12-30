@@ -1472,6 +1472,11 @@ export function TicketBoard({
     [snap.agentSessions]
   );
 
+  const worktreesById = useMemo(
+    () => new Map(snap.worktrees.filter(w => w.status !== "archived").map(w => [w.id, w])),
+    [snap.worktrees]
+  );
+
   const getTicketSessionHealth = (ticket: TeamTicketRecord) => {
     if (ticket.status !== "in_progress" || !ticket.sessionId) return undefined;
     const session = sessionsById.get(ticket.sessionId);
@@ -2851,6 +2856,8 @@ export function TicketBoard({
       inlineTitleEdit?.projectId === ticket.projectId && inlineTitleEdit.ticketId === ticket.id;
     const visibleTags = ticket.tags?.slice(0, 3) ?? [];
     const extraTagCount = Math.max(0, (ticket.tags?.length ?? 0) - visibleTags.length);
+    const linkedWt = ticket.worktreeId ? worktreesById.get(ticket.worktreeId) : undefined;
+    const semanticWtLabel = linkedWt && !linkedWt.isMainCheckout ? worktreeName(linkedWt) : undefined;
 
     return <tr
       key={tKey}
@@ -3010,9 +3017,16 @@ export function TicketBoard({
               {ticket.linkedTempRef.tempId}
             </span>
           )}
-          {ticket.branch && (
-            <span className="bitable-meta-tag" title={`关联分支：${ticket.branch}`}>
+          {(semanticWtLabel || ticket.branch) && (
+            <span
+              className="bitable-meta-tag is-branch"
+              title={[
+                semanticWtLabel ? `工作区：${semanticWtLabel}` : "",
+                ticket.branch ? `分支：${ticket.branch}` : "",
+              ].filter(Boolean).join("\n")}
+            >
               <GitBranch size={11}/>
+              <span className="truncate">{semanticWtLabel ?? ticket.branch}</span>
             </span>
           )}
         </div>
@@ -4230,6 +4244,8 @@ export function TicketBoard({
                         const isBatchChecked = selectedKeySet.has(tKey);
                         const visibleTags = ticket.tags?.slice(0, 4) ?? [];
                         const extraTagCount = Math.max(0, (ticket.tags?.length ?? 0) - visibleTags.length);
+                        const linkedWt = ticket.worktreeId ? worktreesById.get(ticket.worktreeId) : undefined;
+                        const semanticWtLabel = linkedWt && !linkedWt.isMainCheckout ? worktreeName(linkedWt) : undefined;
 
                         return <article
                           key={tKey}
@@ -4328,6 +4344,24 @@ export function TicketBoard({
                                     : undefined
                                 }
                               />
+                            </div>
+                          )}
+
+                          {(semanticWtLabel || ticket.branch) && (
+                            <div
+                              className="kanban-card-workspace"
+                              title={[
+                                semanticWtLabel ? `工作区：${semanticWtLabel}` : "",
+                                ticket.branch ? `分支：${ticket.branch}` : "",
+                              ].filter(Boolean).join("\n")}
+                            >
+                              <GitBranch size={11}/>
+                              {semanticWtLabel && (
+                                <span className="kanban-workspace-name truncate">{semanticWtLabel}</span>
+                              )}
+                              {ticket.branch && ticket.branch !== semanticWtLabel && (
+                                <code className="kanban-workspace-branch truncate">{ticket.branch}</code>
+                              )}
                             </div>
                           )}
 

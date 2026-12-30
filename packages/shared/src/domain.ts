@@ -654,6 +654,7 @@ export interface TicketEpicRecord {
   projectId: string;
   title: string;
   summary: string;
+  branchSlug?: string;
   sourceSessionId?: string;
   createdBy: string;
   createdAt: string;
@@ -768,6 +769,7 @@ export interface TicketAgentSpec {
 export interface TicketSplitDraftItem {
   tempKey: string;
   kind?: TicketKind;
+  branchSlug?: string;
   assignee?: string;
   reporter?: string;
   reviewer?: string;
@@ -787,6 +789,7 @@ export interface TicketSplitDraftItem {
 export interface TicketSplitProposal {
   epicTitle: string;
   epicSummary: string;
+  branchSlug?: string;
   tickets: TicketSplitDraftItem[];
 }
 

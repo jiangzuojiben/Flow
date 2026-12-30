@@ -2,7 +2,9 @@ import {
   DEFAULT_FORMAL_TICKET_KIND,
   isAgentId,
   isTicketKind,
+  sanitizeBranchSlug,
   TICKET_COMMENT_KINDS,
+  validateBranchSlug,
   type TeamTicketRecord,
   type TicketAgentSpec,
   type TicketChecklistItem,
@@ -191,6 +193,7 @@ function ticketFields(item: TicketSplitDraftItem | TeamTicketRecord) {
   if (Array.from(useCase).length > useCaseLimit) throw new Error("用例描述请控制在 200 字以内");
   const agentSpec = cleanAgentSpec(item.agentSpec);
   const kind = ticketKind(item.kind, DEFAULT_FORMAL_TICKET_KIND);
+  const branchSlug = validateBranchSlug(item.branchSlug, "分支别名");
   const reporter = optionalPerson(item.reporter, "提单人");
   const reviewer = optionalPerson(item.reviewer, "验收人");
   const tags = ticketTags(item.tags);
@@ -198,6 +201,7 @@ function ticketFields(item: TicketSplitDraftItem | TeamTicketRecord) {
   return {
     title: required(item.title, "子单标题"),
     kind,
+    ...(branchSlug ? { branchSlug } : {}),
     assignee: item.assignee?.trim() || undefined,
     ...(reporter ? { reporter } : {}),
     ...(reviewer ? { reviewer } : {}),
@@ -240,9 +244,11 @@ export function normalizeProposal(input: TicketSplitProposal): TicketSplitPropos
     return { tempKey, ...ticketFields(item), acceptance: strings(item.acceptance) };
   });
   validateDependencies(tickets.map(t => ({ ...t, id: t.tempKey })));
+  const branchSlug = validateBranchSlug(input.branchSlug, "母单分支别名");
   return {
     epicTitle: required(input.epicTitle, "母单标题"),
     epicSummary: required(input.epicSummary, "母单目标"),
+    ...(branchSlug ? { branchSlug } : {}),
     tickets,
   };
 }
@@ -304,8 +310,20 @@ export function validateTicketData(data: TicketData, projectId: string) {
     }
     if (groups.has(epic.id)) throw new Error("母单编号重复");
     groups.set(epic.id, []);
+    const branchSlug = validateBranchSlug(epic.branchSlug, "母单分支别名");
     const { id, title, summary, sourceSessionId, createdBy, createdAt, updatedAt, nextTicketNumber } = epic;
-    return { id, projectId, title, summary, sourceSessionId, createdBy, createdAt, updatedAt, nextTicketNumber };
+    return {
+      id,
+      projectId,
+      title,
+      summary,
+      ...(branchSlug ? { branchSlug } : {}),
+      sourceSessionId,
+      createdBy,
+      createdAt,
+      updatedAt,
+      nextTicketNumber,
+    };
   });
   const ids = new Set<string>();
   const tickets = data.tickets.map(t => {
@@ -328,12 +346,14 @@ export function parseProposal(output: string) {
   // Accept a fenced JSON object or an object surrounded by a short explanation.
   const body = output.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1] ?? output;
   const proposal = JSON.parse(body.slice(body.indexOf("{"), body.lastIndexOf("}") + 1)) as TicketSplitProposal;
+  proposal.branchSlug = sanitizeBranchSlug(proposal.branchSlug);
   proposal.tickets.forEach((item, index) => {
     item.tempKey ||= `T${index + 1}`;
     if (typeof item.kind === "string") {
       const cleaned = item.kind.trim().toLowerCase();
       item.kind = (cleaned || undefined) as TicketKind | undefined;
     }
+    item.branchSlug = sanitizeBranchSlug(item.branchSlug);
     item.priority ||= "P1";
     item.dependsOn ??= [];
     item.useCase = Array.from(required(item.useCase, "用例")).slice(0, useCaseLimit).join("");
