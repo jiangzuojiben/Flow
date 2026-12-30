@@ -90,17 +90,40 @@ export function TicketKindBadge({
   kind,
   fallback = DEFAULT_FORMAL_TICKET_KIND,
   compact,
+  active,
+  title,
+  onClick,
 }: {
   kind?: TicketKind;
   fallback?: TicketKind;
   compact?: boolean;
+  active?: boolean;
+  title?: string;
+  onClick?: (e: React.MouseEvent<HTMLButtonElement>) => void;
 }) {
   const resolved = resolveTicketKind(kind, fallback);
   const label = TICKET_KIND_LABELS[resolved];
+  const className =
+    "ticket-kind-badge" +
+    (compact ? " is-compact" : "") +
+    (active ? " is-active" : "");
+  if (onClick) {
+    return <button
+      type="button"
+      className={className}
+      data-kind={resolved}
+      aria-pressed={Boolean(active)}
+      title={title ?? `按类别「${label}」筛选`}
+      onClick={onClick}
+    >
+      <TicketKindIcon kind={resolved} size={compact ? 10 : 11}/>
+      <span>{label}</span>
+    </button>;
+  }
   return <span
-    className={"ticket-kind-badge" + (compact ? " is-compact" : "")}
+    className={className}
     data-kind={resolved}
-    title={`单子类别：${label}`}
+    title={title ?? `单子类别：${label}`}
   >
     <TicketKindIcon kind={resolved} size={compact ? 10 : 11}/>
     <span>{label}</span>
