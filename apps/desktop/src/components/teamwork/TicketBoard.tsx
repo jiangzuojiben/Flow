@@ -73,7 +73,6 @@ type SortDirection = "asc" | "desc";
 
 export type OptionalColumnKey =
   | "project"
-  | "kind"
   | "priority"
   | "status"
   | "assignee"
@@ -98,7 +97,7 @@ const VIEW_MODE_KEY = "flow.ticketViewMode";
 const GROUP_BY_KEY = "flow.ticketGroupBy";
 const SORT_BY_KEY = "flow.ticketSortBy";
 export const SORT_DIR_KEY = "flow.ticketSortDir";
-export const COLUMN_PREFS_KEY = "flow.ticketColumns.v1";
+export const COLUMN_PREFS_KEY = "flow.ticketColumns.v2";
 export const FILTER_PREFS_KEY = "flow.ticketFilters.v1";
 
 const OPTIONAL_COLUMN_DEFS: readonly {
@@ -108,19 +107,28 @@ const OPTIONAL_COLUMN_DEFS: readonly {
   allScopeOnly?: boolean;
 }[] = [
   { key: "project", label: "项目", width: 96, allScopeOnly: true },
-  { key: "kind", label: "类别", width: 70 },
-  { key: "priority", label: "优先级", width: 68 },
-  { key: "status", label: "状态", width: 94 },
-  { key: "assignee", label: "负责人", width: 108 },
-  { key: "reviewer", label: "验收人", width: 108 },
+  { key: "priority", label: "优先级", width: 78 },
+  { key: "status", label: "状态", width: 96 },
+  { key: "assignee", label: "负责人", width: 106 },
+  { key: "reviewer", label: "验收人", width: 106 },
   { key: "reporter", label: "提单人", width: 96 },
-  { key: "checks", label: "验收进度", width: 74 },
-  { key: "updated", label: "更新时间", width: 84 },
+  { key: "checks", label: "验收进度", width: 76 },
+  { key: "updated", label: "更新时间", width: 88 },
 ];
 
 export const DEFAULT_COLUMN_PREFS: ColumnVisibilityPrefs = {
   project: true,
-  kind: true,
+  priority: true,
+  status: true,
+  assignee: true,
+  reviewer: true,
+  reporter: false,
+  checks: false,
+  updated: false,
+};
+
+const ALL_COLUMN_PREFS: ColumnVisibilityPrefs = {
+  project: true,
   priority: true,
   status: true,
   assignee: true,
@@ -132,7 +140,6 @@ export const DEFAULT_COLUMN_PREFS: ColumnVisibilityPrefs = {
 
 const COMPACT_COLUMN_PREFS: ColumnVisibilityPrefs = {
   project: true,
-  kind: false,
   priority: true,
   status: true,
   assignee: true,
@@ -550,9 +557,10 @@ function ColumnSettingsPopover({
   );
   const visibleCount = relevantDefs.filter(d => prefs[d.key]).length;
   const hiddenCount = relevantDefs.length - visibleCount;
+  const isDefault = relevantDefs.every(d => prefs[d.key] === DEFAULT_COLUMN_PREFS[d.key]);
 
   return <div ref={rootRef} className="msf-root colcfg-root">
-    <div className={"msf-control" + (hiddenCount > 0 ? " is-active" : "") + (open ? " is-open" : "")}>
+    <div className={"msf-control" + (!isDefault ? " is-active" : "") + (open ? " is-open" : "")}>
       <button
         type="button"
         className="msf-trigger colcfg-trigger"
@@ -600,7 +608,7 @@ function ColumnSettingsPopover({
             type="button"
             className="msf-footer-btn"
             disabled={OPTIONAL_COLUMN_DEFS.every(d => prefs[d.key])}
-            onClick={() => onChange({ ...DEFAULT_COLUMN_PREFS })}
+            onClick={() => onChange({ ...ALL_COLUMN_PREFS })}
           >
             全部显示
           </button>
@@ -616,6 +624,7 @@ function ColumnSettingsPopover({
           <button
             type="button"
             className="msf-footer-btn"
+            disabled={isDefault}
             onClick={() => onChange({ ...DEFAULT_COLUMN_PREFS })}
           >
             重置
@@ -2525,8 +2534,8 @@ export function TicketBoard({
     [showProjectCol, columnPrefs]
   );
   const tableColSpan = 4 + visibleOptionalCols.length;
-  // Core columns (select 34 + id 96 + actions 148) + guaranteed minimum 240px for title + visible optional columns
-  const tableMinWidth = 278 + 240 + visibleOptionalCols.reduce((sum, col) => sum + col.width, 0);
+  // Core columns (select 34 + id 94 + actions 184 = 312) + guaranteed minimum 220px for title + visible optional columns
+  const tableMinWidth = 312 + 220 + visibleOptionalCols.reduce((sum, col) => sum + col.width, 0);
 
   const splitTargetWt = worktreeForProject(wt.projectId, wt) ?? wt;
   const currentProject = snap.projects.find(p => p.id === wt.projectId);
@@ -2884,7 +2893,7 @@ export function TicketBoard({
       </td>
       <td className="col-id">
         <div className="bitable-id-cell">
-          <code>{ticket.id}</code>
+          <code className="truncate" title={ticket.id}>{ticket.id}</code>
           <button
             type="button"
             className={"bitable-id-copy-btn" + (copiedIdKey === tKey ? " is-copied" : "")}
@@ -2897,15 +2906,20 @@ export function TicketBoard({
           >
             {copiedIdKey === tKey ? <Check size={11}/> : <Copy size={11}/>}
           </button>
-          {waiting.length > 0 && (
-            <span className="ticket-block" title={`等待前置单 ${waiting.join("、")} 完成`}>
-              阻塞
-            </span>
-          )}
         </div>
       </td>
       <td className="col-title">
         <div className="bitable-title-cell">
+          <TicketKindBadge
+            kind={ticket.kind}
+            compact
+            active={kindFilter.includes(resolveTicketKind(ticket.kind))}
+            onClick={e => {
+              e.stopPropagation();
+              const resolvedKind = resolveTicketKind(ticket.kind);
+              setKindFilter(prev => prev.includes(resolvedKind) ? prev.filter(x => x !== resolvedKind) : [...prev, resolvedKind]);
+            }}
+          />
           {isEditingTitle ? (
             <input
               autoFocus
@@ -2939,6 +2953,11 @@ export function TicketBoard({
               }}
             >
               {ticket.title}
+            </span>
+          )}
+          {waiting.length > 0 && (
+            <span className="ticket-block" title={`等待前置单 ${waiting.join("、")} 完成`}>
+              阻塞
             </span>
           )}
           {myReview && (
@@ -3001,11 +3020,6 @@ export function TicketBoard({
       {showProjectCol && (
         <td className="col-project">
           <ProjectBadge projectId={ticket.projectId}/>
-        </td>
-      )}
-      {columnPrefs.kind && (
-        <td className="col-kind">
-          <TicketKindBadge kind={ticket.kind} compact/>
         </td>
       )}
       {columnPrefs.priority && (
@@ -3847,7 +3861,6 @@ export function TicketBoard({
                       </th>
                       <th className="col-title">标题</th>
                       {showProjectCol && <th className="col-project">项目</th>}
-                      {columnPrefs.kind && <th className="col-kind">类别</th>}
                       {columnPrefs.priority && (
                         <th
                           className="col-priority is-sortable"

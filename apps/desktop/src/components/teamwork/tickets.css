@@ -92,6 +92,11 @@
 .ticket-kind-badge.is-compact {
   height: 19px; padding: 0 6px; font-size: 10.5px; gap: 3px;
 }
+button.ticket-kind-badge {
+  cursor: pointer; transition: filter 80ms, box-shadow 80ms;
+}
+button.ticket-kind-badge:hover { filter: brightness(1.08); }
+button.ticket-kind-badge.is-active { box-shadow: inset 0 0 0 1.5px var(--kind-fg); }
 .ticket-kind-badge svg { flex: none; }
 .ticket-kind-picker {
   position: relative; display: inline-flex; align-items: center; flex: none; border-radius: 5px;
@@ -511,13 +516,13 @@ button.is-danger-solid:hover:not(:disabled) { background: #dc4646 !important; }
   position: sticky; top: 0; z-index: 3; height: 32px; padding: 0 10px;
   text-align: left; font-size: 11.5px; font-weight: 550; color: #9c9c9c;
   background: #1b1b1b; border-bottom: 1px solid #2e2e2e; border-right: 1px solid #252525;
-  user-select: none; white-space: nowrap;
+  user-select: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .bitable-table thead th:last-child { border-right: 0; }
 .bitable-table thead th.is-sortable { padding: 0; }
 .bitable-sort-header {
   display: flex; align-items: center; justify-content: space-between; gap: 4px;
-  width: 100%; height: 100%; padding: 0 8px 0 10px;
+  width: 100%; height: 100%; padding: 0 7px 0 9px;
   font: inherit; color: inherit; text-align: left; cursor: pointer;
   transition: background 70ms, color 70ms;
 }
@@ -527,18 +532,17 @@ button.is-danger-solid:hover:not(:disabled) { background: #dc4646 !important; }
 .bitable-sort-header:hover .bitable-sort-icon { opacity: 0.85; }
 .bitable-sort-icon.is-active { opacity: 1; color: #7db4ff; }
 .bitable-table .col-select { width: 34px; padding-left: 12px; padding-right: 4px; text-align: center; }
-.bitable-table .col-id { width: 96px; padding-left: 10px; }
+.bitable-table .col-id { width: 94px; padding-left: 10px; }
 .bitable-table .col-title { width: auto; min-width: 220px; }
 .bitable-table .col-project { width: 96px; }
-.bitable-table .col-kind { width: 70px; }
-.bitable-table .col-priority { width: 68px; }
-.bitable-table .col-status { width: 94px; }
-.bitable-table .col-assignee { width: 108px; }
-.bitable-table .col-reviewer { width: 108px; }
+.bitable-table .col-priority { width: 78px; }
+.bitable-table .col-status { width: 96px; }
+.bitable-table .col-assignee { width: 106px; }
+.bitable-table .col-reviewer { width: 106px; }
 .bitable-table .col-reporter { width: 96px; }
-.bitable-table .col-checks { width: 74px; }
-.bitable-table .col-updated { width: 84px; }
-.bitable-table .col-actions { width: 184px; padding-right: 14px; }
+.bitable-table .col-checks { width: 76px; }
+.bitable-table .col-updated { width: 88px; }
+.bitable-table .col-actions { width: 184px; padding-right: 12px; }
 .bitable-updated-text {
   display: block; font-size: 11px; color: #8f98a6; font-variant-numeric: tabular-nums;
 }
@@ -554,7 +558,7 @@ button.is-danger-solid:hover:not(:disabled) { background: #dc4646 !important; }
 }
 .bitable-group-toggle:hover { color: #fff; }
 .bitable-epic-title { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.bitable-epic-desc { color: #8b909a; font-size: 11.5px; flex: 1 1 0; }
+.bitable-epic-desc { color: #8b909a; font-size: 11.5px; flex: 1 1 0; min-width: 0; }
 .bitable-epic-progress {
   display: inline-flex; align-items: center; gap: 6px; font-size: 11px; color: #9fa6b2;
   font-variant-numeric: tabular-nums; flex: none;
@@ -856,27 +860,45 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .bitable-row.is-selected { background: #222a36; box-shadow: inset 2px 0 0 #70a5f9; }
 .bitable-row td {
   padding: 4px 10px; vertical-align: middle; border-right: 1px solid #1f1f1f; min-width: 0;
+  overflow: hidden;
 }
 .bitable-row td.col-select { padding-left: 12px; padding-right: 4px; text-align: center; }
-.bitable-row td:last-child { border-right: 0; padding-right: 14px; }
+.bitable-row td.col-priority,
+.bitable-row td.col-status { padding-left: 7px; padding-right: 7px; }
+.bitable-row td:last-child { border-right: 0; padding-right: 12px; }
 
-.bitable-id-cell { display: flex; align-items: center; gap: 4px; min-width: 0; }
-.bitable-id-cell code { font: 550 11.5px var(--font-mono); color: #b7bec8; white-space: nowrap; }
+.bitable-id-cell {
+  position: relative; display: flex; align-items: center; min-width: 0; width: 100%;
+}
+.bitable-id-cell code {
+  font: 550 11.5px var(--font-mono); color: #b7bec8; white-space: nowrap;
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
 .bitable-id-copy-btn {
-  display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: 4px; flex: none;
-  color: #8f9bb0; background: transparent; opacity: 0; cursor: pointer;
-  transition: opacity 80ms, background 80ms, color 80ms;
+  position: absolute; right: 0; top: 50%; transform: translateY(-50%); z-index: 1;
+  display: inline-grid; place-items: center; width: 20px; height: 20px; border-radius: 4px; flex: none;
+  color: #9ba8bd; background: #232833; border: 1px solid #384152;
+  opacity: 0; pointer-events: none; cursor: pointer;
+  transition: opacity 80ms, background 80ms, color 80ms, border-color 80ms;
 }
 .bitable-row:hover .bitable-id-copy-btn,
 .bitable-id-cell:focus-within .bitable-id-copy-btn,
 .bitable-id-copy-btn:focus-visible,
 .bitable-id-copy-btn.is-copied {
-  opacity: 1;
+  opacity: 1; pointer-events: auto;
 }
-.bitable-id-copy-btn:hover { color: #e8f1ff; background: #2c3545; }
-.bitable-id-copy-btn.is-copied { color: #7ee3a8; background: #1d3c2b; }
-.bitable-title-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
-.bitable-title-text { font-weight: 510; font-size: 12.5px; color: #ededed; cursor: text; }
+.bitable-id-copy-btn:hover { color: #e8f1ff; background: #2c3545; border-color: #536480; }
+.bitable-id-copy-btn.is-copied { color: #7ee3a8; background: #1d3c2b; border-color: #3f7a58; }
+.bitable-title-cell {
+  display: flex; align-items: center; gap: 6px; min-width: 0; width: 100%; overflow: hidden;
+}
+.bitable-title-text {
+  font-weight: 510; font-size: 12.5px; color: #ededed; cursor: text;
+  flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.bitable-title-cell .ticket-agent-badge {
+  flex: 0 1 auto; min-width: 0;
+}
 .bitable-inline-title-input {
   flex: 1 1 180px; min-width: 120px; height: 26px; padding: 0 8px; border-radius: 5px;
   background: #14171d; border: 1px solid #6ea6ff; color: #f5f7fb; font-size: 12.5px; font-weight: 520;
@@ -890,11 +912,16 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 
 /* Inline Pill Selects (Priority / Status / Assignee) */
 .bitable-priority-select, .bitable-status-select {
-  appearance: auto; height: 24px; padding: 0 6px; border-radius: 5px; border: 1px solid transparent;
+  appearance: auto; height: 24px; padding: 0 3px 0 6px; border-radius: 5px; border: 1px solid transparent;
   font-size: 11.5px; font-weight: 600; cursor: pointer; outline: none; max-width: 100%;
 }
 .bitable-priority-select {
+  min-width: 56px;
   color: var(--priority); background: color-mix(in srgb, var(--priority) 15%, #1c1c1c);
+}
+.bitable-row td.col-priority .bitable-priority-select,
+.bitable-row td.col-status .bitable-status-select {
+  width: 100%;
 }
 .bitable-priority-select:hover, .bitable-priority-select:focus { border-color: color-mix(in srgb, var(--priority) 45%, transparent); }
 .bitable-priority-select option, .bitable-status-select option, .bitable-assignee-select option {
@@ -948,7 +975,7 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .bitable-check-pill:hover { background: #323232; color: #fff; }
 .bitable-check-pill[data-complete=true] { color: #9ee2b7; background: #1e3b2b; }
 
-.bitable-actions-cell { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; }
+.bitable-actions-cell { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; }
 .bitable-action-btn {
   display: inline-flex; align-items: center; gap: 4px;
   height: 24px; padding: 0 8px; border-radius: 5px; font-size: 11px; font-weight: 530;
@@ -3138,9 +3165,9 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 :root[data-theme=light] .feishu-link-btn.is-danger { color: #b91c1c; }
 :root[data-theme=light] .feishu-link-btn.is-danger:hover { color: #991b1b; background: #fee2e2; }
 :root[data-theme=light] .epic-delete-cascade-check { color: #7f1d1d; background: #fef2f2; border-color: #fca5a5; }
-:root[data-theme=light] .bitable-id-copy-btn { color: #64748b; }
-:root[data-theme=light] .bitable-id-copy-btn:hover { color: #1d4ed8; background: #e0edff; }
-:root[data-theme=light] .bitable-id-copy-btn.is-copied { color: #15803d; background: #dcfce7; }
+:root[data-theme=light] .bitable-id-copy-btn { color: #475569; background: #eef3fa; border-color: #cbd5e1; }
+:root[data-theme=light] .bitable-id-copy-btn:hover { color: #1d4ed8; background: #e0edff; border-color: #93c5fd; }
+:root[data-theme=light] .bitable-id-copy-btn.is-copied { color: #15803d; background: #dcfce7; border-color: #86efac; }
 :root[data-theme=light] .bitable-inline-title-input {
   background: #ffffff; border-color: #2563eb; color: #0f172a; box-shadow: 0 0 0 2px #3b82f629;
 }

@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TeamMemberRecord } from "@flow/shared";
 import { createFlowServer, type FlowServerHandle } from "../../../../server/src/server";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
-import { TicketBoard } from "./TicketBoard";
+import { COLUMN_PREFS_KEY, DEFAULT_COLUMN_PREFS, TicketBoard } from "./TicketBoard";
 import { DEFAULT_REJECT_REASON, TicketReview, useTicketReview } from "./TicketReview";
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a+QAAAAASUVORK5CYII=";
@@ -267,6 +267,10 @@ describe("TicketBoard, TicketDrawer & TicketReview E-14 regression suite", () =>
       const legacyRow = document.getElementById(`formal-${projectId}-E-09-T1`)!;
       expect(legacyRow).toBeTruthy();
       expect(within(legacyRow).getByTitle(/验收人：LegacyLead（默认回退/)).toBeTruthy();
+      // Reporter column is off by default; enable it via 列设置 to verify fallback cell
+      fireEvent.click(screen.getByRole("button", { name: "列设置" }));
+      fireEvent.click(within(screen.getByRole("dialog", { name: "列设置面板" })).getByRole("checkbox", { name: "提单人" }));
+      fireEvent.click(screen.getByRole("button", { name: "列设置" }));
       expect(within(legacyRow).getByTitle("提单人：LegacyLead")).toBeTruthy();
 
       // "我提的单子" preset shows only t1
@@ -1111,7 +1115,7 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
     }
   });
 
-  it("supports column visibility Popover configuration, narrow-screen minWidth shrink, and localStorage persistence", async () => {
+  it("supports optimized default columns, column visibility Popover configuration, minWidth scaling, and localStorage persistence", async () => {
     const { wt, projectId } = await createProject();
     await server.executeCommand({
       type: "ticket.create",
@@ -1119,7 +1123,7 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
       title: "列显隐配置测试单",
       kind: "feature",
       priority: "P1",
-      useCase: "验证隐藏非核心列与刷新持久化",
+      useCase: "验证默认列与列设置显隐及刷新持久化",
       assignee: "Alice",
       reviewer: "Bob",
       acceptance: ["列显隐生效"],
@@ -1128,19 +1132,37 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
     const first = mountBoard(wt.id);
     try {
       const table = document.querySelector("table.bitable-table") as HTMLTableElement;
-      const initialMinWidth = Number.parseInt(table.style.minWidth, 10);
-      expect(initialMinWidth).toBeGreaterThan(900);
+      const defaultMinWidth = Number.parseInt(table.style.minWidth, 10);
+      expect(defaultMinWidth).toBeLessThanOrEqual(960);
 
-      // All non-core columns visible by default
-      expect(document.querySelector("th.col-kind")).toBeTruthy();
+      // No standalone kind column; core columns visible by default; secondary columns hidden by default
+      expect(document.querySelector("th.col-kind")).toBeNull();
+      expect(document.querySelector("td.col-kind")).toBeNull();
+      expect(document.querySelector("th.col-priority")).toBeTruthy();
+      expect(document.querySelector("th.col-status")).toBeTruthy();
+      expect(document.querySelector("th.col-assignee")).toBeTruthy();
       expect(document.querySelector("th.col-reviewer")).toBeTruthy();
+      expect(document.querySelector("th.col-reporter")).toBeNull();
+      expect(document.querySelector("th.col-checks")).toBeNull();
+      expect(document.querySelector("th.col-updated")).toBeNull();
+
+      // Open 「列设置」 popover: no 类别 switch; enable all columns -> minWidth expands
+      fireEvent.click(screen.getByRole("button", { name: "列设置" }));
+      const colDialog = within(screen.getByRole("dialog", { name: "列设置面板" }));
+      expect(colDialog.queryByRole("checkbox", { name: "类别" })).toBeNull();
+      expect((colDialog.getByRole("checkbox", { name: "提单人" }) as HTMLInputElement).checked).toBe(false);
+      expect((colDialog.getByRole("checkbox", { name: "验收进度" }) as HTMLInputElement).checked).toBe(false);
+      expect((colDialog.getByRole("checkbox", { name: "更新时间" }) as HTMLInputElement).checked).toBe(false);
+
+      fireEvent.click(colDialog.getByRole("button", { name: "全部显示" }));
+      expect(document.querySelector("th.col-kind")).toBeNull();
       expect(document.querySelector("th.col-reporter")).toBeTruthy();
       expect(document.querySelector("th.col-checks")).toBeTruthy();
       expect(document.querySelector("th.col-updated")).toBeTruthy();
+      const allVisibleMinWidth = Number.parseInt(table.style.minWidth, 10);
+      expect(allVisibleMinWidth).toBeGreaterThan(defaultMinWidth + 200);
 
-      // Open 「列设置」 popover and hide reviewer, reporter, checks, updated
-      fireEvent.click(screen.getByRole("button", { name: "列设置" }));
-      const colDialog = within(screen.getByRole("dialog", { name: "列设置面板" }));
+      // Hide reviewer, reporter, checks, updated
       fireEvent.click(colDialog.getByRole("checkbox", { name: "验收人" }));
       fireEvent.click(colDialog.getByRole("checkbox", { name: "提单人" }));
       fireEvent.click(colDialog.getByRole("checkbox", { name: "验收进度" }));
@@ -1155,9 +1177,9 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
 
       // Table minWidth shrinks proportionally so narrow viewports preserve generous title width
       const shrunkMinWidth = Number.parseInt(table.style.minWidth, 10);
-      expect(shrunkMinWidth).toBeLessThan(initialMinWidth - 250);
+      expect(shrunkMinWidth).toBeLessThan(allVisibleMinWidth - 300);
 
-      const saved = JSON.parse(localStorage.getItem("flow.ticketColumns.v1") ?? "{}");
+      const saved = JSON.parse(localStorage.getItem(COLUMN_PREFS_KEY) ?? "{}");
       expect(saved).toMatchObject({
         reviewer: false,
         reporter: false,
@@ -1166,6 +1188,7 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
         priority: true,
         status: true,
       });
+      expect("kind" in saved).toBe(false);
     } finally {
       first.unsub();
       cleanup();
@@ -1180,12 +1203,18 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
       expect(document.querySelector("th.col-updated")).toBeNull();
       expect(document.querySelector("th.col-priority")).toBeTruthy();
 
-      // Click 「全部显示」 to restore all columns
+      // Click 「全部显示」 to show all optional columns, then 「重置」 to restore optimized defaults
       fireEvent.click(screen.getByRole("button", { name: "列设置" }));
       const colDialog = within(screen.getByRole("dialog", { name: "列设置面板" }));
       fireEvent.click(colDialog.getByRole("button", { name: "全部显示" }));
       expect(document.querySelector("th.col-reviewer")).toBeTruthy();
       expect(document.querySelector("th.col-updated")).toBeTruthy();
+
+      fireEvent.click(colDialog.getByRole("button", { name: "重置" }));
+      expect(document.querySelector("th.col-reviewer")).toBeTruthy();
+      expect(document.querySelector("th.col-reporter")).toBeNull();
+      expect(document.querySelector("th.col-checks")).toBeNull();
+      expect(document.querySelector("th.col-updated")).toBeNull();
     } finally {
       second.unsub();
     }
@@ -1292,7 +1321,10 @@ describe("TicketBoard E-21-T3 arbitrary multi-select batch bar, column settings 
       expect(document.querySelector("th.col-status")?.getAttribute("aria-sort")).toBe("descending");
       expect(rowOrder()).toEqual(["E-01-T1", "E-01-T2", "E-01-T3"]);
 
-      // 4. Click 「更新时间」 header -> desc (newest first) then asc (oldest first)
+      // 4. Enable 「更新时间」 column then click its header -> desc (newest first) then asc (oldest first)
+      fireEvent.click(screen.getByRole("button", { name: "列设置" }));
+      fireEvent.click(within(screen.getByRole("dialog", { name: "列设置面板" })).getByRole("checkbox", { name: "更新时间" }));
+      fireEvent.click(screen.getByRole("button", { name: "列设置" }));
       fireEvent.click(screen.getByRole("button", { name: "按更新时间排序" }));
       expect(sortSelect.value).toBe("updated");
       expect(document.querySelector("th.col-updated")?.getAttribute("aria-sort")).toBe("descending");
@@ -1572,6 +1604,99 @@ describe("TicketBoard E-21-T4 epic edit/delete, row inline edit/copy/context-men
         expect(saved1.title).toBe("第一张子单（切行前自动落盘）");
         expect(saved1.verifyCommand).toBe("npm run typecheck");
       });
+    } finally {
+      unsub();
+    }
+  });
+});
+
+describe("TicketBoard E-24-T1 title-prefixed kind badge, non-overlapping ID/block cell & default columns", () => {
+  it("renders kind badge prefixed in title cell (with click-to-filter), removes col-kind, places block badge in title cell, and uses compact default columns", async () => {
+    const { wt, projectId } = await createProject();
+
+    const t1 = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicTitle: "表格视觉规范母单",
+      title: "前置需求子单",
+      kind: "feature",
+      priority: "P0",
+      useCase: "验证前置类别标签和优先级列",
+      acceptance: ["ok"],
+    })).ticket;
+
+    const t2 = (await server.executeCommand({
+      type: "ticket.create",
+      projectId,
+      epicId: t1.epicId,
+      title: "被阻塞的缺陷子单",
+      kind: "bug",
+      priority: "P0",
+      useCase: "验证阻塞徽标移至标题单元格",
+      dependsOn: [t1.id],
+      acceptance: ["ok"],
+    })).ticket;
+
+    const { unsub } = mountBoard(wt.id);
+    try {
+      // 1. Default column preferences expose core columns and hide secondary columns, with no kind column
+      expect(DEFAULT_COLUMN_PREFS).toEqual({
+        project: true,
+        priority: true,
+        status: true,
+        assignee: true,
+        reviewer: true,
+        reporter: false,
+        checks: false,
+        updated: false,
+      });
+      expect(document.querySelector("th.col-kind")).toBeNull();
+      expect(document.querySelector("td.col-kind")).toBeNull();
+      expect(document.querySelector("th.col-priority")).toBeTruthy();
+      expect(document.querySelector("th.col-status")).toBeTruthy();
+      expect(document.querySelector("th.col-assignee")).toBeTruthy();
+      expect(document.querySelector("th.col-reviewer")).toBeTruthy();
+      expect(document.querySelector("th.col-reporter")).toBeNull();
+      expect(document.querySelector("th.col-checks")).toBeNull();
+      expect(document.querySelector("th.col-updated")).toBeNull();
+
+      // 2. Blocked ticket: col-id renders pure ID + hover copy button only (no 阻塞 badge in col-id)
+      const blockedRow = document.getElementById(`formal-${projectId}-${t2.id}`)!;
+      const idCell = blockedRow.querySelector("td.col-id") as HTMLTableCellElement;
+      const titleCell = blockedRow.querySelector("td.col-title") as HTMLTableCellElement;
+      expect(idCell).toBeTruthy();
+      expect(titleCell).toBeTruthy();
+      expect(within(idCell).getByText(t2.id)).toBeTruthy();
+      expect(within(idCell).getByRole("button", { name: `复制单号 ${t2.id}` })).toBeTruthy();
+      expect(idCell.querySelector(".ticket-block")).toBeNull();
+
+      // 3. Title cell places TicketKindBadge first (immediately before title text) and 阻塞 badge inside title flex container
+      const titleFlex = titleCell.querySelector(".bitable-title-cell") as HTMLElement;
+      expect(titleFlex).toBeTruthy();
+      const firstChild = titleFlex.firstElementChild as HTMLElement;
+      expect(firstChild.classList.contains("ticket-kind-badge")).toBe(true);
+      expect(firstChild.getAttribute("data-kind")).toBe("bug");
+      expect(firstChild.textContent).toContain("缺陷");
+      expect(firstChild.nextElementSibling?.classList.contains("bitable-title-text")).toBe(true);
+      expect(within(titleFlex).getByText("阻塞")).toBeTruthy();
+      expect(titleFlex.querySelector(".ticket-block")).toBeTruthy();
+
+      // 4. Priority P0 select renders intact inside td.col-priority
+      const prioritySelect = within(blockedRow).getByLabelText(`${t2.id} 优先级`) as HTMLSelectElement;
+      expect(prioritySelect.value).toBe("P0");
+
+      // 5. Clicking the title-prefixed TicketKindBadge filters by kind without opening the drawer
+      fireEvent.click(firstChild);
+      expect(screen.queryByLabelText(`单子详情 ${t2.id}`)).toBeNull();
+      expect(screen.getByText("被阻塞的缺陷子单")).toBeTruthy();
+      expect(screen.queryByText("前置需求子单")).toBeNull();
+
+      // Clicking again clears the kind filter
+      const activeBugBadge = document.getElementById(`formal-${projectId}-${t2.id}`)!.querySelector("td.col-title .ticket-kind-badge") as HTMLElement;
+      expect(activeBugBadge.classList.contains("is-active")).toBe(true);
+      fireEvent.click(activeBugBadge);
+      expect(screen.getByText("前置需求子单")).toBeTruthy();
+      expect(screen.getByText("被阻塞的缺陷子单")).toBeTruthy();
     } finally {
       unsub();
     }
