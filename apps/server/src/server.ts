@@ -40,6 +40,9 @@ import { createServiceScanner } from "./services/localServices.js";
 import { runSystemPreflight } from "./system/preflight.js";
 import { CliRuntime, runtimeVersion } from "./system/cliRuntime.js";
 import { DesktopBridge } from "./system/desktopBridge.js";
+import { PluginAgentBridge } from "./plugins/agentBridge.js";
+import { PluginNetwork } from "./plugins/network.js";
+import { PluginService } from "./plugins/pluginService.js";
 import { ProxySettingsService } from "./system/proxySettings.js";
 import { TurnFeed } from "./system/turnFeed.js";
 import { AgentSettingsService } from "./adapters/agentSettings.js";
@@ -67,6 +70,8 @@ export interface FlowServerOptions {
   dataDir: string;
   /** Only supplied in-process by the offline integration fixtures. */
   githubApi?: GithubApi;
+  /** In-process transport for offline plugin integration tests. */
+  pluginFetch?: typeof fetch;
   port?: number;
   host?: string;
 }
@@ -143,7 +148,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   if (process.platform === "win32") store.db.exec("PRAGMA busy_timeout = 250");
   const worktrees = new GitWorktreeManager(worktreesDir);
 
-  const clients = new Set<WebSocket>();
+  const clients = new Map<string, WebSocket>();
   const eventWatchers = new Set<WebSocket>();
   const terminalSubscribers = new Map<string, Set<WebSocket>>();
 
@@ -155,7 +160,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
   const broadcastWs = (msg: WsServerMessage): void => {
     const encoded = JSON.stringify(msg);
-    for (const client of clients) {
+    for (const client of clients.values()) {
       if (client.readyState === WebSocket.OPEN) {
         client.send(encoded);
       }
@@ -197,6 +202,18 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     broadcastState();
   });
   store.setNetworkProxyProvider(() => proxySettings.getSummary());
+  const plugins = new PluginService(store.db, {
+    changed: () => broadcastWs({ kind: "plugin.changed" }),
+    worktree: id => store.getWorktree(id),
+    assertWritable: id => { ensureGitIdle(id); integrations.assertWritable(id); },
+    filesChanged: id => {
+      indexes.invalidate(id);
+      broadcastWs({ kind: "files.changed", worktreeId: id });
+      refreshWorktree(id);
+    },
+    confirm: (request, signal) => desktop.confirmPlugin(request, signal),
+  }, new PluginNetwork(proxySettings, options.pluginFetch));
+  const pluginBridge = new PluginAgentBridge(plugins);
 
   const ptys = new PtySessionManager({
     onOutput: (terminalId, data) => {
@@ -232,6 +249,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   syncQuotas = () => quotas.sync();
   const turnFeed: TurnFeed = new TurnFeed(id => sessions.readTurn(id));
   const approvals = new AgentApprovals(() => {
+    sessions.invalidateQueueEditsForApprovals();
     publishAgents();
     turnFeed.refresh();
   });
@@ -250,6 +268,8 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   });
   const projectSpace = new ProjectSpaceService(store, workflows, teamwork);
   const sessions = new AgentSessionService(store, ptys, adapters, dataDir, {
+    isConnected: id => clients.get(id)?.readyState === WebSocket.OPEN,
+    openPlugins: (session, signal, saved) => pluginBridge.open(session, actualPort, signal, saved),
     assertAgentStart: (id, policy) => {
       ensureGitIdle(id);
       if (policy !== "plan_readonly") integrations.assertWritable(id);
@@ -431,6 +451,12 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
+      case "plugin.list": case "plugin.system": case "plugin.inspect": case "plugin.install":
+      case "plugin.catalog.list": case "plugin.catalog.inspect": case "plugin.catalog.add": case "plugin.catalog.remove":
+      case "plugin.uninstall": case "plugin.enable": case "plugin.disable": case "plugin.settings":
+      case "plugin.login": case "plugin.cancelLogin": case "plugin.disconnect": case "plugin.refresh":
+      case "plugin.tools": case "plugin.logs": case "plugin.call":
+        return await plugins.execute(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "desktop.request": {
         const wt = store.getWorktree(cmd.worktreeId);
         if (!wt) throw new Error("找不到这个工作区。");
@@ -1265,7 +1291,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "ticket.comment.add":
         return await tickets.addComment(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.split.propose":
-        return await tickets.proposeSplit(cmd) as FlowCommandResultMap[C["type"]];
+        return await tickets.proposeSplit(cmd, signal) as FlowCommandResultMap[C["type"]];
       case "ticket.split.publish":
         return await tickets.publishSplit(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.create":
@@ -1563,14 +1589,50 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return;
       }
 
-      if (req.method === "POST" && url.pathname === "/api/command") {
+      if (req.method === "POST" && ["/api/plugins/key", "/api/plugins/agent", "/api/plugins/image"].includes(url.pathname)) {
+        if (req.headers["content-type"]?.split(";")[0] !== "application/json") {
+          sendJson(res, 415, { ok: false, error: "需要 JSON 请求。" });
+          return;
+        }
+        const controller = new AbortController();
+        res.once("close", () => { if (!res.writableEnded) controller.abort(); });
+        const signal = AbortSignal.any([shutdown.signal, controller.signal]);
+        let body: unknown;
+        try { body = await readJsonBody(req); }
+        catch { throw new Error("插件请求内容无效。"); }
+        if (url.pathname === "/api/plugins/image") {
+          const { bytes, type } = await plugins.preview(body, signal);
+          setCors(res);
+          res.writeHead(200, { "Content-Type": type, "Content-Length": bytes.length,
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "no-store" });
+          res.end(bytes);
+          return;
+        }
+        // Secrets never enter the CLI schema, snapshots or event journal.
+        const result = url.pathname === "/api/plugins/key" ? await plugins.connections.key(body, signal)
+          : await pluginBridge.handle(req.headers.authorization, body, signal);
+        sendJson(res, 200, { ok: true, result });
+        return;
+      }
+
+      // This separate route lets a new desktop fail closed on an older server.
+      // The original endpoint remains available to existing clients.
+      const scoped = url.pathname === "/api/command/scoped";
+      if (req.method === "POST" && (url.pathname === "/api/command" || scoped)) {
         const cmd = await readJsonBody<FlowCommand>(req);
+        if (scoped) {
+          const scope = cmd.type === "ticket.split.propose" ? cmd.context?.scope :
+            cmd.type === "session.sideQuestion" || cmd.type === "session.promoteSideQuestion" ? cmd.scope : undefined;
+          if (!scope) throw new Error("请选择有效的发送范围。");
+        }
         const isClaim = cmd.type === "ticket.claim" || cmd.type === "ticket.claim.batch";
         const controller =
           cmd.type === "files.symbols" ||
           cmd.type === "files.find" ||
           cmd.type === "files.search" ||
           cmd.type === "session.sideQuestion" ||
+          cmd.type === "ticket.split.propose" ||
+          cmd.type === "plugin.call" || cmd.type === "plugin.refresh" || cmd.type.startsWith("plugin.catalog.") ||
           cmd.type === "ticket.verify.run" ||
           isClaim
             ? new AbortController()
@@ -1653,9 +1715,10 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       if (query.get("runtime") !== runtime.id || turn.length > 200) return ws.close(1008, "invalid target");
       return turnFeed.subscribe(ws, turn);
     }
-    clients.add(ws);
+    const connectionId = randomUUID();
+    clients.set(connectionId, ws);
     const snapshot = store.getSnapshot();
-    sendWs(ws, { kind: "state.snapshot", snapshot });
+    sendWs(ws, { kind: "state.snapshot", snapshot, connectionId });
     // Establish a baseline before the first delta, even if a tab is hidden
     // or the socket was disconnected when the user sent the prompt.
     for (const session of snapshot.agentSessions) {
@@ -1666,6 +1729,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       try {
         const msg = JSON.parse(String(raw)) as WsClientMessage;
         switch (msg.kind) {
+          case "plugin.answer":
+            desktop.answerPlugin(ws, msg.id, msg.allow);
+            break;
           case "desktop.ready":
             desktop.connect(ws, typeof msg.activeWorktreeId === "string" && store.getWorktree(msg.activeWorktreeId)
               ? msg.activeWorktreeId : undefined);
@@ -1713,7 +1779,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
 
     ws.on("close", () => {
       desktop.disconnect(ws);
-      clients.delete(ws);
+      clients.delete(connectionId);
       for (const subs of terminalSubscribers.values()) {
         subs.delete(ws);
       }
@@ -1741,6 +1807,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     close: async () => {
       closing = true;
       shutdown.abort(new Error("服务正在关闭"));
+      plugins.close();
       indexes.close();
       await deliveryDesk.close();
       await Promise.allSettled(integrationJobs);
@@ -1754,7 +1821,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       await ptys.disposeAll();
       turnFeed.close();
       for (const ws of eventWatchers) ws.terminate();
-      for (const ws of clients) {
+      for (const ws of clients.values()) {
         ws.close();
       }
       await new Promise<void>((res) => wss.close(() => res()));

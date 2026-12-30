@@ -13,6 +13,7 @@ import { CatalogAdapter } from "./acpAdapter.js";
 import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
 import { PiAdapter } from "./piAdapter.js";
 import { runCodexChat } from "./codexChat.js";
+import { claudeMcp, codexMcp } from "../plugins/agentBridge.js";
 import { forkCodex } from "./codexFork.js";
 import { forkClaude } from "./claudeFork.js";
 import { ClaudeContext } from "./contextUsage.js";
@@ -201,7 +202,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
     signal: AbortSignal
   ): Promise<AgentTurnResult> {
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     // Claude's AskUserQuestion requires a bidirectional input stream even
     // when a read-only plan or a preset eliminates ordinary tool prompts.
     const interactive = this.approvals && (req.interactiveChat || req.images?.length || ["ask", "accept-edits", "auto"].includes(req.policy));
@@ -212,6 +213,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
       "stream-json",
       "--verbose",
       "--include-partial-messages",
+      ...(req.ephemeral ? ["--no-session-persistence"] : []),
       ...(interactive ? ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"] : []),
       ...program.permissions,
     ];
@@ -354,7 +356,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
         outputText += (outputText ? "\n" : "") + line;
         onEvent({ type: "text_delta", text: line + "\n" });
       },
-    }));
+    }), process.platform, claudeMcp(req.pluginMcp, program.env));
 
     const durationMs = Date.now() - start;
     if (exitCode !== 0 || failure) {
@@ -419,9 +421,10 @@ export class CodexCliAdapter implements AgentAdapter {
     paths: string[]
   ): Promise<AgentTurnResult> {
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     // Sandbox and approval flags belong to exec, before the optional resume subcommand.
-    const args = [...program.base, "exec", ...program.custom, ...program.permissions];
+    const args = [...program.base, "exec", ...program.custom, ...codexMcp(req.pluginMcp, program.env), ...program.permissions];
+    if (req.ephemeral) args.push("--ephemeral");
     if (req.providerSessionId) args.push("resume");
     for (const image of paths) args.push("--image", image);
     args.push("--json", "--skip-git-repo-check");
@@ -588,7 +591,7 @@ export class GeminiCliAdapter implements AgentAdapter {
         req.policy === "plan_readonly" || req.images?.length || req.effort))
       return new CatalogAdapter("gemini", this.settings, this.approvals).runTurn(req, onEvent, signal);
     const start = Date.now();
-    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     const args = [...program.base, ...program.custom, "-p", "", "-o", "stream-json", ...program.permissions];
     if (req.providerSessionId) {
       args.push("--resume", req.providerSessionId);
@@ -754,9 +757,6 @@ rl.on("line", (line) => {
     const providerSessionId = req.providerSessionId || `mock-${randomUUID().slice(0, 12)}`;
     const transcriptPath = this.getTranscriptPath(providerSessionId);
 
-    req.onInput?.("interrupt");
-    onEvent({ type: "session_init", providerSessionId, transcriptPath });
-
     const wait = (ms: number) =>
       new Promise<void>((res, rej) => {
         if (signal.aborted) {
@@ -774,6 +774,21 @@ rl.on("line", (line) => {
         );
       });
 
+    // Side questions must not write a Mock JSONL file or interpret selected
+    // fixture markers as instructions to run a task.
+    if (req.ephemeral) {
+      const outputText = "Flow Mock · 只读追问\n\n" + req.prompt;
+      for (const text of outputText.match(/.{1,80}/gs) ?? []) {
+        await wait(15);
+        onEvent({ type: "text_delta", text });
+      }
+      const durationMs = Date.now() - start;
+      onEvent({ type: "turn_done", outputText, exitCode: 0, durationMs });
+      return { outputText, exitCode: 0, durationMs };
+    }
+
+    req.onInput?.("interrupt");
+    onEvent({ type: "session_init", providerSessionId, transcriptPath });
     // Load prior turns from JSONL so Chat truly remembers CLI turns!
     let priorTurns = 0;
     let lastCliSummary = "";

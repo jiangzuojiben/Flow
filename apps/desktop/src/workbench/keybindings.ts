@@ -62,8 +62,8 @@ export const shortcuts = {
   reload: define("browser", "重新加载网页", "Ctrl+KeyR"),
   browserBack: define("browser", "网页后退", "Alt+ArrowLeft"),
   browserForward: define("browser", "网页前进", "Alt+ArrowRight"),
-  quote: define("selection", "Quote 引用回复", "Ctrl+KeyL"),
-  sideQuestion: define("selection", "Side Question 只读追问", "Ctrl+KeyE"),
+  quote: define("selection", "引用", "Ctrl+KeyL"),
+  sideQuestion: define("selection", "只读追问", "Ctrl+KeyE"),
 };
 export type ShortcutId = keyof typeof shortcuts;
 export const shortcutIds = Object.keys(shortcuts) as ShortcutId[];

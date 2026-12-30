@@ -1,9 +1,9 @@
-import type { MessageQuote } from "@flow/shared";
+import { isMessageOrigin, type DraftQuote, type MessageOrigin } from "./messageOrigin";
 
 // Offsets index the actual prompt. They are presentation data only, never
 // substituted into text, copied to the clipboard or sent to a provider.
 export type PasteRange = { from: number; to: number; open?: boolean };
-export type PasteDraft = { text: string; pastes?: PasteRange[]; pasteMissing?: true; quotes?: MessageQuote[] };
+export type PasteDraft = { text: string; pastes?: PasteRange[]; pasteMissing?: true; quotes?: DraftQuote[]; handoffs?: MessageOrigin[] };
 export type PasteEdit = { from: number; to: number; insert: string };
 export const draftTextLimit = 512 * 1024;
 
@@ -53,6 +53,7 @@ export function clipboardText(data: Pick<DataTransfer, "getData" | "types">, rem
 // Keep v1's id -> string entries readable by older clients. A non-string
 // member in the same JSON write holds ranges, quotations or pending retry IDs.
 export const quotesKey = "$quotes";
+export const handoffsKey = "$handoffs";
 export const pasteIndexKey = "$pasteRanges";
 export const queueRequestsKey = "$queueRequests";
 const queueRequests = new WeakMap<PasteDraft, string>();
@@ -84,7 +85,8 @@ export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string
   const texts: [string, string][] = [];
   const index: Index = Object.create(null);
   const requests: Record<string, string> = Object.create(null);
-  const quotes: Record<string, MessageQuote[]> = Object.create(null);
+  const quotes: Record<string, DraftQuote[]> = Object.create(null);
+  const handoffs: Record<string, MessageOrigin[]> = Object.create(null);
   const skippedIds = new Set<string>();
   const savedIds: string[] = [];
   let remaining = draftTextLimit;
@@ -111,9 +113,18 @@ export function savePromptTexts(entries: [string, PasteDraft][], ids: Set<string
     if (size || pastes?.length || pasteMissing) savedIds.push(id);
   }
   const data: Record<string, unknown> = Object.fromEntries(texts.reverse());
+  // Optional jump links must never evict another draft's text.
+  for (const [id, draft] of entries.toReversed()) {
+    if (!Object.hasOwn(data, id) || !draft.handoffs?.length) continue;
+    const size = JSON.stringify(draft.handoffs).length;
+    if (size > remaining) continue;
+    handoffs[id] = draft.handoffs;
+    remaining -= size;
+  }
   if (Object.keys(index).length) data[pasteIndexKey] = index;
   if (Object.keys(requests).length) data[queueRequestsKey] = requests;
   if (Object.keys(quotes).length) data[quotesKey] = quotes;
+  if (Object.keys(handoffs).length) data[handoffsKey] = handoffs;
   const empty = !Object.keys(data).length;
   return { serialized: JSON.stringify(data), empty, skipped: skippedIds.size > 0, skippedIds, savedIds };
 }
@@ -141,8 +152,14 @@ export function loadPromptTexts(serialized: string) {
   const requests = rawRequests && typeof rawRequests === "object" && !Array.isArray(rawRequests)
     ? rawRequests as Record<string, unknown> : undefined;
   for (const [id, text] of Object.entries(data)) {
-    if (typeof text === "string" && text && id !== pasteIndexKey && id !== queueRequestsKey && id !== quotesKey) {
+    if (typeof text === "string" && text && id !== pasteIndexKey && id !== queueRequestsKey && id !== quotesKey && id !== handoffsKey) {
       prompts[id] = { text };
+    }
+  }
+  const handoffs = data[handoffsKey];
+  if (handoffs && typeof handoffs === "object" && !Array.isArray(handoffs)) {
+    for (const [id, list] of Object.entries(handoffs)) {
+      if (prompts[id]?.text && Array.isArray(list) && list.length && list.every(isMessageOrigin)) prompts[id].handoffs = list;
     }
   }
   const quotes = data[quotesKey];

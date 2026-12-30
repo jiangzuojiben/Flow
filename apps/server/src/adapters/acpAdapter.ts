@@ -13,6 +13,7 @@ import { cliPrompt, reportedCatalog } from "./composerCatalog.js";
 import { acpInitialize, agyVariant, effortOption, readCatalog, valuesOf } from "./acpCatalog.js";
 import { setTimeout as pause } from "node:timers/promises";
 import { planActivity } from "./turnActivity.js";
+import { acpMcp } from "../plugins/agentBridge.js";
 
 type ConfigValues = Partial<Record<AgentPermission, string>>;
 const permissionValues: Partial<Record<AgentProviderId, ConfigValues>> = {
@@ -194,7 +195,7 @@ export class CatalogAdapter implements AgentAdapter {
     if (!AGENT_CATALOG[this.providerId].acp && this.providerId !== "gemini") throw new Error("此智能体只支持交互式终端");
     const started = Date.now();
     const revision = this.settings.settings.revision;
-    const { file, base, env, custom, permissions } = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
+    const { file, base, env, custom, permissions } = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.ephemeral ? undefined : req.sessionId);
     if (req.providerSessionId) {
       // session/load reports the last turn's settings. Recover the CLI defaults separately after a refresh.
       if (!req.model && !this.settings.getAgent(this.providerId).defaultModel) {
@@ -351,7 +352,7 @@ export class CatalogAdapter implements AgentAdapter {
       this.settings.observeImageInput(this.providerId, revision, imagesAllowed);
       if (req.images?.length && !imagesAllowed)
         throw new Error("此 CLI 版本不支持图片，请移除附件");
-      const common = { cwd: req.cwd, mcpServers: [] };
+      const common = { cwd: req.cwd, mcpServers: acpMcp(req.pluginMcp) };
       const resume = record(capabilities.sessionCapabilities).resume != null;
       const preferResume = ["antigravity", "dsh", "droid"].includes(req.providerId);
       if (sessionId && !resume && !capabilities.loadSession)

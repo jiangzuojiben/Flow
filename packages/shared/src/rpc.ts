@@ -85,6 +85,7 @@ import type { GitComparison, GitHistoryDiff, GitHistoryPage } from "./gitHistory
 import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } from "./taskDispatch.js";
 import type { IntegrationCommand, IntegrationResults } from "./integration.js";
 import type { DeliveryCommand, DeliveryResults } from "./delivery.js";
+import type { PluginCommand, PluginConsent, PluginResults } from "./plugins.js";
 import type { FlowConfigFile, ProjectConfig, WorktreeSetup } from "./projectSpace.js";
 
 export type FlowPreviewFile = Pick<FlowConfigFile, "relativePath" | "contentHash"> & {
@@ -146,11 +147,15 @@ export type CliReturnWarning =
   | { reason: "other"; token: string }
   | { reason: "unknown"; token?: never };
 
-export type SideQuestionTurn = { question: string; answer: string };
+export type SideQuestionScope = "excerpt" | "history";
+export type SideQuestionTurn = { question: string; answer: string; scope?: SideQuestionScope };
 export type SideQuestionContext = {
   sessionId: string;
   messageId: string;
   excerpt: string;
+  /** Omitted by older clients. Never opt into the parent transcript implicitly. */
+  scope?: SideQuestionScope;
+  source?: { projectId: string; worktreeId: string; revision: string };
   providerId: AgentProviderId;
   model?: string;
   history: SideQuestionTurn[];
@@ -223,6 +228,7 @@ export type FlowCommand =
   | { type: "desktop.request"; worktreeId: string; request: DesktopRequest }
   | IntegrationCommand
   | DeliveryCommand
+  | PluginCommand
   | { type: "team.tasks.start"; plan: DispatchPlan }
   | { type: "team.tasks.control"; command: DispatchControl }
   | { type: "team.tasks.get"; runId: string }
@@ -511,8 +517,11 @@ export type FlowCommand =
         | { action: "sendNow"; id: string; revision: number; sendNow: SendNow }
         | { action: "requeue"; id: string; revision: number; confirmed: true }
         | { action: "pause" | "resume" }
-        | { action: "up" | "down" | "remove" | "edit"; id: string }
-        | { action: "save"; id: string; prompt: string; original: string };
+        | { action: "up" | "down" | "remove"; id: string }
+        | { action: "view"; id: string; revision?: number }
+        | { action: "edit"; id: string; revision?: number; connectionId?: string }
+        | { action: "cancel"; id: string; editToken: string; resume?: true }
+        | { action: "save"; id: string; prompt: string; original: string; revision?: number; editToken?: string; resume?: true };
     }
   | {
       type: "messages.search";
@@ -818,6 +827,8 @@ export type FlowCommand =
       projectId: string;
       worktreeId: string;
       sessionId?: string;
+      /** A confirmed preview. Refuse stale history or a different recipient. */
+      context?: { scope: import("./ticketSplit.js").TicketSplitScope; text: string };
       prompt?: string;
       providerId?: AgentProviderId;
       model?: string;
@@ -1112,7 +1123,7 @@ export type MainPreviewStopResult =
   | { status: "stopped"; projectId: string; restoredBranch?: string; restoredHead: string }
   | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
 
-export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
+export type FlowCommandResultMap = IntegrationResults & DeliveryResults & PluginResults & {
   "desktop.request": DesktopResult;
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
@@ -1206,6 +1217,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & {
   "session.send": { userMessage: SessionMessageRecord; assistantMessage: SessionMessageRecord };
   "session.queue": {
     prompt?: string; queuedId?: string; requestId?: string; userMessageId?: string;
+    revision?: number; imageCount?: number; editToken?: string;
     deliveryError?: string; duplicate?: boolean;
   };
   "session.images": { images: ChatImage[] };
@@ -1321,6 +1333,7 @@ export type PlanExportResponse = {
 
 // WebSocket Client -> Server Messages
 export type WsClientMessage =
+  | { kind: "plugin.answer"; id: string; allow: boolean }
   | { kind: "desktop.ready"; activeWorktreeId?: string }
   | { kind: "desktop.response"; id: string; result?: DesktopResult; error?: string }
   | { kind: "ping" }
@@ -1332,11 +1345,14 @@ export type WsClientMessage =
 
 // WebSocket Server -> Client Messages
 export type WsServerMessage =
+  | { kind: "plugin.confirm"; request: PluginConsent }
+  | { kind: "plugin.dismiss"; id: string }
+  | { kind: "plugin.changed" }
   | { kind: "events.updated" }
   | ({ kind: "turn.snapshot" } & FlowCommandResultMap["session.turn"])
   | { kind: "desktop.request"; id: string; worktreeId: string; request: DesktopNavigation }
   | { kind: "pong" }
-  | { kind: "state.snapshot"; snapshot: AppStateSnapshot }
+  | { kind: "state.snapshot"; snapshot: AppStateSnapshot; connectionId?: string }
   | { kind: "files.changed"; worktreeId: string }
   | { kind: "domain.event"; event: DomainEventRecord; snapshot: AppStateSnapshot }
   | { kind: "pty.scrollback"; terminalId: string; data: string }

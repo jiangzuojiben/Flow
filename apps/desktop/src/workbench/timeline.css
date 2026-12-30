@@ -1,0 +1,23 @@
+.inline-find .find-scope {
+  color: var(--subtle);
+  font-size: 11px;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+@container (max-width: 420px) {
+  .inline-find .find-scope { display: none; }
+}
+.timeline-wrap .jump.has-new-messages {
+  width: auto;
+  padding: 0 12px 0 8px;
+  gap: 4px;
+  border-radius: 16px;
+  color: var(--link);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.message.found:not([data-find-part="body"]) .message-body { outline: none; }
+.activity-detail .tool-match { overflow-wrap: anywhere; }
+.activity-detail[data-tool-hit="summary"] > summary,
+.activity-detail[data-tool-hit="output"] > pre { outline: 1px solid var(--warning); border-radius: 4px; }
+.activity-detail .tool-failures { text-decoration: underline; text-underline-offset: 2px; }

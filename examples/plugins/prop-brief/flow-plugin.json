@@ -1,0 +1,17 @@
+{
+  "manifestVersion": 1,
+  "execution": "declarative",
+  "id": "prop-brief",
+  "name": "游戏道具简报",
+  "version": "1.0.0",
+  "description": "在本机准备建模需求，用于评审或传给 Meshy。不会创建云端任务。",
+  "contributes": {
+    "prompts": [
+      {
+        "name": "draft",
+        "description": "给出道具、风格和预算，整理轮廓、材质与交付要求。",
+        "template": "主体为{{subject}}，采用{{style}}风格。轮廓需要在俯视镜头下清晰，材质要能区分主体和装饰。预算约 {{faces}} 个面。检查底部原点、比例和贴图后交付 GLB。"
+      }
+    ]
+  }
+}

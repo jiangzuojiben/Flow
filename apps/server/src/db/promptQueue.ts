@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { AgentSessionRecord, ChatImage, FlowCommand, SessionReceipt } from "@flow/shared";
+import type { AgentSessionRecord, ChatImage, FlowCommand, QueuePauseReason, SessionReceipt } from "@flow/shared";
 import type { FlowSqliteStore } from "./sqliteStore.js";
 import { linkReviews, queuedReviews } from "./reviewNotes.js";
 
@@ -8,11 +8,13 @@ export type QueueOperation = Extract<FlowCommand, { type: "session.queue" }>["op
 
 export function queuePreviews(db: DatabaseSync) {
   const result = new Map<string, NonNullable<AgentSessionRecord["queue"]>>();
-  const rows = db.prepare(`SELECT session_id, id, paused, revision, unconfirmed, image_count, substr(content, 1, 180) AS preview
+  const rows = db.prepare(`SELECT session_id, id, paused, pause_reason, revision, unconfirmed, image_count, substr(content, 1, 180) AS preview
     FROM queued_prompts ORDER BY session_id, position`).all();
   for (const row of rows) {
     const key = String(row.session_id);
-    const queue = result.get(key) ?? { paused: Boolean(row.paused), items: [] };
+    const queue = result.get(key) ?? {
+      paused: Boolean(row.paused), pauseReason: (row.pause_reason as QueuePauseReason | null) ?? undefined, items: [],
+    };
     queue.items.push({
       id: String(row.id), preview: String(row.preview), imageCount: Number(row.image_count),
       revision: Number(row.revision), unconfirmed: Boolean(row.unconfirmed) || undefined,
@@ -42,6 +44,15 @@ export function hasReceipt(db: DatabaseSync, sessionId: string, requestId: strin
 }
 
 export type Selection = { id: string; revision: number };
+
+// Viewing an item is allowed even while a receipt is pending. No event,
+// claim, image data or pause is needed to read a message body.
+export function readQueuedPrompt(db: DatabaseSync, sessionId: string, id: string, revision?: number) {
+  const row = db.prepare("SELECT content, revision, image_count FROM queued_prompts WHERE session_id = ? AND id = ?")
+    .get(sessionId, id);
+  if (!row || revision !== undefined && row.revision !== revision) throw new Error("待发消息已变更或已发送，请重新查看。");
+  return { prompt: String(row.content), revision: Number(row.revision), imageCount: Number(row.image_count) };
+}
 
 // Persist the original input's identity only, even if a queued item is later
 // edited, removed, steered into another turn or consumed after a restart.
@@ -87,6 +98,7 @@ export function claimPrompt(store: FlowSqliteStore, sessionId: string, item: Sel
       WHERE session_id = ? AND id = ? AND revision = ? AND unconfirmed = 0`)
       .run(+steer, sessionId, item.id, item.revision);
     if (!result.changes) throw new Error("待发消息已变更，请重新确认。");
+    store.db.prepare("UPDATE queued_prompts SET pause_reason = 'changed' WHERE session_id = ? AND pause_reason = 'edit'").run(sessionId);
   });
   return { id: item.id, revision: item.revision + 1 };
 }
@@ -99,32 +111,50 @@ export function allowSelected(db: DatabaseSync, sessionId: string, item: Selecti
   if (!result.changes) throw new Error("待发消息已变更，请重新确认。");
 }
 
-export function changeQueue(store: FlowSqliteStore, sessionId: string, op: QueueOperation, working: boolean): {
-  prompt?: string; queuedId?: string;
+export function changeQueue(store: FlowSqliteStore, sessionId: string, op: QueueOperation, working: boolean,
+  pauseReason: QueuePauseReason = "manual"): {
+  prompt?: string; queuedId?: string; revision?: number; imageCount?: number; pausedForEdit?: boolean;
 } {
   const { db } = store;
-  const rows = db.prepare("SELECT id, position, paused, unconfirmed, image_count FROM queued_prompts WHERE session_id = ? ORDER BY position").all(sessionId);
-  if (op.action === "pause" && (!rows.length || rows[0].paused)) return {};
-  let prompt: string | undefined;
+  const rows = db.prepare(`SELECT id, position, paused, pause_reason, unconfirmed, image_count, revision
+    FROM queued_prompts WHERE session_id = ? ORDER BY position`).all(sessionId);
+  let reason = rows[0]?.pause_reason as QueuePauseReason | null;
+  if (op.action === "pause") {
+    if (!rows.length || rows[0].paused && reason === pauseReason) return {};
+    // Graceful shutdown and cold startup must preserve the same durable pause.
+    if (pauseReason === "restart" && rows[0].paused && reason !== "edit") return {};
+  }
+  let edit: ReturnType<typeof readQueuedPrompt> | undefined;
+  let pausedForEdit = false;
   let queuedId: string | undefined;
   // Only log the operation. Message text and attachments stay out of the event journal.
   store.appendEvent("session.queue.changed", sessionId, { action: op.action }, () => {
-    const pause = (value: boolean) => db.prepare("UPDATE queued_prompts SET paused = ? WHERE session_id = ?").run(+value, sessionId);
+    const pause = (value: QueuePauseReason | null) => {
+      reason = value;
+      db.prepare("UPDATE queued_prompts SET paused = ?, pause_reason = ? WHERE session_id = ?").run(+(value !== null), value, sessionId);
+    };
+    const finish = op.action === "save" || op.action === "cancel";
+    if (finish && op.resume === true && (!rows.length || rows.some(row => !row.paused || row.pause_reason !== "edit" || row.unconfirmed)))
+      throw new Error("队列状态已变化，不能继续原队列。");
+    // Even a reorder followed by its inverse, another editor, or a manual
+    // pause while already paused must invalidate the temporary pause.
+    if (!finish && reason === "edit" && op.action !== "pause" && op.action !== "resume") pause("changed");
     if (op.action === "add") {
       if (rows.length >= 20) throw new Error("每个会话最多保留 20 条待发消息。");
       const images = op.images ?? [];
       queuedId = randomUUID();
       if (op.requestId) rememberSubmission(db, sessionId, op.requestId, op.prompt, images, { queuedId });
-      db.prepare(`INSERT INTO queued_prompts (id, session_id, position, paused, image_count, content, images_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`).run(queuedId, sessionId, Number(rows.at(-1)?.position ?? 0) + 1,
-          Number(rows.length ? rows[0].paused : !working), images.length, op.prompt, JSON.stringify(images));
+      db.prepare(`INSERT INTO queued_prompts (id, session_id, position, paused, pause_reason, image_count, content, images_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(queuedId, sessionId, Number(rows.at(-1)?.position ?? 0) + 1,
+          Number(rows.length ? rows[0].paused : !working), rows.length ? reason : working ? null : "idle",
+          images.length, op.prompt, JSON.stringify(images));
       linkReviews(db, sessionId, op.prompt, op.reviewRefs, { queuedId });
       return;
     }
     if (op.action === "pause" || op.action === "resume") {
       if (!rows.length) throw new Error("没有待发消息。");
       if (op.action === "resume" && rows.some(row => row.unconfirmed)) throw new Error("请先核对未确认的补充指令。");
-      pause(op.action === "pause");
+      pause(op.action === "pause" ? pauseReason : null);
       return;
     }
     if (!("id" in op)) throw new Error("未知队列操作。");
@@ -142,16 +172,24 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
         break;
       }
       case "edit":
-        pause(true);
-        prompt = String(db.prepare("SELECT content FROM queued_prompts WHERE id = ?").get(op.id)!.content);
+        edit = readQueuedPrompt(db, sessionId, op.id, op.revision);
+        if (!row.paused) {
+          pausedForEdit = working && rows.every(r => !r.paused && !r.unconfirmed);
+          pause("edit");
+        }
+        break;
+      case "cancel":
+        if (reason === "edit") pause(op.resume === true ? null : "manual");
         break;
       case "save": {
         if (!row.paused) throw new Error("请先暂停队列。");
+        if (op.revision !== undefined && op.revision !== row.revision) throw new Error("消息已更新，请重新编辑。");
         if (!op.prompt.trim() && !row.image_count) throw new Error("消息不能为空。");
         const updated = db.prepare("UPDATE queued_prompts SET content = ?, revision = revision + 1 WHERE id = ? AND content = ?")
           .run(op.prompt, op.id, op.original);
         if (!updated.changes) throw new Error("消息已更新，请重新编辑。");
         linkReviews(db, sessionId, op.prompt, queuedReviews(db, op.id), { queuedId: op.id });
+        if (reason === "edit") pause(op.resume === true ? null : "manual");
         break;
       }
       case "remove": db.prepare("DELETE FROM queued_prompts WHERE id = ?").run(op.id); break;
@@ -166,5 +204,5 @@ export function changeQueue(store: FlowSqliteStore, sessionId: string, op: Queue
       default: throw new Error("未知队列操作。");
     }
   });
-  return { prompt, queuedId };
+  return { ...edit, queuedId, pausedForEdit };
 }

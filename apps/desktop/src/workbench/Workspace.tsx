@@ -23,6 +23,7 @@ import { useShortcuts } from "./shortcuts";
 import { useConversationActivity } from "./activity";
 import { useDesktopNotifications } from "./notifications";
 import { NoticeConfirmation } from "./NoticeConfirmation";
+import { PluginConfirmation } from "./plugins/PluginConfirmation";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import { useDraftStatus } from "./promptDrafts";
 import { useReviewSync } from "./review";
@@ -331,6 +332,7 @@ export function Workspace() {
     <Toast/>
     <Dialogs/>
     <NoticeConfirmation/>
+    <PluginConfirmation/>
   </div>;
 }
 

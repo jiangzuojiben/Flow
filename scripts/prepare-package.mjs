@@ -227,7 +227,7 @@ writeFileSync(
       private: true,
       type: "module",
       main: "./dist/index.js",
-      exports: { ".": "./dist/index.js" },
+      exports: { ".": "./dist/index.js", "./plugin-node": "./dist/plugin-node.js" },
     },
     null,
     2

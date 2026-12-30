@@ -231,6 +231,8 @@ export interface QueuedPrompt {
   unconfirmed?: boolean;
 }
 
+export type QueuePauseReason = "manual" | "edit" | "failed" | "stopped" | "restart" | "changed" | "idle";
+
 export type SendNow =
   | { kind: "send" }
   | { kind: "steer"; turnId: string }
@@ -250,7 +252,7 @@ export interface AgentSessionRecord {
   /** The last inherited reply has a new local id, independent of its source. */
   forkedFrom?: { sessionId: string; messageId: string; inheritedMessageId: string; historyOnly?: boolean };
   lastMessageStatus?: SessionMessageRecord["status"];
-  queue?: { paused: boolean; items: QueuedPrompt[] };
+  queue?: { paused: boolean; pauseReason?: QueuePauseReason; items: QueuedPrompt[] };
   /** Live chat turn only. No action means the adapter can only queue input. */
   turn?: { id: string; action?: "steer" | "interrupt"; sendingId?: string };
   surface: SessionSurfaceMode; // Orca-style seamless Chat | CLI toggle
