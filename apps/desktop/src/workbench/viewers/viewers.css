@@ -1,0 +1,316 @@
+.flow-viewer {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  background: var(--canvas);
+  color: var(--body);
+  overflow: hidden;
+}
+
+.flow-viewer[data-mode="inline"] {
+  border-top: 1px solid var(--line);
+}
+
+.flow-viewer-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  flex: none;
+}
+
+.flow-viewer-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--field);
+  border: 1px solid var(--line);
+}
+
+.flow-viewer-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 5px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.flow-viewer-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--strong);
+}
+
+.flow-viewer-btn[data-active="true"] {
+  background: var(--active);
+  color: var(--strong);
+  border-color: var(--border);
+}
+
+.flow-viewer-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  margin: 0 2px;
+  flex: none;
+}
+
+.flow-viewer-spacer {
+  flex: 1 1 auto;
+  min-width: 6px;
+}
+
+.flow-viewer-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--active);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  flex: none;
+}
+
+.flow-viewer-anim {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.flow-viewer-select {
+  height: 24px;
+  max-width: 200px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--field);
+  color: var(--body);
+  font-size: 12px;
+  outline: none;
+}
+
+.flow-viewer-select:focus {
+  border-color: var(--focus);
+}
+
+.flow-viewer-canvas-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 240px;
+  width: 100%;
+  overflow: hidden;
+  background: light-dark(#eef1f6, #121418);
+}
+
+.flow-viewer[data-mode="inline"] .flow-viewer-canvas-wrap {
+  height: 360px;
+}
+
+.flow-viewer-canvas-host {
+  width: 100%;
+  height: 100%;
+}
+
+.flow-viewer-canvas-host canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
+.flow-viewer-status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  background: color-mix(in srgb, var(--canvas) 72%, transparent);
+  backdrop-filter: blur(4px);
+}
+
+.flow-viewer-status.is-error {
+  color: var(--danger);
+}
+
+.flow-model3d-hud {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 20px);
+  padding: 5px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: color-mix(in srgb, var(--overlay) 84%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--secondary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.flow-texture-exposure {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.flow-texture-exposure input[type="range"] {
+  width: 96px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.flow-texture-ev {
+  min-width: 52px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--body);
+}
+
+.flow-texture-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 240px;
+  width: 100%;
+  display: flex;
+  overflow: auto;
+  background-color: light-dark(#e7ebf2, #14161a);
+}
+
+.flow-viewer[data-mode="inline"] .flow-texture-stage {
+  height: 340px;
+}
+
+.flow-texture-stage[data-checker="true"] {
+  background-image:
+    linear-gradient(45deg, light-dark(#d5dce6, #20242c) 25%, transparent 25%),
+    linear-gradient(-45deg, light-dark(#d5dce6, #20242c) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, light-dark(#d5dce6, #20242c) 75%),
+    linear-gradient(-45deg, transparent 75%, light-dark(#d5dce6, #20242c) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.flow-texture-stage[data-zoomed="true"] {
+  cursor: grab;
+}
+
+.flow-texture-stage[data-zoomed="true"]:active {
+  cursor: grabbing;
+}
+
+.flow-texture-canvas {
+  display: block;
+  margin: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  image-rendering: auto;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.25);
+}
+
+.flow-texture-stage[data-zoomed="true"] .flow-texture-canvas {
+  max-width: none;
+  max-height: none;
+}
+
+.flow-html-title {
+  font-weight: 500;
+  color: var(--body);
+  max-width: 280px;
+}
+
+.flow-html-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 160px;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--canvas);
+}
+
+.flow-html-iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  min-height: 140px;
+  border: 0;
+  background: var(--canvas);
+  flex: 1 1 auto;
+}
+
+.flow-html-source {
+  margin: 0;
+  padding: 14px 16px;
+  flex: 1 1 auto;
+  overflow: auto;
+  max-height: 520px;
+  font: 12px/1.6 var(--font-mono, monospace);
+  color: var(--body);
+  background: var(--canvas);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.flow-viewer[data-mode="modal"] .flow-html-source {
+  max-height: none;
+}
+
+.flow-pdf-viewer {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  background: light-dark(#e8ecf2, #181a1f);
+}
+
+.flow-pdf-viewer[data-mode="inline"] {
+  height: 460px;
+  border-top: 1px solid var(--line);
+}
+
+.flow-pdf-iframe {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
+  border: 0;
+}

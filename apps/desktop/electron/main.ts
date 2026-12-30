@@ -8,6 +8,7 @@ import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "no
 import { resolve, join } from "node:path";
 import { configureBrowserTabs } from "./browser.js";
 import { registerCloseGuard, type CloseGuardController } from "./closeGuard.js";
+import { applyElectronProxy, registerProxyIpc, sanitizeProxySettingsInput } from "./proxy.js";
 import { listLocalOrcaProjects } from "./orca.js";
 import { palettes } from "../src/workbench/appearance.js";
 import { registerNotifications } from "./notifications.js";
@@ -407,6 +408,7 @@ function registerIpcHandlers(): void {
     await stopManagedServerNow(true);
     closeGuard?.allowClose();
   });
+  registerProxyIpc(() => mainWindow);
 
   ipcMain.handle("flow:list-orca-projects", event => {
     if (!mainWindow || event.sender !== mainWindow.webContents || event.senderFrame !== event.sender.mainFrame) {
@@ -599,6 +601,23 @@ async function bootApplication(): Promise<void> {
     registerIpcHandlers();
     if (shouldShowSplash) await createSplashWindow();
     await ensureBackendServer();
+    try {
+      const response = await fetch(`${serverUrl}/api/command`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "network.proxy.get" }),
+        signal: AbortSignal.timeout(2000),
+      });
+      if (response.ok) {
+        const payload = (await response.json()) as { ok?: boolean; result?: { proxy?: unknown } };
+        const initialProxy = sanitizeProxySettingsInput(payload?.result?.proxy);
+        if (payload?.ok && initialProxy) {
+          await applyElectronProxy(initialProxy);
+        }
+      }
+    } catch {
+      // Best-effort initial proxy sync; renderer also syncs on update.
+    }
     await createMainWindow();
   } catch (err) {
     console.error("[flow-desktop] startup failed:", err);

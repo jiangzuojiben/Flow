@@ -3,8 +3,8 @@ import { readFileSync, statSync } from "node:fs";
 import { basename } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import {
-  agentPermissions, agentSurface, applyTurnDelta, canLaunch, chooseAgent, DEFAULT_AGENTS, describeProgress, isAgentId,
-  chatImageMime, progressLabels, supportsImages, validateImages, type AgentSessionRecord, type AppStateSnapshot, type ChatImage,
+  agentAttachmentCapabilities, agentPermissions, agentSurface, applyTurnDelta, canLaunch, chooseAgent, DEFAULT_AGENTS, describeProgress, isAgentId,
+  chatImageMime, progressLabels, supportsImages, validateImages, type AgentAttachmentCapabilities, type AgentSessionRecord, type AppStateSnapshot, type ChatImage,
   type FlowCommandResultMap, type SessionMessageRecord, type SessionSurfaceMode, type WorktreeRecord, type WsServerMessage,
 } from "@flow/shared";
 import type { Args } from "./args.js";
@@ -20,27 +20,43 @@ function surface(value: string): SessionSurfaceMode {
   return usage("--surface 仅支持 chat、terminal 或 cli。");
 }
 
-function images(args: Args): ChatImage[] | undefined {
+function formatLimitMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return Number.isInteger(mb) ? String(mb) : mb.toFixed(1).replace(/\.0$/, "");
+}
+
+function images(args: Args, capabilities?: AgentAttachmentCapabilities): ChatImage[] | undefined {
   if (!args.has("image") && !args.has("images")) return;
   check(!args.has("image") || !args.has("images"), "请选择 --image 或 --images。");
+  if (capabilities && (!capabilities.inlineImages || capabilities.maxImages <= 0)) {
+    return usage("当前智能体不支持图片。");
+  }
+  const maxCount = capabilities ? capabilities.maxImages : 4;
+  const maxSingleBytes = capabilities ? capabilities.maxSingleImageBytes : 6 * 1024 * 1024;
+  const maxTotalBytes = capabilities ? capabilities.maxTotalImageBytes : 6 * 1024 * 1024;
   const value = args.has("image") ? [args.require("image")] : args.flags.get("images");
-  check(Array.isArray(value) && value.length >= 1 && value.length <= 4, "请提供 1 至 4 张图片。");
+  check(Array.isArray(value) && value.length >= 1 && value.length <= maxCount, `请提供 1 至 ${maxCount} 张图片。`);
+  const singleMb = formatLimitMb(maxSingleBytes);
   const files = value.map(item => {
     if (typeof item !== "string") return item;
     const stat = statSync(item);
-    check(stat.isFile() && stat.size <= 6 * 1024 * 1024, "请提供 6 MB 以内的图片文件。");
+    check(stat.isFile() && stat.size <= maxSingleBytes, `请提供 ${singleMb} MB 以内的图片文件。`);
     const data = readFileSync(item);
     const mime = chatImageMime(data);
     check(mime, "只接受 PNG、JPEG 或 WebP。");
     return { name: basename(item), mime, base64: data.toString("base64") };
   });
-  try { validateImages(files); } catch (error) { return usage((error as Error).message); }
+  try {
+    validateImages(files, 0, { maxCount, maxSingleBytes, maxTotalBytes });
+  } catch (error) {
+    return usage((error as Error).message);
+  }
   return files;
 }
 
-function input(args: Args) {
+function input(args: Args, capabilities?: AgentAttachmentCapabilities) {
   const prompt = args.text("prompt", "text");
-  const attachments = images(args);
+  const attachments = images(args, capabilities);
   if (prompt === undefined && !attachments?.length) {
     check(!args.bool("wait") && !args.bool("stream"), "请先提供 --prompt。");
     return;
@@ -230,16 +246,16 @@ async function send(runtime: Runtime, chat: AgentSessionRecord, content: Input) 
 }
 
 export function prepareLaunch(args: Args, state: AppStateSnapshot) {
-  const content = input(args);
+  const hasImages = args.has("image") || args.has("images");
   const bot = args.has("bot") ? state.roleBots.find(b => b.id === args.require("bot")) : undefined;
   if (args.has("bot")) check(bot, "找不到指定的 Bot。");
   const requested = args.optional("agent") ?? bot?.providerId;
   const config = state.agentSettings ?? DEFAULT_AGENTS;
-  const chatRequired = bot || content?.images?.length || args.bool("wait") || args.bool("stream") ||
+  const chatRequired = bot || hasImages || args.bool("wait") || args.bool("stream") ||
     args.has("native-questions") || args.has("sample-suggestion");
   const mode = args.has("surface") ? surface(args.require("surface")) : chatRequired ? "chat" : undefined;
   if (mode === "cli") {
-    check(!content?.images?.length && !args.bool("stream") && !args.bool("wait") &&
+    check(!hasImages && !args.bool("stream") && !args.bool("wait") &&
       !args.has("sample-suggestion") && !args.has("native-questions"),
       "原生终端首条消息仅支持文本，启动后请用 terminal read 或 terminal wait。");
     check(!bot, "角色 Bot 需要聊天模式。");
@@ -247,8 +263,10 @@ export function prepareLaunch(args: Args, state: AppStateSnapshot) {
   const agent = requested ? state.installedAgents.find(a => a.providerId === requested) :
     chooseAgent(state.installedAgents, config.preferred, mode);
   check(agent && canLaunch(agent, mode), "智能体不存在、已禁用或不支持此模式。请运行 flow agent installed。");
-  check(!content?.images?.length || supportsImages(agent.providerId, agent), "当前智能体不支持图片。");
+  check(!hasImages || supportsImages(agent.providerId, agent), "当前智能体不支持图片。");
   check(!bot || agent.providerId === bot.providerId, "Bot 与智能体不匹配。");
+  const capabilities = agentAttachmentCapabilities(agent.providerId, agent);
+  const content = input(args, capabilities);
   const selected = mode ?? agentSurface(config, agent);
   if (content && selected === "cli") {
     check(["codex", "claude", "antigravity", "gemini"].includes(agent.providerId),
@@ -371,7 +389,9 @@ export async function agents(runtime: Runtime): Promise<unknown> {
       approvals: state.agentApprovals?.filter(a => a.sessionId === sessionId) ?? [] };
     case "agent read": return { sessionId, state: chat.status, messages: (await runtime.messages(sessionId)).slice(-limit) };
     case "agent send": {
-      const content = input(args);
+      const agent = state.installedAgents.find(a => a.providerId === chat.providerId);
+      const capabilities = agentAttachmentCapabilities(chat.providerId, agent);
+      const content = input(args, capabilities);
       check(content, "请输入消息或使用 --prompt-file。");
       return send(runtime, chat, content);
     }

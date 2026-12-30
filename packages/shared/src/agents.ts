@@ -71,10 +71,348 @@ export const DEFAULT_AGENTS: AgentSettings = {
   withoutAuto: "ask", isolatedAutoFullAccess: false, codexTerminalIsolation: true, codexSharedServerWarning: true, checkCliUpdates: false, profiles: {},
 };
 
+export interface AgentAttachmentCapabilities {
+  inlineImages: boolean;
+  maxImages: number;
+  maxSingleImageBytes: number;
+  maxTotalImageBytes: number;
+  pathReferences: boolean;
+  autoCompressImages: boolean;
+}
+
+const MB = 1024 * 1024;
+
 export function supportsImages(id: AgentProviderId, agent?: AgentCliHealth) {
   if (agent?.providerId === id && agent.supportsImageInput !== undefined) return agent.supportsImageInput;
   // DSH defaults to text until its ACP server advertises image support.
   return id === "mock" || (id !== "dsh" && Boolean(AGENT_CATALOG[id].chat));
+}
+
+export function agentAttachmentCapabilities(
+  id: AgentProviderId,
+  agent?: AgentCliHealth,
+): AgentAttachmentCapabilities {
+  if (!supportsImages(id, agent)) {
+    return {
+      inlineImages: false,
+      maxImages: 0,
+      maxSingleImageBytes: 0,
+      maxTotalImageBytes: 0,
+      pathReferences: true,
+      autoCompressImages: false,
+    };
+  }
+  if (id === "antigravity" || id === "gemini") {
+    return {
+      inlineImages: true,
+      maxImages: 10,
+      maxSingleImageBytes: 10 * MB,
+      maxTotalImageBytes: 24 * MB,
+      pathReferences: true,
+      autoCompressImages: true,
+    };
+  }
+  if (id === "codex") {
+    return {
+      inlineImages: true,
+      maxImages: 10,
+      maxSingleImageBytes: 16 * MB,
+      maxTotalImageBytes: 32 * MB,
+      pathReferences: true,
+      autoCompressImages: true,
+    };
+  }
+  if (id === "claude") {
+    return {
+      inlineImages: true,
+      maxImages: 8,
+      maxSingleImageBytes: 5 * MB,
+      maxTotalImageBytes: 20 * MB,
+      pathReferences: true,
+      autoCompressImages: true,
+    };
+  }
+  return {
+    inlineImages: true,
+    maxImages: 6,
+    maxSingleImageBytes: 6 * MB,
+    maxTotalImageBytes: 16 * MB,
+    pathReferences: true,
+    autoCompressImages: true,
+  };
+}
+
+export type ProxyMode = "system" | "manual" | "direct";
+
+export interface NetworkProxySettings {
+  mode: ProxyMode;
+  httpProxy: string;
+  httpsProxy: string;
+  allProxy: string;
+  noProxy: string;
+  applyToAgents: boolean;
+  applyToTerminals: boolean;
+  applyToServerRequests: boolean;
+  applyToBrowser: boolean;
+}
+
+export interface NetworkProxySummary extends NetworkProxySettings {
+  hasCredentials?: boolean;
+  updatedAt?: string;
+}
+
+export interface ProxyTestResult {
+  ok: boolean;
+  targetUrl: string;
+  statusCode?: number;
+  latencyMs: number;
+  mode: ProxyMode;
+  proxyUsed?: string;
+  error?: string;
+}
+
+export const LOOPBACK_NO_PROXY = ["127.0.0.1", "localhost", "::1"] as const;
+
+export const DEFAULT_NETWORK_PROXY: NetworkProxySettings = {
+  mode: "system",
+  httpProxy: "",
+  httpsProxy: "",
+  allProxy: "",
+  noProxy: LOOPBACK_NO_PROXY.join(","),
+  applyToAgents: true,
+  applyToTerminals: true,
+  applyToServerRequests: true,
+  applyToBrowser: true,
+};
+
+const ALLOWED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
+
+const PROXY_ENV_GROUPS = [
+  ["HTTP_PROXY", "http_proxy"],
+  ["HTTPS_PROXY", "https_proxy"],
+  ["ALL_PROXY", "all_proxy"],
+  ["NO_PROXY", "no_proxy"],
+] as const;
+
+function stripBareTrailingSlash(url: URL): string {
+  const href = url.href;
+  if (url.pathname === "/" && !url.search && !url.hash && href.endsWith("/")) {
+    return href.slice(0, -1);
+  }
+  return href;
+}
+
+/** Validate and normalize a proxy URL while preserving any credentials for runtime use. */
+export function normalizeProxyUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (/[\s\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new Error("代理地址不能包含空格或控制字符");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("代理地址格式无效，请使用 http://、https://、socks5:// 或 socks5h:// 开头");
+  }
+  if (!ALLOWED_PROXY_PROTOCOLS.has(parsed.protocol)) {
+    throw new Error("仅支持 http://、https://、socks5://、socks5h:// 协议的代理地址");
+  }
+  if (!parsed.hostname) {
+    throw new Error("代理地址缺少主机名");
+  }
+  return stripBareTrailingSlash(parsed);
+}
+
+/** Redact credentials from a proxy URL for safe display, snapshots, and logs. */
+export function sanitizeProxyUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.password) {
+      parsed.password = "***";
+    }
+    return stripBareTrailingSlash(parsed);
+  } catch {
+    return trimmed.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/\s]+)@/i, "$1***@");
+  }
+}
+
+export function hasProxyCredentials(
+  settings: Pick<NetworkProxySettings, "httpProxy" | "httpsProxy" | "allProxy">,
+): boolean {
+  for (const raw of [settings.httpProxy, settings.httpsProxy, settings.allProxy]) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) return true;
+    } catch {
+      if (/:\/\/[^/@\s]+@/.test(trimmed)) return true;
+    }
+  }
+  return false;
+}
+
+export function summarizeNetworkProxy(
+  settings: NetworkProxySettings,
+  updatedAt?: string,
+): NetworkProxySummary {
+  return {
+    ...settings,
+    httpProxy: sanitizeProxyUrl(settings.httpProxy),
+    httpsProxy: sanitizeProxyUrl(settings.httpsProxy),
+    allProxy: sanitizeProxyUrl(settings.allProxy),
+    noProxy: mergeLoopbackNoProxy(settings.noProxy),
+    hasCredentials: hasProxyCredentials(settings),
+    ...(updatedAt ? { updatedAt } : {}),
+  };
+}
+
+/** Ensure local loopback hosts are always excluded from proxying. */
+export function mergeLoopbackNoProxy(noProxy?: string): string {
+  const seen = new Set<string>();
+  const merged: string[] = [];
+  const pushEntry = (entry: string) => {
+    const trimmed = entry.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    merged.push(trimmed);
+  };
+  for (const host of LOOPBACK_NO_PROXY) pushEntry(host);
+  for (const token of (noProxy ?? "").split(/[\s,;]+/)) pushEntry(token);
+  return merged.join(",");
+}
+
+function findEnvKeysCaseInsensitive(
+  env: Record<string, string | undefined>,
+  upperName: string,
+): string[] {
+  return Object.keys(env).filter(key => key.toUpperCase() === upperName);
+}
+
+function deleteEnvCaseInsensitive(
+  env: Record<string, string | undefined>,
+  upperName: string,
+): void {
+  for (const key of findEnvKeysCaseInsensitive(env, upperName)) {
+    delete env[key];
+  }
+}
+
+function setProxyVarPair(
+  env: Record<string, string | undefined>,
+  upper: string,
+  lower: string,
+  value: string,
+): void {
+  deleteEnvCaseInsensitive(env, upper);
+  env[upper] = value;
+  env[lower] = value;
+}
+
+function extractOverrideGroup(
+  overrides: Record<string, string | undefined> | undefined,
+  upper: string,
+  lower: string,
+): { present: boolean; upperVal?: string; lowerVal?: string; fallbackVal?: string } {
+  if (!overrides) return { present: false };
+  let upperVal: string | undefined;
+  let lowerVal: string | undefined;
+  let fallbackVal: string | undefined;
+  let present = false;
+  for (const key of Object.keys(overrides)) {
+    if (key.toUpperCase() !== upper) continue;
+    const val = overrides[key];
+    if (val === undefined) continue;
+    present = true;
+    if (key === upper) upperVal = val;
+    else if (key === lower) lowerVal = val;
+    else fallbackVal = val;
+  }
+  return { present, upperVal, lowerVal, fallbackVal };
+}
+
+function applyOverrideGroup(
+  env: Record<string, string | undefined>,
+  upper: string,
+  lower: string,
+  override: ReturnType<typeof extractOverrideGroup>,
+): void {
+  deleteEnvCaseInsensitive(env, upper);
+  if (override.upperVal !== undefined && override.lowerVal !== undefined) {
+    env[upper] = override.upperVal;
+    env[lower] = override.lowerVal;
+  } else {
+    const val = override.upperVal ?? override.lowerVal ?? override.fallbackVal ?? "";
+    env[upper] = val;
+    env[lower] = val;
+  }
+}
+
+/**
+ * Compute child-process proxy environment variables with precedence:
+ * agentOverrides > Flow NetworkProxySettings > baseEnv.
+ * Synchronizes uppercase and lowercase proxy variables (Orca convention),
+ * clears inherited proxy variables in "direct" mode, and enforces loopback
+ * NO_PROXY protection in "manual" mode.
+ */
+export function buildConfiguredProxyEnv(
+  settings: NetworkProxySettings,
+  baseEnv: Record<string, string | undefined> = {},
+  agentOverrides?: Record<string, string | undefined>,
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...baseEnv };
+  const overridesByUpper = new Map<string, ReturnType<typeof extractOverrideGroup>>();
+  for (const [upper, lower] of PROXY_ENV_GROUPS) {
+    overridesByUpper.set(upper, extractOverrideGroup(agentOverrides, upper, lower));
+  }
+
+  if (settings.mode === "system") {
+    for (const [upper, lower] of PROXY_ENV_GROUPS) {
+      const override = overridesByUpper.get(upper)!;
+      if (override.present) applyOverrideGroup(env, upper, lower, override);
+    }
+    return env;
+  }
+
+  if (settings.mode === "direct") {
+    for (const [upper, lower] of PROXY_ENV_GROUPS) {
+      const override = overridesByUpper.get(upper)!;
+      if (override.present) {
+        applyOverrideGroup(env, upper, lower, override);
+      } else {
+        deleteEnvCaseInsensitive(env, upper);
+      }
+    }
+    return env;
+  }
+
+  // manual mode
+  const manualValues: Record<string, string> = {
+    HTTP_PROXY: settings.httpProxy.trim(),
+    HTTPS_PROXY: settings.httpsProxy.trim(),
+    ALL_PROXY: settings.allProxy.trim(),
+    NO_PROXY: mergeLoopbackNoProxy(settings.noProxy),
+  };
+
+  for (const [upper, lower] of PROXY_ENV_GROUPS) {
+    const override = overridesByUpper.get(upper)!;
+    if (override.present) {
+      applyOverrideGroup(env, upper, lower, override);
+      continue;
+    }
+    const configured = manualValues[upper];
+    if (configured) {
+      setProxyVarPair(env, upper, lower, configured);
+    } else {
+      deleteEnvCaseInsensitive(env, upper);
+    }
+  }
+  return env;
 }
 
 export const ANTIGRAVITY_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];

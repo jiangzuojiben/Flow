@@ -81,7 +81,12 @@ export class PtySessionManager {
   private sessions = new Map<string, ManagedPtyInstance>();
   private detachedJobs = new Map<string, CliJobObservation>();
 
-  constructor(private readonly events: PtyEvents, private readonly writers: CliWriters, private readonly runtime?: CliRuntime) {}
+  constructor(
+    private readonly events: PtyEvents,
+    private readonly writers: CliWriters,
+    private readonly runtime?: CliRuntime,
+    public proxyEnv?: (baseEnv: Record<string, string | undefined>) => Record<string, string | undefined>,
+  ) {}
 
   createSession(params: {
     worktreeId: string;
@@ -101,7 +106,8 @@ export class PtySessionManager {
     const cols = Math.max(20, params.cols ?? 110);
     const rows = Math.max(8, params.rows ?? 30);
     const native = params.executable;
-    const ordinary = !native && params.linkedAgentSessionId === undefined ? params.terminalShell : undefined;
+    const isOrdinary = !native && params.linkedAgentSessionId === undefined;
+    const ordinary = isOrdinary ? params.terminalShell : undefined;
     // Establish the observation job before any Windows provider can spawn
     // a writer. Direct executables can also launch detached children and
     // disappear before our first snapshot. Pass arguments outside the shell.
@@ -119,20 +125,24 @@ export class PtySessionManager {
     const startMock = process.platform === "win32" && params.agentProviderId === "mock" && !native && params.command;
     if (startMock) shell.args.push("-NoProfile", "-NoExit", "-Command", startMock);
     const job = process.platform === "win32" && native ? createCmdJob(id) ?? null : undefined;
-    const baseEnv = { ...(native?.env ?? process.env) };
+    const rawEnv: Record<string, string | undefined> = { ...(native?.env ?? process.env) };
     // A server started inside a Flow terminal must not leak that terminal's
     // identity or job ownership into a new shell.
-    for (const key of Object.keys(baseEnv)) {
+    for (const key of Object.keys(rawEnv)) {
       if (/^FLOW_(?:SESSION_ID|WORKTREE_ID|WORKTREE_PATH|TERMINAL_ID|CLI_JOB|SERVER_PORT|RUNTIME_ID|MANAGED_SERVER)$/i.test(key))
-        delete baseEnv[key];
+        delete rawEnv[key];
     }
+    const resolvedEnv = isOrdinary && this.proxyEnv ? this.proxyEnv(rawEnv) : rawEnv;
+    const baseEnv = Object.fromEntries(
+      Object.entries(resolvedEnv).filter((entry): entry is [string, string] => typeof entry[1] === "string"),
+    );
     const options: pty.IBasePtyForkOptions = {
       name: "xterm-256color",
       cols,
       rows,
       cwd: params.cwd,
       env: {
-        ...baseEnv as Record<string, string>,
+        ...baseEnv,
         ...this.runtime?.environment(baseEnv, params.linkedAgentSessionId, params.worktreeId),
         // Git for Windows login shells otherwise change directories to HOME.
         ...(ordinary?.id === "git-bash" && { CHERE_INVOKING: "1" }),
