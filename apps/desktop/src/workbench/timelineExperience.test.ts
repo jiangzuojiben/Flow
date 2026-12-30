@@ -86,6 +86,9 @@ it("moves a single highlight through real Markdown after the lazy renderer repla
   shortViewport(log);
   open();
   find("空队列");
+  // Keep the search active during the fallback. Synchronize with the real
+  // lazy import before checking React's commit, even on a cold worker.
+  await act(async () => { await import("./Reply"); });
   await waitFor(() => expect(log.querySelector("code")).toBeTruthy());
   for (const i of [1, 2, 3, 1]) {
     expect(screen.getByText(i + "/3")).toBeTruthy();
