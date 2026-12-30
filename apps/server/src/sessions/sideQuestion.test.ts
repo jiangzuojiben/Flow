@@ -1,7 +1,8 @@
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+import { messageRevision } from "@flow/shared";
 import { MockAgentAdapter } from "../adapters/cliAdapters.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 
@@ -26,9 +27,9 @@ async function setup() {
     type: "session.create", providerId: "mock", worktreeId: mainWorktree.id, surface: "chat", policy: "worktree_write",
   });
   const { store } = server;
-  for (const [id, content] of [["before", "前文"], ["anchor", "**摘录** 原回答"], ["later", "后文"]]) {
+  for (const [id, content] of [["before", "前文"], ["hidden", "系统内容"], ["anchor", "**摘录** 原回答 · 样本18"], ["later", "后文"]]) {
     store.insertSessionMessage({
-      id, sessionId: session.id, role: id === "anchor" ? "assistant" : "user", source: "chat", status: "completed",
+      id, sessionId: session.id, role: id === "anchor" ? "assistant" : id === "hidden" ? "system" : "user", source: "chat", status: "completed",
       content, thinking: "隐藏思考", toolEvents: [], createdAt: new Date().toISOString(),
     });
   }
@@ -73,13 +74,61 @@ it("streams only answer text in isolation while the main turn remains active", a
   }
   expect(rest.trim().split("\n").map(line => JSON.parse(line))).toEqual([{ delta: "回答" }, { result: { answer: "部分回答" } }]);
   const side = calls.mock.calls[1][0];
-  expect(side).toMatchObject({ policy: "plan_readonly", model: "side-test" });
+  expect(side).toMatchObject({ policy: "plan_readonly", model: "side-test", ephemeral: true, readOnly: true });
   expect(side.sessionId).not.toBe(session.id);
   expect(side.providerSessionId).toBeUndefined();
-  for (const text of ["前文", "原回答", "摘录", "第一问", "第一答", "再问"]) expect(side.prompt).toContain(text);
-  expect(side.prompt).not.toMatch(/隐藏思考|后文|主会话运行中/);
+  for (const text of ["摘录", "第一问", "第一答", "再问"]) expect(side.prompt).toContain(text);
+  expect(side.prompt).not.toMatch(/前文|原回答|样本18|隐藏思考|后文|主会话运行中/);
   expect(store.listSessionMessages(session.id)).toEqual(before);
   expect(store.getAgentSession(session.id)).toMatchObject({ status: "running", providerSessionId: session.providerSessionId });
+  expect(store.getSnapshot().agentSessions).toHaveLength(1);
+});
+
+it.each(["excerpt", "history"] as const)("uses %s for the first question, follow-up, promotion and continuation", async scope => {
+  const { run, store, session, ask, context } = await setup();
+  const calls = vi.spyOn(MockAgentAdapter.prototype, "runTurn");
+  const source = { projectId: session.projectId, worktreeId: session.worktreeId, revision: messageRevision(store.getReply("anchor")) };
+  const outside = /系统内容|后文|隐藏思考|主草稿/;
+  const check = (text: string) => {
+    expect(text).toContain("摘录");
+    expect(text).not.toMatch(outside);
+    expect(text.includes("前文")).toBe(scope === "history");
+    expect(text.includes("样本18")).toBe(scope === "history");
+  };
+  const first = { ...ask, scope, source, history: [], question: "第一问", draft: "主草稿" };
+  const { answer } = await run(first);
+  check(calls.mock.calls[0][0].prompt);
+  const history = [{ scope, question: first.question, answer }];
+  await run({ ...ask, scope, source, history });
+  check(calls.mock.calls[1][0].prompt);
+  expect(calls.mock.calls[1][0].prompt).toContain("第一问");
+  expect(calls.mock.calls[0][0].sessionId).not.toBe(calls.mock.calls[1][0].sessionId);
+  expect(readdirSync(join(root, "runtime", "mock-transcripts")).filter(file => file.endsWith(".jsonl"))).toEqual([]);
+  const { session: child } = await run({ ...context, scope, source, history, type: "session.promoteSideQuestion" });
+  const records = store.listSessionMessages(child.id);
+  check(records.map(m => m.content).join("\n"));
+  expect(records.every(m => !m.thinking && !m.toolEvents.length && !m.imageCount)).toBe(true);
+  expect(child.providerSessionId).toBeUndefined();
+  expect(calls).toHaveBeenCalledTimes(2);
+  await run({ type: "session.send", sessionId: child.id, prompt: "升级后续问" });
+  check(calls.mock.calls[2][0].prompt);
+  expect(calls.mock.calls[2][0].policy).toBe("plan_readonly");
+});
+
+it("fails closed on a changed or foreign selection, scope mismatch and non-completed anchors", async () => {
+  const { run, store, session, ask } = await setup();
+  const calls = vi.spyOn(MockAgentAdapter.prototype, "runTurn");
+  const source = { projectId: session.projectId, worktreeId: session.worktreeId, revision: messageRevision(store.getReply("anchor")) };
+  await expect(run({ ...ask, source: { ...source, projectId: "other" } })).rejects.toThrow("原聊天");
+  await expect(run({ ...ask, excerpt: "主草稿" })).rejects.toThrow("原消息");
+  await expect(run({ ...ask, scope: "all" as "history" })).rejects.toThrow("范围");
+  await expect(run({ ...ask, history: [{ question: "此前", answer: "样本18", scope: "history" }] })).rejects.toThrow("记录");
+  store.updateSessionMessage("anchor", { content: "**摘录** 改动" });
+  await expect(run({ ...ask, source })).rejects.toThrow("原消息");
+  await expect(run({ ...ask, source, type: "session.promoteSideQuestion" })).rejects.toThrow("原消息");
+  store.updateSessionMessage("anchor", { status: "streaming" });
+  await expect(run(ask)).rejects.toThrow("原消息");
+  expect(calls).not.toHaveBeenCalled();
   expect(store.getSnapshot().agentSessions).toHaveLength(1);
 });
 
@@ -91,6 +140,11 @@ it("rejects invalid anchors and unsupported policies, cancels on disconnect, and
   await expect(run({ ...ask, question: " " })).rejects.toThrow("追问");
   await expect(run({ ...ask, model: "--unsafe" })).rejects.toThrow("模型");
   expect(calls).not.toHaveBeenCalled();
+  calls.mockImplementationOnce(async (_, emit, signal) => {
+    emit({ type: "text_delta", text: "未完成" });
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    throw new Error("stopped");
+  });
   const cancel = new AbortController();
   await stream(cancel.signal);
   cancel.abort();
@@ -102,6 +156,7 @@ it("rejects invalid anchors and unsupported policies, cancels on disconnect, and
   const promoted = store.listSessionMessages(child.id);
   expect(promoted.map(m => m.role)).toEqual(["user", "assistant"]);
   expect(promoted[0].content).toContain("摘录");
+  expect(promoted[0].content).not.toMatch(/前文|样本18|后文/);
   expect(promoted[1].content).toBe("第一答");
   await run({ type: "session.send", sessionId: child.id, prompt: "续聊" });
   expect(calls.mock.calls.at(-1)![0].prompt).toMatch(/第一问.*第一答[\s\S]*续聊/);

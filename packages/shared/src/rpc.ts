@@ -146,11 +146,15 @@ export type CliReturnWarning =
   | { reason: "other"; token: string }
   | { reason: "unknown"; token?: never };
 
-export type SideQuestionTurn = { question: string; answer: string };
+export type SideQuestionScope = "excerpt" | "history";
+export type SideQuestionTurn = { question: string; answer: string; scope?: SideQuestionScope };
 export type SideQuestionContext = {
   sessionId: string;
   messageId: string;
   excerpt: string;
+  /** Omitted by older clients. Never opt into the parent transcript implicitly. */
+  scope?: SideQuestionScope;
+  source?: { projectId: string; worktreeId: string; revision: string };
   providerId: AgentProviderId;
   model?: string;
   history: SideQuestionTurn[];

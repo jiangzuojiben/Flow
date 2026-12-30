@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { describe, expect, it } from "vitest";
 import type { SessionMessageRecord, SessionToolEvent } from "@flow/shared";
+import { isMessageOrigin, messageOrigin, originalQuery } from "./messageOrigin";
 import { hitRange, timelineSearch } from "./timelineSearch";
 
 const reply = (content: string, id = "answer", toolEvents: SessionToolEvent[] = []): SessionMessageRecord => ({
@@ -46,6 +47,28 @@ describe("in-conversation search", () => {
     expect(hitRange(body, "空队列", 3)).toBeUndefined();
     expect(body.innerHTML).toBe(html);
     expect(window.getSelection()?.rangeCount).toBe(0);
+  });
+
+  it("locates the selected repeat across Markdown and ignores attachment chips in body offsets", () => {
+    const owner = { id: "chat", worktreeId: "work", projectId: "project" };
+    const body = document.createElement("div");
+    body.className = "message-body";
+    body.innerHTML = "<p>先查空队列。再查空<strong>队列</strong>。</p>";
+    const range = hitRange(body, "空队列", 1)!;
+    const message = reply("先查空队列。再查空**队列**。");
+    const origin = messageOrigin(owner, "session", message, range.toString(), range);
+    expect(origin).toMatchObject({ occurrence: 1, from: 8, length: 3 });
+    expect(originalQuery(origin, message)).toBe("空队列");
+    expect(originalQuery({ ...origin, occurrence: 0 }, message)).toBeUndefined();
+    expect(originalQuery({ ...origin, occurrence: 2 }, message)).toBeUndefined();
+    expect(isMessageOrigin({ ...origin, occurrence: -1 })).toBe(false);
+    expect(range.toString()).toBe("空队列");
+    const user = { ...reply("空队列\n\n附件 memo.txt\n空队列"), role: "user" as const };
+    expect(timelineSearch("空队列")([user]).total).toBe(1);
+    expect(timelineSearch("memo.txt")([user]).total).toBe(0);
+    const file = { ...user, content: "附件 memo.txt\n空队列" };
+    expect(timelineSearch("空队列")([file]).total).toBe(0);
+    expect(originalQuery(messageOrigin(owner, "session", file), file)).toBe("memo.txt");
   });
 
   it("indexes only public fields in display order and keeps the active tool across regrouping", () => {

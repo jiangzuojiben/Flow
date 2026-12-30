@@ -1,4 +1,5 @@
 import type { SessionMessageRecord } from "@flow/shared";
+import { parseUserMessageAttachments } from "./attachments";
 import { toolGroups, toolSummary } from "./toolSummary";
 
 type Field = { id: string; part: "body" | "summary" | "output" | "decision"; toolId?: string };
@@ -7,7 +8,7 @@ type Group = Field & { count: number };
 
 // Match literal text, retaining UTF-16 offsets into the original DOM even
 // when lowercasing a preceding character would change its length.
-function literal(query: string) {
+export function literal(query: string) {
   return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
 }
 
@@ -29,6 +30,18 @@ function markdownText(text: string) {
     offset = match.index + match[0].length;
   }
   return result + prose(text.slice(offset));
+}
+
+// Source links use the same text projection as find. Inline attachments are
+// chips, not part of the visible message body or its occurrence offsets.
+export function searchableBody(role: string, text: string) {
+  if (role === "assistant") return markdownText(text);
+  if (role === "user" && /^(?:附件 |临时附件 |工作区资源 @)/m.test(text)) {
+    const { body, attachments } = parseUserMessageAttachments(text);
+    // An attachment-only message still needs a visible anchor for handoff.
+    return body || attachments.map(item => item.name).join("\n");
+  }
+  return text;
 }
 
 // Store counts per field, not one object per occurrence. Stream deltas replace
@@ -53,7 +66,7 @@ export function timelineSearch(query: string, decisions?: ReadonlyMap<string, { 
         if (tool.outputPreview) add("output", tool.outputPreview, tool.id);
       }
     }
-    add("body", message.role === "assistant" ? markdownText(message.content) : message.content);
+    add("body", searchableBody(message.role, message.content));
     const local = message.role === "assistant" && decisions?.get(message.id);
     if (local) add("decision", local.searchText);
     cache.set(message, groups);
@@ -85,7 +98,8 @@ export function timelineSearch(query: string, decisions?: ReadonlyMap<string, { 
 
 export function hitElement(row: HTMLElement, hit: TimelineHit) {
   if (hit.part === "decision") return row.querySelector<HTMLElement>(".decision-history ol");
-  if (hit.part === "body") return row.matches(".room-note") ? row : row.querySelector<HTMLElement>(".message-body");
+  if (hit.part === "body") return row.matches(".room-note") ? row :
+    row.querySelector<HTMLElement>(".user-message-text") ?? row.querySelector<HTMLElement>(".message-body");
   const tool = row.querySelector<HTMLElement>("[data-tool-hit]");
   return tool?.querySelector<HTMLElement>(hit.part === "summary" ? "summary > span" : "pre");
 }

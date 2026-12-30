@@ -219,7 +219,9 @@ export const useBuffers = create<Buffers>((set) => ({
 
 export function updatePrompt(id: string, patch: Partial<PromptDraft>) {
   const buffers = useBuffers.getState();
-  buffers.setPrompt(id, { ...(buffers.prompts[id] ?? blankPrompt), ...patch });
+  const prompt = { ...(buffers.prompts[id] ?? blankPrompt), ...patch };
+  if (!prompt.text) delete prompt.handoffs;
+  buffers.setPrompt(id, prompt);
 }
 
 export function appendQuote(id: string, quote: MessageQuote) {

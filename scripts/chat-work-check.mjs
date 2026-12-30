@@ -134,7 +134,7 @@ await withDesktopHarness({ failureName: "chat-queue" }, async ctx => {
   server.sessions.adapters.get("mock").runTurn = async (req, emit, signal) => {
     sent.push(req.prompt);
     if (sent.length === 1) await Promise.race([hold, new Promise(r => signal.addEventListener("abort", r, { once: true }))]);
-    const text = "已核对。";
+    const text = req.prompt === two ? "先查空**队列**。\n\n再查**空队列**。" : "已核对。";
     emit({ type: "text_delta", text });
     return { outputText: text, durationMs: 10, providerSessionId: req.providerSessionId, exitCode: 0 };
   };
@@ -218,5 +218,53 @@ await withDesktopHarness({ failureName: "chat-queue" }, async ctx => {
     assert.equal(await composer.inputValue(), "本地草稿 Q-922");
     assert.equal(queue()?.items.length ?? 0, 0);
     console.log("Read-only preview, explicit edit choices, manual pause and ordered delivery passed");
+
+    // Both occurrences are in the same message. The first crosses Markdown
+    // nodes. Navigation must preserve both the message id and the occurrence.
+    const repeated = page.locator(".from-agent .message-body strong").filter({ hasText: /^空队列$/ });
+    const selectRepeat = async () => {
+      await repeated.scrollIntoViewIfNeeded();
+      const { x, y, height, width } = await repeated.boundingBox();
+      await page.mouse.move(x + 1, y + height / 2);
+      await page.mouse.down();
+      await page.mouse.move(x + width - 1, y + height / 2, { steps: 6 });
+      await page.mouse.up();
+      await page.getByRole("group", { name: "选区操作" }).waitFor();
+      assert.equal(await page.evaluate(() => getSelection().toString()), "空队列");
+    };
+    const verifyRepeat = async () => {
+      await button("定位原文").click();
+      const found = page.locator(".pane.focused .inline-find");
+      await found.waitFor();
+      assert.equal(await found.locator("small").innerText(), "2/2");
+      await until(() => repeated.evaluate(el => [...CSS.highlights.get("chat-hit") ?? []]
+        .some(range => range.toString() === "空队列" && el.contains(range.startContainer))),
+      "Selected occurrence was lost");
+      assert.equal(await page.locator(".pane.focused").getByLabel("聊天输入框", { exact: true }).inputValue(), "本地草稿 Q-922");
+    };
+    await selectRepeat();
+    await button("引用").click();
+    await verifyRepeat();
+    await button("关闭查找").click();
+    await button("取消引用").click();
+    await selectRepeat();
+    await button("交接选段").click();
+    await dialog.getByRole("group", { name: "新建智能体聊天" }).getByRole("checkbox", { name: "Flow Mock" }).check();
+    await dialog.getByLabel("与来源并排打开").check();
+    await dialog.getByLabel("补充交接要求").fill("检查重复命中");
+    await button("写入草稿").click();
+    const review = page.locator(".pane.focused").getByLabel("聊天输入框", { exact: true });
+    await page.locator(".pane.focused .draft-source").waitFor();
+    const prepared = await review.inputValue();
+    assert.match(prepared, /> 空队列\n\n检查重复命中$/);
+    assert.doesNotMatch(prepared, /先查|再查|Q-922|occurrence|messageId/);
+    await review.fill(prepared + "，保留原文");
+    await verifyRepeat();
+    await button("返回评审草稿").click();
+    await page.locator(".pane.focused .draft-source").waitFor();
+    assert.equal(await review.inputValue(), prepared + "，保留原文");
+    assert.equal(snapshot().agentSessions.length, 1);
+    assert.deepEqual(sent.slice(1), [changed, two]);
+    console.log("Quote, handoff and return to an unsent draft preserved the selected second occurrence");
   } finally { release(); }
 });

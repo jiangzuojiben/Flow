@@ -45,6 +45,7 @@ export class PiAdapter implements AgentAdapter {
     const { file, base, env, custom, permissions } = resolveProgram("pi", req.policy, "chat", this.settings, req.sessionId);
     if (req.policy === "plan_readonly") await requirePiLimitedTools({ file, env, cwd: req.cwd }, signal);
     const args = [...base, "--mode", "rpc", ...custom, ...permissions];
+    if (req.ephemeral) args.push("--no-session");
     if (req.providerSessionId) {
       if (!isAbsolute(req.providerSessionId)) throw new Error("无法确认 Pi 会话文件");
       args.push("--session", req.providerSessionId);
@@ -110,9 +111,9 @@ export class PiAdapter implements AgentAdapter {
     try {
       const state = await rpc.call("get_state", {});
       sessionFile = stringValue(state.sessionFile);
-      if (!isAbsolute(sessionFile) || req.providerSessionId && relative(req.providerSessionId, sessionFile))
+      if (req.ephemeral ? !!sessionFile : !isAbsolute(sessionFile) || req.providerSessionId && relative(req.providerSessionId, sessionFile))
         throw new Error("Pi 未返回匹配的会话文件，未发送消息");
-      if (!req.providerSessionId) emit({ type: "session_init", providerSessionId: sessionFile });
+      if (!req.providerSessionId && !req.ephemeral) emit({ type: "session_init", providerSessionId: sessionFile });
       const models = piModels(await rpc.call("get_available_models", {}));
       activeModel = record(state.model);
       const current = modelKey(activeModel);

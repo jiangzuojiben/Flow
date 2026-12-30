@@ -281,7 +281,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName, 
     setBack(target.back);
     previousFocus.current = ref.current?.closest<HTMLElement>(".history-body") ?? ref.current;
     setSearch({ query: target.query, external: true });
-    setCursor({ id: target.messageId, part: "body", occurrence: 0 });
+    setCursor({ id: target.messageId, part: "body", occurrence: target.occurrence ?? 0 });
     setFind(true);
     field.current?.focus({ preventScroll: true });
     useMessageTarget.setState({ target: undefined });

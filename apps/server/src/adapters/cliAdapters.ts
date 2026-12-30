@@ -212,6 +212,7 @@ export class ClaudeCliAdapter implements AgentAdapter {
       "stream-json",
       "--verbose",
       "--include-partial-messages",
+      ...(req.ephemeral ? ["--no-session-persistence"] : []),
       ...(interactive ? ["--input-format", "stream-json", "--permission-prompt-tool", "stdio"] : []),
       ...program.permissions,
     ];
@@ -422,6 +423,7 @@ export class CodexCliAdapter implements AgentAdapter {
     const program = resolveProgram(this.providerId, req.policy, "chat", this.settings, req.sessionId);
     // Sandbox and approval flags belong to exec, before the optional resume subcommand.
     const args = [...program.base, "exec", ...program.custom, ...program.permissions];
+    if (req.ephemeral) args.push("--ephemeral");
     if (req.providerSessionId) args.push("resume");
     for (const image of paths) args.push("--image", image);
     args.push("--json", "--skip-git-repo-check");
@@ -773,6 +775,19 @@ rl.on("line", (line) => {
           { once: true }
         );
       });
+
+    // Side questions must not write a Mock JSONL file or interpret selected
+    // fixture markers as instructions to run a task.
+    if (req.ephemeral) {
+      const outputText = "Flow Mock · 只读追问\n\n" + req.prompt;
+      for (const text of outputText.match(/.{1,80}/gs) ?? []) {
+        await wait(15);
+        onEvent({ type: "text_delta", text });
+      }
+      const durationMs = Date.now() - start;
+      onEvent({ type: "turn_done", outputText, exitCode: 0, durationMs });
+      return { outputText, exitCode: 0, durationMs };
+    }
 
     // Load prior turns from JSONL so Chat truly remembers CLI turns!
     let priorTurns = 0;
