@@ -67,12 +67,22 @@ export function UpdateAction({ state }: { state: AppUpdateState }) {
       return state.checkOnly
         ? <button className="primary" onClick={() => report(bridge.openUpdateRelease())}>前往 GitHub 下载<ExternalLink size={13}/></button>
         : <button className="primary" onClick={() => report(bridge.downloadUpdate())}>下载 v{state.availableVersion}</button>;
+    case "downloading":
+      return bridge.cancelUpdateDownload
+        ? <button className="secondary" onClick={() => report(bridge.cancelUpdateDownload!())}>取消下载</button>
+        : null;
     case "downloaded":
       return <>
         {warning && <span className="error-text" role="alert">{warning}</span>}
         <button className="primary" onClick={install}>重启并安装</button>
       </>;
     case "error":
+      return <>
+        {state.availableVersion && !state.checkOnly && (
+          <button className="primary" onClick={() => report(bridge.downloadUpdate())}>重试下载</button>
+        )}
+        <button className="secondary" onClick={() => report(bridge.checkForUpdates())}>检查更新</button>
+      </>;
     case "idle":
     case "not-available":
     case "checking":

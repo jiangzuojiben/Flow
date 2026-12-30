@@ -27,6 +27,8 @@ function mount(state = initial) {
       return () => listeners.delete(callback);
     },
     downloadUpdate: vi.fn(async () => state),
+    cancelUpdateDownload: vi.fn(async () => state),
+    checkForUpdates: vi.fn(async () => state),
     openUpdateRelease: vi.fn(async () => {}),
     setUpdatePreferences: vi.fn(async () => state),
   };
@@ -69,4 +71,19 @@ it("offers the portable release link and skip without an in-app download", async
   fireEvent.click(screen.getByText("跳过此版本"));
   expect(bridge.setUpdatePreferences).toHaveBeenCalledWith({ skippedVersion: "0.2.0" });
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("offers cancel while downloading and retry download on error", async () => {
+  const { bridge, emit } = mount();
+  render(createElement(SettingsPage, { initialPage: "general" }));
+  await screen.findByText("下载 v0.2.0");
+  emit({ status: "downloading", progress: 25, detail: "正在下载更新… 25% · 512 KB/s · 600 KB / 2.4 MB" });
+  fireEvent.click(screen.getByText("取消下载"));
+  expect(bridge.cancelUpdateDownload).toHaveBeenCalledOnce();
+
+  emit({ status: "error", detail: "下载或校验更新失败", error: "fetch failed (ETIMEDOUT)" });
+  fireEvent.click(screen.getByText("重试下载"));
+  expect(bridge.downloadUpdate).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByText("检查更新"));
+  expect(bridge.checkForUpdates).toHaveBeenCalledOnce();
 });
