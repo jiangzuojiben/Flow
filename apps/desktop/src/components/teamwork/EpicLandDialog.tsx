@@ -1,17 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle, Archive, CheckCircle2, ExternalLink, GitBranch, GitMerge, GitPullRequest,
-  LoaderCircle, MessageSquare, RefreshCw, ShieldAlert, Sparkles,
+  LoaderCircle, MessageSquare, RefreshCw, ShieldAlert, Sparkles, Upload,
 } from "lucide-react";
 import { chooseAgent } from "@flow/shared";
 import type {
-  EpicAutoRunRecord, EpicDeliveryState, EpicLandPolicy, MergeTrainEntry, MergeTrainPhase,
-  TeamTicketRecord, TicketEpicRecord, WorktreeDiffSnapshot, WorktreeRecord,
+  EpicAutoRunRecord, EpicDeliveryState, EpicGitStatusSnapshot, EpicLandPolicy, GitUploadMode,
+  MergeTrainEntry, MergeTrainPhase, ProjectGitDeliveryPolicy, TeamTicketRecord, TicketEpicRecord,
+  WorktreeDiffSnapshot, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
-import { desk, flow, notice, openChat, report } from "../../workbench/actions";
+import { flow, notice, openChat, report } from "../../workbench/actions";
 import { agentPreferences } from "../../workbench/desk";
 import { Modal } from "../../workbench/ui";
+import { TicketGitDeliveryBadge, TicketGitDeliveryCard } from "./TicketGitUploadDialog";
 
 type DeliveryProps = {
   epic: TicketEpicRecord;
@@ -165,14 +167,16 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
   const running = autoRun?.status === "running";
   const worktrees = useFlowStore(s => s.snapshot.worktrees);
   const mergeTrains = useFlowStore(s => s.snapshot.mergeTrains);
-  const defaultBranch = useFlowStore(s => s.snapshot.projects.find(p => p.id === projectId)?.defaultBranch);
+  const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === projectId));
+  const defaultBranch = project?.defaultBranch;
+  const uploadMode: GitUploadMode = project?.gitDeliveryPolicy?.uploadMode ?? "branch_pr";
   const projectTrain = (mergeTrains ?? [])
     .filter(e => e.projectId === projectId)
     .sort((a, b) => a.position - b.position);
   const liveTrain = projectTrain.find(e => e.epicId === epicId) ?? autoRun?.train ?? null;
   const showStatus = siblings.every(t => t.status === "done" || t.status === "in_review") ||
     !!autoRun?.delivery || autoRun?.status === "completed" ||
-    delivery?.status === "landed" || Boolean(liveTrain);
+    delivery?.status === "landed" || !!delivery?.gitDelivery || Boolean(liveTrain);
   const worktreesKey = siblings.map(t => t.worktreeId).join(",");
   const nonDefaultBase = defaultBranch && delivery?.baseBranch && delivery.baseBranch !== defaultBranch;
   const landed = autoRun?.delivery?.landedCommit;
@@ -285,11 +289,15 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
   };
 
   const ready = !liveTrain && delivery?.status === "ready";
+  const isLanded = !liveTrain && delivery?.status === "landed";
   const canAutoResolveConflict = !liveTrain && !pr && delivery?.status === "conflict" &&
     autoResolveConflicts && !delivery.hasUncommittedChanges;
   const hasLocalWt = hasLiveIsolatedWorktree(delivery, worktrees);
   const canArchive = canArchiveLandedWorktree(delivery, worktrees, liveTrain);
-  const action = pr ? "创建 PR" : nonDefaultBase ? "合入基准分支" : "合入主分支";
+  const action = pr ? "推送提 PR" : nonDefaultBase ? "合入基准分支" : "合入主分支";
+  const remoteAction = uploadMode === "direct_main"
+    ? (delivery?.gitDelivery ? "再次直推远端" : `直推远端 ${defaultBranch ?? "main"}`)
+    : (delivery?.gitDelivery ? "重新抽分支提 PR" : "抽干净分支提 PR");
   const status = liveTrain
     ? trainChipLabel(liveTrain, projectTrain.length)
     : nonDefaultBase && delivery?.status === "base_dirty"
@@ -326,6 +334,16 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
         {ready && summary && <span>{summary.changedFiles.length} 个文件</span>}
         {!liveTrain && error && delivery && !ready && <AlertTriangle size={12}/>}
       </button>
+    )}
+    {delivery?.gitDelivery && (
+      <TicketGitDeliveryBadge
+        delivery={delivery.gitDelivery}
+        compact
+        onClick={e => {
+          e.stopPropagation();
+          showDialog();
+        }}
+      />
     )}
     {liveTrain?.phase === "ai_resolving" && liveTrain.sessionId && liveTrain.worktreeId && (
       <button
@@ -382,6 +400,11 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
         {canAutoResolveConflict ? "AI 解冲突并合入" : action}
       </button>
     )}
+    {isLanded && project?.isGitRepo && (
+      <button type="button" className="epic-autorun-btn is-upload" disabled={busy || running} onClick={showDialog}>
+        {uploadMode === "branch_pr" ? <GitPullRequest size={12}/> : <Upload size={12}/>}{remoteAction}
+      </button>
+    )}
     {open && <EpicLandDialog epic={epic} siblings={siblings} delivery={delivery} summary={summary} action={action} status={status}
       pr={pr} checking={busy} error={error} canSubmit={allDone && !running} train={liveTrain} refresh={refresh}
       close={() => setOpen(false)}
@@ -394,8 +417,8 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
           if (isEquivalentLanded(next) && !next.cleanedUp) {
             notice(`${epicId} 已识别为 Squash/等价已合入，可一键归档清理隔离工作树`);
           } else {
-            setOpen(false);
             notifyLanded(next, summary);
+            if (!project?.isGitRepo) setOpen(false);
           }
         }
       }}/>}
@@ -487,19 +510,23 @@ function MergeTrainQueueSection({
   </section>;
 }
 
-// Let GitHub CLI select the push remote interactively. Never interpolate ticket text into the shell.
-async function startPr(state: EpicDeliveryState) {
-  const { baseBranch, worktreeId } = state;
-  if (!worktreeId || !baseBranch || !/^[\p{L}\p{N}_][\p{L}\p{N}_./-]*$/u.test(baseBranch)) {
-    throw new Error("无法安全传入目标分支名称，请在隔离工作树中手动创建 PR。");
+function remoteStrategyDescription(gitStatus: EpicGitStatusSnapshot): { title: string; body: string } {
+  if (gitStatus.strategy === "direct_main") {
+    return {
+      title: `直推默认分支（${gitStatus.selectedRemote ?? "origin"}/${gitStatus.targetBranch}）`,
+      body: "母单已合入本地默认分支，将预检远端快进状态并直接推送本地默认分支（严禁强制推送）。",
+    };
   }
-  const { terminal } = await flow().dispatchCommand({
-    type: "terminal.create", worktreeId, title: `${state.epicId} · 创建 PR`,
-    command: `gh pr create --base ${baseBranch} --fill`,
-  });
-  flow().selectWorktree(worktreeId);
-  desk().open(worktreeId, { kind: "terminal", id: terminal.id });
-  notice("已启动 GitHub CLI，请在终端确认推送并查看 PR 创建结果。");
+  if (gitStatus.strategy === "cherry_pick_pr") {
+    return {
+      title: `按 landedCommit 抽干净 PR 分支（${gitStatus.targetBranch}）`,
+      body: `将在临时隔离工作树基于最新 ${gitStatus.selectedRemote ?? "origin"}/${gitStatus.defaultBranch} 切出干净分支，cherry-pick ${gitStatus.landedCommit?.slice(0, 8) ?? ""} 推送远端并返回一键建 PR 链接，完成后自动清理临时工作树。`,
+    };
+  }
+  return {
+    title: `隔离工作树变基校验后推送提 PR（${gitStatus.targetBranch}）`,
+    body: `将基于最新 ${gitStatus.selectedRemote ?? "origin"}/${gitStatus.defaultBranch} ${gitStatus.needsRebase ? "自动变基并重跑验收命令" : "完成预检"}后推送特性分支，全程不污染本地 ${gitStatus.defaultBranch}。`,
+  };
 }
 
 async function resolveConflict(state: EpicDeliveryState) {
@@ -546,6 +573,7 @@ export function EpicLandDialog({
   onPolicyChange?: (policy: EpicLandPolicy) => void;
 }) {
   const worktrees = useFlowStore(s => s.snapshot.worktrees);
+  const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === epic.projectId));
   const storeTrains = useFlowStore(s => s.snapshot.mergeTrains);
   const projectTrain = (storeTrains ?? [])
     .filter(e => e.projectId === epic.projectId)
@@ -564,6 +592,13 @@ export function EpicLandDialog({
   const [archiving, setArchiving] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
+  const [gitStatus, setGitStatus] = useState<EpicGitStatusSnapshot | null>(null);
+  const [gitChecking, setGitChecking] = useState(false);
+  const [gitError, setGitError] = useState("");
+  const [selectedRemote, setSelectedRemote] = useState<string | undefined>(undefined);
+  const [targetBranchInput, setTargetBranchInput] = useState("");
+  const [appliedTargetBranch, setAppliedTargetBranch] = useState<string | undefined>(undefined);
+  const gitSeqRef = useRef(0);
 
   useEffect(() => {
     setAutoResolveOverride(undefined);
@@ -574,6 +609,7 @@ export function EpicLandDialog({
   const autoResolveConflicts = autoResolveOverride ?? Boolean(delivery?.policy.autoResolveConflicts);
   const ready = !liveTrain && delivery?.status === "ready";
   const landed = !liveTrain && delivery?.status === "landed";
+  const showRemotePanel = Boolean(!liveTrain && (Boolean(project?.isGitRepo) || !landed) && (landed || pr));
   const equivalentLanded = !liveTrain && isEquivalentLanded(delivery);
   const hasLocalWt = hasLiveIsolatedWorktree(delivery, worktrees);
   const canArchive = canArchiveLandedWorktree(delivery, worktrees, liveTrain);
@@ -581,7 +617,7 @@ export function EpicLandDialog({
     autoResolveConflicts && !delivery.hasUncommittedChanges;
   const advanced = !pr && ready && summary && summary.baseCommit !== delivery.baseCommit;
   const commands = [...new Set([...siblings.map(t => t.verifyCommand?.trim()), delivery?.policy.verifyCommand?.trim()].filter(Boolean))];
-  const busy = checking || submitting || archiving;
+  const busy = checking || submitting || archiving || gitChecking || savingPolicy;
   const checkStatus = liveTrain
     ? (liveTrain.phase === "ai_resolving" ? "ai_resolving" : "train")
     : delivery?.status;
@@ -594,9 +630,99 @@ export function EpicLandDialog({
         : equivalentLanded
           ? (delivery?.cleanedUp || !hasLocalWt ? "Squash/等价已合入 · 工作树已归档" : "Squash/等价已合入 · 可一键归档工作树")
           : status;
-  const disabled = busy || savingPolicy || Boolean(liveTrain) || !canSubmit ||
+  const disabled = busy || Boolean(liveTrain) || !canSubmit ||
     (!ready && !canAutoResolveLand) || !summary || !!error || !!failure ||
     Boolean(pr && delivery?.hasUncommittedChanges);
+
+  const loadGitStatus = useCallback(
+    async (opts?: { remote?: string; targetBranch?: string; keepFailure?: boolean }) => {
+      const seq = ++gitSeqRef.current;
+      setGitChecking(true);
+      setGitError("");
+      if (!opts?.keepFailure) setFailure("");
+      try {
+        const next = await flow().dispatchCommand({
+          type: "ticket.epic.git.status",
+          projectId: epic.projectId,
+          epicId: epic.id,
+          ...(opts?.remote ? { remote: opts.remote } : {}),
+          ...(opts?.targetBranch ? { targetBranch: opts.targetBranch } : {}),
+        });
+        if (seq !== gitSeqRef.current) return;
+        setGitStatus(next);
+        setSelectedRemote(next.selectedRemote);
+        setTargetBranchInput(next.targetBranch);
+        setAppliedTargetBranch(next.targetBranch);
+      } catch (err) {
+        if (seq !== gitSeqRef.current) return;
+        setGitError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (seq === gitSeqRef.current) setGitChecking(false);
+      }
+    },
+    [epic.id, epic.projectId]
+  );
+
+  useEffect(() => {
+    if (!showRemotePanel) return;
+    void loadGitStatus();
+    return () => {
+      gitSeqRef.current++;
+    };
+  }, [showRemotePanel, landed, delivery?.landedCommit, delivery?.headCommit, loadGitStatus]);
+
+  const currentPolicy: ProjectGitDeliveryPolicy =
+    gitStatus?.policy ?? project?.gitDeliveryPolicy ?? { uploadMode: "branch_pr" };
+
+  const switchPolicyMode = async (nextMode: GitUploadMode) => {
+    if (busy || currentPolicy.uploadMode === nextMode) return;
+    setSavingPolicy(true);
+    setFailure("");
+    setGitError("");
+    try {
+      const nextPolicy: ProjectGitDeliveryPolicy = {
+        uploadMode: nextMode,
+        ...(currentPolicy.remoteName ? { remoteName: currentPolicy.remoteName } : {}),
+        ...(currentPolicy.branchPrefix ? { branchPrefix: currentPolicy.branchPrefix } : {}),
+      };
+      await flow().dispatchCommand({
+        type: "project.update",
+        projectId: epic.projectId,
+        gitDeliveryPolicy: nextPolicy,
+      });
+      await loadGitStatus({ remote: selectedRemote });
+      notice(
+        nextMode === "direct_main"
+          ? "已切换项目交付规范为「直推默认分支 (direct_main)」"
+          : "已切换项目交付规范为「特性分支提 PR (branch_pr)」"
+      );
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPolicy(false);
+    }
+  };
+
+  const applyTargetBranch = (branchValue?: string) => {
+    const clean = (branchValue ?? targetBranchInput).trim();
+    if (!clean || busy) return;
+    setTargetBranchInput(clean);
+    void loadGitStatus({ remote: selectedRemote, targetBranch: clean });
+  };
+
+  const targetBranchUnapplied = Boolean(
+    gitStatus && targetBranchInput.trim() && targetBranchInput.trim() !== gitStatus.targetBranch
+  );
+
+  const remoteDisabled = Boolean(
+    busy ||
+      (!landed && !canSubmit) ||
+      !gitStatus ||
+      !gitStatus.canPush ||
+      !gitStatus.selectedRemote ||
+      targetBranchUnapplied ||
+      !!gitError
+  );
 
   const persistAutoResolve = async (enabled: boolean) => {
     setSavingPolicy(true);
@@ -665,19 +791,14 @@ export function EpicLandDialog({
         setFailure("预检结果已变化，请重新预检并核对改动。");
         return;
       }
-      if (pr) {
-        await startPr(latest);
-        close();
-      } else {
-        const result = await flow().dispatchCommand({
-          type: "ticket.epic.land",
-          ...target,
-          mode: selectedMode,
-          cleanupWorktree,
-          autoResolveConflicts,
-        });
-        onResult(result.delivery);
-      }
+      const result = await flow().dispatchCommand({
+        type: "ticket.epic.land",
+        ...target,
+        mode: selectedMode,
+        cleanupWorktree,
+        autoResolveConflicts,
+      });
+      onResult(result.delivery);
     } catch (err) {
       setFailure(err instanceof Error ? err.message : String(err));
     } finally {
@@ -685,15 +806,60 @@ export function EpicLandDialog({
     }
   };
 
+  const submitRemotePush = async () => {
+    if (remoteDisabled || !gitStatus) return;
+    setSubmitting(true);
+    setFailure("");
+    try {
+      const res = await flow().dispatchCommand({
+        type: "ticket.epic.git.push",
+        projectId: epic.projectId,
+        epicId: epic.id,
+        revision: gitStatus.revision,
+        remote: gitStatus.selectedRemote,
+        targetBranch: gitStatus.targetBranch,
+      });
+      onResult(res.delivery);
+      notice(
+        `${epic.id} 已推送至 ${res.gitDelivery.remote}/${res.gitDelivery.branch} · ${res.gitDelivery.commitSha.slice(0, 7)}`
+      );
+      await loadGitStatus({
+        remote: res.gitDelivery.remote,
+        targetBranch: res.gitDelivery.branch,
+      });
+    } catch (err) {
+      setFailure(err instanceof Error ? err.message : String(err));
+      await loadGitStatus({
+        remote: gitStatus.selectedRemote,
+        targetBranch: gitStatus.targetBranch,
+        keepFailure: true,
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const persistedDelivery = delivery?.gitDelivery ?? gitStatus?.latestDelivery;
+  const strategyMeta = gitStatus ? remoteStrategyDescription(gitStatus) : null;
+  const remoteButtonLabel = submitting
+    ? "推送中…"
+    : gitStatus?.strategy === "direct_main"
+      ? `直推 ${gitStatus.selectedRemote ?? "origin"}/${gitStatus.targetBranch}`
+      : gitStatus?.strategy === "cherry_pick_pr"
+        ? "抽干净分支并推送提 PR"
+        : gitStatus?.needsRebase
+          ? "变基校验并推送提 PR"
+          : "推送特性分支提 PR";
+
   const activeTrainStepIdx = liveTrain ? TRAIN_STEPS.findIndex(s => s.phase === liveTrain.phase) : -1;
   const visibleTrainSteps = liveTrain
     ? TRAIN_STEPS.filter(s => s.phase !== "ai_resolving" || liveTrain.autoResolveConflicts || liveTrain.phase === "ai_resolving")
     : [];
-  const dialogTitle = liveTrain ? "合入列车进度" : landed ? "代码交付详情" : action;
+  const dialogTitle = liveTrain ? "合入列车进度" : landed ? (showRemotePanel ? "代码交付与远端上传" : "代码交付详情") : action;
   const branchName = liveTrain?.branch ?? delivery?.branch;
   const baseBranchName = liveTrain?.baseBranch ?? delivery?.baseBranch;
 
-  return <Modal title={dialogTitle} width={610}
+  return <Modal title={dialogTitle} width={620}
     close={() => { if ((!submitting || Boolean(liveTrain)) && !archiving) close(); }}>
     <div className="form-body epic-land">
       <div>
@@ -706,8 +872,12 @@ export function EpicLandDialog({
         <h3>
           {checking && !liveTrain ? "正在预检…" : checkText}
           <button type="button" className="epic-autorun-btn" disabled={busy || Boolean(liveTrain)}
-            onClick={() => { setFailure(""); refresh(); }}>
-            <RefreshCw size={12} className={checking && !liveTrain ? "animate-spin" : ""}/>重新预检
+            onClick={() => {
+              setFailure("");
+              refresh();
+              if (showRemotePanel) void loadGitStatus({ remote: selectedRemote, targetBranch: appliedTargetBranch });
+            }}>
+            <RefreshCw size={12} className={(checking || gitChecking) && !liveTrain ? "animate-spin" : ""}/>重新预检
           </button>
         </h3>
         {liveTrain && <>
@@ -804,7 +974,7 @@ export function EpicLandDialog({
           </p>}
           {!landed && !canSubmit && <p>请等待连跑结束并完成全部子单验收。</p>}
           {ready && delivery.hasUncommittedChanges && <p className="epic-land-warning">
-            {pr ? "隔离工作树有未提交改动，请先提交再创建 PR。" : "隔离工作树有未提交改动，合入时会一并提交，包括新增文件。"}
+            {pr ? "隔离工作树有未提交改动，请先提交后再变基并推送提 PR。" : "隔离工作树有未提交改动，合入时会一并提交，包括新增文件。"}
           </p>}
         </>}
         {(error || failure) && <p className="error-text" role="alert">{error || failure}</p>}
@@ -817,8 +987,161 @@ export function EpicLandDialog({
       {!checking && !liveTrain && delivery?.worktreeId && !landed &&
         <CommitList state={delivery} summary={summary} siblings={siblings}/>}
       {!checking && !liveTrain && summary && !landed && <ChangeSummary summary={summary}/>}
-      {!landed && (pr ?
-        <p>将在隔离工作树中使用 GitHub CLI 推送分支并创建 PR。请先安装并登录 gh，按终端提示确认远端。保留本地工作树。</p> :
+      {showRemotePanel && (
+        <section className="epic-remote-section" aria-label="远端上传与 PR">
+          <div className="git-upload-policy-grid" role="radiogroup" aria-label="选择项目级 Git 交付规范">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={currentPolicy.uploadMode === "branch_pr"}
+              className={"git-upload-policy-card" + (currentPolicy.uploadMode === "branch_pr" ? " is-active" : "")}
+              disabled={busy}
+              onClick={() => void switchPolicyMode("branch_pr")}
+            >
+              <div className="git-upload-policy-title">
+                <GitPullRequest size={13}/>
+                <strong>特性分支提 PR</strong>
+                <code>branch_pr</code>
+              </div>
+              <span>{landed ? "基于最新远端主干抽干净分支 cherry-pick 并提 PR" : "基于最新远端主干变基校验后推特性分支，不污染本地主干"}</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={currentPolicy.uploadMode === "direct_main"}
+              className={"git-upload-policy-card" + (currentPolicy.uploadMode === "direct_main" ? " is-active" : "")}
+              disabled={busy}
+              onClick={() => void switchPolicyMode("direct_main")}
+            >
+              <div className="git-upload-policy-title">
+                <GitBranch size={13}/>
+                <strong>直推默认分支</strong>
+                <code>direct_main</code>
+              </div>
+              <span>合入本地默认分支后直接预检并推送至远端默认分支</span>
+            </button>
+          </div>
+
+          {gitChecking && !gitStatus && (
+            <div className="git-upload-loading" role="status">
+              <LoaderCircle size={15} className="animate-spin"/>
+              <span>正在预检远端仓库与分支同步状态…</span>
+            </div>
+          )}
+
+          {gitError && <p className="error-text" role="alert">{gitError}</p>}
+
+          {gitStatus && (
+            <>
+              {strategyMeta && (
+                <div className="epic-remote-strategy">
+                  <strong>{strategyMeta.title}</strong>
+                  <span>{strategyMeta.body}</span>
+                </div>
+              )}
+
+              <div className="git-upload-field-pair">
+                <label>
+                  目标远端
+                  {gitStatus.remotes.length > 1 ? (
+                    <select
+                      aria-label="目标远端"
+                      disabled={busy}
+                      value={selectedRemote ?? ""}
+                      onChange={e => {
+                        setSelectedRemote(e.target.value);
+                        void loadGitStatus({ remote: e.target.value, targetBranch: appliedTargetBranch });
+                      }}
+                    >
+                      {gitStatus.remotes.map(r => (
+                        <option key={r.name} value={r.name}>
+                          {r.name}{r.url ? ` · ${r.url}` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="git-upload-readonly-field">
+                      {gitStatus.selectedRemote ? (
+                        <>
+                          <strong>{gitStatus.selectedRemote}</strong>
+                          <span className="truncate">{gitStatus.remotes[0]?.url || "已配置"}</span>
+                        </>
+                      ) : (
+                        <span className="danger">未配置远端 (remote)</span>
+                      )}
+                    </div>
+                  )}
+                </label>
+
+                <label>
+                  远端目标分支
+                  <div className="git-upload-branch-input-row">
+                    <input
+                      aria-label="远端目标分支"
+                      disabled={busy || gitStatus.strategy === "direct_main"}
+                      value={targetBranchInput}
+                      placeholder={gitStatus.suggestedBranch ?? gitStatus.targetBranch}
+                      onChange={e => setTargetBranchInput(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          applyTargetBranch();
+                        }
+                      }}
+                    />
+                    {targetBranchUnapplied && (
+                      <button type="button" className="secondary" disabled={busy} onClick={() => applyTargetBranch()}>
+                        确认分支
+                      </button>
+                    )}
+                  </div>
+                </label>
+              </div>
+
+              {gitStatus.needsRebase && (
+                <div className="epic-land-check" data-status="ready">
+                  <p>
+                    远端默认分支已前进至 <code>{gitStatus.remoteDefaultCommit?.slice(0, 8)}</code>，推送前将在隔离工作树中安全变基。
+                  </p>
+                  {gitStatus.verifyCommands.length > 0 ? (
+                    <ul className="epic-land-list">
+                      {gitStatus.verifyCommands.map(cmd => <li key={cmd}><code>{cmd}</code></li>)}
+                    </ul>
+                  ) : (
+                    <p className="epic-land-warning">未配置验收命令，将仅校验变基结果后推送。</p>
+                  )}
+                </div>
+              )}
+
+              {gitStatus.blockReason && (
+                <div className="epic-land-check" data-status={gitStatus.conflictFiles.length ? "conflict" : "blocked"}>
+                  <p>{gitStatus.blockReason}</p>
+                  {gitStatus.conflictFiles.length > 0 && (
+                    <ul className="epic-land-list">
+                      {gitStatus.conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}
+                    </ul>
+                  )}
+                  {gitStatus.suggestedBranch && gitStatus.suggestedBranch !== gitStatus.targetBranch && (
+                    <button
+                      type="button"
+                      className="epic-autorun-btn"
+                      disabled={busy}
+                      onClick={() => applyTargetBranch(gitStatus.suggestedBranch)}
+                    >
+                      改用建议分支 {gitStatus.suggestedBranch}
+                    </button>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+
+          {persistedDelivery && (
+            <TicketGitDeliveryCard delivery={persistedDelivery} policyMode={currentPolicy.uploadMode}/>
+          )}
+        </section>
+      )}
+      {!landed && !pr && (
         <div className="epic-land-options">
           <div role="group" aria-label="合入方式">
             <label><input type="radio" name="mode" checked={selectedMode === "squash"} disabled={busy || Boolean(liveTrain)}
@@ -847,24 +1170,28 @@ export function EpicLandDialog({
           {landed ? "关闭详情" : liveTrain ? "后台运行并关闭" : "取消"}
         </button>
         {landed && canArchive && (
-          <button type="button" className="primary" disabled={busy || archiving} onClick={() => void archive()}>
+          <button type="button" className={showRemotePanel ? "secondary" : "primary"} disabled={busy || archiving} onClick={() => void archive()}>
             {archiving ? <LoaderCircle size={13} className="animate-spin"/> : <Archive size={13}/>}
             {archiving ? "归档清理中…" : "一键归档清理工作树"}
           </button>
         )}
-        {!landed && <button type="button" className="primary" disabled={disabled} onClick={() => void submit()}>
-          {liveTrain
-            ? TRAIN_PHASE_SHORT[liveTrain.phase]
-            : submitting
-              ? "处理中…"
-              : pr
-                ? "推送并创建 PR"
+        {showRemotePanel ? (
+          <button type="button" className="primary" disabled={remoteDisabled} onClick={() => void submitRemotePush()}>
+            {remoteButtonLabel}
+          </button>
+        ) : !landed && (
+          <button type="button" className="primary" disabled={disabled} onClick={() => void submit()}>
+            {liveTrain
+              ? TRAIN_PHASE_SHORT[liveTrain.phase]
+              : submitting
+                ? "处理中…"
                 : canAutoResolveLand
                   ? "AI 解冲突并合入"
                   : advanced
                     ? "变基校验并合入"
                     : "确认合入"}
-        </button>}
+          </button>
+        )}
       </footer>
     </div>
   </Modal>;

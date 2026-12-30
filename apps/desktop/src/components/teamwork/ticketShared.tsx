@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Bug, ListTodo, Sparkles, Users, Wand2 } from "lucide-react";
 import {
-  ANTIGRAVITY_EFFORTS, canLaunch, DEFAULT_FORMAL_TICKET_KIND, isTicketKind, supportsEffort, TICKET_KINDS,
+  ANTIGRAVITY_EFFORTS, botsForProject, canLaunch, DEFAULT_FORMAL_TICKET_KIND, isBotVisibleInProject, isTicketKind, supportsEffort, TICKET_KINDS,
 } from "@flow/shared";
 import type {
   AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketEpicRecord,
@@ -129,6 +129,11 @@ export function ticketKey(item: { projectId: string; id: string }) {
   return `${item.projectId}:${item.id}`;
 }
 
+// Only the local project snapshot contains approved presets. Keep them out of editable draft state.
+export function useProjectVerifyCommand(projectId: string) {
+  return useFlowStore(s => s.snapshot.projects.find(p => p.id === projectId)?.defaultVerifyCommand?.trim() || undefined);
+}
+
 export function worktreeForProject(projectId: string, preferred?: WorktreeRecord): WorktreeRecord | undefined {
   if (preferred && preferred.projectId === projectId && preferred.status !== "archived") {
     return preferred;
@@ -164,7 +169,7 @@ export function getTicketClaimState(
   worktrees: WorktreeRecord[],
 ): TicketClaimState {
   const mine = isAssignedTo(ticket.assignee, hub.self);
-  const localCheckout = worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived");
+  const localCheckout = worktrees.some(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived");
   const waiting = ticket.dependsOn.filter(dep => !siblings.some(s => s.id === dep && s.status === "done"));
   const canStart = ticket.status === "open" || (ticket.status === "in_progress" && mine && !localCheckout);
   const otherOwner = Boolean(hub.paired && !mine && ticket.assignee);
@@ -189,7 +194,7 @@ export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: Worktre
   if (!base) throw new Error("找不到该单子所属项目的工作区");
   const hasAssignedAgent = Boolean(ticket.agentSpec?.providerId);
   const fallbackDraft = hasAssignedAgent ? undefined : desk().createDraft(flow().snapshot);
-  const { session, worktree, ticket: claimed } = await flow().dispatchCommand({
+  const { session, worktree, ticket: claimed, warning } = await flow().dispatchCommand({
     type: "ticket.claim",
     projectId: ticket.projectId,
     ticketId: ticket.id,
@@ -204,6 +209,11 @@ export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: Worktre
   if (!session || !worktree) throw new Error("未能打开单子会话");
   const text = ticketBrief(claimed) + await textLogs(claimed);
   openChat(worktree.id, session.id);
+  const requested = claimed.agentSpec?.providerId;
+  if (warning) notice(warning);
+  else if (requested && requested !== session.providerId) {
+    notice(`单子指派了 ${providerNames[requested]}，当前会话使用 ${providerNames[session.providerId]}`);
+  }
   const buffers = useBuffers.getState();
   if (!buffers.prompts[session.id]) buffers.setPrompt(session.id, { text, attachments: [] });
 }
@@ -346,10 +356,14 @@ export function candidateEfforts(providerId: AgentProviderId, agent?: AgentCliHe
   return currentEffort && !base.includes(currentEffort) ? [...base, currentEffort] : base;
 }
 
-export function TicketAgentBadge({ spec }: { spec?: TicketAgentSpec }) {
-  const bot = useFlowStore(s => spec?.botId ? s.snapshot.roleBots.find(b => b.id === spec.botId) : undefined);
+export function TicketAgentBadge({ projectId, spec }: { projectId?: string; spec?: TicketAgentSpec }) {
+  const bot = useFlowStore(s => spec?.botId ? s.snapshot.roleBots.find(b =>
+    b.id === spec.botId && (projectId === undefined || isBotVisibleInProject(b, projectId))) : undefined);
   const agent = useFlowStore(s => spec ? s.snapshot.installedAgents.find(a => a.providerId === spec.providerId) : undefined);
   if (!spec) return null;
+  if (projectId && spec.botId && !bot) {
+    return <span className="ticket-agent-badge" title="请在单子详情中重新选择执行智能体">Bot 不可用</span>;
+  }
   const providerLabel = providerNames[spec.providerId] ?? spec.providerId;
   const modelObj = spec.model ? agent?.models?.find(m => m.id === spec.model) : undefined;
   const modelShort = modelObj?.label || spec.model;
@@ -373,29 +387,32 @@ export function TicketAgentBadge({ spec }: { spec?: TicketAgentSpec }) {
 }
 
 export function TicketAgentField({
-  value,
+  projectId,
+  value: assigned,
   onChange,
   disabled,
   compact,
 }: {
+  projectId: string;
   value?: TicketAgentSpec;
   onChange: (next: TicketAgentSpec | undefined) => void;
   disabled?: boolean;
   compact?: boolean;
 }) {
   const installedAgents = useFlowStore(s => s.snapshot.installedAgents);
-  const roleBots = useFlowStore(s => s.snapshot.roleBots);
+  const roleBots = botsForProject(useFlowStore(s => s.snapshot.roleBots), projectId);
   const [manualModel, setManualModel] = useState(false);
 
   const chatAgents = installedAgents.filter(a => canLaunch(a, "chat") && a.providerId !== "mock");
   const mockAgent = installedAgents.find(a => a.providerId === "mock" && a.installed);
   const selectableAgents = chatAgents.length ? (mockAgent ? [...chatAgents, mockAgent] : chatAgents) : installedAgents.filter(a => a.installed);
 
-  const activeBot = value?.botId ? roleBots.find(b => b.id === value.botId) : undefined;
+  const activeBot = assigned?.botId ? roleBots.find(b => b.id === assigned.botId) : undefined;
+  const value = assigned?.botId && !activeBot ? undefined : assigned;
   const selectValue = value
     ? (activeBot ? `bot:${activeBot.id}` : `agent:${value.providerId}`)
-    : "";
-  const missingAgent = value && !activeBot && !selectableAgents.some(a => a.providerId === value.providerId)
+    : (assigned ? "unavailable" : "");
+  const missingAgent = value && !value.botId && !selectableAgents.some(a => a.providerId === value.providerId)
     ? value.providerId
     : undefined;
 
@@ -424,6 +441,7 @@ export function TicketAgentField({
             onChange({
               providerId: bot.providerId,
               ...(bot.model ? { model: bot.model } : {}),
+              ...(bot.effort ? { effort: bot.effort } : {}),
               botId: bot.id,
             });
           }
@@ -436,6 +454,7 @@ export function TicketAgentField({
       }}
     >
       <option value="">跟随默认智能体</option>
+      {assigned && !value && <option value="unavailable" disabled>此项目不可用，请重新选择 Bot</option>}
       <optgroup label="执行智能体">
         {selectableAgents.map(a => (
           <option key={a.providerId} value={`agent:${a.providerId}`}>

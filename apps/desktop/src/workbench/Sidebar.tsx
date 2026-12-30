@@ -2,13 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bell, BellOff, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp, Flag,
   CircleDot, CodeXml, Copy, Crosshair, Ellipsis, EyeOff, FolderClosed, FolderOpen, FolderPlus, GitBranch, GitMerge, House, Layers,
-  Kanban, List, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Play, Plus, RefreshCw, RotateCcw,
+  Kanban, List, LockKeyhole, MessageSquare, MessageSquarePlus, MessagesSquare, PanelLeft, Pencil, Pin, Play, Plus, RefreshCw, RotateCcw,
   Search, Settings, Sparkles, SquareTerminal, TestTubeDiagonal, Trash2, Users, X,
 } from "lucide-react";
 import type { ProjectRecord, RoleBotRecord, WorktreeRecord } from "@flow/shared";
 import { SidebarToggleIcon } from "../assets/SidebarToggleIcon";
 import { useFlowStore, useTicketScope, type NavSection } from "../store/useFlowStore";
-import { useDesk } from "./desk";
+import { botScopeLabel, botsForWorktree, useDesk } from "./desk";
 import { shortcutLabel, shortcutTitle } from "./keybindings";
 import { inputMethodActive } from "./inputMethod";
 import { useActivity, openActivitySidebar, openWorkspacesSidebar } from "./activity";
@@ -17,7 +17,7 @@ import { flashHiddenProjectsReveal, flashWorktreeReveal, useRevealHighlight } fr
 import { useMuteLabel, WorkspaceReminders } from "./WorkspaceReminders";
 import { useWorkflowDrafts } from "./workflowDrafts";
 import {
-  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openIntegration, openRoom, removeWorktree, report, show, toggleWorkspacePin,
+  addProject, assertSaved, botChat, copyText, createRoom, createWorktree, desk, flow, focusActiveSurface, keepFeatureNav, newAgent, newChat, newTerminal, openChat, openIntegration, openRoom, removeWorktree, report, scanProjectConfig, show, toggleWorkspacePin,
 } from "./actions";
 import {
   findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview, startMainPreview, stopMainPreview,
@@ -221,11 +221,14 @@ function BotRow({ bot }: { bot: RoleBotRecord }) {
   return <div className="item-container" ref={ref}
     onContextMenu={e => { e.preventDefault(); ref.current?.querySelector<HTMLButtonElement>(".row-menu")?.click(); }}>
     <div className="bot-row hover-row">
-      <button className="bot-main" onClick={() => botChat(bot)} title={bot.systemPrompt}>
+      <button className="bot-main" onClick={() => botChat(bot)} title={botScopeLabel(bot) + "\n" + bot.systemPrompt}>
         <Avatar bot={bot}/>
         <span className="col">
           <span className="row">
             <span className="truncate bot-name">{bot.name}</span>
+            {bot.projectIds?.length ? bot.shareState === "shared"
+              ? <Users size={12} aria-label={botScopeLabel(bot)}/>
+              : <LockKeyhole size={12} aria-label={botScopeLabel(bot)}/> : null}
             {running && <span className="running-dot"/>}
             {!running && history.some(s => unread.includes(s.id)) && <span className="message-dot" title="有未读消息"/>}
             <time>{relativeTime(chat?.updatedAt ?? (!bot.isBuiltin ? bot.updatedAt : undefined))}</time>
@@ -453,6 +456,10 @@ function ProjectHeading({ project, expanded }: { project: ProjectRecord; expande
           <Action icon={<BookOpen/>} onClick={() => show({ type: "projectMemory", projectId: project.id })}>
             项目共享记忆{project.memoryRules?.length ? ` (${project.memoryRules.length})` : ""}
           </Action>
+          <Action icon={<RefreshCw/>} onClick={() => report(scanProjectConfig(project).then(item =>
+            show({ type: "projectConfigImport", pending: [item] })))}>
+            重新扫描 .flow 配置
+          </Action>
           <Action icon={<Copy/>} onClick={() => copyText(project.repoPath)}>复制路径</Action>
           <Action icon={<EyeOff/>} onClick={() => setProjectHidden(project.id, true)}>在侧栏隐藏项目</Action>
           {window.flowDesktop?.openEditor && <Action icon={<CodeXml/>} onClick={() => show({
@@ -521,7 +528,8 @@ export function Sidebar() {
   }
   const botsOpen = !collapsed.includes("bots");
   const projectsOpen = !collapsed.includes("projects");
-  const bots = snap.roleBots.filter(b => !query || b.name.toLowerCase().includes(query.toLowerCase()));
+  const bots = botsForWorktree(snap, wtId)
+    .filter(b => !query || b.name.toLowerCase().includes(query.toLowerCase()));
   const rooms = snap.teamRooms.filter(room => room.worktreeId === wtId && (!query || room.name.toLowerCase().includes(query.toLowerCase())));
   const resetBots = () => desk().configure({ botsHeight: undefined });
   return <aside className="sidebar" aria-label="项目侧边栏">

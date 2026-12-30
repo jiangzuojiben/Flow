@@ -6,6 +6,7 @@ import type {
 } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, show, type Overlay } from "../../workbench/actions";
+import { agentForProject } from "../../workbench/desk";
 import { providerNames } from "../../workbench/tabs";
 import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
@@ -13,15 +14,15 @@ import { openDispatchDraft } from "./dispatchDesk";
 import { splitDispatch } from "./dispatchPlan";
 import {
   resolveTicketKind, TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
-  TicketPersonField, worktreeForProject,
+  TicketPersonField, useProjectVerifyCommand, worktreeForProject,
 } from "./ticketShared";
 
 const modes = {
   none: "无需面板对比", split_preview: "分屏页面预览对比", diff_panel: "代码差异面板对比",
 };
 
-function DraftCard({ item, siblings, update, remove }: {
-  item: TicketSplitDraftItem; siblings: TicketSplitDraftItem[];
+function DraftCard({ projectId, defaultVerifyCommand, item, siblings, update, remove }: {
+  projectId: string; defaultVerifyCommand?: string; item: TicketSplitDraftItem; siblings: TicketSplitDraftItem[];
   update: (patch: Partial<TicketSplitDraftItem>) => void; remove: () => void;
 }) {
   const { tempKey, dependsOn } = item;
@@ -73,7 +74,7 @@ function DraftCard({ item, siblings, update, remove }: {
       onChange={e => update({ useCase: e.target.value })}/>
     <div className="ticket-row ticket-agent-row">
       <span className="ticket-agent-label">执行指派</span>
-      <TicketAgentField compact value={item.agentSpec} onChange={agentSpec => update({ agentSpec })}/>
+      <TicketAgentField projectId={projectId} compact value={item.agentSpec} onChange={agentSpec => update({ agentSpec })}/>
     </div>
     {siblings.length > 1 && <div className="ticket-row ticket-deps">
       前置
@@ -86,13 +87,15 @@ function DraftCard({ item, siblings, update, remove }: {
         </button>;
       })}
     </div>}
-    <TicketCriteria item={item} update={update}/>
+    <TicketCriteria item={item} defaultVerifyCommand={defaultVerifyCommand} update={update}/>
     {!!item.targetPaths?.length && <small className="modal-sub">{item.targetPaths.join(" · ")}</small>}
   </section>;
 }
 
 type Criteria = Pick<TicketSplitDraftItem, "acceptance" | "verifyCommand" | "uiVerify">;
-export function TicketCriteria({ item, update }: { item: Criteria; update: (patch: Partial<Criteria>) => void }) {
+export function TicketCriteria({ item, defaultVerifyCommand, update }: {
+  item: Criteria; defaultVerifyCommand?: string; update: (patch: Partial<Criteria>) => void;
+}) {
   const { uiVerify } = item;
   const mode = uiVerify?.mode ?? "none";
   return <>
@@ -100,7 +103,8 @@ export function TicketCriteria({ item, update }: { item: Criteria; update: (patc
       <textarea rows={3} required aria-label="验收项" value={item.acceptance.join("\n")} placeholder="验收项，每行一条"
         onChange={e => update({ acceptance: e.target.value.split("\n") })}/>
       <div className="ticket-stack">
-        <input aria-label="验收命令" value={item.verifyCommand ?? ""} placeholder="验收命令（可选）"
+        <textarea aria-label="验收命令" rows={1} spellCheck={false} value={item.verifyCommand ?? defaultVerifyCommand ?? ""}
+          placeholder={defaultVerifyCommand ? `留空使用 ${defaultVerifyCommand}` : "验收命令（可选）"}
           onChange={e => update({ verifyCommand: e.target.value })}/>
         <select aria-label="面板对比方式" value={mode} onChange={e => {
           const mode = e.target.value as TicketUiVerifyMode;
@@ -122,11 +126,13 @@ export function TicketCriteria({ item, update }: { item: Criteria; update: (patc
 export function TicketSplitDialog({
   wt, sessionId, initialPrompt, providerId, model, initialDraft,
 }: Extract<Overlay, { type: "ticketSplit" }>) {
-  const projects = useFlowStore(s => s.snapshot.projects);
-  const selfName = useFlowStore(s => s.snapshot.teamHub.self?.name?.trim() ?? "");
+  const snap = useFlowStore(s => s.snapshot);
+  const { projects, installedAgents: agents } = snap;
+  const selfName = snap.teamHub.self?.name?.trim() ?? "";
   const scope = useTicketScope(s => s.scope);
   const [projectId, setProjectId] = useState(wt.projectId);
-  const targetWt = worktreeForProject(projectId, wt) ?? wt;
+  const targetWt = worktreeForProject(projectId, wt);
+  const defaultVerifyCommand = useProjectVerifyCommand(projectId);
   const [prompt, setPrompt] = useState(initialPrompt ?? "");
   const hydrateProposal = (proposal: TicketSplitProposal): TicketSplitProposal => ({
     ...proposal,
@@ -142,13 +148,14 @@ export function TicketSplitDialog({
   );
   const [busy, setBusy] = useState<"propose" | "publish">();
   const [error, setError] = useState("");
-  const agents = useFlowStore(s => s.snapshot.installedAgents);
   const hasMessages = useFlowStore(s => sessionId && (s.messagesBySession[sessionId]?.length ||
     s.snapshot.agentSessions.find(a => a.id === sessionId)?.lastMessage));
   const [provider, setProvider] = useState(() => providerId && agents.some(a => a.providerId === providerId && a.installed)
     ? providerId : desk().createDraft(flow().snapshot).providerId);
   const started = useRef(Boolean(initialDraft));
-  const { tickets } = draft;
+  const tickets = draft.tickets.map(item => ({
+    ...item, agentSpec: agentForProject(snap, projectId, item.agentSpec),
+  }));
   const close = () => { if (busy !== "publish") show(null); };
   const run = async (action: "propose" | "publish") => {
     if (busy) return;
@@ -157,8 +164,9 @@ export function TicketSplitDialog({
     setError("");
     try {
       if (action === "propose") {
+        if (!targetWt) throw new Error("找不到目标项目的工作区，请先打开该项目的工作区");
         const { proposal } = await flow().dispatchCommand({
-          type: "ticket.split.propose", projectId: targetWt.projectId, worktreeId: targetWt.id, sessionId, prompt,
+          type: "ticket.split.propose", projectId, worktreeId: targetWt.id, sessionId, prompt,
           providerId: provider, model: provider === providerId ? model : undefined,
         });
         setDraft(hydrateProposal(proposal));
@@ -167,15 +175,17 @@ export function TicketSplitDialog({
         if (flow().snapshot.teamHub.paired && missing) throw new Error(`请为 ${missing.tempKey} 指定负责人`);
         const result = await flow().dispatchCommand({
           type: "ticket.split.publish",
-          projectId: targetWt.projectId,
+          projectId,
           sourceSessionId: sessionId,
-          ...draft,
+          epicTitle: draft.epicTitle,
+          epicSummary: draft.epicSummary,
           tickets: tickets.map(t => ({
             ...t,
             kind: resolveTicketKind(t.kind),
             reporter: t.reporter?.trim() || selfName || undefined,
             reviewer: t.reviewer?.trim() || t.reporter?.trim() || selfName || undefined,
             acceptance: t.acceptance.map(line => line.trim()).filter(Boolean),
+            verifyCommand: t.verifyCommand?.trim() || defaultVerifyCommand,
           })),
         });
         show(null);
@@ -207,7 +217,14 @@ export function TicketSplitDialog({
     <form className="form-body ticket-split" onSubmit={e => { e.preventDefault(); void run("publish"); }}>
       {!sessionId && (scope === "all" || projects.length > 1) && (
         <label>所属项目
-          <select aria-label="所属项目" disabled={!!busy} value={projectId} onChange={e => setProjectId(e.target.value)}>
+          <select aria-label="所属项目" disabled={!!busy} value={projectId} onChange={e => {
+            const next = e.target.value;
+            setProjectId(next);
+            setError("");
+            setDraft({ ...draft, tickets: tickets.map(item => ({
+              ...item, agentSpec: agentForProject(snap, next, item.agentSpec),
+            })) });
+          }}>
             {projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </label>
@@ -233,7 +250,8 @@ export function TicketSplitDialog({
           <label>一句话总目标<input required placeholder="期望达成什么结果" value={draft.epicSummary}
             onChange={e => setDraft({ ...draft, epicSummary: e.target.value })}/></label>
         </div>
-        {tickets.map(item => <DraftCard key={item.tempKey} item={item} siblings={tickets}
+        {tickets.map(item => <DraftCard key={item.tempKey} projectId={projectId} defaultVerifyCommand={defaultVerifyCommand}
+          item={item} siblings={tickets}
           update={patch => setDraft({ ...draft, tickets: tickets.map(t => t === item ? { ...t, ...patch } : t) })}
           remove={() => setDraft({ ...draft, tickets: tickets.filter(t => t !== item).map(t =>
             ({ ...t, dependsOn: t.dependsOn.filter(id => id !== item.tempKey) })) })}/>)}
@@ -243,10 +261,11 @@ export function TicketSplitDialog({
         {!!tickets.length && <button type="button" className="secondary" disabled={!!busy}
           title="复制任务和依赖到分派草稿，不入池、不自动开工" onClick={() => {
             try {
-              const next = splitDispatch(targetWt, draft, flow().snapshot);
-              next.splitSource = { type: "ticketSplit", wt: targetWt, sessionId, initialPrompt: prompt, initialDraft: draft,
+              const dispatchWt = targetWt ?? wt;
+              const next = splitDispatch(dispatchWt, { ...draft, tickets }, flow().snapshot);
+              next.splitSource = { type: "ticketSplit", wt: dispatchWt, sessionId, initialPrompt: prompt, initialDraft: { ...draft, tickets },
                 providerId: provider, model: provider === providerId ? model : undefined };
-              openDispatchDraft(targetWt, next);
+              openDispatchDraft(dispatchWt, next);
             } catch (err) { setError(err instanceof Error ? err.message : String(err)); }
           }}>转为分派草稿</button>}
         <span className="spacer"/>

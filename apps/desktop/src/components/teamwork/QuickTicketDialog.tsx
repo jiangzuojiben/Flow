@@ -5,13 +5,14 @@ import type {
 } from "@flow/shared";
 import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
 import { flow, notice } from "../../workbench/actions";
+import { agentForProject } from "../../workbench/desk";
 import { Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { useTicketFiles } from "./TicketAttachments";
 import { TicketCriteria } from "./TicketSplitDialog";
 import {
   parseTagsInput, PRIORITIES, TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
-  TicketPersonField,
+  TicketPersonField, useProjectVerifyCommand,
 } from "./ticketShared";
 
 export interface QuickTicketSeed {
@@ -46,6 +47,7 @@ export function QuickTicketDialog({
   const defaultAssignee = seed?.assignee ?? selfName;
 
   const [projectId, setProjectId] = useState(seed?.projectId ?? wt.projectId);
+  const defaultVerifyCommand = useProjectVerifyCommand(projectId);
   const projectEpics = snap.ticketEpics
     .filter(e => e.projectId === projectId)
     .toSorted((a, b) => b.id.localeCompare(a.id, "en", { numeric: true }));
@@ -62,7 +64,8 @@ export function QuickTicketDialog({
   const [reporter, setReporter] = useState(seed?.reporter ?? selfName);
   const [reviewer, setReviewer] = useState(seed?.reviewer ?? selfName);
   const [tagsText, setTagsText] = useState(seed?.tags?.join(" ") ?? "");
-  const [agentSpec, setAgentSpec] = useState<TicketAgentSpec | undefined>(seed?.agentSpec);
+  const [selectedAgent, setSelectedAgent] = useState(seed?.agentSpec);
+  const agentSpec = agentForProject(snap, projectId, selectedAgent);
   const [useCase, setUseCase] = useState("");
   const [dependsOn, setDependsOn] = useState<string[]>([]);
   const [criteria, setCriteria] = useState<{
@@ -83,6 +86,8 @@ export function QuickTicketDialog({
 
   const handleProjectChange = (nextProjectId: string) => {
     setProjectId(nextProjectId);
+    setSelectedAgent(agentForProject(snap, nextProjectId, agentSpec));
+    setError("");
     const nextEpics = snap.ticketEpics
       .filter(e => e.projectId === nextProjectId)
       .toSorted((a, b) => b.id.localeCompare(a.id, "en", { numeric: true }));
@@ -126,7 +131,7 @@ export function QuickTicketDialog({
         agentSpec,
         dependsOn: epicId ? dependsOn : [],
         acceptance: finalAcceptance,
-        verifyCommand: criteria.verifyCommand?.trim() || undefined,
+        verifyCommand: criteria.verifyCommand?.trim() || defaultVerifyCommand,
         uiVerify: criteria.uiVerify,
         attachments: files.attachments,
       });
@@ -147,7 +152,7 @@ export function QuickTicketDialog({
       onSubmit={e => { e.preventDefault(); void submit(); }}>
       {(scope === "all" || snap.projects.length > 1) && (
         <label>所属项目
-          <select aria-label="所属项目" value={projectId} onChange={e => handleProjectChange(e.target.value)}>
+          <select aria-label="所属项目" disabled={busy} value={projectId} onChange={e => handleProjectChange(e.target.value)}>
             {snap.projects.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         </label>
@@ -209,7 +214,7 @@ export function QuickTicketDialog({
       </label>
 
       <label>执行智能体 / 模型（可选，认领开工时自动使用）
-        <TicketAgentField value={agentSpec} onChange={setAgentSpec} disabled={busy}/>
+        <TicketAgentField projectId={projectId} value={agentSpec} onChange={setSelectedAgent} disabled={busy}/>
       </label>
 
       <label>用例描述 · {Array.from(useCase).length}/200（留空默认同标题）
@@ -233,7 +238,7 @@ export function QuickTicketDialog({
         </div>
       )}
 
-      <TicketCriteria item={criteria} update={patch => setCriteria({ ...criteria, ...patch })}/>
+      <TicketCriteria item={criteria} defaultVerifyCommand={defaultVerifyCommand} update={patch => setCriteria({ ...criteria, ...patch })}/>
       {files.picker}
       {error && <span className="error-text" role="alert">{error}</span>}
       <footer>

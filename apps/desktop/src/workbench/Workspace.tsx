@@ -5,7 +5,7 @@ import type { StartupContext } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
 import { DraftReadWarning } from "./DraftWarning";
-import { addProject, desk, flow, importProject, report, show, useOverlay } from "./actions";
+import { addProject, desk, flow, report, show, useOverlay } from "./actions";
 import {
   findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview, stopMainPreview,
 } from "./mainPreview";
@@ -102,7 +102,7 @@ function openOrImportProjectPath(dirPath: string) {
       return;
     }
   }
-  report(importProject(dirPath));
+  report(addProject(dirPath));
 }
 
 export function MainPreviewBanner({ wt }: { wt: WorktreeRecord }) {

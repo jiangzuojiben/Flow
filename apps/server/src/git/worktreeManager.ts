@@ -37,11 +37,18 @@ export class DeliveryConflictError extends Error {
   }
 }
 
-async function mergeTree(path: string, base: string, head: string, env?: NodeJS.ProcessEnv) {
+export async function mergeTree(
+  path: string,
+  base: string,
+  head: string,
+  env?: NodeJS.ProcessEnv,
+  mergeBase?: string
+) {
   try {
-    const { stdout } = await runGit(path, [
-      "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", base, head,
-    ], env);
+    const args = ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z"];
+    if (mergeBase) args.push(`--merge-base=${mergeBase}`);
+    args.push(base, head);
+    const { stdout } = await runGit(path, args, env);
     const tree = stdout.split("\0")[0];
     if (!tree) throw new Error("Git 未返回合入文件树。");
     return tree;

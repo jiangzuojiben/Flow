@@ -6,14 +6,14 @@ import type {
 } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
-import { useBuffers } from "../../workbench/desk";
+import { agentForProject, useBuffers } from "../../workbench/desk";
 import { IconButton, Modal } from "../../workbench/ui";
 import { AssigneeField } from "./TeamHubDialog";
 import { TicketCriteria } from "./TicketSplitDialog";
 import { useTicketFiles } from "./TicketAttachments";
 import {
   ProjectBadge, resolveTicketKind, TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
-  TicketPersonField, worktreeForProject,
+  TicketPersonField, useProjectVerifyCommand, worktreeForProject,
 } from "./ticketShared";
 
 const labels = { pending_handoff: "待流转", local_fixing: "本地修复中", done: "已处理" };
@@ -134,7 +134,9 @@ function HandoffDialog({ temp, epics, close }: {
   const [title, setTitle] = useState(temp.title);
   const [kind, setKind] = useState<TicketKind>(resolveTicketKind(temp.kind, DEFAULT_TEMP_TICKET_KIND));
   const [priority, setPriority] = useState(temp.priority);
-  const [agentSpec, setAgentSpec] = useState<TicketAgentSpec | undefined>();
+  const [selectedAgent, setSelectedAgent] = useState<TicketAgentSpec | undefined>();
+  const agentSpec = useFlowStore(s => agentForProject(s.snapshot, temp.projectId, selectedAgent));
+  const defaultVerifyCommand = useProjectVerifyCommand(temp.projectId);
   const [useCase, setDescription] = useState(temp.summary);
   const [criteria, setCriteria] = useState<Pick<TeamTicketRecord, "verifyCommand" | "uiVerify"> & { acceptance: string[] }>({ acceptance: [] });
   const { busy, submit, error, dismiss } = useSubmit(close);
@@ -149,6 +151,7 @@ function HandoffDialog({ temp, epics, close }: {
       reporter: reporter.trim() || selfName || undefined,
       reviewer: reviewer.trim() || selfName || undefined,
       agentSpec, ...criteria, acceptance, attachments: files.attachments,
+      verifyCommand: criteria.verifyCommand?.trim() || defaultVerifyCommand,
     });
     notice(`${formalTicket.id} 已指派给 ${formalTicket.assignee} · ${temp.id} 继续保留`);
   };
@@ -173,12 +176,12 @@ function HandoffDialog({ temp, epics, close }: {
         <Priority value={priority} change={setPriority}/>
       </div>
       <label>执行智能体 / 模型（可选）
-        <TicketAgentField value={agentSpec} onChange={setAgentSpec} disabled={busy}/>
+        <TicketAgentField projectId={temp.projectId} value={agentSpec} onChange={setSelectedAgent} disabled={busy}/>
       </label>
       <label>简短描述 · {Array.from(useCase).length}/200
         <textarea required rows={3} value={useCase} onChange={e => setDescription(e.target.value)}/>
       </label>
-      <TicketCriteria item={criteria} update={patch => setCriteria({ ...criteria, ...patch })}/>
+      <TicketCriteria item={criteria} defaultVerifyCommand={defaultVerifyCommand} update={patch => setCriteria({ ...criteria, ...patch })}/>
       {files.picker}
       {error && <span className="error-text" role="alert">{error}</span>}
       <footer>

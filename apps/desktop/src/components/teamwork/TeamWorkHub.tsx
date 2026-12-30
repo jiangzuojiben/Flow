@@ -1,6 +1,7 @@
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { GitBranch, GitMerge, Inbox, Loader2, Play, Plus, Settings, ShieldCheck, Trash2, Users } from "lucide-react";
 import type { RoleBotRecord, TeamReviewPipelineRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
+import { botsForProject, dispatchActive } from "@flow/shared";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { botChat, createRoom, deleteRoom, desk, newTerminal, notice, openIntegration, openRoom, removeWorktree, report, show } from "../../workbench/actions";
 import { Avatar, IconButton, relativeTime } from "../../workbench/ui";
@@ -8,11 +9,10 @@ import { providerNames } from "../../workbench/tabs";
 import { TicketBoard } from "./TicketBoard";
 import { useNoticeEditor } from "../../workbench/notifications";
 import { useTicketReview } from "./TicketReview";
-import { worktreeForProject } from "./ticketShared";
+import { ProjectBadge, useProjectVerifyCommand, worktreeForProject } from "./ticketShared";
 import { UiReviewHub } from "../ui-review/UiReviewHub";
 import { DispatchHub } from "./DispatchHub";
 import { useDispatchDesk } from "./dispatchDesk";
-import { dispatchActive } from "@flow/shared";
 
 interface TeamWorkHubProps {
   worktree: WorktreeRecord;
@@ -26,9 +26,19 @@ const pipelineLabels: Record<TeamReviewPipelineRecord["status"], string> = {
   handed_off: "人工接管", canceled: "已放弃", failed: "未完成",
 };
 
+function usePipelineBot(bots: RoleBotRecord[], role: RoleBotRecord["role"]) {
+  const [choice, setChoice] = useState<string>();
+  const selected = bots.find(b => b.id === choice);
+  useEffect(() => {
+    if (choice && !selected) setChoice(undefined);
+  }, [choice, selected]);
+  const bot = selected ?? bots.find(b => b.role === role) ?? bots[0];
+  return [bot?.id ?? "", setChoice] as const;
+}
+
 export function TeamWorkHub({
   worktree,
-  roleBots,
+  roleBots: allBots,
   teamPipelines,
   teamRooms,
 }: TeamWorkHubProps) {
@@ -39,6 +49,7 @@ export function TeamWorkHub({
     snapshot,
   } = useFlowStore();
   const { projects, worktrees, decisionGates } = snapshot;
+  const roleBots = botsForProject(allBots, worktree.projectId);
 
   const [activeTab, setActiveTab] = useState<"tickets" | "dispatch" | "ui-review" | "pipeline" | "rooms" | "bots">("tickets");
   const [ticketId, setTicketId] = useState<string>();
@@ -97,17 +108,18 @@ export function TeamWorkHub({
   const writers = roleBots.filter(b => b.policy === "worktree_write");
   const defaultWriter = writers.find(b => b.role === "implementer")?.id ?? writers[0]?.id ?? "";
   const defaultReviewer = roleBots.find((b) => b.role === "reviewer")?.id ?? roleBots[0]?.id ?? "";
+  const [coordBotId, setCoordBotId] = usePipelineBot(roleBots, "coordinator");
+  const [writerBotId, setWriterBotId] = usePipelineBot(writers, "implementer");
+  const [reviewerBotId, setReviewerBotId] = usePipelineBot(roleBots, "reviewer");
 
   const [pipeTitle, setPipeTitle] = useState("");
   const [pipeObjective, setPipeObjective] = useState("");
-  const [pipeVerify, setPipeVerify] = useState("npm test");
-  const [coordBotId, setCoordBotId] = useState(defaultCoord);
-  const [writerBotId, setWriterBotId] = useState(defaultWriter);
-  const [reviewerBotId, setReviewerBotId] = useState(defaultReviewer);
+  const defaultVerifyCommand = useProjectVerifyCommand(worktree.projectId) ?? "npm test";
+  const [pipeVerify, setPipeVerify] = useState<string>();
   const [maxReworkRounds, setMaxReworkRounds] = useState(2);
   const [startingPipeline, setStartingPipeline] = useState(false);
-  const writerAvailable = writers.some(b => b.id === writerBotId);
-  const edited = pipeTitle || pipeObjective || pipeVerify !== "npm test" || maxReworkRounds !== 2 ||
+  const writerAvailable = Boolean(writerBotId);
+  const edited = pipeTitle || pipeObjective || (pipeVerify !== undefined && pipeVerify !== defaultVerifyCommand) || maxReworkRounds !== 2 ||
     coordBotId !== defaultCoord || writerBotId !== defaultWriter || reviewerBotId !== defaultReviewer;
   useNoticeEditor(edited ? "团队协作" : undefined, startingPipeline);
 
@@ -130,18 +142,19 @@ export function TeamWorkHub({
     if (!canIsolate || !writerAvailable || !pipeTitle.trim() || !pipeObjective.trim() || startingPipeline) return;
     setStartingPipeline(true);
     try {
-      await dispatchCommand({
+      const { pipeline } = await dispatchCommand({
         type: "team.pipeline.start",
         projectId: worktree.projectId,
         worktreeId: worktree.id,
         title: pipeTitle.trim(),
         objective: pipeObjective.trim(),
-        verifyCommand: pipeVerify.trim() || "npm test",
-        coordinatorBotId: coordBotId || defaultCoord,
+        verifyCommand: pipeVerify?.trim() || defaultVerifyCommand,
+        coordinatorBotId: coordBotId,
         writerBotId,
-        reviewerBotId: reviewerBotId || defaultReviewer,
+        reviewerBotId,
         maxReworkRounds,
       });
+      if (pipeline.warning) notice(pipeline.warning);
     } finally {
       setStartingPipeline(false);
     }
@@ -186,7 +199,10 @@ export function TeamWorkHub({
             className="w-96 shrink-0 overflow-y-auto border-r border-slate-800/80 bg-slate-950/70 p-4 space-y-3.5 text-xs"
           >
             <div>
-              <h3 className="font-bold text-slate-100">新建实现与评审任务</h3>
+              <h3 className="flex items-center gap-2 font-bold text-slate-100">
+                新建实现与评审任务
+                {ticketScope === "all" && <ProjectBadge projectId={worktree.projectId}/>}
+              </h3>
               {canIsolate ? (
                 <p className="mt-1 text-[11px] text-slate-400">
                   Flow 会创建独立工作树，由实现者修改代码，评审员只读检查差异。超过返工次数后，任务将出现在「活动」中。
@@ -248,9 +264,12 @@ export function TeamWorkHub({
             <div className="grid grid-cols-2 gap-2.5">
               <div>
                 <label className="block text-[11px] font-medium text-slate-300">验收命令</label>
-                <input
-                  type="text"
-                  value={pipeVerify}
+                <textarea
+                  aria-label="验收命令"
+                  rows={1}
+                  spellCheck={false}
+                  value={pipeVerify ?? defaultVerifyCommand}
+                  placeholder={`留空使用 ${defaultVerifyCommand}`}
                   onChange={(e) => setPipeVerify(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-xs text-emerald-300"
                 />
@@ -274,6 +293,7 @@ export function TeamWorkHub({
               <div>
                 <label className="block text-[10px] text-slate-400">协调人</label>
                 <select
+                  aria-label="协调人"
                   value={coordBotId}
                   onChange={(e) => setCoordBotId(e.target.value)}
                   className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs"
@@ -305,6 +325,7 @@ export function TeamWorkHub({
               <div>
                 <label className="block text-[10px] text-amber-400">评审员（只读）</label>
                 <select
+                  aria-label="评审员（只读）"
                   value={reviewerBotId}
                   onChange={(e) => setReviewerBotId(e.target.value)}
                   className="mt-0.5 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-xs"
@@ -497,7 +518,9 @@ export function TeamWorkHub({
         {!projectRooms.length && <div className="empty-note">选择多位 Bot 和一位主持人，围绕项目问题展开讨论。</div>}
       </div>}
       {subTab === "bots" && <div className="team-list">
-        <div className="row"><h2>我的 Bots</h2><div className="spacer"/>
+        <div className="row"><h2>我的 Bots</h2>
+          {ticketScope === "all" && <ProjectBadge projectId={worktree.projectId}/>}
+          <div className="spacer"/>
           <button className="primary" onClick={() => show({ type: "bot" })}><Plus size={14}/>新建 Bot</button>
         </div>
         {roleBots.map(bot => <article key={bot.id}>

@@ -3,7 +3,7 @@ import { createElement } from "react";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
-  EpicAutoRunRecord, EpicDeliveryState, MergeTrainEntry, TeamTicketRecord, TicketEpicRecord, WorktreeRecord,
+  EpicAutoRunRecord, EpicDeliveryState, EpicGitStatusSnapshot, MergeTrainEntry, TeamTicketRecord, TicketEpicRecord, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { useDesk } from "../../workbench/desk";
@@ -484,4 +484,76 @@ it("persists autoResolveConflicts toggle from EpicDeliveryControls bar and hides
     policy: { autoResolveConflicts: true },
   }));
   await waitFor(() => expect((barToggle as HTMLInputElement).checked).toBe(true));
+});
+
+it("uses unified ticket.epic.git.status and ticket.epic.git.push RPCs instead of terminal gh pr create and displays persisted PR receipt", async () => {
+  const epic = { ...dates, id: "E-10", projectId: "project", title: "远端上传", summary: "test", createdBy: "local" };
+  const delivery: EpicDeliveryState = {
+    projectId: epic.projectId, epicId: epic.id, status: "landed", conflictFiles: [],
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: true },
+    baseBranch: "main", landedCommit: "1111222233334444", cleanedUp: true,
+  };
+  const gitStatus: EpicGitStatusSnapshot = {
+    projectId: epic.projectId, epicId: epic.id, revision: "rev-clean-pr", strategy: "cherry_pick_pr",
+    policy: { uploadMode: "branch_pr", remoteName: "origin", branchPrefix: "feat/" },
+    defaultBranch: "main", remotes: [{ name: "origin", url: "https://github.com/acme/flow.git" }],
+    selectedRemote: "origin", targetBranch: "feat/e-10", suggestedBranch: "feat/e-10",
+    landedCommit: "1111222233334444", remoteDefaultCommit: "aaaabbbbccccdddd",
+    needsRebase: false, hasUncommittedChanges: false, ahead: 1, behind: 0, remoteBranchExists: false,
+    verifyCommands: [], conflictFiles: [],
+    compareUrl: "https://github.com/acme/flow/compare/main...feat/e-10?expand=1",
+    upToDateWithDelivery: false, canPush: true,
+  };
+  const gitDelivery = {
+    remote: "origin", branch: "feat/e-10", commitSha: "9999888877776666",
+    pushedAt: "2026-12-29T00:00:00.000Z", pushedBy: "alice",
+    compareUrl: "https://github.com/acme/flow/compare/main...feat/e-10?expand=1",
+  };
+  const updatedDelivery: EpicDeliveryState = { ...delivery, gitDelivery };
+
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.git.status") {
+      return { ...gitStatus, latestDelivery: dispatchCommand.mock.calls.some(c => c[0].type === "ticket.epic.git.push") ? gitDelivery : undefined };
+    }
+    if (cmd.type === "ticket.epic.git.push") {
+      return { delivery: updatedDelivery, gitDelivery, strategy: "cherry_pick_pr", rebased: false };
+    }
+    throw new Error(`Unexpected command: ${cmd.type}`);
+  });
+
+  useFlowStore.setState({
+    dispatchCommand, refreshDiff: vi.fn(),
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      projects: [{
+        ...dates, id: "project", name: "Flow", repoPath: "/repo", defaultBranch: "main", isGitRepo: true,
+        gitDeliveryPolicy: { uploadMode: "branch_pr", remoteName: "origin", branchPrefix: "feat/" },
+      }],
+    },
+  });
+
+  const onResult = vi.fn();
+  render(createElement(EpicLandDialog, {
+    epic, delivery, siblings: [], action: "抽干净分支提 PR", status: "已合入 11112222", pr: false, checking: false,
+    error: "", canSubmit: true, refresh: vi.fn(), close: vi.fn(), onResult,
+  }));
+
+  const pushBtn = await screen.findByRole("button", { name: "抽干净分支并推送提 PR" });
+  expect(pushBtn.hasAttribute("disabled")).toBe(false);
+  fireEvent.click(pushBtn);
+
+  await waitFor(() => expect(onResult).toHaveBeenCalledWith(updatedDelivery));
+  expect(dispatchCommand).toHaveBeenCalledWith({
+    type: "ticket.epic.git.push",
+    projectId: "project",
+    epicId: "E-10",
+    revision: "rev-clean-pr",
+    remote: "origin",
+    targetBranch: "feat/e-10",
+  });
+  // Must NEVER shell out to terminal / gh pr create.
+  expect(dispatchCommand.mock.calls.some(c => c[0].type === "terminal.create")).toBe(false);
+
+  const prLink = await screen.findByRole("link", { name: /一键创建 PR/ });
+  expect(prLink.getAttribute("href")).toBe("https://github.com/acme/flow/compare/main...feat/e-10?expand=1");
 });

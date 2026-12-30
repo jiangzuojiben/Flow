@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { DEFAULT_AGENTS, type AgentSettings, type MediaKind, type TerminalShellId } from "@flow/shared";
+import { botsForProject, DEFAULT_AGENTS, isBotVisibleInProject, type AgentSettings, type MediaKind, type TerminalShellId, type TicketAgentSpec } from "@flow/shared";
 import type { AgentProviderId, AppStateSnapshot, ChatImage, MessageQuote, PermissionPolicy, ReviewRef, RoleBotRecord, WorkspaceFile } from "@flow/shared";
 import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, type Tab } from "./tabs";
 import { defaultWorkspaceView, stageGroups, statusGroups, type WorkspaceView } from "./workspaceList";
@@ -129,6 +129,24 @@ export function agentPreferences(snap: AppStateSnapshot): AgentSettings {
   if (settings.revision) return settings;
   const { preferred, policy } = useDesk.getState().prefs;
   return { ...settings, preferred, permission: policy };
+}
+
+export function botsForWorktree(snap: AppStateSnapshot, wtId?: string | null) {
+  return botsForProject(snap.roleBots, snap.worktrees.find(w => w.id === wtId)?.projectId);
+}
+
+export function botForWorktree(snap: AppStateSnapshot, wtId: string, botId?: string) {
+  if (botId) return botsForWorktree(snap, wtId).find(b => b.id === botId);
+}
+
+export function botScopeLabel(bot: RoleBotRecord) {
+  const count = bot.projectIds?.length;
+  const scope = count ? (count === 1 ? "项目专属" : `${count} 个项目`) : "全部项目";
+  return scope + (count && bot.shareState === "shared" ? " · 团队共享" : " · 私人");
+}
+
+export function agentForProject(snap: AppStateSnapshot, projectId: string, spec?: TicketAgentSpec) {
+  if (!spec?.botId || snap.roleBots.some(b => b.id === spec.botId && isBotVisibleInProject(b, projectId))) return spec;
 }
 
 // Keep file contents and attachment data out of persistent preferences.

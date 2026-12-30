@@ -345,18 +345,18 @@ describe("quota polling", () => {
     for (const name of ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "KIMI_CODE_HOME", "DSH_HOME"]) vi.stubEnv(name, root);
     for (const name of ["CLAUDE_CODE_OAUTH_TOKEN", "KIMI_CODE_API_KEY", "KIMI_API_KEY", "DEEPSEEK_API_KEY",
       "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID", "GOOGLE_OAUTH_ACCESS_TOKEN"]) vi.stubEnv(name, "");
-    vi.stubEnv("COPILOT_GITHUB_TOKEN", "private");
+    vi.stubEnv("COPILOT_GITHUB_TOKEN", "secret-token");
     mkdirSync(join(root, "credentials"));
     mkdirSync(join(root, ".gemini"));
-    writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "private", subscriptionType: "max" } }));
-    writeFileSync(join(root, "auth.json"), JSON.stringify({ tokens: { access_token: "private", account_id: "my-account" } }));
-    writeFileSync(join(root, ".gemini", "oauth_creds.json"), JSON.stringify({ access_token: "private" }));
-    writeFileSync(join(root, "credentials", "kimi-code.json"), JSON.stringify({ access_token: "private" }));
-    writeFileSync(join(root, ".credentials.yaml"), "records:\n  ignored: true\nrefs:\n  DEEPSEEK_API_KEY: sk-private\n");
+    writeFileSync(join(root, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "secret-token", subscriptionType: "max" } }));
+    writeFileSync(join(root, "auth.json"), JSON.stringify({ tokens: { access_token: "secret-token", account_id: "my-account" } }));
+    writeFileSync(join(root, ".gemini", "oauth_creds.json"), JSON.stringify({ access_token: "secret-token" }));
+    writeFileSync(join(root, "credentials", "kimi-code.json"), JSON.stringify({ access_token: "secret-token" }));
+    writeFileSync(join(root, ".credentials.yaml"), "records:\n  ignored: true\nrefs:\n  DEEPSEEK_API_KEY: sk-secret-token\n");
     fetcher.mockImplementation(async (url, init) => {
       const headers = new Headers(init.headers);
       expect(init.redirect).toBe("error");
-      expect(headers.get("authorization")).toBe("Bearer " + (url.endsWith("/balance") ? "sk-private" : "private"));
+      expect(headers.get("authorization")).toBe("Bearer " + (url.endsWith("/balance") ? "sk-secret-token" : "secret-token"));
       switch (url) {
         case "https://chatgpt.com/backend-api/wham/usage":
           expect(headers.get("chatgpt-account-id")).toBe("my-account");
@@ -387,7 +387,7 @@ describe("quota polling", () => {
       expect(quotas.map(q => q.usedPercent)).toEqual([12, 25, 95, 99, null, 10, 50]);
       expect(fetcher).toHaveBeenCalledTimes(7);
       await vi.waitFor(() => expect(pushed.at(-1)).toMatchObject({ kind: "state.snapshot", snapshot: { agentQuotas: quotas } }));
-      expect(JSON.stringify(pushed)).not.toMatch(/private|my-account/);
+      expect(JSON.stringify(pushed)).not.toMatch(/secret-token|my-account/);
     } finally {
       socket.close();
       await runtime.close();

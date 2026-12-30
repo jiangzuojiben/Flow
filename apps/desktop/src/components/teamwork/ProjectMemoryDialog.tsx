@@ -1,9 +1,11 @@
-import { useEffect, useState } from "react";
-import { BookOpen, ChevronDown, Download, Plus, Trash2 } from "lucide-react";
+import { useState } from "react";
+import { botsForProject, type GitUploadMode, type ProjectGitDeliveryPolicy, type ProjectRecord } from "@flow/shared";
+import { BookOpen, ChevronDown, Download, GitBranch, Plus, SquareTerminal, Trash2 } from "lucide-react";
 import { useFlowStore } from "../../store/useFlowStore";
 import { flow, notice, show } from "../../workbench/actions";
 import { providerNames } from "../../workbench/tabs";
 import { Action, Avatar, IconButton, Modal, Popup } from "../../workbench/ui";
+import "./projectSpace.css";
 
 function cleanRules(lines: string[]): string[] {
   return [...new Set(lines.map(line => line.trim()).filter(Boolean))];
@@ -12,7 +14,6 @@ function cleanRules(lines: string[]): string[] {
 export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId?: string }) {
   const projects = useFlowStore(s => s.snapshot.projects);
   const selectedProjectId = useFlowStore(s => s.selectedProjectId);
-  const roleBots = useFlowStore(s => s.snapshot.roleBots);
 
   const defaultId =
     (initialProjectId && projects.some(p => p.id === initialProjectId) ? initialProjectId : undefined) ??
@@ -21,25 +22,42 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
     "";
 
   const [projectId, setProjectId] = useState(defaultId);
-  const currentProject = projects.find(p => p.id === projectId);
-  const [rules, setRules] = useState<string[]>(() => currentProject?.memoryRules ?? []);
+  const currentProject = projects.find(p => p.id === projectId) ?? projects[0];
+  if (!currentProject) {
+    const close = () => show(null);
+    return <Modal title="项目共享记忆" width={520} close={close}>
+      <div className="form-body">
+        <p className="modal-sub">请先导入至少一个本地项目。</p>
+        <footer><button type="button" className="primary" onClick={close}>关闭</button></footer>
+      </div>
+    </Modal>;
+  }
+  return <ProjectMemoryEditor key={currentProject.id} currentProject={currentProject} projects={projects} setProjectId={setProjectId}/>;
+}
+
+function ProjectMemoryEditor({ currentProject, projects, setProjectId }: {
+  currentProject: ProjectRecord; projects: ProjectRecord[]; setProjectId: (id: string) => void;
+}) {
+  const projectId = currentProject.id;
+  const roleBots = useFlowStore(s => s.snapshot.roleBots);
+  const [rules, setRules] = useState(currentProject.memoryRules ?? []);
   const [newRule, setNewRule] = useState("");
   const [bulkMode, setBulkMode] = useState(false);
-  const [bulkText, setBulkText] = useState(() => (currentProject?.memoryRules ?? []).join("\n"));
+  const [bulkText, setBulkText] = useState(() => rules.join("\n"));
+  const [verify, setVerify] = useState(currentProject.defaultVerifyCommand ?? "");
+  const [commands, setCommands] = useState(currentProject.worktreeSetup?.commands ?? [""]);
+  const [uploadMode, setUploadMode] = useState<GitUploadMode | "">(currentProject.gitDeliveryPolicy?.uploadMode ?? "");
+  const [remoteName, setRemoteName] = useState(currentProject.gitDeliveryPolicy?.remoteName ?? "");
+  const [branchPrefix, setBranchPrefix] = useState(currentProject.gitDeliveryPolicy?.branchPrefix ?? "");
+  const [share, setShare] = useState(currentProject.configSync === "synced");
+  const [warning, setWarning] = useState(currentProject.configSync === "conflict"
+    ? "项目配置有冲突，同步已暂停。请在项目菜单中重新扫描 .flow 配置并确认。"
+    : currentProject.configSync === "error" ? "上次同步失败，请检查配置内容和目录权限后重新开启同步。" : "");
   const [importHint, setImportHint] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    const next = projects.find(p => p.id === projectId)?.memoryRules ?? [];
-    setRules(next);
-    setBulkText(next.join("\n"));
-    setNewRule("");
-    setImportHint("");
-    setError("");
-  }, [projectId]);
-
-  const botsWithRules = roleBots.filter(b => b.memoryRules.length > 0);
+  const botsWithRules = botsForProject(roleBots, projectId).filter(b => b.memoryRules.length > 0);
   const close = () => { if (!busy) show(null); };
 
   const activeRules = bulkMode ? cleanRules(bulkText.split(/\r?\n/)) : cleanRules(rules);
@@ -49,7 +67,8 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
       setRules(cleanRules(bulkText.split(/\r?\n/)));
       setBulkMode(false);
     } else {
-      setBulkText(rules.filter(r => r.trim()).join("\n"));
+      setBulkText([...rules, newRule].filter(r => r.trim()).join("\n"));
+      setNewRule("");
       setBulkMode(true);
     }
   };
@@ -64,7 +83,7 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
   };
 
   const importFromBot = (botId: string) => {
-    const bot = roleBots.find(b => b.id === botId);
+    const bot = botsWithRules.find(b => b.id === botId);
     if (!bot) return;
     const base = bulkMode ? cleanRules(bulkText.split(/\r?\n/)) : cleanRules(rules);
     const merged = cleanRules([...base, ...bot.memoryRules]);
@@ -79,22 +98,37 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
   };
 
   const save = async () => {
-    if (!currentProject || busy) return;
+    if (busy) return;
     setBusy(true);
     setError("");
     try {
-      const pendingNew = !bulkMode && newRule.trim() ? [newRule.trim()] : [];
+      const pendingNew = !bulkMode ? newRule.split(/\r?\n/) : [];
       const finalRules = cleanRules([...activeRules, ...pendingNew]);
-      await flow().dispatchCommand({
+      const setup = commands.map(command => command.trim()).filter(Boolean);
+      const gitDeliveryPolicy: ProjectGitDeliveryPolicy | null | undefined = !currentProject.isGitRepo
+        ? undefined
+        : uploadMode
+          ? {
+              uploadMode,
+              ...(remoteName.trim() ? { remoteName: remoteName.trim() } : {}),
+              ...(uploadMode === "branch_pr" && branchPrefix.trim() ? { branchPrefix: branchPrefix.trim() } : {}),
+            }
+          : null;
+      const { warning } = await flow().dispatchCommand({
         type: "project.update",
         projectId: currentProject.id,
         memoryRules: finalRules,
+        defaultVerifyCommand: verify.trim() || null,
+        worktreeSetup: setup.length ? { commands: setup } : null,
+        ...(gitDeliveryPolicy !== undefined ? { gitDeliveryPolicy } : {}),
+        shareConfig: share,
       });
-      notice(
-        finalRules.length
-          ? `已保存「${currentProject.name}」项目共享记忆（${finalRules.length} 条）`
-          : `已清空「${currentProject.name}」项目共享记忆`
-      );
+      if (warning) {
+        setWarning(warning);
+        setShare(false);
+        return;
+      }
+      notice(`已保存「${currentProject.name}」项目配置（${finalRules.length} 条记忆规则）`);
       show(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -104,18 +138,9 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
     }
   };
 
-  if (!projects.length) {
-    return <Modal title="项目共享记忆" width={520} close={close}>
-      <div className="form-body">
-        <p className="modal-sub">请先导入至少一个本地项目。</p>
-        <footer><button type="button" className="primary" onClick={close}>关闭</button></footer>
-      </div>
-    </Modal>;
-  }
-
-  return <Modal title="项目共享记忆" width={620} close={close}>
-    <form className="form-body project-memory-form" onSubmit={e => { e.preventDefault(); void save(); }}>
-      {projects.length > 1 && (
+  return <Modal title="项目共享记忆与配置" width={640} close={close}>
+    <form className="form-body project-memory-form project-space" onSubmit={e => { e.preventDefault(); void save(); }}>
+      {projects.length > 1 ? (
         <label>目标项目
           <select aria-label="目标项目" disabled={busy} value={projectId} onChange={e => setProjectId(e.target.value)}>
             {projects.map(p => (
@@ -125,12 +150,12 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
             ))}
           </select>
         </label>
-      )}
+      ) : <strong>{currentProject.name}</strong>}
 
       <div className="handoff-note project-memory-banner">
         <BookOpen size={15}/>
         <span>
-          此项目下的所有规划对话与子单执行会话（无论使用 Codex、Antigravity 还是任意 Bot）均会自动注入这些工程规则。
+          此项目的规划对话和子单执行会话都会自动注入这些工程规则。
         </span>
       </div>
 
@@ -173,7 +198,7 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
           <textarea
             data-autofocus
             aria-label="项目共享记忆批量编辑"
-            rows={9}
+            rows={5}
             disabled={busy}
             value={bulkText}
             placeholder={"例如：\n禁止未经授权执行 git push\n所有金额字段统一使用整数分存储\nUI 组件样式统一写入对应模块 CSS"}
@@ -236,24 +261,86 @@ export function ProjectMemoryDialog({ projectId: initialProjectId }: { projectId
         </div>
       )}
 
-      {error && <span className="error-text" role="alert">{error}</span>}
-      <footer>
-        {activeRules.length > 0 && (
-          <button
-            type="button"
-            className="feishu-filter-reset"
-            disabled={busy}
-            onClick={() => { setRules([]); setBulkText(""); setImportHint(""); }}
-          >
-            清空全部
+      <section className="project-contract">
+        <h3><SquareTerminal size={15}/>项目命令</h3>
+        <label>默认验收命令
+          <textarea aria-label="默认验收命令" rows={1} spellCheck={false} disabled={busy}
+            placeholder="例如 npm test" value={verify} onChange={e => setVerify(e.target.value)}/>
+        </label>
+        <div className="project-space-row">
+          <span>Worktree 初始化命令</span>
+          <button type="button" className="secondary" disabled={busy} onClick={() => setCommands([...commands, ""])}>
+            <Plus size={13}/>添加命令
           </button>
-        )}
-        <span className="spacer"/>
-        <button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>
-        <button type="submit" className="primary" disabled={busy}>
-          {busy ? "保存中…" : "保存共享记忆"}
-        </button>
-      </footer>
+        </div>
+        <p className="project-space-note">新建正式单隔离工作区时按顺序执行，忽略空项。</p>
+        {commands.map((command, index) => (
+          <div className="project-memory-item" key={index}>
+            <span className="project-memory-index">{index + 1}</span>
+            <textarea aria-label={`初始化命令 ${index + 1}`} rows={1} spellCheck={false} disabled={busy}
+              placeholder="例如 npm ci" value={command}
+              onChange={e => setCommands(commands.with(index, e.target.value))}/>
+            <IconButton label={`删除初始化命令 ${index + 1}`} disabled={busy}
+              onClick={() => setCommands(commands.filter((_, i) => i !== index))}><Trash2 size={13}/></IconButton>
+          </div>
+        ))}
+      </section>
+
+      {currentProject.isGitRepo && (
+        <section className="project-contract">
+          <h3><GitBranch size={15}/>Git 交付规范</h3>
+          <label>单子与母单默认上传方式
+            <select aria-label="单子与母单默认上传方式" disabled={busy} value={uploadMode}
+              onChange={e => setUploadMode(e.target.value as GitUploadMode | "")}>
+              <option value="">未单独指定（默认独立分支 + PR 交付）</option>
+              <option value="branch_pr">独立分支 + PR 交付（拦截直推 {currentProject.defaultBranch}）</option>
+              <option value="direct_main">直推主分支（允许直接推送至 {currentProject.defaultBranch}）</option>
+            </select>
+          </label>
+          {uploadMode && (
+            <div className="form-pair">
+              <label>默认远端（可选）
+                <input aria-label="默认远端" disabled={busy} value={remoteName} placeholder="默认 origin"
+                  onChange={e => setRemoteName(e.target.value)}/>
+              </label>
+              {uploadMode === "branch_pr" && (
+                <label>特性分支前缀（可选）
+                  <input aria-label="特性分支前缀" disabled={busy} value={branchPrefix} placeholder="例如 feat/"
+                    onChange={e => setBranchPrefix(e.target.value)}/>
+                </label>
+              )}
+            </div>
+          )}
+          <p className="project-space-note">保存在本机项目设置中，单子与母单结单后「上传 Git」时自动套用。</p>
+        </section>
+      )}
+
+      <div className="project-sharing">
+        <label className="project-space-check">
+          <input type="checkbox" role="switch" checked={share} disabled={busy} onChange={e => setShare(e.target.checked)}/>
+          同步项目配置到 .flow/project.json
+        </label>
+        <p className="project-space-note">{share
+          ? "保存时会将记忆和命令写入仓库目录。请勿填写密钥、凭据或本机路径。"
+          : "仅保存在本机。关闭同步会保留仓库中已有的配置文件。"}</p>
+      </div>
+      <div className="project-space-actions">
+        {warning && <p className="project-space-warning" role="alert">{warning}</p>}
+        {error && <span className="error-text" role="alert">{error}</span>}
+        <footer>
+          {activeRules.length > 0 && (
+            <button type="button" className="feishu-filter-reset" disabled={busy}
+              onClick={() => { setRules([]); setBulkText(""); setNewRule(""); setImportHint(""); }}>
+              清空规则
+            </button>
+          )}
+          <span className="spacer"/>
+          <button type="button" className="secondary" disabled={busy} onClick={close}>取消</button>
+          <button type="submit" className="primary" disabled={busy}>
+            {busy ? "保存中…" : "保存项目配置"}
+          </button>
+        </footer>
+      </div>
     </form>
   </Modal>;
 }

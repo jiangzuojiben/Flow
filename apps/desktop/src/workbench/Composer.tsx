@@ -3,7 +3,10 @@ import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
   ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
 } from "lucide-react";
-import { agentAttachmentCapabilities, agentPermissions, canLaunch, formatReply, permissionLabels, type AgentSessionRecord, type SendNow, type WorktreeRecord } from "@flow/shared";
+import {
+  agentAttachmentCapabilities, agentPermissions, botAllowsPolicy, canLaunch, chooseBotAgent, DEFAULT_AGENTS, formatReply,
+  isBotVisibleInProject, permissionLabels, type AgentSessionRecord, type SendNow, type WorktreeRecord,
+} from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useBuffers, useDesk, blankPrompt, markReading, markSending, queueRequest, reserveQueueRequest, updatePrompt, useSending, type Attachment } from "./desk";
 import { inputMethodActive } from "./inputMethod";
@@ -77,17 +80,23 @@ export function Composer({ wt, chat, focused }: Props) {
   const running = !draft && chat.status === "running";
   const queued = running || !draft && !!chat.queue?.items.length;
   const hasContent = !!prompt.text.trim() || !!prompt.attachments.length;
-  const agent = snapshot.installedAgents.find(a => a.providerId === chat.providerId);
+  const bot = snapshot.roleBots.find(b => b.id === chat.botId && isBotVisibleInProject(b, wt.projectId));
+  const revoked = !!chat.botId && !bot;
+  const local = draft && bot && botAllowsPolicy(bot, chat.policy)
+    ? chooseBotAgent(snapshot.installedAgents, snapshot.agentSettings?.preferred ?? DEFAULT_AGENTS.preferred,
+      chat.providerId, chat.policy, "chat") : undefined;
+  const agent = local ?? snapshot.installedAgents.find(a => a.providerId === chat.providerId);
   const autoRefreshQuotas = useDesk(s => s.prefs.autoRefreshQuotas);
   const quota = connected && autoRefreshQuotas ? quotaFor(agent, snapshot.agentQuotas) : undefined;
-  const unavailable = agent && !canLaunch(agent, "chat");
-  const capabilities = useMemo(() => agentAttachmentCapabilities(chat.providerId, agent), [chat.providerId, agent]);
+  const unavailable = agent ? !canLaunch(agent, "chat") : draft && !!bot;
+  const providerId = local?.providerId ?? chat.providerId;
+  const capabilities = useMemo(() => agentAttachmentCapabilities(providerId, agent), [providerId, agent]);
   const allowImages = recoveryOnly || capabilities.inlineImages;
   const capabilityHint = useMemo(
-    () => attachmentCapabilitySummary(providerNames[chat.providerId], capabilities),
-    [chat.providerId, capabilities],
+    () => attachmentCapabilitySummary(providerNames[providerId], capabilities),
+    [providerId, capabilities],
   );
-  const permissions = agentPermissions(chat.providerId, "chat");
+  const permissions = agentPermissions(providerId, "chat").filter(p => !bot || botAllowsPolicy(bot, p));
   const unsupportedPolicy = !permissions.includes(chat.policy);
   const target = useNoticeTarget(s => s.target && "sessionId" in s.target && s.target.sessionId === chat.id ? s.target : undefined);
   const approval = (target && snapshot.agentApprovals?.find(item => item.sessionId === chat.id && item.id === target.id))
@@ -96,7 +105,7 @@ export function Composer({ wt, chat, focused }: Props) {
   const previewOnly = prompt.attachments.some(a => a.media && !a.text && !a.stagedPath);
   const incomplete = prompt.attachments.some(a => a.unavailable);
   const isolated = useDraftStatus(s => s.readError) || recoveryOnly;
-  const disabled = isolated || !connected || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete || previewOnly || prompt.pasteMissing;
+  const disabled = isolated || !connected || revoked || unavailable || unsupportedPolicy || !hasContent || sending || reading > 0 || unsupported || incomplete || previewOnly || prompt.pasteMissing;
   const project = snapshot.projects.find(p => p.id === wt.projectId);
   const text = prompt.text;
   const locationMentions = useMemo(() => extractLocationMentions(text), [text]);
@@ -111,8 +120,8 @@ export function Composer({ wt, chat, focused }: Props) {
   const location = files.target;
   const tentative = mention && !token.startsWith('@"') && token.includes(" ");
   const split = /^\/split(?:\s|$)/i.test(text.trimStart());
-  const catalog = useComposerCatalog(!recoveryOnly && (token.startsWith("/") || split) && connected && !unavailable, wt,
-    chat.providerId, draft ? undefined : chat.id, snapshot.agentSettings?.revision);
+  const catalog = useComposerCatalog(!recoveryOnly && (token.startsWith("/") || split) && connected && !unavailable && !revoked, wt,
+    providerId, draft ? undefined : chat.id, snapshot.agentSettings?.revision);
   const choices: ComposerChoice[] = mention
     ? files.paths.map(path => ({ kind: "file", token: path, source: fileLocation(path, location?.line, location?.column) }))
     : slashChoices(token, permissions, catalog.entries);
@@ -268,8 +277,8 @@ export function Composer({ wt, chat, focused }: Props) {
         if (result.duplicate) notice("这条消息已提交，请查看聊天记录或待发队列。");
       } else await flow().dispatchCommand({
         type: "session.send", sessionId: id, prompt: content, images, reviewRefs,
-        ...(chat.providerId === "codex" && { nativeQuestions: true }),
-        ...(showPredictions && desk().prefs.sampleCodexSuggestions && chat.providerId === "codex" && { sampleSuggestion: true }),
+        ...(providerId === "codex" && { nativeQuestions: true }),
+        ...(showPredictions && desk().prefs.sampleCodexSuggestions && providerId === "codex" && { sampleSuggestion: true }),
       });
       if (useBuffers.getState().prompts[id] === prompt) {
         useBuffers.getState().setPrompt(id, blankPrompt);
@@ -351,8 +360,12 @@ export function Composer({ wt, chat, focused }: Props) {
       onResolved={() => {
         if (focused && !document.querySelector("dialog[open], .popup")) input.current?.focus({ preventScroll: true });
       }}/>}
-    {!draft && <PromptQueue session={chat} connected={connected} canSend={!unavailable && !unsupportedPolicy} allowImages={allowImages}/>}
+    {!draft && <PromptQueue session={chat} connected={connected} canSend={!revoked && !unavailable && !unsupportedPolicy} allowImages={allowImages}/>}
     <DraftWarning id={chat.id}/>
+    {revoked && <div className="composer-alert">当前项目已无法使用这个 Bot，请新建聊天。</div>}
+    {providerId !== chat.providerId && <div className="composer-alert" role="status">
+      {providerNames[chat.providerId]} 不可用或与当前权限不兼容，发送时将回退到本机 {providerNames[providerId]}，保留 Bot 的角色和权限。
+    </div>}
     {previewOnly && <div className="composer-alert" role="status">工作区外的媒体仅供本次预览。请移除后发送，或选择工作区内的文件以发送路径。</div>}
     {incomplete && <div className="composer-alert" role="status">
       {prompt.attachments.some(a => a.unavailable === "missing") ? "草稿附件缺失，请补回或移除后再发送。" : "正在恢复草稿附件…"}
@@ -361,7 +374,7 @@ export function Composer({ wt, chat, focused }: Props) {
     {unsupportedPolicy && <div className="composer-alert">
       {providerNames[chat.providerId]} 不支持“{permissionLabels[chat.policy]}”。请更换智能体或在下方选择权限。
     </div>}
-    {unavailable && <div className="composer-alert">{providerNames[chat.providerId]} {agent.enabled === false ? "已停用" : "当前不可用"}。
+    {unavailable && <div className="composer-alert">{providerNames[chat.providerId]} {agent?.enabled === false ? "已停用" : "当前不可用"}。
       <button className="underline" onClick={() => show({ type: "settings", agent: chat.providerId })}>检查智能体设置</button></div>}
     <div className={"composer" + (dragging ? " dropping" : "")}
       onDragOver={e => { if (e.dataTransfer.types.includes("Files")) { e.preventDefault(); setDragging(true); } }}
@@ -432,7 +445,7 @@ export function Composer({ wt, chat, focused }: Props) {
           <Action icon={<AtSign/>} hint="@" onClick={() => insert("@")}>引用工作区文件或行号</Action>
           <Action icon={<Slash/>} hint="/" onClick={() => insert("/")}>快捷命令</Action>
         </Popup>
-        <PermissionPicker config={chat} change={change} busy={running || sending}/>
+        <PermissionPicker config={chat} options={permissions} change={change} busy={running || sending}/>
         <div className="spacer"/>
         <ModelPicker key={chat.id} config={chat} change={change} busy={running || sending} draft={draft}/>
         <IconButton className="dictate" label="系统听写" onClick={() => {

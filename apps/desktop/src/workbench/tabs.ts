@@ -3,7 +3,7 @@ import type {
   AgentPermission, AgentSettings, RoleBotRecord, WorktreeRecord,
 } from "@flow/shared";
 
-import { agentNames, agentPermissions, agentPolicy, chooseAgent, permissionLabels } from "@flow/shared";
+import { agentNames, agentPermissions, agentPolicy, chooseAgent, isBotVisibleInProject, permissionLabels } from "@flow/shared";
 import { insertPane, normalizePanes, type PaneSplit } from "./paneLayout";
 import { pinnedFirst, tabAppearance, type TabAppearance } from "./tabAppearance";
 export const providerNames = agentNames;
@@ -53,7 +53,7 @@ export function draft(agents: AgentCliHealth[], settings: AgentSettings, bot?: R
   return {
     kind: "draft", id, providerId,
     policy: bot?.policy ?? agentPolicy(settings, providerId, "chat"),
-    model: bot?.model ?? profile?.model, effort: profile?.effort,
+    model: bot?.model ?? profile?.model, effort: bot?.effort ?? profile?.effort,
     ...(providerId === "codex" && agent?.defaultFast ? { fast: true } : {}),
     botId: bot?.id,
   };
@@ -204,7 +204,8 @@ export function reconcile(layout: Layout | undefined, wtId: string, snap: AppSta
   }
   const keep = (tab: Tab) => {
     if (tab.kind === "room") return snap.teamRooms.some(room => room.worktreeId === wtId && room.id === tab.id);
-    if (tab.kind === "draft") return !tab.botId || snap.roleBots.some(bot => bot.id === tab.botId);
+    if (tab.kind === "draft") return !tab.botId || snap.roleBots.some(bot =>
+      bot.id === tab.botId && isBotVisibleInProject(bot, snap.worktrees.find(w => w.id === wtId)?.projectId));
     if (tab.kind === "terminal" && tab.detached && !terminalIds.has(tab.id)) return !available.has(tab.id);
     return tab.kind === "file" || tab.kind === "diff" || tab.kind === "browser" ||
       (available.get(tab.id)?.kind === tab.kind && available.delete(tab.id));

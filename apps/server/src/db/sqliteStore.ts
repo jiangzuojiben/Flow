@@ -2,7 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { contextUsage, defaultWorkspaceStage, isWorkspaceStage, UI_REVIEW_DECISIONS, UI_REVIEW_KINDS } from "@flow/shared";
+import {
+  botsForProject,
+  contextUsage,
+  defaultWorkspaceStage,
+  isBotVisibleInProject,
+  isWorkspaceStage,
+  UI_REVIEW_DECISIONS,
+  UI_REVIEW_KINDS,
+} from "@flow/shared";
 import type {
   AgentSessionRecord,
   AppStateSnapshot,
@@ -12,10 +20,14 @@ import type {
   EpicAutoRunRecord,
   FlowCommand,
   FlowCommandResultMap,
+  FlowConfigFile,
+  FlowConfigFileRecord,
   MainPreviewRecord,
   MergeTrainEntry,
   NetworkProxySummary,
   PlanRecord,
+  ProjectConfigPatch,
+  ProjectGitDeliveryPolicy,
   ProjectRecord,
   RoleBotRecord,
   TeamReviewPipelineRecord,
@@ -187,8 +199,21 @@ export class FlowSqliteStore {
         default_branch TEXT NOT NULL,
         is_git_repo INTEGER NOT NULL DEFAULT 1,
         memory_rules_json TEXT NOT NULL DEFAULT '[]',
+        git_delivery_policy_json TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS flow_config_files (
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        relative_path TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        entity_id TEXT,
+        source TEXT NOT NULL,
+        content_hash TEXT NOT NULL CHECK (length(content_hash) > 0),
+        trusted_hash TEXT CHECK (trusted_hash = content_hash),
+        write_back_allowed INTEGER NOT NULL DEFAULT 0 CHECK (write_back_allowed IN (0, 1)),
+        PRIMARY KEY (project_id, relative_path)
       );
 
       CREATE TABLE IF NOT EXISTS worktrees (
@@ -592,8 +617,21 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('workflow_runs') WHERE name = 'definition_json'").get()) {
       this.db.exec("ALTER TABLE workflow_runs ADD COLUMN definition_json TEXT");
     }
-    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'memory_rules_json'").get()) {
-      this.db.exec("ALTER TABLE projects ADD COLUMN memory_rules_json TEXT NOT NULL DEFAULT '[]'");
+    // Apply the same defaults to new databases and to each missing column in older ones.
+    const hasColumn = this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?");
+    for (const [table, column, definition] of [
+      ["projects", "memory_rules_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["projects", "default_verify_command", "TEXT"],
+      ["projects", "worktree_setup_json", "TEXT"],
+      ["projects", "config_sync", "TEXT NOT NULL DEFAULT 'private'"],
+      ["projects", "git_delivery_policy_json", "TEXT"],
+      ["role_bots", "project_ids_json", "TEXT NOT NULL DEFAULT '[]' CHECK (json_type(project_ids_json) = 'array')"],
+      ["role_bots", "effort", "TEXT"],
+      ["role_bots", "share_state", "TEXT NOT NULL DEFAULT 'private' CHECK (share_state IN ('private', 'shared'))"],
+    ]) {
+      if (!hasColumn.get(table, column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+      }
     }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_forks') WHERE name = 'history_only'").get()) {
       this.db.exec("ALTER TABLE session_forks ADD COLUMN history_only INTEGER NOT NULL DEFAULT 0");
@@ -875,29 +913,40 @@ export class FlowSqliteStore {
       project.id,
       { name: project.name, repoPath: project.repoPath },
       () => {
-        const hasRules = project.memoryRules !== undefined;
-        const rulesJson = JSON.stringify(project.memoryRules ?? []);
         this.db
           .prepare(
-            `INSERT INTO projects (id, name, repo_path, default_branch, is_git_repo, memory_rules_json, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO projects (
+               id, name, repo_path, default_branch, is_git_repo, memory_rules_json,
+               default_verify_command, worktree_setup_json, config_sync, git_delivery_policy_json,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, COALESCE($rules, '[]'), ?, ?, COALESCE($sync, 'private'), $policy, ?, ?)
              ON CONFLICT(repo_path) DO UPDATE SET
                name = excluded.name,
                is_git_repo = excluded.is_git_repo,
                default_branch = excluded.default_branch,
-               memory_rules_json = CASE WHEN ? = 1 THEN excluded.memory_rules_json ELSE projects.memory_rules_json END,
+               memory_rules_json = COALESCE($rules, projects.memory_rules_json),
+               default_verify_command = COALESCE(excluded.default_verify_command, projects.default_verify_command),
+               worktree_setup_json = COALESCE(excluded.worktree_setup_json, projects.worktree_setup_json),
+               config_sync = COALESCE($sync, projects.config_sync),
+               git_delivery_policy_json = CASE WHEN $hasPolicy = 1 THEN excluded.git_delivery_policy_json ELSE projects.git_delivery_policy_json END,
                updated_at = excluded.updated_at`
           )
           .run(
+            {
+              $rules: project.memoryRules === undefined ? null : JSON.stringify(project.memoryRules),
+              $sync: project.configSync ?? null,
+              $policy: project.gitDeliveryPolicy ? JSON.stringify(project.gitDeliveryPolicy) : null,
+              $hasPolicy: project.gitDeliveryPolicy !== undefined ? 1 : 0,
+            },
             project.id,
             project.name,
             project.repoPath,
             project.defaultBranch,
             project.isGitRepo ? 1 : 0,
-            rulesJson,
+            project.defaultVerifyCommand?.trim() ?? null,
+            project.worktreeSetup ? JSON.stringify(project.worktreeSetup) : null,
             project.createdAt,
-            project.updatedAt,
-            hasRules ? 1 : 0
+            project.updatedAt
           );
 
         this.db
@@ -931,22 +980,43 @@ export class FlowSqliteStore {
     );
   }
 
-  updateProject(projectId: string, patch: { name?: string; memoryRules?: string[] }): ProjectRecord {
+  updateProject(projectId: string, patch: ProjectConfigPatch & { name?: string }): ProjectRecord {
     const current = this.getProject(projectId);
     if (!current) throw new Error("找不到该项目");
     const nextName = patch.name !== undefined ? (patch.name.trim() || current.name) : current.name;
     const nextRules = patch.memoryRules !== undefined
       ? [...new Set(patch.memoryRules.map(r => (typeof r === "string" ? r.trim() : "")).filter(Boolean))]
       : (current.memoryRules ?? []);
+    const verify = patch.defaultVerifyCommand === undefined ? current.defaultVerifyCommand : patch.defaultVerifyCommand;
+    const setup = patch.worktreeSetup === undefined ? current.worktreeSetup : patch.worktreeSetup;
+    const nextPolicy = patch.gitDeliveryPolicy === undefined
+      ? current.gitDeliveryPolicy
+      : (patch.gitDeliveryPolicy ?? undefined);
     const now = new Date().toISOString();
     this.appendEvent(
       "project.updated",
       projectId,
-      { name: nextName, memoryRuleCount: nextRules.length },
+      {
+        name: nextName,
+        memoryRuleCount: nextRules.length,
+        ...(nextPolicy ? { gitUploadMode: nextPolicy.uploadMode } : {}),
+      },
       () => {
         this.db
-          .prepare("UPDATE projects SET name = ?, memory_rules_json = ?, updated_at = ? WHERE id = ?")
-          .run(nextName, JSON.stringify(nextRules), now, projectId);
+          .prepare(
+            `UPDATE projects SET name = ?, memory_rules_json = ?, default_verify_command = ?,
+             worktree_setup_json = ?, config_sync = ?, git_delivery_policy_json = ?, updated_at = ? WHERE id = ?`
+          )
+          .run(
+            nextName,
+            JSON.stringify(nextRules),
+            verify?.trim() || null,
+            setup ? JSON.stringify(setup) : null,
+            patch.configSync ?? current.configSync ?? "private",
+            nextPolicy ? JSON.stringify(nextPolicy) : null,
+            now,
+            projectId
+          );
       }
     );
     return this.getProject(projectId)!;
@@ -957,8 +1027,52 @@ export class FlowSqliteStore {
     // these worktrees from ones temporarily absent from its snapshot.
     const worktreeIds = this.listWorktreesForProject(projectId).map(w => w.id);
     this.appendEvent("project.removed", projectId, { projectId, worktreeIds }, () => {
+      // Keep bot bindings even when the last project is gone. An empty list means global.
       this.db.prepare("DELETE FROM projects WHERE id = ?").run(projectId);
     });
+  }
+
+  // A rescan cannot grant permissions. Only an unchanged file keeps its local decisions.
+  upsertFlowConfigFile(file: FlowConfigFile): void {
+    this.db.prepare(`
+      INSERT INTO flow_config_files (project_id, relative_path, kind, entity_id, source, content_hash)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(project_id, relative_path) DO UPDATE SET
+        kind = excluded.kind, entity_id = excluded.entity_id, source = excluded.source,
+        content_hash = excluded.content_hash, trusted_hash = NULL, write_back_allowed = 0
+      WHERE kind != excluded.kind OR entity_id IS NOT excluded.entity_id
+         OR source != excluded.source OR content_hash != excluded.content_hash
+    `).run(file.projectId, file.relativePath, file.kind, file.entityId ?? null, file.source, file.contentHash);
+  }
+
+  setFlowConfigFilePermissions(file: FlowConfigFile, patch: { trusted?: boolean; writeBackAllowed?: boolean }): void {
+    const result = this.db.prepare(`
+      UPDATE flow_config_files SET
+        trusted_hash = CASE ? WHEN 1 THEN content_hash WHEN 0 THEN NULL ELSE trusted_hash END,
+        write_back_allowed = COALESCE(?, write_back_allowed)
+      WHERE project_id = ? AND relative_path = ? AND kind = ? AND entity_id IS ? AND source = ? AND content_hash = ?
+    `).run(
+      patch.trusted === undefined ? null : Number(patch.trusted === true),
+      patch.writeBackAllowed === undefined ? null : Number(patch.writeBackAllowed === true),
+      file.projectId, file.relativePath, file.kind, file.entityId ?? null, file.source, file.contentHash
+    );
+    if (!result.changes) throw new Error("项目配置文件已变更或不存在，请重新确认");
+  }
+
+  getFlowConfigFile(projectId: string, relativePath: string): FlowConfigFileRecord | undefined {
+    const row = this.db.prepare("SELECT * FROM flow_config_files WHERE project_id = ? AND relative_path = ?")
+      .get(projectId, relativePath) as Record<string, unknown> | undefined;
+    return row ? this.mapFlowConfigFile(row) : undefined;
+  }
+
+  listFlowConfigFiles(projectId: string): FlowConfigFileRecord[] {
+    return (this.db.prepare("SELECT * FROM flow_config_files WHERE project_id = ? ORDER BY relative_path")
+      .all(projectId) as Array<Record<string, unknown>>).map(row => this.mapFlowConfigFile(row));
+  }
+
+  deleteFlowConfigFile(projectId: string, relativePath: string): void {
+    this.db.prepare("DELETE FROM flow_config_files WHERE project_id = ? AND relative_path = ?")
+      .run(projectId, relativePath);
   }
 
   insertWorktree(worktree: WorktreeRecord): void {
@@ -1806,28 +1920,41 @@ export class FlowSqliteStore {
 
   upsertRoleBot(bot: RoleBotRecord, emitEvent = true): void {
     const mutate = () => {
+      if (bot.projectIds !== undefined && (!Array.isArray(bot.projectIds) ||
+          bot.projectIds.some(id => typeof id !== "string" || !id.trim()))) {
+        throw new Error("Bot 项目范围无效");
+      }
+      const ids = bot.projectIds?.map(id => id.trim());
+      const previous = ids === undefined || bot.shareState === undefined ? this.getRoleBot(bot.id) : undefined;
+      if ((bot.shareState ?? previous?.shareState) === "shared" && !(ids ?? previous?.projectIds)?.length)
+        throw new Error("全局 Bot 不能开启项目共享，请先选择项目");
       this.db
         .prepare(
           `INSERT INTO role_bots (
-             id, name, role, provider_id, model, policy, system_prompt,
-             memory_rules_json, is_builtin, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             id, name, role, provider_id, model, effort, policy, system_prompt,
+             memory_rules_json, project_ids_json, share_state, is_builtin, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE($ids, '[]'), COALESCE($share, 'private'), ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET
              name = excluded.name,
              role = excluded.role,
              provider_id = excluded.provider_id,
              model = excluded.model,
+             effort = excluded.effort,
              policy = excluded.policy,
              system_prompt = excluded.system_prompt,
              memory_rules_json = excluded.memory_rules_json,
+             project_ids_json = COALESCE($ids, role_bots.project_ids_json),
+             share_state = COALESCE($share, role_bots.share_state),
              updated_at = excluded.updated_at`
         )
         .run(
+          { $ids: ids ? JSON.stringify([...new Set(ids)]) : null, $share: bot.shareState ?? null },
           bot.id,
           bot.name,
           bot.role,
           bot.providerId,
           bot.model ?? null,
+          bot.effort ?? null,
           bot.policy,
           bot.systemPrompt,
           JSON.stringify(bot.memoryRules),
@@ -1843,18 +1970,22 @@ export class FlowSqliteStore {
     }
   }
 
-  getRoleBot(botId: string): RoleBotRecord | undefined {
+  // Unscoped reads serve bot management and snapshots, including orphaned bindings.
+  getRoleBot(botId: string, projectId?: string): RoleBotRecord | undefined {
     const row = this.db
       .prepare("SELECT * FROM role_bots WHERE id = ?")
       .get(botId) as Record<string, unknown> | undefined;
-    return row ? this.mapRoleBot(row) : undefined;
+    if (!row) return undefined;
+    const bot = this.mapRoleBot(row);
+    return projectId === undefined || isBotVisibleInProject(bot, projectId) ? bot : undefined;
   }
 
-  listRoleBots(): RoleBotRecord[] {
+  listRoleBots(projectId?: string): RoleBotRecord[] {
     const rows = this.db
       .prepare("SELECT * FROM role_bots ORDER BY is_builtin DESC, created_at ASC")
       .all() as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapRoleBot(r));
+    const bots = rows.map((r) => this.mapRoleBot(r));
+    return projectId === undefined ? bots : botsForProject(bots, projectId);
   }
 
   // A workspace can still be busy after its run has fallen out of the UI history.
@@ -3305,9 +3436,6 @@ export class FlowSqliteStore {
           OR id IN (SELECT id FROM workflow_runs ORDER BY created_at DESC LIMIT 50)
         ORDER BY created_at DESC`)
       .all() as Array<Record<string, unknown>>;
-    const botRows = this.db
-      .prepare("SELECT * FROM role_bots ORDER BY is_builtin DESC, created_at ASC")
-      .all() as Array<Record<string, unknown>>;
     const pipelineRows = this.db
       .prepare(`SELECT * FROM team_pipelines
         WHERE status IN ('running', 'escalated_gate')
@@ -3337,7 +3465,7 @@ export class FlowSqliteStore {
       plans: planRows.map((r) => this.mapPlan(r)),
       workflows: workflowRows.map((r) => this.mapWorkflowDef(r)),
       workflowRuns: workflowRunRows.map((r) => this.mapWorkflowRun(r)),
-      roleBots: botRows.map((r) => this.mapRoleBot(r)),
+      roleBots: this.listRoleBots(),
       teamPipelines: pipelineRows.map((r) => this.mapTeamPipeline(r)),
       teamRooms: roomRows.map((r) => this.mapTeamRoom(r)),
       ticketEpics: this.db.prepare("SELECT record_json FROM ticket_epics").all()
@@ -3369,6 +3497,19 @@ export class FlowSqliteStore {
     this.db.close();
   }
 
+  private mapFlowConfigFile(r: Record<string, unknown>): FlowConfigFileRecord {
+    return {
+      projectId: String(r.project_id),
+      relativePath: String(r.relative_path),
+      kind: r.kind as FlowConfigFileRecord["kind"],
+      entityId: r.entity_id == null ? undefined : String(r.entity_id),
+      source: r.source as FlowConfigFileRecord["source"],
+      contentHash: String(r.content_hash),
+      trustedHash: r.trusted_hash == null ? undefined : String(r.trusted_hash),
+      writeBackAllowed: r.write_back_allowed === 1,
+    };
+  }
+
   private mapProject(r: Record<string, unknown>): ProjectRecord {
     let rules: string[] = [];
     if (typeof r.memory_rules_json === "string" && r.memory_rules_json) {
@@ -3384,6 +3525,27 @@ export class FlowSqliteStore {
         // Ignore invalid legacy JSON
       }
     }
+    let gitDeliveryPolicy: ProjectGitDeliveryPolicy | undefined;
+    if (typeof r.git_delivery_policy_json === "string" && r.git_delivery_policy_json) {
+      try {
+        const parsed = JSON.parse(r.git_delivery_policy_json) as Record<string, unknown>;
+        if (parsed && (parsed.uploadMode === "direct_main" || parsed.uploadMode === "branch_pr")) {
+          const remoteName = typeof parsed.remoteName === "string" && parsed.remoteName.trim()
+            ? parsed.remoteName.trim()
+            : undefined;
+          const branchPrefix = typeof parsed.branchPrefix === "string" && parsed.branchPrefix.trim()
+            ? parsed.branchPrefix.trim()
+            : undefined;
+          gitDeliveryPolicy = {
+            uploadMode: parsed.uploadMode,
+            ...(remoteName ? { remoteName } : {}),
+            ...(branchPrefix ? { branchPrefix } : {}),
+          };
+        }
+      } catch {
+        // Ignore invalid legacy JSON
+      }
+    }
     return {
       id: String(r.id),
       name: String(r.name),
@@ -3391,6 +3553,10 @@ export class FlowSqliteStore {
       defaultBranch: String(r.default_branch),
       isGitRepo: Boolean(r.is_git_repo),
       ...(rules.length ? { memoryRules: rules } : {}),
+      defaultVerifyCommand: r.default_verify_command ? String(r.default_verify_command) : undefined,
+      worktreeSetup: r.worktree_setup_json ? JSON.parse(String(r.worktree_setup_json)) : undefined,
+      configSync: r.config_sync as ProjectRecord["configSync"],
+      ...(gitDeliveryPolicy ? { gitDeliveryPolicy } : {}),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
@@ -3573,10 +3739,13 @@ export class FlowSqliteStore {
       name: String(r.name),
       role: String(r.role) as RoleBotRecord["role"],
       providerId: String(r.provider_id) as RoleBotRecord["providerId"],
+      effort: r.effort ? String(r.effort) : undefined,
       model: r.model ? String(r.model) : undefined,
       policy: String(r.policy) as RoleBotRecord["policy"],
       systemPrompt: String(r.system_prompt),
       memoryRules: JSON.parse(String(r.memory_rules_json || "[]")),
+      projectIds: JSON.parse(String(r.project_ids_json || "[]")),
+      shareState: r.share_state as RoleBotRecord["shareState"],
       isBuiltin: Boolean(r.is_builtin),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),

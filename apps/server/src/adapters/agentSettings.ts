@@ -398,9 +398,9 @@ export class AgentSettingsService {
       this.codexProbe = undefined;
       this.lastProbe.clear();
       this.inventory = await detectInstalledAgentClis(this.current, undefined, this.getEnv("codex").CODEX_HOME);
-      const agy = this.getAgent("antigravity");
-      const catalog = this.cached<AgentModelCatalog>(agy, "models", 7 * 86400_000);
-      if (Array.isArray(catalog?.models)) Object.assign(agy, catalog);
+      const agy = this.inventory.find(a => a.providerId === "antigravity");
+      const catalog = agy && this.cached<AgentModelCatalog>(agy, "models", 7 * 86400_000);
+      if (agy && Array.isArray(catalog?.models)) Object.assign(agy, catalog);
       this.notify();
       return { detected: this.inventory.filter(a => a.installed && a.providerId !== "mock").length };
     });

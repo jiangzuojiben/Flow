@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle, AtSign, Check, Columns2, Copy, Eye, GitBranch, Link2, LoaderCircle, MessageSquare, PencilLine,
-  Plus, RotateCcw, Send, Trash2, UserCheck, X,
+  Plus, RotateCcw, Send, Trash2, Upload, UserCheck, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -15,6 +15,7 @@ import { isAssignedTo } from "./TeamHubDialog";
 import {
   extractClipboardFiles, TicketFiles, useTicketAttachmentUploader,
 } from "./TicketAttachments";
+import { TicketGitDeliveryBadge, TicketGitDeliveryCard, TicketGitUploadDialog } from "./TicketGitUploadDialog";
 import { RejectTicketDialog, setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
 import {
   enterTicket, InlineAssigneeCell, InlineReviewerCell, parseTagsInput, PRIORITIES, ProjectBadge,
@@ -626,6 +627,7 @@ export function TicketDrawer({
   epic,
   siblings,
   wt,
+  onUploadGit,
   onClose,
   autoSaveDelayMs = DRAWER_AUTOSAVE_DEBOUNCE_MS,
 }: {
@@ -633,14 +635,17 @@ export function TicketDrawer({
   epic?: TicketEpicRecord;
   siblings: TeamTicketRecord[];
   wt: WorktreeRecord;
+  onUploadGit?: (ticket: TeamTicketRecord) => void;
   onClose: () => void;
   autoSaveDelayMs?: number;
 }) {
   const hub = useFlowStore(s => s.snapshot.teamHub);
+  const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === ticket.projectId));
   const localCheckout = useFlowStore(s =>
-    s.snapshot.worktrees.some(w => w.id === ticket.worktreeId && w.status !== "archived")
+    s.snapshot.worktrees.some(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived")
   );
   const mine = isAssignedTo(ticket.assignee, hub.self);
+  const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
 
   const initialBody = resolveTicketBody(ticket);
   const ticketRefKey = `${ticket.projectId}:${ticket.id}`;
@@ -653,7 +658,13 @@ export function TicketDrawer({
   const [busy, setBusy] = useState(false);
   const [fileDragging, setFileDragging] = useState(false);
   const [rejecting, setRejecting] = useState(false);
+  const [localUploadOpen, setLocalUploadOpen] = useState(false);
   const [autoSave, setAutoSave] = useState<AutoSaveState>({ status: "idle" });
+
+  const openUpload = () => {
+    if (onUploadGit) onUploadGit(ticket);
+    else setLocalUploadOpen(true);
+  };
 
   const drawerRef = useRef<HTMLElement>(null);
   const mountedRef = useRef(true);
@@ -905,6 +916,7 @@ export function TicketDrawer({
       setNewCheck("");
       setNewTag("");
       setRejecting(false);
+      setLocalUploadOpen(false);
       setAutoSave({ status: "idle" });
       return;
     }
@@ -1124,6 +1136,13 @@ export function TicketDrawer({
         <span className="truncate drawer-epic-tag" title={epic?.title}>
           {epic ? `${epic.id} · ${epic.title}` : ticket.epicId}
         </span>
+        {ticket.gitDelivery && (
+          <TicketGitDeliveryBadge
+            delivery={ticket.gitDelivery}
+            compact
+            onClick={canUploadGit ? openUpload : undefined}
+          />
+        )}
       </div>
       <div className="drawer-header-tools">
         {autoSave.status !== "idle" && (
@@ -1350,6 +1369,7 @@ export function TicketDrawer({
         <div className="drawer-prop-row">
           <span className="drawer-prop-key">执行模型</span>
           <TicketAgentField
+            projectId={ticket.projectId}
             compact
             value={ticket.agentSpec}
             disabled={busy}
@@ -1445,8 +1465,10 @@ export function TicketDrawer({
         <div className="drawer-section-head">
           <span>验收命令</span>
         </div>
-        <input
+        <textarea
           aria-label="验收命令"
+          rows={1}
+          spellCheck={false}
           className="drawer-mono-input"
           value={verifyCommand}
           placeholder="例如：npm test 或 vitest run（可选，失焦自动保存）"
@@ -1592,6 +1614,16 @@ export function TicketDrawer({
         <TicketFiles ticket={ticket} editable disabled={busy} uploader={uploader}/>
       </section>
 
+      {ticket.gitDelivery && (
+        <section className="drawer-section">
+          <div className="drawer-section-head"><span>Git 上传回执</span></div>
+          <TicketGitDeliveryCard
+            delivery={ticket.gitDelivery}
+            policyMode={project?.gitDeliveryPolicy?.uploadMode ?? "branch_pr"}
+          />
+        </section>
+      )}
+
       {(ticket.branch || ticket.linkedTempRef || (ticket.uiVerify && ticket.uiVerify.mode !== "none") || !!ticket.targetPaths?.length) && (
         <section className="drawer-section">
           <div className="drawer-section-head"><span>研发上下文</span></div>
@@ -1663,6 +1695,16 @@ export function TicketDrawer({
       )}
       {ticket.status === "done" && (
         <>
+          {canUploadGit && (
+            <button
+              type="button"
+              className={ticket.gitDelivery ? "secondary" : "primary"}
+              disabled={busy}
+              onClick={openUpload}
+            >
+              <Upload size={13}/>{ticket.gitDelivery ? "再次上传 Git" : "上传 Git"}
+            </button>
+          )}
           {localCheckout && (
             <button type="button" className="secondary" disabled={busy} onClick={() => enterTicket(ticket, wt)}>
               查看工作区
@@ -1675,6 +1717,14 @@ export function TicketDrawer({
         </>
       )}
     </footer>
+
+    {localUploadOpen && canUploadGit && (
+      <TicketGitUploadDialog
+        ticket={ticket}
+        worktreeId={ticket.worktreeId}
+        onClose={() => setLocalUploadOpen(false)}
+      />
+    )}
 
     {rejecting && (
       <RejectTicketDialog

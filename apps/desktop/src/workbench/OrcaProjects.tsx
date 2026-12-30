@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Folder, LoaderCircle, RefreshCw } from "lucide-react";
 import type { OrcaProject } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
-import { flow, importProject, notice, show } from "./actions";
+import { flow, importProject, notice, show, type PendingProjectConfig } from "./actions";
 import { Modal } from "./ui";
 import { useNoticeEditor } from "./notifications";
 
@@ -40,9 +40,11 @@ export function OrcaProjects() {
     setBusy(true);
     setError("");
     const failed: string[] = [];
+    const pending = new Map<string, PendingProjectConfig>();
     for (const item of selected) {
       try {
-        await importProject(item.path, item.name);
+        const config = await importProject(item.path, item.name);
+        if (config) pending.set(config.project.id, config);
         setChecked(paths => paths.filter(p => p !== item.path));
       } catch (err) {
         flow().clearError();
@@ -50,7 +52,8 @@ export function OrcaProjects() {
       }
     }
     setBusy(false);
-    if (failed.length) setError(failed.join("\n"));
+    if (pending.size) show({ type: "projectConfigImport", pending: [...pending.values()], failures: failed });
+    else if (failed.length) setError(failed.join("\n"));
     else {
       show(null);
       notice(`已添加 ${selected.length} 个本地项目`);
@@ -58,7 +61,7 @@ export function OrcaProjects() {
   };
   return <Modal title="从 Orca 添加项目" width={520} close={close}>
     <div className="form-body orca-picker">
-      <p className="modal-sub">只添加勾选的本地目录。聊天、账号、工作树和启动脚本不会导入。</p>
+      <p className="modal-sub">只添加勾选的本地目录。不会导入 Orca 的聊天、账号、工作树或启动脚本。仓库中的 .flow 配置需逐个项目确认。</p>
       {loading ? <p className="modal-sub"><LoaderCircle className="animate-spin" size={13}/>正在读取本机 Orca…</p> :
         items.length ? <div className="orca-projects">
           {items.map(({ path, name, available }) => {

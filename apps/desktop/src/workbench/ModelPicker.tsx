@@ -3,7 +3,7 @@ import { Check, ChevronDown } from "lucide-react";
 import { PermissionMenu, fullAccessWarning } from "./AgentPermissionMenu";
 import { show } from "./actions";
 import { agentPreferences } from "./desk";
-import { agentPermissions, agentPolicy, canLaunch, permissionLabels, type AgentCliHealth } from "@flow/shared";
+import { agentPolicy, canLaunch, permissionLabels, type AgentCliHealth, type AgentPermission } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { type ChatConfig, effortNames, providerNames } from "./tabs";
 import { Action, AgentIcon, Popup } from "./ui";
@@ -17,9 +17,9 @@ type Props = {
   busy: boolean;
 };
 
-export function PermissionPicker({ config, change, busy }: Omit<Props, "draft">) {
+export function PermissionPicker({ config, options, change, busy }: Omit<Props, "draft"> & { options: AgentPermission[] }) {
   return <PermissionMenu compact value={config.policy} label={"权限 · " + permissionLabels[config.policy]}
-    busy={busy} options={agentPermissions(config.providerId, "chat")} onChange={policy => {
+    busy={busy} options={options} onChange={policy => {
       if (!policy || policy === config.policy) return;
       if (policy === "full-access") show({
         type: "confirm", title: "允许此会话完全访问？", message: fullAccessWarning,
@@ -86,7 +86,7 @@ export function ModelPicker({ config, change, draft, busy }: Props) {
                 model: profile?.model ?? "",
                 effort: profile?.effort && target.levels.includes(profile.effort) ? profile.effort : "",
                 fast: a.providerId === "codex" && a.defaultFast ? target.supportsFast : undefined,
-                policy: agentPolicy(settings, a.providerId, "chat"),
+                policy: config.botId ? config.policy : agentPolicy(settings, a.providerId, "chat"),
               });
             }}>
             <AgentIcon id={a.providerId}/>{a.providerId === "mock" ? "Mock" : providerNames[a.providerId]}
