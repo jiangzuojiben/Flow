@@ -20,6 +20,7 @@ type DeliveryProps = {
   siblings: TeamTicketRecord[];
   autoRun?: EpicAutoRunRecord;
   syncing: boolean;
+  onDeliveryChange?: (delivery: EpicDeliveryState) => void;
 };
 
 type Summary = Pick<WorktreeDiffSnapshot, "baseCommit" | "headCommit" | "changedFiles" | "truncated"> & {
@@ -71,6 +72,10 @@ function isEquivalentLanded(state?: EpicDeliveryState): boolean {
     (state.landedSource === "squash_equivalent" || state.landedSource === "patch_equivalent");
 }
 
+function isRemotePrConfirmedLanded(state?: EpicDeliveryState): boolean {
+  return state?.status === "landed" && state.landedSource === "remote_pr_confirmed";
+}
+
 function hasLiveIsolatedWorktree(state: EpicDeliveryState | undefined, worktrees: WorktreeRecord[]): boolean {
   if (!state?.worktreeId || state.cleanedUp) return false;
   if (!worktrees.length) return true;
@@ -85,6 +90,23 @@ function canArchiveLandedWorktree(
   return Boolean(
     !train &&
     state?.status === "landed" &&
+    !state.cleanedUp &&
+    !state.hasUncommittedChanges &&
+    isManagedEpicBranch(state.branch) &&
+    hasLiveIsolatedWorktree(state, worktrees),
+  );
+}
+
+function canForceArchiveRemoteMergedWorktree(
+  state: EpicDeliveryState | undefined,
+  worktrees: WorktreeRecord[],
+  train?: MergeTrainEntry | null,
+): boolean {
+  return Boolean(
+    !train &&
+    state &&
+    state.status !== "landed" &&
+    state.status !== "unavailable" &&
     !state.cleanedUp &&
     !state.hasUncommittedChanges &&
     isManagedEpicBranch(state.branch) &&
@@ -123,6 +145,9 @@ function statusText(
   if (train) return trainChipLabel(train, queueLength);
   const activePr = activePullRequest(state.pullRequest);
   if (state.status === "landed") {
+    if (isRemotePrConfirmedLanded(state)) {
+      return state.cleanedUp || !hasLocalWt ? "远端 PR 已合入 · 已归档" : "远端 PR 已合入 · 待归档";
+    }
     if (isEquivalentLanded(state)) {
       return state.cleanedUp || !hasLocalWt ? "Squash 已合入 · 已归档" : "Squash 已合入 · 待归档";
     }
@@ -163,7 +188,7 @@ function loadPrOnly(key: string) {
   catch { return false; }
 }
 
-export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: DeliveryProps) {
+export function EpicDeliveryControls({ epic, siblings, autoRun, syncing, onDeliveryChange }: DeliveryProps) {
   const { projectId, id: epicId } = epic;
   const prefKey = `flow.epicPrOnly:${projectId}:${epicId}:${epic.createdAt}`;
   const [prOnly, setPrOnly] = useState(() => loadPrOnly(prefKey));
@@ -175,6 +200,8 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
   const [archiving, setArchiving] = useState(false);
   const [open, setOpen] = useState(false);
   const [revision, setRevision] = useState(0);
+  const onDeliveryChangeRef = useRef(onDeliveryChange);
+  onDeliveryChangeRef.current = onDeliveryChange;
   const allDone = siblings.every(t => t.status === "done");
   const running = autoRun?.status === "running";
   const worktrees = useFlowStore(s => s.snapshot.worktrees);
@@ -191,6 +218,11 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
     !!autoRun?.delivery || autoRun?.status === "completed" ||
     delivery?.status === "landed" || !!delivery?.gitDelivery || Boolean(activePr) || Boolean(liveTrain);
   const worktreesKey = siblings.map(t => t.worktreeId).join(",");
+  const relatedWtIds = new Set([autoRun?.worktreeId, autoRun?.delivery?.worktreeId, ...siblings.map(t => t.worktreeId)].filter(Boolean));
+  const liveWorktreesKey = worktrees
+    .filter(w => w.projectId === projectId && !w.isMainCheckout && w.status !== "archived" && relatedWtIds.has(w.id))
+    .map(w => `${w.id}:${w.branch}:${w.status}`)
+    .join(",");
   const nonDefaultBase = defaultBranch && delivery?.baseBranch && delivery.baseBranch !== defaultBranch;
   const landed = autoRun?.delivery?.landedCommit;
   const previousLand = useRef(landed);
@@ -199,7 +231,8 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
   useEffect(() => {
     if (landed && previousLand.current !== landed && autoRun?.delivery?.status === "landed") {
       setDelivery(autoRun.delivery);
-      if (!isEquivalentLanded(autoRun.delivery)) {
+      onDeliveryChangeRef.current?.(autoRun.delivery);
+      if (!isEquivalentLanded(autoRun.delivery) && !isRemotePrConfirmedLanded(autoRun.delivery)) {
         notifyLanded(autoRun.delivery);
       }
     }
@@ -225,6 +258,7 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
         const { delivery: next } = await flow().dispatchCommand({ type: "ticket.epic.delivery.inspect", projectId, epicId });
         if (signal.aborted) return;
         setDelivery(next);
+        onDeliveryChangeRef.current?.(next);
         if ((showStatus || open) && next.worktreeId &&
             (next.status === "ready" || next.status === "conflict" || next.status === "base_dirty")) {
           const changes = await readSummary(next, signal);
@@ -238,7 +272,7 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
     }
     void inspect();
     return () => controller.abort();
-  }, [projectId, epicId, worktreesKey, allDone, showStatus, open, autoRun?.status, landed, syncing, revision]);
+  }, [projectId, epicId, worktreesKey, liveWorktreesKey, allDone, showStatus, open, autoRun?.status, landed, syncing, revision]);
 
   const strategy = delivery?.policy.autoLand ? "auto" : prOnly ? "pr" : "manual";
   const pr = strategy === "pr";
@@ -293,6 +327,7 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
         type: "ticket.epic.cleanup", projectId, epicId,
       });
       setDelivery(next);
+      onDeliveryChangeRef.current?.(next);
       setSummary(undefined);
       notice(next.cleanupError || `${epicId} 隔离工作树已归档清理`);
       refresh();
@@ -450,9 +485,12 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing }: Deliv
       onResult={next => {
         const wasLanded = delivery?.status === "landed";
         setDelivery(next);
+        onDeliveryChangeRef.current?.(next);
         setSummary(undefined);
         if (next.status === "landed" && !wasLanded) {
-          if (isEquivalentLanded(next) && !next.cleanedUp) {
+          if (isRemotePrConfirmedLanded(next)) {
+            setOpen(false);
+          } else if (isEquivalentLanded(next) && !next.cleanedUp) {
             notice(`${epicId} 已识别为 Squash/等价已合入，可一键归档清理隔离工作树`);
           } else {
             notifyLanded(next, summary);
@@ -628,6 +666,7 @@ export function EpicLandDialog({
   const [autoResolveOverride, setAutoResolveOverride] = useState<boolean>();
   const [savingPolicy, setSavingPolicy] = useState(false);
   const [archiving, setArchiving] = useState(false);
+  const [confirmingForceArchive, setConfirmingForceArchive] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [failure, setFailure] = useState("");
   const [gitStatus, setGitStatus] = useState<EpicGitStatusSnapshot | null>(null);
@@ -657,6 +696,10 @@ export function EpicLandDialog({
   }, [delivery?.policy.autoResolveConflicts]);
 
   useEffect(() => {
+    setConfirmingForceArchive(false);
+  }, [delivery?.status, delivery?.worktreeId, delivery?.headCommit]);
+
+  useEffect(() => {
     if (!prTitleDirtyRef.current) setPrTitle(gitStatus?.suggestedPrTitle ?? fallbackPrDraft.title);
     if (!prBodyDirtyRef.current) setPrBody(gitStatus?.suggestedPrBody ?? fallbackPrDraft.body);
   }, [fallbackPrDraft, gitStatus?.suggestedPrTitle, gitStatus?.suggestedPrBody]);
@@ -669,8 +712,10 @@ export function EpicLandDialog({
   const activePr = activePullRequest(gitStatus?.pullRequest ?? delivery?.pullRequest);
   const showRemotePanel = Boolean(!liveTrain && (Boolean(project?.isGitRepo) || !landed) && (landed || pr || Boolean(activePr)));
   const equivalentLanded = !liveTrain && isEquivalentLanded(delivery);
+  const remotePrLanded = !liveTrain && isRemotePrConfirmedLanded(delivery);
   const hasLocalWt = hasLiveIsolatedWorktree(delivery, worktrees);
   const canArchive = canArchiveLandedWorktree(delivery, worktrees, liveTrain);
+  const canForceArchive = canForceArchiveRemoteMergedWorktree(delivery, worktrees, liveTrain);
   const canAutoResolveLand = !liveTrain && !pr && delivery?.status === "conflict" &&
     autoResolveConflicts && !delivery.hasUncommittedChanges;
   const advanced = !pr && ready && summary && summary.baseCommit !== delivery.baseCommit;
@@ -689,9 +734,11 @@ export function EpicLandDialog({
         ? prStatusLabel(activePr)
         : ready
           ? "预检通过"
-          : equivalentLanded
-            ? (delivery?.cleanedUp || !hasLocalWt ? "Squash/等价已合入 · 工作树已归档" : "Squash/等价已合入 · 可一键归档工作树")
-            : status;
+          : remotePrLanded
+            ? (delivery?.cleanedUp || !hasLocalWt ? "远端 PR 已合入 · 工作树已归档" : "远端 PR 已合入 · 可一键归档工作树")
+            : equivalentLanded
+              ? (delivery?.cleanedUp || !hasLocalWt ? "Squash/等价已合入 · 工作树已归档" : "Squash/等价已合入 · 可一键归档工作树")
+              : status;
   const disabled = busy || Boolean(liveTrain) || !canSubmit ||
     (!ready && !canAutoResolveLand) || !summary || !!error || !!failure ||
     Boolean(pr && delivery?.hasUncommittedChanges);
@@ -844,7 +891,7 @@ export function EpicLandDialog({
     }
   };
 
-  const archive = async () => {
+  const archive = async (forceRemoteMerged = false) => {
     if (archiving || busy || !delivery) return;
     setArchiving(true);
     setFailure("");
@@ -853,9 +900,16 @@ export function EpicLandDialog({
         type: "ticket.epic.cleanup",
         projectId: epic.projectId,
         epicId: epic.id,
+        ...(forceRemoteMerged ? { forceRemoteMerged: true } : {}),
       });
+      setConfirmingForceArchive(false);
       onResult(next);
-      notice(next.cleanupError || `${epic.id} 隔离工作树已归档清理`);
+      notice(
+        next.cleanupError ||
+          (forceRemoteMerged
+            ? `${epic.id} 已确认远端 PR 合入，隔离工作树已强制归档清理`
+            : `${epic.id} 隔离工作树已归档清理`)
+      );
       refresh();
     } catch (err) {
       setFailure(err instanceof Error ? err.message : String(err));
@@ -1049,7 +1103,7 @@ export function EpicLandDialog({
           {delivery.conflictFiles.length > 0 && <ul className="epic-land-list">
             {delivery.conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}
           </ul>}
-          {(delivery.status === "conflict" || delivery.aiConflictSessionId || delivery.gateId) && (
+          {(delivery.status === "conflict" || delivery.aiConflictSessionId || delivery.gateId || canForceArchive) && (
             <div className="epic-land-inline-actions">
               {delivery.status === "conflict" && delivery.baseCommit && delivery.worktreeId && (
                 <button type="button" className="epic-autorun-btn" disabled={busy} onClick={async () => {
@@ -1076,6 +1130,47 @@ export function EpicLandDialog({
                   close();
                 }}><ShieldAlert size={12}/>查看人工决策门禁</button>
               )}
+              {canForceArchive && !confirmingForceArchive && (
+                <button
+                  type="button"
+                  className="epic-autorun-btn is-archive"
+                  disabled={busy}
+                  title="若该母单已通过远端 PR（如 Squash 合并）合入主干，可显式确认后仅清理 Flow 托管隔离工作树与临时分支，不改动主干代码"
+                  onClick={() => {
+                    setFailure("");
+                    setConfirmingForceArchive(true);
+                  }}
+                >
+                  <Archive size={12}/>已通过远端 PR 合入 · 强制归档清理工作树
+                </button>
+              )}
+            </div>
+          )}
+          {canForceArchive && confirmingForceArchive && (
+            <div className="epic-land-force-archive" role="region" aria-label="确认远端 PR 已合入并强制归档清理">
+              <p className="epic-land-warning">
+                确认强制归档清理：仅移除 Flow 托管隔离工作树及本地分支 <code>{delivery.branch}</code>，<strong>不会改动主干代码或工作区</strong>。
+                请确认该母单改动已通过远端 PR 合入主干（例如 Squash 合并后主干后续提交改到同文件导致本地预检冲突）。
+              </p>
+              <div className="epic-land-inline-actions">
+                <button
+                  type="button"
+                  className="epic-autorun-btn is-archive"
+                  disabled={busy || archiving}
+                  onClick={() => void archive(true)}
+                >
+                  {archiving ? <LoaderCircle size={12} className="animate-spin"/> : <Archive size={12}/>}
+                  {archiving ? "强制归档清理中…" : "确认强制归档清理"}
+                </button>
+                <button
+                  type="button"
+                  className="epic-autorun-btn"
+                  disabled={archiving}
+                  onClick={() => setConfirmingForceArchive(false)}
+                >
+                  取消
+                </button>
+              </div>
             </div>
           )}
           {advanced && <>

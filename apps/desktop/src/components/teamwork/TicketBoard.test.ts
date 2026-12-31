@@ -6,10 +6,10 @@ import { join } from "node:path";
 import { createElement } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { TeamMemberRecord } from "@flow/shared";
+import type { EpicAutoRunRecord, EpicDeliveryState, TeamMemberRecord, WorktreeRecord } from "@flow/shared";
 import { createFlowServer, type FlowServerHandle } from "../../../../server/src/server";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
-import { COLUMN_PREFS_KEY, DEFAULT_COLUMN_PREFS, TicketBoard } from "./TicketBoard";
+import { COLUMN_PREFS_KEY, DEFAULT_COLUMN_PREFS, isCompletedEpicPendingDelivery, TicketBoard } from "./TicketBoard";
 import { DEFAULT_REJECT_REASON, TicketReview, useTicketReview } from "./TicketReview";
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a+QAAAAASUVORK5CYII=";
@@ -728,6 +728,8 @@ describe("TicketBoard E-21-T2 multi-select filters, default hide-done, epic guar
         useCase: "子单已验收但母单尚未合入",
         dependsOn: [],
         acceptance: [{ id: "a4", text: "完成", checked: true }],
+        worktreeId: "wt-e-03",
+        branch: "flow/epic-e-03",
         createdAt: now,
         updatedAt: now,
       },
@@ -736,6 +738,19 @@ describe("TicketBoard E-21-T2 multi-select filters, default hide-done, epic guar
     server.store.replaceTickets(projectId, [epicHalf, epicLanded, epicUnlanded], tickets, "ticket.loaded");
 
     const baseSnap = server.store.getSnapshot();
+    const epicUnlandedWt: WorktreeRecord = {
+      id: "wt-e-03",
+      projectId,
+      name: "epic-e-03",
+      path: join(root, "wt-e-03"),
+      branch: "flow/epic-e-03",
+      baseRef: "main",
+      baseCommit: "abc000",
+      isMainCheckout: false,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
     const epicAutoRuns = [
       {
         epicId: "E-02",
@@ -756,11 +771,14 @@ describe("TicketBoard E-21-T2 multi-select filters, default hide-done, epic guar
       {
         epicId: "E-03",
         projectId,
+        worktreeId: epicUnlandedWt.id,
+        branch: epicUnlandedWt.branch,
         status: "completed" as const,
         completedTicketIds: ["E-03-T1"],
         delivery: {
           projectId,
           epicId: "E-03",
+          worktreeId: epicUnlandedWt.id,
           status: "ready" as const,
           branch: "flow/epic-e-03",
           policy: { autoLand: false, mode: "squash" as const, cleanupWorktree: true },
@@ -799,7 +817,7 @@ describe("TicketBoard E-21-T2 multi-select filters, default hide-done, epic guar
     }
 
     useFlowStore.setState({
-      snapshot: { ...baseSnap, epicAutoRuns },
+      snapshot: { ...baseSnap, worktrees: [...baseSnap.worktrees, epicUnlandedWt], epicAutoRuns },
       connected: true,
       selectedWorktreeId: wt.id,
       activeNav: "teamwork",
@@ -1700,5 +1718,351 @@ describe("TicketBoard E-24-T1 title-prefixed kind badge, non-overlapping ID/bloc
     } finally {
       unsub();
     }
+  });
+});
+
+describe("TicketBoard E-26-T1 completed epic pending delivery & real-time inspection folding", () => {
+  it("never flags completed epics without active isolated worktrees or with live unavailable/landed/no_changes delivery as pending", () => {
+    const now = "2026-03-01T00:00:00.000Z";
+    const epic = { projectId: "proj-1", id: "E-26" };
+    const mainWt: WorktreeRecord = {
+      id: "wt-main",
+      projectId: "proj-1",
+      name: "main",
+      path: "/repo",
+      branch: "main",
+      baseRef: "main",
+      baseCommit: "aaa",
+      isMainCheckout: true,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const activeWt: WorktreeRecord = {
+      id: "wt-epic",
+      projectId: "proj-1",
+      name: "feature/E-26",
+      path: "/trees/e-26",
+      branch: "flow/feature-e-26-abc123",
+      baseRef: "main",
+      baseCommit: "aaa",
+      isMainCheckout: false,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const archivedWt: WorktreeRecord = { ...activeWt, status: "archived" };
+    const doneSibling = {
+      id: "E-26-T1",
+      epicId: "E-26",
+      projectId: "proj-1",
+      title: "历史子单",
+      priority: "P1" as const,
+      status: "done" as const,
+      useCase: "已完成",
+      dependsOn: [],
+      acceptance: [],
+      worktreeId: activeWt.id,
+      branch: activeWt.branch,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const stalePausedAutoRun: EpicAutoRunRecord = {
+      epicId: "E-26",
+      projectId: "proj-1",
+      worktreeId: activeWt.id,
+      branch: activeWt.branch,
+      status: "paused",
+      completedTicketIds: ["E-26-T1"],
+      delivery: {
+        projectId: "proj-1",
+        epicId: "E-26",
+        worktreeId: activeWt.id,
+        branch: activeWt.branch,
+        status: "conflict",
+        policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+        conflictFiles: ["a.ts"],
+      },
+      updatedAt: now,
+    };
+    const staleFailedAutoRun: EpicAutoRunRecord = {
+      ...stalePausedAutoRun,
+      status: "failed",
+      delivery: undefined,
+    };
+
+    // 1. Removed or archived worktree: never pending even with stale paused/failed/conflict autoRun
+    expect(isCompletedEpicPendingDelivery(epic, [doneSibling], stalePausedAutoRun, [mainWt], undefined)).toBe(false);
+    expect(isCompletedEpicPendingDelivery(epic, [doneSibling], staleFailedAutoRun, [mainWt], undefined)).toBe(false);
+    expect(isCompletedEpicPendingDelivery(epic, [doneSibling], stalePausedAutoRun, [mainWt, archivedWt], undefined)).toBe(false);
+
+    // 2. Active worktree + stale paused/conflict autoRun: pending before live inspect,
+    //    but live delivery returning unavailable / landed / no_changes immediately clears pending!
+    expect(isCompletedEpicPendingDelivery(epic, [doneSibling], stalePausedAutoRun, [mainWt, activeWt], undefined)).toBe(true);
+    for (const status of ["unavailable", "landed", "no_changes"] as const) {
+      const liveDelivery: EpicDeliveryState = {
+        projectId: "proj-1",
+        epicId: "E-26",
+        worktreeId: activeWt.id,
+        branch: activeWt.branch,
+        status,
+        policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+        conflictFiles: [],
+      };
+      expect(
+        isCompletedEpicPendingDelivery(epic, [doneSibling], stalePausedAutoRun, [mainWt, activeWt], undefined, liveDelivery)
+      ).toBe(false);
+    }
+
+    // 3. Live delivery returning ready/conflict with active worktree remains pending
+    const liveReady: EpicDeliveryState = {
+      projectId: "proj-1",
+      epicId: "E-26",
+      worktreeId: activeWt.id,
+      branch: activeWt.branch,
+      status: "ready",
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      conflictFiles: [],
+    };
+    expect(
+      isCompletedEpicPendingDelivery(epic, [doneSibling], staleFailedAutoRun, [mainWt, activeWt], undefined, liveReady)
+    ).toBe(true);
+  });
+
+  it("folds historical completed epics without active worktrees immediately and auto-folds epics once live inspect returns unavailable or landed", async () => {
+    const { wt, projectId } = await createProject();
+    const selfName = server.tickets.currentMemberName;
+    const now = "2026-03-01T00:00:00.000Z";
+
+    // E-10: historical all-done epic with stale failed autoRun and removed worktree -> collapsed immediately
+    const epicRemovedWt = {
+      id: "E-10",
+      projectId,
+      title: "历史无工作树母单",
+      summary: "工作树已清理但 autoRun 残留 failed",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    // E-11: all-done epic with active worktree whose live inspect returns unavailable -> auto-folds
+    const epicLiveUnavailable = {
+      id: "E-11",
+      projectId,
+      title: "实时预检无工作树母单",
+      summary: "实时预检返回 unavailable",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    // E-12: all-done epic with active worktree + stale paused/conflict autoRun whose live inspect returns landed -> auto-folds
+    const epicLiveLanded = {
+      id: "E-12",
+      projectId,
+      title: "实时预检已合入母单",
+      summary: "Squash PR 已合入主干",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    // E-13: all-done epic with active worktree whose live inspect returns ready -> remains pinned with badge
+    const epicStillPending = {
+      id: "E-13",
+      projectId,
+      title: "真正待合入母单",
+      summary: "活跃工作树确有未合入改动",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const makeDoneTicket = (id: string, epicId: string, worktreeId: string, branch: string) => ({
+      id,
+      epicId,
+      projectId,
+      title: `${epicId} 已完成子单`,
+      priority: "P1" as const,
+      status: "done" as const,
+      assignee: selfName,
+      reporter: selfName,
+      useCase: "测试已完成母单折叠逻辑",
+      dependsOn: [],
+      acceptance: [{ id: `acc-${id}`, text: "ok", checked: true }],
+      worktreeId,
+      branch,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const wt11: WorktreeRecord = {
+      id: "wt-e-11",
+      projectId,
+      name: "feature/E-11",
+      path: join(root, "wt-e-11"),
+      branch: "flow/feature-e-11-aaa111",
+      baseRef: "main",
+      baseCommit: "aaa",
+      isMainCheckout: false,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const wt12: WorktreeRecord = {
+      id: "wt-e-12",
+      projectId,
+      name: "feature/E-12",
+      path: join(root, "wt-e-12"),
+      branch: "flow/feature-e-12-bbb222",
+      baseRef: "main",
+      baseCommit: "aaa",
+      isMainCheckout: false,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const wt13: WorktreeRecord = {
+      id: "wt-e-13",
+      projectId,
+      name: "feature/E-13",
+      path: join(root, "wt-e-13"),
+      branch: "flow/feature-e-13-ccc333",
+      baseRef: "main",
+      baseCommit: "aaa",
+      isMainCheckout: false,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    server.store.replaceTickets(
+      projectId,
+      [epicRemovedWt, epicLiveUnavailable, epicLiveLanded, epicStillPending],
+      [
+        makeDoneTicket("E-10-T1", "E-10", "wt-deleted-10", "flow/feature-e-10-old"),
+        makeDoneTicket("E-11-T1", "E-11", wt11.id, wt11.branch),
+        makeDoneTicket("E-12-T1", "E-12", wt12.id, wt12.branch),
+        makeDoneTicket("E-13-T1", "E-13", wt13.id, wt13.branch),
+      ],
+      "ticket.loaded",
+    );
+
+    const epicAutoRuns: EpicAutoRunRecord[] = [
+      {
+        epicId: "E-10",
+        projectId,
+        worktreeId: "wt-deleted-10",
+        branch: "flow/feature-e-10-old",
+        status: "failed",
+        completedTicketIds: ["E-10-T1"],
+        lastError: "历史连跑失败记录",
+        updatedAt: now,
+      },
+      {
+        epicId: "E-12",
+        projectId,
+        worktreeId: wt12.id,
+        branch: wt12.branch,
+        status: "paused",
+        completedTicketIds: ["E-12-T1"],
+        delivery: {
+          projectId,
+          epicId: "E-12",
+          worktreeId: wt12.id,
+          branch: wt12.branch,
+          status: "conflict",
+          policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+          conflictFiles: ["old.ts"],
+        },
+        updatedAt: now,
+      },
+    ];
+
+    const resolvers: Record<string, (delivery: EpicDeliveryState) => void> = {};
+    const dispatchCommand = vi.fn().mockImplementation((cmd: { type: string; epicId?: string }) => {
+      if (cmd.type === "ticket.epic.delivery.inspect" && cmd.epicId) {
+        return new Promise<{ delivery: EpicDeliveryState }>(resolve => {
+          resolvers[cmd.epicId!] = delivery => resolve({ delivery });
+        });
+      }
+      return server.executeCommand(cmd as Parameters<typeof server.executeCommand>[0]);
+    });
+
+    const baseSnap = server.store.getSnapshot();
+    useFlowStore.setState({
+      snapshot: { ...baseSnap, worktrees: [...baseSnap.worktrees, wt11, wt12, wt13], epicAutoRuns },
+      connected: true,
+      selectedWorktreeId: wt.id,
+      activeNav: "teamwork",
+      refreshDiff: vi.fn(),
+      dispatchCommand,
+    });
+
+    function BoardSurface() {
+      const snap = useFlowStore(s => s.snapshot);
+      const curWt = snap.worktrees.find(w => w.id === wt.id)!;
+      return createElement(TicketBoard, {
+        wt: curWt,
+        scope: "project",
+        epics: snap.ticketEpics.filter(e => e.projectId === projectId),
+        tickets: snap.teamTickets.filter(t => t.projectId === projectId),
+        temps: [],
+      });
+    }
+
+    render(createElement(BoardSurface));
+
+    // E-10 (no active isolated worktree, stale failed autoRun) is immediately folded into 「已完成母单 (1)」
+    expect(screen.queryByText(/E-10 · 历史无工作树母单/)).toBeNull();
+    expect(screen.getByRole("button", { name: /已完成母单 \(1\)/ })).toBeTruthy();
+
+    // E-11, E-12, E-13 start visible in main list until live inspect resolves
+    expect(screen.getByText(/E-11 · 实时预检无工作树母单/)).toBeTruthy();
+    expect(screen.getByText(/E-12 · 实时预检已合入母单/)).toBeTruthy();
+    expect(screen.getByText(/E-13 · 真正待合入母单/)).toBeTruthy();
+
+    // Resolve live inspections: E-11 -> unavailable, E-12 -> landed, E-13 -> ready
+    await waitFor(() => {
+      expect(resolvers["E-11"]).toBeTypeOf("function");
+      expect(resolvers["E-12"]).toBeTypeOf("function");
+      expect(resolvers["E-13"]).toBeTypeOf("function");
+    });
+
+    resolvers["E-11"]({
+      projectId,
+      epicId: "E-11",
+      status: "unavailable",
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      conflictFiles: [],
+    });
+    resolvers["E-12"]({
+      projectId,
+      epicId: "E-12",
+      worktreeId: wt12.id,
+      branch: wt12.branch,
+      status: "landed",
+      landedSource: "squash_equivalent",
+      landedCommit: "fedcba98",
+      cleanedUp: false,
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      conflictFiles: [],
+    });
+    resolvers["E-13"]({
+      projectId,
+      epicId: "E-13",
+      worktreeId: wt13.id,
+      branch: wt13.branch,
+      status: "ready",
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      conflictFiles: [],
+    });
+
+    // E-11 & E-12 automatically drop 「未合入主分支」 and fold into 「已完成母单 (3)」; only E-13 stays pinned
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: /已完成母单 \(3\)/ })).toBeTruthy();
+    });
+    expect(screen.queryByText(/E-10 · 历史无工作树母单/)).toBeNull();
+    expect(screen.queryByText(/E-11 · 实时预检无工作树母单/)).toBeNull();
+    expect(screen.queryByText(/E-12 · 实时预检已合入母单/)).toBeNull();
+    expect(screen.getByText(/E-13 · 真正待合入母单/)).toBeTruthy();
+    expect(screen.getAllByText("未合入主分支")).toHaveLength(1);
   });
 });

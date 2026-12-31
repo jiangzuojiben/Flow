@@ -6,8 +6,8 @@ import {
 } from "lucide-react";
 import { DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND } from "@flow/shared";
 import type {
-  EpicAutoRunRecord, LocalTempTicketRecord, MergeTrainEntry, TeamMemberRecord, TeamTicketRecord, TicketEpicRecord,
-  TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
+  EpicAutoRunRecord, EpicDeliveryState, LocalTempTicketRecord, MergeTrainEntry, TeamMemberRecord, TeamTicketRecord,
+  TicketEpicRecord, TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore, type TicketScope } from "../../store/useFlowStore";
 import { flow, notice, openChat, report, show } from "../../workbench/actions";
@@ -1103,19 +1103,70 @@ function FloatingBatchBar({
   </div>;
 }
 
+function epicDeliveryCacheKey(epic: Pick<TicketEpicRecord, "projectId" | "id" | "createdAt">): string {
+  return `${epic.projectId}:${epic.id}:${epic.createdAt}`;
+}
+
 export function isCompletedEpicPendingDelivery(
   epic: Pick<TicketEpicRecord, "projectId" | "id">,
   siblings: TeamTicketRecord[],
   autoRun: EpicAutoRunRecord | undefined,
   worktrees: WorktreeRecord[],
   mergeTrains: MergeTrainEntry[] | undefined,
+  liveDelivery?: EpicDeliveryState,
 ): boolean {
-  if (autoRun?.train || mergeTrains?.some(e => e.projectId === epic.projectId && e.epicId === epic.id)) {
+  if (mergeTrains?.some(e => e.projectId === epic.projectId && e.epicId === epic.id)) {
     return true;
+  }
+
+  const wtIds = new Set<string>();
+  if (liveDelivery?.worktreeId) wtIds.add(liveDelivery.worktreeId);
+  if (autoRun?.worktreeId) wtIds.add(autoRun.worktreeId);
+  if (autoRun?.delivery?.worktreeId) wtIds.add(autoRun.delivery.worktreeId);
+  for (const t of siblings) {
+    if (t.worktreeId) wtIds.add(t.worktreeId);
+  }
+  const hasActiveIsolatedWorktree = worktrees.some(
+    w => w.projectId === epic.projectId && !w.isMainCheckout && w.status !== "archived" && wtIds.has(w.id)
+  );
+
+  // Real-time delivery inspection from EpicDeliveryControls takes precedence over stale autoRun records.
+  if (liveDelivery) {
+    if (liveDelivery.train) {
+      return true;
+    }
+    if (
+      liveDelivery.status === "landed" ||
+      liveDelivery.status === "no_changes" ||
+      liveDelivery.status === "unavailable"
+    ) {
+      return false;
+    }
+    if (
+      liveDelivery.status === "ready" ||
+      liveDelivery.status === "base_dirty" ||
+      liveDelivery.status === "conflict" ||
+      liveDelivery.status === "blocked"
+    ) {
+      return hasActiveIsolatedWorktree;
+    }
+  }
+
+  // Without an active isolated worktree, a completed epic has nothing left to land locally,
+  // even if a historical autoRun record still says paused/failed/ready.
+  if (!hasActiveIsolatedWorktree) {
+    return false;
   }
 
   const delivery = autoRun?.delivery;
   if (delivery) {
+    if (
+      delivery.status === "landed" ||
+      delivery.status === "no_changes" ||
+      delivery.status === "unavailable"
+    ) {
+      return false;
+    }
     if (
       delivery.status === "ready" ||
       delivery.status === "base_dirty" ||
@@ -1124,29 +1175,9 @@ export function isCompletedEpicPendingDelivery(
     ) {
       return true;
     }
-    if (delivery.status === "landed" || delivery.status === "no_changes" || delivery.status === "unavailable") {
-      return false;
-    }
   }
 
-  const wtIds = new Set<string>();
-  if (autoRun?.worktreeId) wtIds.add(autoRun.worktreeId);
-  for (const t of siblings) {
-    if (t.worktreeId) wtIds.add(t.worktreeId);
-  }
-  if (
-    worktrees.some(
-      w => w.projectId === epic.projectId && !w.isMainCheckout && w.status !== "archived" && wtIds.has(w.id)
-    )
-  ) {
-    return true;
-  }
-
-  if (autoRun && (autoRun.status === "running" || autoRun.status === "paused" || autoRun.status === "failed")) {
-    return true;
-  }
-
-  return false;
+  return true;
 }
 
 const GROUP_BY_OPTIONS: { value: GroupByMode; label: string }[] = [
@@ -1351,6 +1382,27 @@ export function TicketBoard({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [tempCollapsed, setTempCollapsed] = useState(false);
   const [kanbanDoneExpanded, setKanbanDoneExpanded] = useState(false);
+  const [liveDeliveriesByEpic, setLiveDeliveriesByEpic] = useState<Record<string, EpicDeliveryState>>({});
+
+  const handleEpicDeliveryChange = (epic: TicketEpicRecord, next: EpicDeliveryState) => {
+    const cacheKey = epicDeliveryCacheKey(epic);
+    setLiveDeliveriesByEpic(prev => {
+      const current = prev[cacheKey];
+      if (
+        current &&
+        current.status === next.status &&
+        current.worktreeId === next.worktreeId &&
+        current.branch === next.branch &&
+        current.cleanedUp === next.cleanedUp &&
+        current.landedCommit === next.landedCommit &&
+        current.landedSource === next.landedSource &&
+        Boolean(current.train) === Boolean(next.train)
+      ) {
+        return prev;
+      }
+      return { ...prev, [cacheKey]: next };
+    });
+  };
 
   useEffect(() => {
     const payload: StoredTicketFilters = {
@@ -1943,6 +1995,7 @@ export function TicketBoard({
         autoRunsByEpic.get(eKey),
         snap.worktrees,
         snap.mergeTrains,
+        liveDeliveriesByEpic[epicDeliveryCacheKey(epic)],
       );
       if (pendingDelivery) {
         mainEpics.push({
@@ -1968,7 +2021,7 @@ export function TicketBoard({
     return { mainEpics, completedCollapsedEpics };
   }, [
     sortedEpics, siblingsByEpic, baseMatchedTickets, filteredTickets, hidesDoneByStatus,
-    searchPenetratingDone, autoRunsByEpic, snap.worktrees, snap.mergeTrains, sortBy, sortDir, preset, hub.self,
+    searchPenetratingDone, autoRunsByEpic, liveDeliveriesByEpic, snap.worktrees, snap.mergeTrains, sortBy, sortDir, preset, hub.self,
     kindFilter.length, priorityFilter.length, assigneeFilter.length, reviewerFilter.length, reporterFilter.length,
     tagFilter.length, needle, projectNames,
   ]);
@@ -2733,6 +2786,7 @@ export function TicketBoard({
       siblings={siblings}
       autoRun={autoRunsByEpic.get(ticketKey(epic))}
       syncing={syncing}
+      onDeliveryChange={next => handleEpicDeliveryChange(epic, next)}
     />
   </>;
 
@@ -4100,6 +4154,7 @@ export function TicketBoard({
                       autoRunsByEpic.get(eKey),
                       snap.worktrees,
                       snap.mergeTrains,
+                      liveDeliveriesByEpic[epicDeliveryCacheKey(epic)],
                     );
                   });
                   if (!visibleStripEpics.length) return null;

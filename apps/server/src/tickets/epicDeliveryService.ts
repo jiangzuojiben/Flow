@@ -674,8 +674,12 @@ export class EpicDeliveryService {
     }
   }
 
-  async cleanupEpic({ projectId, epicId }: Target): Promise<EpicDeliveryState> {
-    const { snapshot, project, key, policy, previous } = this.context({ projectId, epicId });
+  async cleanupEpic({
+    projectId,
+    epicId,
+    forceRemoteMerged = false,
+  }: Target & { forceRemoteMerged?: boolean }): Promise<EpicDeliveryState> {
+    const { snapshot, project, key, policy, previous, pushed, pullRequest } = this.context({ projectId, epicId });
     if (!project.isGitRepo) throw new Error("当前项目不是 Git 仓库。");
     const { run, tickets, ids, checkouts, candidates } = this.resolveContextSource(projectId, epicId, snapshot);
     if (candidates.length > 1) {
@@ -685,7 +689,7 @@ export class EpicDeliveryService {
     if (!source) {
       if (previous?.worktreeId && ids.has(previous.worktreeId) && previous.landedCommit && previous.baseBranch &&
           await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
-        return { ...previous, policy, cleanedUp: true, cleanupError: undefined };
+        return this.withDeliveryReceipts({ ...previous, policy, cleanedUp: true, cleanupError: undefined }, pushed, pullRequest);
       }
       throw new Error("找不到母单关联的可清理隔离工作树。");
     }
@@ -741,28 +745,40 @@ export class EpicDeliveryService {
         throw new Error("隔离工作树存在未提交的本地改动，已拒绝清理。");
       }
 
-      const landed = await this.detectAlreadyLanded(project, source, base, target, from, state, policy, previous);
-      if (!landed) {
-        throw new Error("母单尚未确认合入目标分支或存在未合入本地改动，已拒绝清理。");
+      let landed: EpicDeliveryState | undefined;
+      if (!forceRemoteMerged) {
+        landed = await this.detectAlreadyLanded(project, source, base, target, from, state, policy, previous);
+        if (!landed) {
+          throw new Error("母单尚未确认合入目标分支或存在未合入本地改动，已拒绝清理。");
+        }
+      } else {
+        try {
+          landed = await this.detectAlreadyLanded(project, source, base, target, from, state, policy, previous);
+        } catch {
+          // Explicit remote-PR confirmation bypasses local conflict/divergence checks while
+          // still enforcing managed-branch, clean-tree, and exact-HEAD deletion guards.
+        }
       }
 
       await this.cleanup(project, source, from.head, { requireEpicPrefix: true });
-      const delivery: EpicDeliveryState = {
-        ...landed,
+      const delivery: EpicDeliveryState = this.withDeliveryReceipts({
+        ...(landed ?? state),
         policy,
         status: "landed",
         worktreeId: source.id,
         branch: source.branch,
         baseBranch,
         ...(base ? { baseWorktreeId: base.id } : {}),
-        baseCommit: landed.baseCommit ?? target.head,
+        baseCommit: landed?.baseCommit ?? target.head,
         headCommit: from.head,
         hasUncommittedChanges: false,
-        landedCommit: landed.landedCommit ?? target.head,
-        landedAt: landed.landedAt ?? new Date().toISOString(),
+        landedCommit: landed?.landedCommit ?? target.head,
+        landedAt: landed?.landedAt ?? new Date().toISOString(),
+        landedSource: landed?.landedSource ?? "remote_pr_confirmed",
         cleanedUp: true,
         cleanupError: undefined,
-      };
+        reason: landed?.reason ?? "已确认通过远端 PR 合入，隔离工作树与托管分支已强制归档清理（未改动主干代码）。",
+      }, pushed, pullRequest);
       this.store.appendEvent("ticket.epic.landed", key, { projectId, epicId, delivery });
       return delivery;
     } finally {

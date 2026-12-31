@@ -1052,7 +1052,7 @@ export interface EpicLandPolicy {
 export type EpicDeliveryStatus =
   | "unavailable" | "no_changes" | "ready" | "base_dirty" | "conflict" | "blocked" | "landed";
 
-export type EpicLandedSource = "local" | "squash_equivalent" | "patch_equivalent";
+export type EpicLandedSource = "local" | "squash_equivalent" | "patch_equivalent" | "remote_pr_confirmed";
 
 export type MergeTrainPhase =
   | "queued"

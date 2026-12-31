@@ -777,6 +777,10 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px;
 }
 .epic-land-inline-actions button { margin-left: 0; }
+.epic-land-force-archive {
+  margin-top: 8px; padding: 8px 10px; border-radius: 7px;
+  background: #00000030; border: 1px solid #ffd18b38;
+}
 .epic-train-steps {
   display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
   margin: 8px 0 6px; padding: 0; list-style: none;
