@@ -139,6 +139,27 @@ describe("local agent discovery and defaults", () => {
     expect(existsSync(marker)).toBe(false);
   });
 
+  it("isolates default host CLI discovery in tests while honoring explicit overrides and search dirs", async () => {
+    vi.stubEnv("FLOW_TEST_ISOLATE_HOST_CLIS", "1");
+    const isolated = await detectInstalledAgentClis(DEFAULT_AGENTS);
+    expect(isolated.filter(a => a.installed).map(a => a.providerId)).toEqual(["mock"]);
+
+    const dir = temporary();
+    const override = fakeProgram(dir, "codex");
+    const withOverride = await detectInstalledAgentClis({
+      ...DEFAULT_AGENTS,
+      profiles: { codex: { command: override } },
+    });
+    expect(withOverride.filter(a => a.installed).map(a => a.providerId)).toEqual(["codex", "mock"]);
+
+    const withExplicitDir = await detectInstalledAgentClis(DEFAULT_AGENTS, [dir]);
+    expect(withExplicitDir.filter(a => a.installed).map(a => a.providerId)).toEqual(["codex", "mock"]);
+
+    vi.stubEnv("FLOW_TEST_CLI_SEARCH_DIRS", dir);
+    const withAllowlistedDir = await detectInstalledAgentClis(DEFAULT_AGENTS);
+    expect(withAllowlistedDir.filter(a => a.installed).map(a => a.providerId)).toEqual(["codex", "mock"]);
+  });
+
   it("resolves global permissions and per-surface fallbacks without losing explicit choices", () => {
     const settings: AgentSettings = {
       ...DEFAULT_AGENTS, permission: "auto", withoutAuto: "ask", profiles: { claude: { permission: "accept-edits" } },
@@ -361,6 +382,7 @@ describe("launch settings and isolated CLI processes", () => {
       const [name] = splitAgentArgs(spec.chatCommand || spec.command);
       executables.set(id, fakeProgram(dir, name));
     }
+    vi.stubEnv("FLOW_TEST_CLI_SEARCH_DIRS", dir);
     vi.stubEnv("PATH", [dir, process.env.PATH].join(delimiter));
     vi.stubEnv("XAI_API_KEY", undefined);
     vi.stubEnv("GEMINI_HOME", dir);

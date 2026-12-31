@@ -101,6 +101,12 @@ export function commandParts(command: string) {
 }
 
 function searchDirectories() {
+  // Keep unit/integration tests deterministic across developer machines and clean CI runners.
+  if (process.env.FLOW_TEST_ISOLATE_HOST_CLIS === "1") {
+    const raw = process.env.FLOW_TEST_CLI_SEARCH_DIRS ?? "";
+    const custom = raw.split(delimiter).map(s => s.trim().replace(/^"|"$/g, "")).filter(Boolean);
+    return [...new Set(custom.filter(dir => isAbsolute(dir) && (!windows || !dir.startsWith("\\\\"))))];
+  }
   const home = homedir();
   const local = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
   const dirs = [

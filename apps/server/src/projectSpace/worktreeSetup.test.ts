@@ -245,7 +245,10 @@ describe("new formal worktrees", () => {
     expect(server.store.getSnapshot().teamTickets.every(t => t.status === "open")).toBe(true);
     await run({ type: "project.update", projectId, worktreeSetup: { commands: [first] } });
     await run({ ...auto, action: "start" });
-    await vi.waitFor(() => expect(server.store.getSnapshot().epicAutoRuns?.[0].status).toBe("completed"), { timeout: 30000 });
+    await vi.waitFor(() => expect(server.store.getSnapshot().epicAutoRuns?.[0]?.status).not.toBe("running"), { timeout: 30000 });
+    const completedRun = server.store.getSnapshot().epicAutoRuns?.[0];
+    expect(completedRun?.lastError).toBeUndefined();
+    expect(completedRun?.status).toBe("completed");
     expect(execute.mock.calls.map(([, cmd]) => cmd)).toEqual([long, first]);
     expect(sessions).toHaveBeenCalledTimes(2);
     expect(server.store.listWorktreesForProject(projectId)).toHaveLength(2);

@@ -7,6 +7,7 @@ import {
   classifyChangedFiles,
   compareSemver,
   computeNextVersion,
+  detectUiRegressionImpact,
   isPrereleaseVersion,
   isStrictVersionBumpPair,
   parseReleaseCommitSubject,
@@ -279,6 +280,34 @@ describe("PR changed file path classification", () => {
     expect(classifyChangedFiles([".github/workflows/pr-ci.yml"])).toMatchObject({
       runCode: true,
       runPackaging: true,
+    });
+  });
+
+  it("flags UI and E2E script edits with suggested regression suites without triggering on tests or server-only edits", () => {
+    expect(detectUiRegressionImpact(["apps/server/src/index.ts", "apps/desktop/src/workbench/Chat.test.ts"])).toEqual({
+      hint: false,
+      matchedCount: 0,
+      matchedFiles: [],
+      suggestedSuites: [],
+    });
+
+    expect(
+      classifyChangedFiles([
+        "apps/desktop/src/workbench/Composer.tsx",
+        "apps/desktop/src/workbench/ActivityInbox.tsx",
+        "scripts/agent-check.mjs",
+      ])
+    ).toMatchObject({
+      runCode: true,
+      runPackaging: false,
+      uiRegressionHint: true,
+      uiRegressionCount: 3,
+      uiRegressionSuites: ["core", "collab-workspaces", "agents"],
+    });
+
+    expect(detectUiRegressionImpact(["apps/desktop/src/components/EditorPane.tsx"])).toMatchObject({
+      hint: true,
+      suggestedSuites: ["editor-git"],
     });
   });
 });
