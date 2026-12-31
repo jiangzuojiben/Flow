@@ -14,6 +14,7 @@ import { isLiveDestination, openFromList, useNoticeTarget } from "./notification
 import { activityRows } from "./sessionActivity";
 import { searchRanges } from "./searchRanges";
 import { SessionHistory } from "./SessionHistory";
+import { requestFilters, type RequestStatus } from "./sessionRequests";
 import { filterSessions, sessionFilters, sessionRows, type SessionFilter, type SessionRow } from "./sessionRows";
 import { setTabAppearance } from "./tabAppearance";
 import { openBeside, providerNames, worktreeName } from "./tabs";
@@ -23,6 +24,17 @@ import "./sessionCenter.css";
 const close = () => show(null);
 const surfaceNames = { chat: "Chat", cli: "CLI", room: "群聊" };
 type Detail = Extract<Overlay, { type: "rename" | "history" }>;
+
+function resultCount(rows: SessionRow[], filter: SessionFilter) {
+  if (filter === "activity") return rows.length + " 条动态 · 最近优先";
+  const drafts = rows.filter(row => row.tab.kind === "draft").length;
+  const requests = filter === "attention" ? rows.reduce((sum, row) => sum + row.requests.length, 0) : 0;
+  return [
+    (!drafts || drafts < rows.length) && (rows.length - drafts) + " 个会话",
+    drafts > 0 && drafts + " 份独立草稿",
+    filter === "attention" && requests + " 项请求",
+  ].filter(Boolean).join(" · ");
+}
 
 function enter({ tab, wt, decision }: SessionRow, handle = false, beside?: string) {
   if (handle && decision) return openFromList(decision);
@@ -57,6 +69,7 @@ const SessionItem = memo(function SessionItem({ row, current, connected, beside,
   const rename = () => inspect({ type: "rename", tab, wtId: wt.id });
   return <article className="session-item" data-session={tab.id} data-current={current}>
     <button type="button" className="session-open" aria-label={"打开会话 " + title}
+      aria-description={[location, unread && "未读", status, row.issue !== status && row.issue].filter(Boolean).join(" · ")}
       aria-current={current ? "page" : undefined} onClick={() => enter(row)} disabled={!connected}
       title={title + "\n" + wt.path + "\n" + tab.id}
       onKeyDown={e => {
@@ -78,6 +91,7 @@ const SessionItem = memo(function SessionItem({ row, current, connected, beside,
           <small>{surfaceNames[surface]}</small>
           {row.forks > 0 && <small title={row.forks + " 个直接分叉"}><GitFork size={11}/>{row.forks}</small>}
           {hasDraft && tab.kind !== "draft" && <FilePenLine size={13} aria-label="有草稿"/>}
+          {decision && row.issue && <small className="session-issue">{row.issue}</small>}
           {!!queue && <small>{queue} 条待发</small>}
           {!open && <small>未打开</small>}
         </span>
@@ -88,14 +102,14 @@ const SessionItem = memo(function SessionItem({ row, current, connected, beside,
         <span className="truncate" title={row.subtitle}>{row.subtitle}</span>
       </span>
       <span className="session-time">
-        {!decision && <span data-tone={row.attention ? "warning" : row.running ? "running" : ""}>{status}</span>}
+        {!decision && <span data-tone={row.issue === status || status === "失败" ? "warning" : row.running ? "running" : ""}>{status}</span>}
         <time dateTime={row.updatedAt}>{relativeTime(row.updatedAt)}</time>
       </span>
     </button>
-    {row.requests.length > 1 ? <Popup label={row.requests.length + " 项待处理 · " + title} className="session-handle"
-      disabled={!connected} align="end" width={300} trigger={row.requests.length + " 项待处理"}>
+    {row.requests.length > 1 ? <Popup label={row.requests.length + " 项请求 · " + title} className="session-handle"
+      disabled={!connected} align="end" width={300} trigger={row.requests.length + " 项请求"}>
       {row.requests.map(({ target, text, status }, index) =>
-        <Action key={target.kind + target.id} onClick={() => openFromList(target)} title={text}>
+        <Action key={target.kind + target.id} disabled={!connected} onClick={() => openFromList(target)} title={text}>
           {index + 1} · {status} · {text}
         </Action>)}
     </Popup> : decision && <button type="button" className="session-handle" disabled={!connected}
@@ -146,6 +160,8 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
   const [agent, setAgent] = useState<string>(saved?.agent ?? provider ?? "");
   const [surface, setSurface] = useState(saved?.surface ?? "");
   const [filter, setFilter] = useState<SessionFilter>(saved?.filter ?? "all");
+  const [requestStatus, setRequestStatus] = useState<RequestStatus | undefined>(
+    saved?.filter === "attention" ? saved.requestStatus : undefined);
   const [detail, inspect] = useState<Detail>();
   const [copyStatus, setCopyStatus] = useState("");
   useEffect(() => {
@@ -189,26 +205,26 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
   const providers = new Set(rows.map(r => r.providerId).filter(id => !!id));
   if (provider) providers.add(provider);
   if (agent) providers.add(agent as AgentProviderId);
-  const buckets = useMemo(() => filterSessions(scoped, query, projectId, agent, surface, tree),
-    [scoped, query, projectId, tree, agent, surface]);
+  const buckets = useMemo(() => filterSessions(scoped, query, projectId, agent, surface, tree, requestStatus),
+    [scoped, query, projectId, tree, agent, surface, requestStatus]);
   const activity = useNoticeTarget(s => s.activity);
   const timeline = useMemo(() => activityRows(buckets.all, activity), [buckets.all, activity]);
   const results = filter === "activity" ? timeline : buckets[filter];
   const visibleUnread = results.filter(r => r.unread);
   const reset = useCallback(() => {
-    setQuery(""); setAgent(""); setSurface(""); setScope(""); setFilter("all");
+    setQuery(""); setAgent(""); setSurface(""); setScope(""); setFilter("all"); setRequestStatus(undefined);
     input.current?.focus();
   }, []);
   const openForks = useCallback((id: string) => {
     reset();
     setScope("fork:" + id);
   }, [reset]);
-  useEffect(() => { list.current?.scrollTo(0, 0); }, [query, agent, scope, surface, filter]);
+  useEffect(() => { list.current?.scrollTo(0, 0); }, [query, agent, scope, surface, filter, requestStatus]);
   const searchHistory = (all: boolean) => {
     if (!all && expired) return;
     const range = family ? "wt:" + family.wt.id : scope;
     show({ type: "search", scope: "chats", query, range: all ? "" : range,
-      center: { type: "sessionCenter", provider, worktreeId, saved: { query, scope, agent, surface, filter } } });
+      center: { type: "sessionCenter", provider, worktreeId, saved: { query, scope, agent, surface, filter, requestStatus } } });
   };
   const onKey = (e: KeyboardEvent) => {
     if (inputMethodActive(e.nativeEvent) || e.defaultPrevented || (e.target as Element).closest(".popup")) return;
@@ -266,10 +282,24 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
         </select>
       </div>
       <div className="session-filters" role="group" aria-label="按状态筛选会话">
-        {(Object.keys(sessionFilters) as SessionFilter[]).map(key =>
-          <button type="button" key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}>
-            {sessionFilters[key]} <span>{key === "activity" ? timeline.length : buckets[key].length}</span>
-          </button>)}
+        {(Object.keys(sessionFilters) as SessionFilter[]).map(key => {
+          const items = key === "activity" ? timeline : buckets[key];
+          return <button type="button" key={key} aria-pressed={filter === key}
+            title={resultCount(items, key)} onClick={() => { setFilter(key); setRequestStatus(undefined); }}>
+            {sessionFilters[key]} <span>{items.length}{key === "attention" && " 个会话"}</span>
+          </button>;
+        })}
+        {filter === "attention" && <div className="session-request-filter">
+          <select aria-label="按请求类型筛选" value={requestStatus ?? ""}
+            onChange={e => setRequestStatus(requestFilters.find(([, label]) => label === e.target.value)?.[1])}>
+            <option value="">全部请求</option>
+            {requestFilters.map(([key, label]) => <option key={key} value={label}>{label}</option>)}
+          </select>
+          {requestStatus && <IconButton label="清除请求类型筛选" onClick={() => {
+            setRequestStatus(undefined);
+            input.current?.focus();
+          }}><X/></IconButton>}
+        </div>}
         <div className="spacer"/>
         {visibleUnread.length > 0 && <button type="button" onClick={() => markSessionsRead(visibleUnread.map(r => r.tab.id))}>
           <CheckCheck size={14}/>结果标为已读
@@ -280,7 +310,11 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
           connected={connected} beside={beside(row)} parent={row.parentId ? byId.get(row.parentId) : undefined} onForks={openForks} copyId={copyId}/>)}
         {!results.length && <div className="session-empty">
           <MessagesSquare size={26}/>
-          {expired || rows.length ? <>{expired ? "筛选范围已移除" : "没有符合条件的会话"}<button className="secondary" onClick={reset}>清除筛选</button></> :
+          {expired || rows.length || filter !== "all" ? <>{expired ? "筛选范围已移除" : "没有符合条件的会话"}
+            {scope && <button type="button" className="secondary" onClick={() => {
+              setScope(""); input.current?.focus();
+            }}>查看全部项目</button>}
+            <button type="button" className="secondary" onClick={reset}>清除筛选</button></> :
             <>暂无会话<button className="secondary" disabled={!connected} onClick={() => {
               close();
               if (tree) flow().selectWorktree(tree);
@@ -289,7 +323,7 @@ export default function SessionCenter({ provider, worktreeId, saved, Editor }: {
         </div>}
       </div>
       <footer>
-        <span role="status">{copyStatus || (connected ? results.length + (filter === "activity" ? " 项活动 · 最近优先" : " 个会话") : "正在重连…")}</span>
+        <span role="status">{copyStatus || (connected ? resultCount(results, filter) : "正在重连…")}</span>
         <span>↑ ↓ 选择　Enter 打开{results.some(r => r.tab.kind !== "room") && "　F2 重命名"}{results.some(beside) && "　Alt Enter 并排"}</span>
         <div className="spacer"/>
         <button type="button" disabled={expired} title="按项目或工作区搜索" onClick={() => searchHistory(false)}>

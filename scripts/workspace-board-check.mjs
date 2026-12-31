@@ -74,12 +74,17 @@ await withDesktopHarness({ failureName: "workspace-board-failure" }, async ctx =
   await press("Escape");
   await board.getByLabel("看板项目").selectOption(folder.project.id);
   assert.equal(await board.locator(".wb-card").count(), 1);
-  await filter("待审批").click();
+  await filter("待回应").click();
   await board.getByText("没有匹配的工作区").waitFor();
   await board.getByRole("button", { name: "清除筛选" }).click();
   await filter("待审批").click();
+  await board.getByText("没有匹配的工作区").waitFor();
+  await filter("待回应").click();
+  await board.getByText("1 个工作区 · 1 项请求").waitFor();
+  await filter("待决策").click();
   await stage(first, "in-review");
   assert.equal(await board.locator(".wb-card").count(), 1);
+  assert.equal(await card(first).locator(".wb-decision").textContent(), "待决策");
   await filter("全部").click();
 
   await card(first).locator(".wb-open").dragTo(lane("completed"));

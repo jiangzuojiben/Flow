@@ -134,7 +134,11 @@ try {
   await choose("分组和排序", "menuitemradio", "按状态分组");
   await choose("筛选工作区", "menuitemradio", "仅看未读");
   await order(first);
+  await choose("筛选工作区", "menuitemradio", "仅看待回应");
+  await order(first);
   await choose("筛选工作区", "menuitemradio", "仅看待审批");
+  await order();
+  await choose("筛选工作区", "menuitemradio", "仅看待决策");
   await order(first);
   await choose("筛选工作区", "menuitemcheckbox", "Alpha");
   await page.getByText("没有匹配的工作区").waitFor();

@@ -4,7 +4,8 @@ import type {
   WorkspaceStage, WorktreeRecord,
 } from "@flow/shared";
 import type { ConversationNotice } from "../types/desktop";
-import { sessionRequests, type SessionRequest } from "./sessionRequests";
+import { isRequestFilter, requestLabels, sessionRequests, type RequestFilter, type SessionRequest } from "./sessionRequests";
+import { sessionIssueLookup, type SessionIssue } from "./sessionRows";
 
 export const stageLabels: Record<WorkspaceStage, string> = {
   todo: "待办", "in-progress": "进行中", "in-review": "评审中", completed: "已完成",
@@ -14,7 +15,7 @@ export const stageGroups = workspaceStages.map(stage => ({ id: "stage:" + stage,
 export type WorkspaceView = {
   projectIds: string[];
   hideDefaultBranch: boolean;
-  status: "all" | "unread" | "pending" | "running" | "followUp";
+  status: "all" | "unread" | "pending" | "exception" | "running" | "followUp" | RequestFilter;
   groupBy: "project" | "status" | "stage" | "none";
   sortBy: "default" | "recent";
 };
@@ -28,14 +29,15 @@ export function readWorkspaceView(saved?: Partial<WorkspaceView>): WorkspaceView
     projectIds: Array.isArray(saved?.projectIds) ? [...new Set(saved.projectIds.filter(id => typeof id === "string"))] : [],
     hideDefaultBranch: saved?.hideDefaultBranch === true,
     status: saved?.status === "unread" || saved?.status === "pending" || saved?.status === "running" ||
-      saved?.status === "followUp" ? saved.status : "all",
+      saved?.status === "followUp" || saved?.status === "exception" || isRequestFilter(saved?.status) ? saved.status : "all",
     groupBy: saved?.groupBy === "status" || saved?.groupBy === "stage" || saved?.groupBy === "none" ? saved.groupBy : "project",
     sortBy: saved?.sortBy === "recent" ? "recent" : "default",
   };
 }
 
 export const statusGroups = [
-  { id: "status:pending", label: "待审批" },
+  { id: "status:pending", label: "待回应" },
+  { id: "status:exception", label: "异常" },
   { id: "status:unread", label: "未读" },
   { id: "status:other", label: "其他" },
 ];
@@ -57,6 +59,8 @@ export type WorkspaceItem = {
   runningCount: number;
   runningBreakdown: RunningBreakdown;
   failed: boolean;
+  issues: Map<string, SessionIssue>;
+  readonly exception: boolean;
   requests: SessionRequest[];
   decision?: ConversationNotice;
   unread: boolean;
@@ -65,6 +69,11 @@ export type WorkspaceItem = {
   followUp: boolean;
   activity: number;
 };
+
+export function matchesWorkspace(row: WorkspaceItem, status: WorkspaceView["status"] | "pinned") {
+  if (isRequestFilter(status)) return row.requests.some(request => request.status === requestLabels[status]);
+  return status === "all" || row[status];
+}
 
 export function formatRunningSummary(count: number, breakdown: RunningBreakdown) {
   const parts = [
@@ -99,6 +108,7 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
   const pins = new Set(pinned);
   const messages = new Set(unread);
   const requests = sessionRequests(snap);
+  const issueFor = sessionIssueLookup(snap);
   const waiting = new Set<string>();
   const projects = new Map(snap.projects.map(project => [project.id, project]));
   const items = new Map<string, WorkspaceItem>();
@@ -111,7 +121,8 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
       get decision() { return this.requests[0]?.target; },
       runningCount: 0, followUp: false,
       runningBreakdown: { sessions: 0, rooms: 0, pipelines: 0, epics: 0 },
-      failed: false,
+      failed: false, issues: new Map(),
+      get exception() { return this.failed || this.issues.size > 0; },
       get running() { return this.runningCount > 0; },
       activity: timestamp(wt.updatedAt) || timestamp(wt.createdAt),
     });
@@ -134,12 +145,13 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     if (!row) continue;
     row.sessions.push(session);
     row.unread ||= messages.has(session.id);
+    const issue = issueFor(session, waiting.has(session.id));
+    if (issue) row.issues.set(session.id, issue);
+    if (session.status === "error") row.failed = true;
     if (waiting.has(session.id)) continue;
-    if (session.status === "running") {
+    if (session.status === "running" && session.surface !== "cli") {
       row.runningCount++;
       row.runningBreakdown.sessions++;
-    } else if (session.status === "error") {
-      row.failed = true;
     }
   }
   for (const room of snap.teamRooms ?? []) {
@@ -154,6 +166,7 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
   }
   for (const pipeline of snap.teamPipelines ?? []) {
     const row = addActivity("teamwork", pipeline);
+    if (row && pipeline.status === "failed") row.failed = true;
     if (row && pipeline.status === "running") {
       row.runningCount++;
       row.runningBreakdown.pipelines++;
@@ -178,6 +191,9 @@ function workspaceItems(snap: ListSnapshot, pinned: string[], unread: string[]) 
     if (!row) continue;
     row.activity = Math.max(row.activity, timestamp(terminal.createdAt));
     if (!terminal.linkedAgentSessionId) row.terminals.push(terminal);
+  }
+  for (const row of items.values()) {
+    if (row.requests.length > 1) row.requests.sort((a, b) => a.order - b.order);
   }
   return items;
 }
@@ -206,10 +222,10 @@ export function workspaceGroups(snap: ListSnapshot, prefs: ListPrefs, unread: st
     row.followUp = followUp.has(wt.id);
     if (restrictProjects && !projectIds.has(project.id)) continue;
     if (view.hideDefaultBranch && project.isGitRepo && project.defaultBranch && wt.branch === project.defaultBranch) continue;
-    if (view.status !== "all" && !row[view.status]) continue;
+    if (!matchesWorkspace(row, view.status)) continue;
     const id = view.groupBy === "project" ? project.id : view.groupBy === "none" ? "projects" :
       view.groupBy === "stage" ? "stage:" + (wt.stage ?? defaultWorkspaceStage) :
-      row.pending ? "status:pending" : row.unread ? "status:unread" : "status:other";
+      row.pending ? "status:pending" : row.exception ? "status:exception" : row.unread ? "status:unread" : "status:other";
     groups.get(id)!.rows.push(row);
   }
   const result = [...groups.values()].filter(g => g.rows.length);

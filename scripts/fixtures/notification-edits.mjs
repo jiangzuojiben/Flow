@@ -9,7 +9,7 @@ export async function checkNotificationEdits({ page, server, first, session, cli
   const button = name => page.getByRole("button", { name, exact: true });
   const activity = async () => {
     if (!await page.locator(".activity-inbox").isVisible()) {
-      await page.getByRole("button", { name: /^活动 · .*项待处理/ }).click();
+      await page.getByRole("button", { name: /^活动 · .*项待回应/ }).click();
     }
     await page.locator(".activity-inbox").waitFor();
   };
@@ -165,9 +165,9 @@ export async function checkNotificationEdits({ page, server, first, session, cli
   // A click during disconnection must protect the form edited AFTER the
   // click, even if the WebSocket has opened before the snapshot arrives.
   const stale = await alert("智能体正在等待回答", () => setRequests([question("withdrawn-question")]));
-  await button("1 项待处理").waitFor();
+  await button("1 项待回答").waitFor();
   setRequests([]);
-  await button("1 项待处理").waitFor({ state: "hidden" });
+  await button("1 项待回答").waitFor({ state: "hidden" });
   const delayed = await completed(session);
   await offline();
   await delayed();

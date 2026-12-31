@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react";
+import type { WorktreeRecord } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { readError } from "./editorFile";
 
@@ -17,23 +18,26 @@ export function useFileOpen(id: string | undefined, query: string, scope?: strin
     return cancel;
   }, [id, query, scope, wt?.path, wt?.branch]);
 
-  const open = async (path: string, success: () => void) => {
-    if (!id || !wt) return;
+  const open = async (path: string, success: () => void, recentTree?: WorktreeRecord) => {
+    const target = recentTree ?? wt;
+    if (!target) return;
     cancel();
     const controller = pending.current = new AbortController();
     const { signal } = controller;
-    const { serverUrl, dispatchCommand } = useFlowStore.getState();
+    const { serverUrl, dispatchCommand, selectedWorktreeId } = useFlowStore.getState();
+    // A recent tab can belong to another checkout. Stay in the source until the check succeeds.
+    const origin = recentTree ? selectedWorktreeId : id;
     const current = () => {
       const state = useFlowStore.getState();
-      const active = state.snapshot.worktrees.find(w => w.id === state.selectedWorktreeId);
-      return !signal.aborted && state.serverUrl === serverUrl && active?.id === id &&
-        active.path === wt.path && active.branch === wt.branch;
+      const tree = state.snapshot.worktrees.find(w => w.id === target.id);
+      return !signal.aborted && state.serverUrl === serverUrl && state.selectedWorktreeId === origin &&
+        tree && tree.projectId === target.projectId && tree.path === target.path && tree.branch === target.branch;
     };
     set({ path });
     try {
-      await dispatchCommand({ type: "files.checkOpen", worktreeId: id, path }, signal);
+      await dispatchCommand({ type: "files.checkOpen", worktreeId: target.id, path }, signal);
     } catch (error) {
-      if (current()) set({ path, error: readError(error), retry: () => void open(path, success) });
+      if (current()) set({ path, error: readError(error), retry: () => void open(path, success, recentTree) });
       return;
     }
     if (current()) success();

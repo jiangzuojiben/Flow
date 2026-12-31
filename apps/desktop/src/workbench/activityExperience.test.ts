@@ -11,6 +11,7 @@ import { useBuffers, useDesk } from "./desk";
 import { Features } from "./Features";
 import { openFromList, useDesktopNotifications, useNoticeTarget } from "./notifications";
 import { clearRevealHighlight } from "./revealHighlight";
+import { Search } from "./Search";
 import SessionCenter from "./SessionCenter";
 import { Rail, Sidebar } from "./Sidebar";
 import { emptyLayout, openTab } from "./tabs";
@@ -96,7 +97,7 @@ it("merges by session, orders by event time, revalidates requests and returns to
   const events = [event(4), event(3, "session.turn.failed"), event(2), event(1, "session.turn.completed", "sb")];
   update({ recentEvents: events, agentApprovals: [approval] });
   render(createElement(SessionCenter, { Editor: editor }));
-  click("需要我");
+  click("近期动态");
   const rows = () => [...document.querySelectorAll<HTMLElement>(".session-item")];
   expect(rows().map(r => r.dataset.session)).toEqual(["sa", "sb"]);
   expect(within(rows()[0]).getByText("待审批")).toBeTruthy();
@@ -117,6 +118,89 @@ it("merges by session, orders by event time, revalidates requests and returns to
   expect(useDesk.getState().layouts.wa.groups[0].active).toBe("sa");
 });
 
+it("keeps the exact request and checkout through history, clear, scope removal and marking results read", () => {
+  const question = { ...approval, id: "second", questions: [{ header: "", question: "确认发布？", multiple: false, options: [] }] };
+  update({ agentApprovals: [approval, question, { ...approval, id: "elsewhere", sessionId: "sb" }] });
+  useActivity.setState({ unread: ["sa", "sb"] });
+  const saved = { scope: "wt:wa", query: "", agent: "", surface: "", filter: "attention" as const, requestStatus: "待回答" as const };
+  useOverlay.setState({ overlay: { type: "sessionCenter", saved } });
+  function CenterOrHistory() {
+    const overlay = useOverlay(s => s.overlay);
+    if (overlay?.type === "search") return createElement(Search, { ...overlay, initialQuery: overlay.query });
+    return overlay?.type === "sessionCenter" ? createElement(SessionCenter, { ...overlay, Editor: editor }) : null;
+  }
+  render(createElement(CenterOrHistory));
+  const scope = () => screen.getByLabelText("按项目筛选会话") as HTMLSelectElement;
+  const type = () => screen.getByLabelText("按请求类型筛选") as HTMLSelectElement;
+  const rows = () => [...document.querySelectorAll<HTMLElement>(".session-item")];
+  expect(rows().map(row => row.dataset.session)).toEqual(["sa"]);
+  expect(within(rows()[0]).getByText("确认发布？")).toBeTruthy();
+  expect(within(rows()[0]).getByRole("button", { name: /^待回答/ })).toBeTruthy();
+  expect(screen.getByText("1 个会话 · 1 项请求")).toBeTruthy();
+  click("在当前范围搜历史");
+  expect(useOverlay.getState().overlay).toMatchObject({ type: "search", range: "wt:wa", center: { saved } });
+  fireEvent.keyDown(screen.getByLabelText("搜索内容"), { key: "Escape" });
+  expect(type().value).toBe("待回答");
+  expect(scope().value).toBe("wt:wa");
+  click("结果标为已读");
+  expect(useActivity.getState().unread).toEqual(["sb"]);
+  menu("清除请求类型筛选");
+  expect(type().value).toBe("");
+  expect(scope().value).toBe("wt:wa");
+  expect(screen.getByText("1 个会话 · 2 项请求")).toBeTruthy();
+  fireEvent.change(type(), { target: { value: "待回答" } });
+  fireEvent.change(scope(), { target: { value: "wt:wb" } });
+  expect(rows()).toEqual([]);
+  expect(screen.queryByText("结果标为已读")).toBeNull();
+  update({ worktrees: mock(["a"]).worktrees });
+  expect((screen.getByText("在当前范围搜历史") as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.queryByText("结果标为已读")).toBeNull();
+  click("查看全部项目");
+  expect(type().value).toBe("待回答");
+  expect(scope().value).toBe("");
+  expect(useNoticeTarget.getState().target).toBeUndefined();
+  fireEvent.click(within(rows()[0]).getByRole("button", { name: /^待回答/ }));
+  expect(useNoticeTarget.getState().target).toMatchObject({ id: "second", kind: "question", sessionId: "sa" });
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
+});
+
+it.each(["unread", "hasDraft"] as const)("keeps saved %s scoped and ignores a stray request subtype", filter => {
+  useBuffers.getState().setPrompt("sa", { text: "草稿", attachments: [] });
+  useBuffers.getState().setPrompt("sb", { text: "其他项目", attachments: [] });
+  useActivity.setState({ unread: ["sa", "sb"] });
+  render(createElement(SessionCenter, { Editor: editor, saved: {
+    scope: "a", query: "", agent: "", surface: "", filter, requestStatus: "待决策",
+  } }));
+  expect(screen.queryByLabelText("按请求类型筛选")).toBeNull();
+  expect(document.querySelectorAll(".session-item")).toHaveLength(1);
+  expect(document.querySelector('[data-session="sa"]')).toBeTruthy();
+  click("待回应");
+  expect((screen.getByLabelText("按请求类型筛选") as HTMLSelectElement).value).toBe("");
+  expect(screen.getByText("0 个会话 · 0 项请求")).toBeTruthy();
+});
+
+it("keeps completed activity chronological and current exceptions separate from requests", () => {
+  const snap = mock(["a", "b", "c", "d"]);
+  const [a, b, c, d] = snap.agentSessions;
+  update({ ...snap, agentSessions: [a, b, { ...c, status: "error" }, { ...d, surface: "cli" }],
+    recentEvents: [event(60_000, "session.turn.completed", "sb")], agentApprovals: [approval] });
+  render(createElement(SessionCenter, { Editor: editor }));
+  const ids = () => [...document.querySelectorAll<HTMLElement>(".session-item")].map(r => r.dataset.session);
+  click("待回应");
+  expect(ids()).toEqual(["sa"]);
+  click("异常");
+  expect(ids().sort()).toEqual(["sc", "sd"]);
+  click("近期动态");
+  expect(ids()[0]).toBe("sb");
+  expect(screen.getByText("已完成")).toBeTruthy();
+  expect(screen.getByText("失败")).toBeTruthy();
+  update({ agentApprovals: [] });
+  expect(screen.getByText("已处理或撤回")).toBeTruthy();
+  click("待回应");
+  expect(ids()).toEqual([]);
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
+});
+
 it("keeps hidden drafts and approval access while new projects appear", () => {
   const layout = openTab(emptyLayout(), { id: "sa", kind: "session", pinned: true });
   useDesk.setState({ layouts: { wa: layout } });
@@ -126,7 +210,7 @@ it("keeps hidden drafts and approval access while new projects appear", () => {
   menu("a 的项目操作");
   click("在侧栏隐藏项目");
   expect(screen.queryByLabelText("a 的项目操作")).toBeNull();
-  click("1 项待处理");
+  click("待回应 · 1 项请求");
   expect(useFlowStore.getState().activeNav).toBe("workspace");
   expect(useDesk.getState().prefs.sidebarBody).toBe("activity");
   expect(screen.getByLabelText("活动收件箱")).toBeTruthy();
@@ -149,7 +233,7 @@ it("expires a canceled gate even with no new event sequence and validates split 
   useDesk.setState({ layouts: { wb: openTab(emptyLayout(), { id: "draft:test", kind: "draft",
     policy: "plan_readonly", providerId: "mock" }) } });
   render(createElement(SessionCenter, { Editor: editor }));
-  click("需要我");
+  click("近期动态");
   expect(screen.getByText("待决策")).toBeTruthy();
   update({ decisionGates: [{ ...gate, status: "canceled" }] });
   expect(screen.getByText("已撤回")).toBeTruthy();
@@ -169,7 +253,7 @@ it("reconstructs a dispatch task on its own checkout without merging unrelated m
   update({ dispatches: [{ projectId: "a", worktreeId: "parent", id: "run", title: "检查",
     updatedAt: new Date().toISOString(), state: "failed", revision: 4, tasks: [task, { ...task, sessionId: "sb" }] }] });
   render(createElement(SessionCenter, { Editor: editor }));
-  click("需要我");
+  click("近期动态");
   expect(document.querySelectorAll(".session-item")).toHaveLength(1);
   expect(screen.getByText("失败")).toBeTruthy();
   update({ recentEvents: [event(1)], agentApprovals: [approval] });
@@ -179,6 +263,27 @@ it("reconstructs a dispatch task on its own checkout without merging unrelated m
   expect(screen.getByText("已完成")).toBeTruthy();
   update({ agentSessions: mock(["b"]).agentSessions });
   expect(document.querySelectorAll(".session-item")).toHaveLength(0);
+});
+
+it("exposes request subtypes and exceptions as distinct workspace choices without navigating", () => {
+  const [a, b] = mock(["a", "b"]).agentSessions;
+  const question = { ...approval, id: "ask", questions: [{ header: "", question: "再核对？", multiple: false, options: [] }] };
+  update({ agentSessions: [a, { ...b, status: "error" }], agentApprovals: [approval, question] });
+  render(createElement(Sidebar));
+  menu("筛选工作区");
+  const visible = (name: string) => {
+    const option = screen.getByRole("menuitemradio", { name });
+    fireEvent.click(option);
+    expect(option.getAttribute("aria-checked")).toBe("true");
+    return [...document.querySelectorAll<HTMLElement>(".wt-top")].map(row => row.dataset.worktree);
+  };
+  expect(visible("仅看待回应")).toEqual(["wa"]);
+  expect(visible("仅看待决策")).toEqual([]);
+  expect(visible("仅看待审批")).toEqual(["wa"]);
+  expect(visible("仅看待回答")).toEqual(["wa"]);
+  expect(visible("仅看异常")).toEqual(["wb"]);
+  expect(useFlowStore.getState().selectedWorktreeId).toBe("wb");
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
 });
 
 it("restores board filters only when opted in, forgets text and clears expired projects", () => {
@@ -204,7 +309,7 @@ it("restores board filters only when opted in, forgets text and clears expired p
   expect(document.querySelectorAll(".wb-card")).toHaveLength(2);
   expect(useDesk.getState().prefs.savedBoard).toEqual({ project: "", filter: "all" });
   fireEvent.change(project(), { target: { value: "b" } });
-  click("待审批");
+  click("待回应");
   update(mock(["a"]));
   expect(project().value).toBe("");
   expect(document.querySelectorAll(".wb-card")).toHaveLength(1);
@@ -234,17 +339,22 @@ it("toggles Orca-style sidebar Activity Inbox from the rail and supports filters
   fireEvent.click(activityBtn());
   expect(useDesk.getState().prefs.leftOpen).toBe(true);
 
-  // Unread-only toggle keeps opened row visible until toggled off
-  fireEvent.click(screen.getByRole("button", { name: "仅看未读" }));
+  // A read row stays in place without contributing to the unread + to-do count.
+  fireEvent.click(screen.getByRole("button", { name: "未读与待办" }));
   expect(useDesk.getState().prefs.activityUnreadOnly).toBe(true);
+  expect(screen.getByLabelText("共 2 条活动")).toBeTruthy();
+  expect(screen.getByText("待回应 · 1 项请求")).toBeTruthy();
   const unreadRow = document.querySelector('[data-activity-key="session:sb"]')!;
   expect(unreadRow).toBeTruthy();
   fireEvent.click(within(unreadRow as HTMLElement).getByRole("button", { name: /同名会话/ }));
   expect(useActivity.getState().unread).not.toContain("sb");
   expect(document.querySelector('[data-activity-key="session:sb"]')).toBeTruthy();
+  expect(screen.getByText("已读暂留")).toBeTruthy();
+  expect(screen.getByLabelText("共 1 条活动")).toBeTruthy();
+  expect(screen.getByText("待回应 · 1 项请求")).toBeTruthy();
 
   // Search filters list and bulk clear dismisses read news
-  fireEvent.click(screen.getByRole("button", { name: "仅看未读" }));
+  fireEvent.click(screen.getByRole("button", { name: "未读与待办" }));
   fireEvent.click(screen.getByLabelText("选择活动条目"));
   expect(screen.getByText(/已选 \d+ 项/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "清除" }));
@@ -264,7 +374,7 @@ it("shows one identifiable task per chat, even for three identical questions in 
   render(createElement(ActivityInbox));
   const list = () => screen.getAllByRole("listitem");
   expect(list()).toHaveLength(3);
-  expect(screen.getByText("待办 3")).toBeTruthy();
+  expect(screen.getByText("待回应 · 3 项请求")).toBeTruthy();
   expect(new Set(list().map(r => r.textContent)).size).toBe(3);
   for (const row of list()) {
     expect(row.textContent).toContain("需要检查哪些部分？");
@@ -281,7 +391,7 @@ it("shows one identifiable task per chat, even for three identical questions in 
   expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
   update({ agentApprovals: [requests[0], requests[2]] });
   expect(list()).toHaveLength(2);
-  expect(screen.getByText("待办 2")).toBeTruthy();
+  expect(screen.getByText("待回应 · 2 项请求")).toBeTruthy();
   expect(screen.queryByText(/检查支付/)).toBeNull();
   act(() => useDesk.getState().configure({ activityStatusFilter: "all" }));
   expect(list()).toHaveLength(3);
@@ -312,12 +422,48 @@ it("can filter and navigate every request in a merged row without resolving it o
   inbox.unmount();
   render(createElement(SessionCenter, { Editor: editor }));
   fireEvent.change(screen.getByLabelText("搜索会话"), { target: { value: "再查支付" } });
-  fireEvent.click(screen.getByRole("button", { name: /3 项待处理/ }));
+  fireEvent.click(screen.getByRole("button", { name: /3 项请求/ }));
   fireEvent.click(screen.getByRole("menuitem", { name: /再查支付/ }));
   expect(useNoticeTarget.getState().target?.id).toBe("second");
   expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
   update({ agentApprovals: [approval] });
   expect(screen.queryByText("再查支付吗？")).toBeNull();
+});
+
+it("counts requests once, preserves an inline decision note and never answers on filter changes", () => {
+  const gate = { id: "scope-gate", sourceType: "session" as const, sourceId: "sa", projectId: "a", status: "needs_you" as const,
+    title: "复核范围", question: "发布吗？", options: [{ id: "yes", label: "允许发布" }], createdAt: new Date().toISOString() };
+  const [a, b] = mock(["a", "b"]).agentSessions;
+  update({ agentSessions: [a, { ...b, surface: "cli" }], agentApprovals: [approval], decisionGates: [gate] });
+  useActivity.setState({ unread: ["sa"] });
+  render(createElement(ActivityInbox));
+  const selectStatus = (name: string) => {
+    menu("按状态筛选");
+    fireEvent.click(screen.getByRole("menuitem", { name }));
+  };
+  click("未读与待办");
+  expect(screen.getAllByRole("listitem")).toHaveLength(1);
+  expect(screen.getByText("待回应 · 2 项请求")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /复核范围/ }));
+  const note = () => screen.getByLabelText("决定说明（可选）") as HTMLTextAreaElement;
+  fireEvent.change(note(), { target: { value: "先保留说明" } });
+  selectStatus("待审批");
+  expect(screen.queryByRole("region")).toBeNull();
+  expect(screen.getByText("待回应 · 1 项请求")).toBeTruthy();
+  selectStatus("待回答");
+  expect(screen.queryAllByRole("listitem")).toHaveLength(0);
+  selectStatus("待决策");
+  expect(note().value).toBe("先保留说明");
+  expect(screen.getByText("待回应 · 1 项请求")).toBeTruthy();
+  selectStatus("待回应");
+  menu("全部标为已读");
+  expect(screen.getByLabelText("共 1 条活动")).toBeTruthy();
+  expect(screen.getByText("待回应 · 2 项请求")).toBeTruthy();
+  click("未读与待办");
+  selectStatus("异常");
+  expect(screen.getByRole("listitem").textContent).toContain("CLI 离线");
+  expect(screen.queryByText(/项请求/)).toBeNull();
+  expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
 });
 
 it("keeps full-page TeamWork inbox conversations unique and preserves the processed gate view", () => {
@@ -333,7 +479,7 @@ it("keeps full-page TeamWork inbox conversations unique and preserves the proces
   click("全部");
   expect(screen.getByText("已撤回")).toBeTruthy();
   expect(document.querySelectorAll(".inbox .activity-row")).toHaveLength(1);
-  fireEvent.click(screen.getByRole("button", { name: /#sa .*2 项待处理/ }));
+  fireEvent.click(screen.getByRole("button", { name: /#sa .*2 项待回应/ }));
   fireEvent.click(screen.getByRole("menuitem", { name: /检查支付/ }));
   expect(useNoticeTarget.getState().target?.id).toBe("another");
   expect(useFlowStore.getState().dispatchCommand).not.toHaveBeenCalled();
@@ -345,7 +491,19 @@ it("lists every question from the same running session on the board in arrival o
   update({ agentSessions: [running], agentApprovals: [approval, question] });
   render(createElement(WorkspaceBoard, { Editor: editor }));
   expect(screen.queryByLabelText("会话运行中")).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /2 项待处理/ }));
+  click("待回应");
+  expect(screen.getByRole("status").textContent).toBe("1 个工作区 · 2 项请求");
+  const filters = within(screen.getByRole("group", { name: "看板筛选" }));
+  fireEvent.click(filters.getByRole("button", { name: "待回答" }));
+  expect(screen.getByRole("status").textContent).toBe("1 个工作区 · 1 项请求");
+  expect(document.querySelector(".wb-decision")?.textContent).toBe("待回答");
+  act(() => useFlowStore.setState({ socketSnapshot: undefined }));
+  expect(document.querySelector(".wb-decision:disabled")).toBeTruthy();
+  update({});
+  fireEvent.click(filters.getByRole("button", { name: "待决策" }));
+  expect(document.querySelector(".wb-card")).toBeNull();
+  fireEvent.click(filters.getByRole("button", { name: "待回应" }));
+  fireEvent.click(screen.getByRole("button", { name: /2 项请求/ }));
   expect(screen.getAllByRole("menuitem").map(item => item.textContent)).toEqual(["1 · 待审批 #sa · 审核", "2 · 待回答 #sa · 是否检查注销？"]);
   fireEvent.click(screen.getByRole("menuitem", { name: /注销/ }));
   expect(useNoticeTarget.getState().target?.id).toBe("second");

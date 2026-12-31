@@ -11,8 +11,8 @@ import { dismissActivity, markRead, markSessionsRead, markUnread, useActivity } 
 import { useDesk, type ActivityStatusFilter } from "./desk";
 import { openNotice, useNoticeTarget } from "./notifications";
 import { useDecisionDraft } from "./pendingDrafts";
-import { sessionRequests, type SessionRequest } from "./sessionRequests";
-import { requestTitle } from "./sessionRows";
+import { isRequestFilter, requestLabels, sessionRequests, type SessionRequest } from "./sessionRequests";
+import { requestTitle, sessionIssueLookup, type SessionIssue } from "./sessionRows";
 import { chatTitle, worktreeName } from "./tabs";
 import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime } from "./ui";
 import "./activityInbox.css";
@@ -26,7 +26,8 @@ type ActivityEntry = {
   updatedAt: string;
   todo: boolean;
   read: boolean;
-  status: "attention" | "done" | "failed" | "running";
+  status: "attention" | "done" | "failed" | "running" | "idle";
+  issue?: SessionIssue;
   badge?: string;
   requests: SessionRequest[];
 } & (
@@ -37,9 +38,10 @@ type ActivityEntry = {
 
 const statusLabels: Record<ActivityStatusFilter, string> = {
   all: "全部状态",
-  attention: "需要你",
+  attention: "待回应",
+  ...requestLabels,
+  failed: "异常",
   done: "已完成",
-  failed: "失败",
 };
 
 function InlineGateDecision({ gate, source }: {
@@ -130,6 +132,7 @@ export function ActivityInbox() {
     const list: ActivityEntry[] = [];
 
     const pending = sessionRequests(snap);
+    const issueFor = sessionIssueLookup(snap);
     const linkedGates = new Set<string>();
     for (const item of [...snap.agentSessions, ...snap.teamRooms]) {
       const room = "topic" in item;
@@ -142,7 +145,10 @@ export function ActivityInbox() {
       const project = projects.get(item.projectId);
       const wt = worktrees.get(item.worktreeId);
       const bot = !room && item.botId ? snap.roleBots.find(b => b.id === item.botId) : undefined;
-      const status = first ? "attention" : item.status === "error" ? "failed" : item.status === "running" ? "running" : "done";
+      const issue = !room ? issueFor(item, !!first) : undefined;
+      const done = room ? item.status === "converged" :
+        item.lastMessageStatus ? item.lastMessageStatus === "completed" : !!item.lastTurnCompletedAt;
+      const status = first ? "attention" : issue ? "failed" : item.status === "running" ? "running" : done ? "done" : "idle";
       list.push({
         ...room ? { kind: "room" as const, room: item } : { kind: "session" as const, session: item },
         key: (room ? "room:" : "session:") + item.id,
@@ -155,8 +161,9 @@ export function ActivityInbox() {
         todo: !!first,
         read: !isUnread,
         status,
+        issue,
         requests,
-        badge: first?.status ?? (status === "running" ? room ? "讨论中" : "运行中" : status === "failed" ? "失败" : undefined),
+        badge: first?.status ?? issue ?? (status === "running" ? room ? "讨论中" : "运行中" : status === "done" ? "已完成" : undefined),
       });
     }
 
@@ -174,7 +181,7 @@ export function ActivityInbox() {
         todo: true,
         read: false,
         status: "attention",
-        badge: "待决策",
+        badge: requestLabels.decision,
         gate,
         requests: [],
       });
@@ -188,13 +195,19 @@ export function ActivityInbox() {
 
   const shown = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return entries.filter(entry => {
+    const subtype = isRequestFilter(statusFilter) ? requestLabels[statusFilter] : undefined;
+    const matches = !subtype ? entries : entries.flatMap((entry): ActivityEntry[] => {
+      if (entry.kind === "gate") return subtype === requestLabels.decision ? [entry] : [];
+      const requests = entry.requests.filter(r => r.status === subtype);
+      return requests.length ? [{ ...entry, requests, preview: requests[0].text, badge: subtype }] : [];
+    });
+    return matches.filter(entry => {
       if (unreadOnly && !entry.todo && entry.read && !keptWhileUnreadOnly.has(entry.key)) return false;
       if (statusFilter === "attention" && !entry.todo) return false;
       if (statusFilter === "done" && entry.status !== "done") return false;
-      if (statusFilter === "failed" && entry.status !== "failed") return false;
+      if (statusFilter === "failed" && !entry.issue) return false;
       if (q) {
-        const hay = [entry.title, entry.preview, entry.context, entry.badge,
+        const hay = [entry.title, entry.preview, entry.context, entry.badge, entry.issue, entry.todo ? "待回应" : "",
           ...entry.requests.map(r => r.status + " " + r.text)].join("\n").toLowerCase();
         if (!hay.includes(q)) return false;
       }
@@ -204,12 +217,15 @@ export function ActivityInbox() {
 
   useEffect(() => {
     if (gateTarget?.kind !== "gate") return;
-    const entry = entries.find(e => e.kind === "gate" ? e.gate.id === gateTarget.id :
-      e.requests.some(r => r.gate?.id === gateTarget.id));
+    const hasTarget = (e: ActivityEntry) => e.kind === "gate" ? e.gate.id === gateTarget.id :
+      e.requests.some(r => r.gate?.id === gateTarget.id);
+    const entry = entries.find(hasTarget);
     if (!entry) return;
-    if (!shown.includes(entry)) {
+    if (!shown.some(hasTarget)) {
       setQuery("");
-      if (statusFilter === "done" || statusFilter === "failed") desk().configure({ activityStatusFilter: "attention" });
+      if (statusFilter !== "all" && statusFilter !== "attention" && statusFilter !== "decision") {
+        desk().configure({ activityStatusFilter: "attention" });
+      }
     }
     setExpandedGateId(gateTarget.id);
     setOpenedKey(entry.key);
@@ -232,6 +248,8 @@ export function ActivityInbox() {
   }, [somePicked]);
 
   const hasUnreadNews = entries.some(e => e.kind !== "gate" && !e.read);
+  // Keep just-read rows in place without counting them as unread or pending.
+  const count = unreadOnly ? shown.filter(e => e.todo || !e.read).length : shown.length;
   const todoCount = shown.reduce((count, e) => count + (e.kind === "gate" ? 1 : e.requests.length), 0);
   const pickedHasUnread = pickedEntries.some(e => !e.read);
   const pickedHasRead = pickedEntries.some(e => e.read);
@@ -308,10 +326,12 @@ export function ActivityInbox() {
   return <div className="activity-inbox" aria-label="活动收件箱">
     <div className="activity-header">
       <strong className="activity-title">活动</strong>
-      <span className="activity-count" aria-label={`共 ${shown.length} 项活动`}>{shown.length}</span>
-      {todoCount > 0 && <span className="activity-badge is-attention" role="status">
-        待办 {todoCount}{!connected && " · 重连中"}
-      </span>}
+      <div className="activity-counts" role="status">
+        <span className="activity-count" aria-label={`共 ${count} 条活动`}>{count} 条</span>
+        {todoCount > 0 && <span className="activity-badge is-attention">
+          待回应 · {todoCount} 项请求{!connected && " · 重连中"}
+        </span>}
+      </div>
       <div className="spacer"/>
       <IconButton
         label="全部标为已读"
@@ -366,10 +386,10 @@ export function ActivityInbox() {
           type="button"
           className="activity-chip"
           aria-pressed={unreadOnly}
-          title={unreadOnly ? "显示全部活动" : "仅显示未读与待处理"}
+          title={unreadOnly ? "包含已读活动" : "显示未读活动和所有待回应请求"}
           onClick={() => setUnreadOnly(!unreadOnly)}
         >
-          仅看未读
+          未读与待办
         </button>
         <Popup
           label="按状态筛选"
@@ -377,7 +397,7 @@ export function ActivityInbox() {
           trigger={<><ListFilter size={12}/><span>{statusFilter === "all" ? "筛选" : statusLabels[statusFilter]}</span></>}
           width={156}
         >
-          {(["all", "attention", "done", "failed"] as const).map(id => (
+          {(Object.keys(statusLabels) as ActivityStatusFilter[]).map(id => (
             <Action key={id} checked={statusFilter === id} onClick={() => setStatusFilter(id)}>{statusLabels[id]}</Action>
           ))}
         </Popup>
@@ -469,10 +489,12 @@ export function ActivityInbox() {
                 {entry.requests.length > 1 && "1 · "}{entry.preview}
               </span>
               <span className="activity-item-context">
-                {entry.status === "failed" ? <CircleAlert size={11} className="is-failed"/>
-                  : entry.status === "running" ? <span className="ai-spinner" aria-hidden="true"/>
-                  : !entry.read && entry.kind !== "gate" ? <span className="message-dot" title="未读" aria-label="未读"/>
-                  : <CircleDot size={10} className="is-muted"/>}
+                {unreadOnly && isRead && <span className="activity-kept">已读暂留</span>}
+                {entry.issue && <CircleAlert size={11} className="is-failed"/>}
+                {entry.issue && entry.todo && <span className="is-failed">{entry.issue}</span>}
+                {entry.status === "running" && <span className="ai-spinner" aria-hidden="true"/>}
+                {!entry.read && entry.kind !== "gate" ? <span className="message-dot" title="未读" aria-label="未读"/>
+                  : !entry.issue && entry.status !== "running" && <CircleDot size={10} className="is-muted"/>}
                 <span className="truncate">{entry.context || "工作区"}</span>
               </span>
             </span>
@@ -514,7 +536,7 @@ export function ActivityInbox() {
 
       {shown.length === 0 && <div className="activity-empty">
         <div className="activity-empty-icon"><Check size={16}/></div>
-        <p>{query.trim() ? "没有匹配的活动" : unreadOnly ? "没有未读活动" : statusFilter !== "all" ? "当前筛选下暂无活动" : "暂无活动"}</p>
+        <p>{query.trim() ? "没有匹配的活动" : statusFilter !== "all" ? "当前筛选下暂无活动" : unreadOnly ? "没有未读活动或待办" : "暂无活动"}</p>
         {isFiltered && <button type="button" className="secondary" onClick={clearFilters}>清除筛选</button>}
       </div>}
     </div>

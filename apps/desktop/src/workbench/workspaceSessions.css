@@ -1,0 +1,60 @@
+.wt-entry { min-width: 0; container-type: inline-size; }
+.wt-meta .wt-session-toggle, .wt-session-center {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-height: 21px;
+  padding: 0 2px;
+  border-radius: 5px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  opacity: 1;
+}
+.wt-session-center { width: 21px; color: var(--muted); }
+.wt-meta .wt-session-toggle[aria-expanded=true] { color: var(--text); }
+.wt-meta :is(.wt-session-toggle, .wt-session-center):is(:hover, :focus-visible) {
+  background: var(--hover);
+  color: var(--strong);
+}
+.wt-session-draft, .wt-session-state[data-tone=draft] { color: var(--link); }
+
+/* The project list owns scrolling, including long lists of conversations. */
+.wt-sessions {
+  margin: 2px 0 5px 19px;
+  padding: 0 0 0 5px;
+  border-left: 1px solid var(--border);
+  list-style: none;
+}
+.wt-session {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 28px;
+  padding: 4px 9px 4px 6px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--secondary);
+}
+.wt-session:is(:hover, :focus-visible):enabled { background: var(--hover); color: var(--strong); }
+.wt-session[aria-current=page] { background: var(--active); color: var(--text); font-weight: 560; }
+.wt-session-icon { display: flex; position: relative; flex: none; color: var(--muted); }
+.wt-session-icon .message-dot { position: absolute; top: -2px; right: -3px; }
+.wt-session-name, .wt-session-state { display: flex; flex-direction: column; min-width: 0; }
+.wt-session-name { flex: 1; }
+.wt-session:has(.message-dot) .wt-session-name { color: var(--text); font-weight: 600; }
+.wt-session-name small, .wt-session-state { font-size: 11px; color: var(--muted); font-weight: 450; }
+.wt-session-state { flex: none; align-items: flex-end; }
+.wt-session-state[data-tone=warning] { color: var(--warning); }
+.wt-session-state[data-tone=running] { color: var(--ai-working); }
+
+@container (max-width: 232px) {
+  .wt-meta:has(.wt-session-toggle) { flex-wrap: wrap; gap: 0 1px; }
+  .wt-meta .wt-session-toggle { padding: 0; gap: 1px; }
+  .wt-meta:has(.wt-session-toggle) :is(.workspace-project, .wt-branch) { order: 1; flex: 1 1 42%; }
+  .wt-sessions { margin-left: 10px; padding-left: 3px; }
+  .wt-session { padding-inline: 4px; gap: 5px; }
+}

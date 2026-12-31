@@ -30,7 +30,7 @@ await withDesktopHarness({ offlineAgents: true, failureName: "chat-work" }, asyn
 
   await send("请检查支付流程，先确认范围。");
   await form.waitFor();
-  await button("1 项待处理").click();
+  await button("1 项待回答").click();
   await page.locator(".activity-item-btn").filter({ hasText: "待回答" }).click();
   await form.waitFor();
   assert.equal(snapshot().agentApprovals.length, 1);

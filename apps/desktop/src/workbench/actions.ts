@@ -24,7 +24,8 @@ export type Overlay =
   | { type: "search"; scope?: "bots" | "files" | "markdown" | "chats" | "workspace"; query?: string;
       range?: string; resume?: import("./useMessageMatches").SearchResume; center?: Extract<Overlay, { type: "sessionCenter" }> }
   | { type: "sessionCenter"; provider?: AgentProviderId; worktreeId?: string;
-      saved?: { query: string; scope: string; agent: string; surface: string; filter: import("./sessionRows").SessionFilter } }
+      saved?: { query: string; scope: string; agent: string; surface: string; filter: import("./sessionRows").SessionFilter;
+        requestStatus?: import("./sessionRequests").RequestStatus } }
   | { type: "handoff"; source: HandoffSource }
   | { type: "newFile"; wt: WorktreeRecord; markdown?: boolean; parent?: string; initialPath?: string; origin?: TabOrigin }
   | { type: "newDirectory"; wt: WorktreeRecord; parent?: string }

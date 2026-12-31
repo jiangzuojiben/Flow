@@ -4,7 +4,7 @@ import { requestKey } from "./pendingDrafts";
 import type { SessionRow } from "./sessionRows";
 
 export type ReplyState = "正在核对" | "已处理" | "已失效" | "结果未核实";
-type Update = { label: "失败" | "已完成" | "待处理" | "已撤回" | "已处理或撤回" | ReplyState; time: number };
+type Update = { label: "失败" | "已完成" | "待回应" | "已撤回" | "已处理或撤回" | ReplyState; time: number };
 type History = {
   result?: Update;
   request?: Update;
@@ -27,8 +27,10 @@ export function collectSessionActivity(previous: SessionActivity | undefined, sn
   const requests = new Map<string, { ids: string[]; time: number }>();
   const pendingRequest = (id: string, token: string, time: number) => {
     const pending = requests.get(id);
-    if (pending) pending.ids.push(token);
-    else requests.set(id, { ids: [token], time });
+    if (pending) {
+      pending.ids.push(token);
+      pending.time = Math.max(pending.time, time);
+    } else requests.set(id, { ids: [token], time });
   };
   for (const source of [...snap.agentSessions, ...snap.teamRooms]) {
     const room = "topic" in source;
@@ -93,10 +95,10 @@ export function collectSessionActivity(previous: SessionActivity | undefined, sn
   for (const [id, history] of items) {
     const pending = requests.get(id);
     if (pending && (pending.ids.length !== history.pending?.length ||
-        pending.ids.some((token, i) => token !== history.pending?.[i]) || history.request?.label !== "待处理")) {
-      history.request = { label: "待处理", time: pending.time || now };
+        pending.ids.some((token, i) => token !== history.pending?.[i]) || history.request?.label !== "待回应")) {
+      history.request = { label: "待回应", time: pending.time || now };
       history.checking = undefined;
-    } else if (!pending && history.pending && history.request?.label === "待处理") {
+    } else if (!pending && history.pending && history.request?.label === "待回应") {
       // A socket update can precede the reply to our own HTTP command.
       const local = history.pending.find(token => replies.has(token));
       const label = local && replies.get(local);
@@ -125,8 +127,8 @@ export function activityRows(rows: SessionRow[], activity?: SessionActivity) {
     const latest = Math.max(request?.time ?? 0, outcome?.time ?? 0);
     const status = decision ? row.status : outcome && outcome.time >= (request?.time ?? 0)
       ? outcome.label : request?.label ?? row.status;
-    const labels = [request?.label, outcome?.label].filter(label => label && label !== status && label !== "待处理");
-    result.push({ ...row, status, running: false, attention: !!decision || status === "失败",
+    const labels = [request?.label, outcome?.label].filter(label => label && label !== status && label !== "待回应");
+    result.push({ ...row, status, running: false,
       preview: [...labels, row.preview].filter(Boolean).join(" · "),
       updatedAt: latest ? new Date(latest).toISOString() : row.updatedAt });
   }

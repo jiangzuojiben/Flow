@@ -222,8 +222,13 @@ await withDesktopHarness({ failureName: "sessions-failure" }, async ctx => {
     const time = article.querySelector("time").getBoundingClientRect();
     return button.bottom <= time.top;
   }));
-  await filter("待处理").click();
+  await filter("待回应").click();
   await count(center.locator(".session-item"), 1);
+  await center.getByLabel("按请求类型筛选").selectOption("待审批");
+  await count(center.locator(".session-item"), 0);
+  await center.getByLabel("按请求类型筛选").selectOption("待决策");
+  await count(center.locator(".session-item"), 1);
+  await center.getByText("1 个会话 · 1 项请求").waitFor();
   await row(other).getByText("待决策").click();
   const decision = page.getByRole("region", { name: "确认文档更新范围", exact: true });
   await decision.getByText("是否纳入本次发布？", { exact: true }).waitFor();

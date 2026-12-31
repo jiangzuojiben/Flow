@@ -1,9 +1,10 @@
 import { useState, type ReactNode } from "react";
-import { Activity, ArrowDownWideNarrow, Bell, Check, Eye, EyeOff, Flag, Folder, GitBranch, Layers, ListFilter, Search } from "lucide-react";
+import { Activity, ArrowDownWideNarrow, Bell, Check, CircleAlert, Eye, EyeOff, Flag, Folder, GitBranch, Layers, ListFilter, Search } from "lucide-react";
 import type { AppStateSnapshot, ProjectRecord } from "@flow/shared";
 import { desk, flow } from "./actions";
 import { openActivitySidebar } from "./activity";
 import { useRevealHighlight } from "./revealHighlight";
+import { isRequestFilter, requestFilters, requestLabels } from "./sessionRequests";
 import { Action, Popup } from "./ui";
 import type { WorkspaceView } from "./workspaceList";
 import "./workspaceControls.css";
@@ -31,7 +32,7 @@ export function HiddenProjects({ snapshot, ids }: { snapshot: AppStateSnapshot; 
   const highlighted = useRevealHighlight(s => s.hiddenProjects);
   const hidden = new Set(ids);
   const projects = snapshot.projects.filter(p => hidden.has(p.id));
-  const sessions = new Set(snapshot.agentSessions.filter(s => hidden.has(s.projectId)).map(s => s.id));
+  const sessions = new Set(snapshot.agentSessions.filter(s => hidden.has(s.projectId) && s.surface === "chat").map(s => s.id));
   const pending = (snapshot.agentApprovals ?? []).filter(a => sessions.has(a.sessionId)).length +
     snapshot.decisionGates.filter(g => g.status === "needs_you" && hidden.has(g.projectId)).length;
   if (!projects.length) return null;
@@ -44,8 +45,11 @@ export function HiddenProjects({ snapshot, ids }: { snapshot: AppStateSnapshot; 
         恢复 {p.name}<small className="workspace-path truncate">{p.repoPath}</small>
       </Action>)}
     </Popup>
-    {pending > 0 && <button type="button" onClick={() => openActivitySidebar()}>
-      <Bell size={12}/>{pending} 项待处理
+    {pending > 0 && <button type="button" onClick={() => {
+      desk().configure({ activityStatusFilter: "attention" });
+      openActivitySidebar();
+    }}>
+      <Bell size={12}/>待回应 · {pending} 项请求
     </button>}
   </div>;
 }
@@ -90,7 +94,14 @@ function ProjectFilter({ projects, view, clear }: FilterProps) {
         <span className="workspace-unread"><span className="message-dot"/></span><span className="truncate">仅看未读</span>
       </Choice>
       <Choice checked={view.status === "pending"} onClick={() => configure({ status: "pending" })}>
-        <Bell/><span className="truncate">仅看待审批</span>
+        <Bell/><span className="truncate">仅看待回应</span>
+      </Choice>
+      {requestFilters.map(([status, label]) =>
+        <Choice key={status} checked={view.status === status} onClick={() => configure({ status })}>
+          <span className="workspace-request-type">仅看{label}</span>
+        </Choice>)}
+      <Choice checked={view.status === "exception"} onClick={() => configure({ status: "exception" })}>
+        <CircleAlert/><span className="truncate">仅看异常</span>
       </Choice>
       <Choice checked={view.status === "followUp"} onClick={() => configure({ status: "followUp" })}>
         <Flag/><span className="truncate">仅看稍后跟进</span>
@@ -168,7 +179,9 @@ export function FilterSummary({ projects, view, hidden, clear }: FilterProps & {
     ...projects.filter(p => view.projectIds.includes(p.id)).map(p => p.name),
     view.hideDefaultBranch && "隐藏默认分支",
     view.status === "unread" && "未读",
-    view.status === "pending" && "待审批",
+    view.status === "pending" && "待回应",
+    isRequestFilter(view.status) && requestLabels[view.status],
+    view.status === "exception" && "异常",
     view.status === "followUp" && "稍后跟进",
     view.status === "running" && "会话运行中",
   ].filter(Boolean).join(" · ");

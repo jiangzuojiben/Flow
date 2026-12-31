@@ -125,9 +125,12 @@ try {
   server.store.updateAgentSession(second.id, {}, "session.turn.completed");
   approvals = [{ id: "live", sessionId: first.id, title: "审批", options: [] }];
   server.store.updateAgentSession(first.id, {});
-  await button("1 项待处理").waitFor();
+  await button("待回应 · 1 项请求").waitFor();
   await page.locator(".session-center-trigger").click();
-  await page.getByRole("button", { name: /^需要我/ }).click();
+  const center = page.getByRole("dialog", { name: "会话中心" });
+  await center.getByRole("button", { name: /^待回应/ }).click();
+  await center.getByText("1 个会话 · 1 项请求").waitFor();
+  await center.getByRole("button", { name: /^近期动态/ }).click();
   const row = page.locator('[data-session="' + first.id + '"]');
   await row.locator(".session-handle").waitFor();
   assert.equal(await row.count(), 1);

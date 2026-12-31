@@ -1,6 +1,7 @@
 .section-heading .workspace-option-active { color: var(--link); background: light-dark(#dfeafa, #559eff1c); }
 .workspace-check { margin-left: auto; color: var(--link); }
 .workspace-unread { display: grid; place-items: center; width: 14px; }
+.workspace-request-type { padding-left: 23px; }
 .workspace-path { display: block; }
 .workspace-choices { max-height: min(220px, 32vh); overflow-y: auto; overscroll-behavior: contain; }
 .workspace-filter-heading, .workspace-filter-summary {

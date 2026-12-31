@@ -116,6 +116,18 @@ test("restores only well-formed reminder and board preferences without copying q
   expect(saved.savedBoard).toEqual({ project: "p", filter: "running" });
 });
 
+test.each(["decision", "approval", "question"])("restores the %s request filter across all saved views", status => {
+  data.clear();
+  data.set(workbench, JSON.stringify({ state: { prefs: {
+    rememberDrafts: true, activityStatusFilter: status, workspaceView: { status },
+    savedBoard: { project: "p", filter: status, query: "private" },
+  }, layouts: {} } }));
+  const saved = readWorkbench(defaults)!.prefs;
+  expect(saved.activityStatusFilter).toBe(status);
+  expect(saved.workspaceView.status).toBe(status);
+  expect(saved.savedBoard).toEqual({ project: "p", filter: status });
+});
+
 test("a local tab requires independent ownership even when both copies of the layout have the same mapping", () => {
   const local = openTab(emptyLayout(), { id: "one", kind: "draft", providerId: "mock", policy: "plan_readonly" });
   const moved = JSON.stringify({ state: { prefs, layouts: { second: local } }, version: 0 });

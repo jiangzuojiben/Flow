@@ -56,7 +56,9 @@ try {
   const { session } = await server.executeCommand({
     type: "session.create", providerId: "mock", surface: "chat", title: "千条记录", worktreeId,
   });
-  await page.getByTitle("千条记录 · 聊天").waitFor();
+  await page.getByRole("button", { name: /^展开 .* 的会话 · 1 会话/ }).click();
+  const conversation = page.getByRole("button", { name: /打开.*千条记录/ });
+  await conversation.waitFor();
   const image = await page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = 200;
@@ -85,7 +87,7 @@ try {
   const work = async () => (await cdp.send("Performance.getMetrics")).metrics.find(m => m.name === "TaskDuration").value * 1000;
   const initialTasks = await work();
   const start = performance.now();
-  await page.getByTitle("千条记录 · 聊天").click();
+  await conversation.click();
   await timeline.locator('[data-message="m999"] .message-body strong').waitFor();
   await frames();
   const openMs = Math.round(performance.now() - start);

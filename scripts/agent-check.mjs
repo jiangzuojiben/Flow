@@ -246,7 +246,7 @@ async function questions(composer) {
   await center.getByRole("button", { name: /^待回答 · / }).click();
   await form.waitFor();
   assert.equal(snap().agentApprovals.length, 1, "Navigating to a question must not submit an answer");
-  await button("1 项待处理").click();
+  await button("1 项待回答").click();
   await page.locator(".activity-item-btn").filter({ hasText: "待回答" }).click();
   const next = button("下一题", form);
   assert.ok(await next.isDisabled());
