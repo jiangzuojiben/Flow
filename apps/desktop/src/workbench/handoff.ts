@@ -3,6 +3,7 @@ import { botsForProject, canLaunch, containsExcerpt, formatReply, permissionLabe
 import type { PromptDraft } from "./desk";
 import { parseUserMessageAttachments } from "./attachments";
 import { matchesSessionPart, normalizeSessionText } from "./conversationSearch";
+import { replyTimeline } from "./replyTimeline";
 import { messageOrigin, type MessageOrigin } from "./messageOrigin";
 import { draftTextLimit, pastedRanges, queueRequest } from "./pastedText";
 import { chatTitle, openBeside, openTab, providerNames, worktreeName, type DraftTab, type Layout, type Tab } from "./tabs";
@@ -61,15 +62,16 @@ export function handoffContext(snap: AppStateSnapshot, source: HandoffSource,
   if (old && (old.worktreeId !== wt.id || old.projectId !== wt.projectId || old.kind !== origin.kind ||
       old.conversationId !== source.id || old.messageId !== current.id || old.revision !== origin.revision)) return;
   if (source.selection !== undefined && !containsExcerpt(current.content, source.selection)) return;
-  const single = quote(author(current), source.selection ?? current.content);
+  const reply = (m: typeof current) => "role" in m ? replyTimeline(m)?.body || m.content : m.content;
+  const single = quote(author(current), source.selection ?? reply(current));
   const recent = (limit: number) => {
     const rows = turns.slice(Math.max(0, at + 1 - limit), at + 1);
-    return quote("最近 " + rows.length + " 条消息", rows.map(m => author(m) + "\n" + m.content).join("\n\n"));
+    return quote("最近 " + rows.length + " 条消息", rows.map(m => author(m) + "\n" + reply(m)).join("\n\n"));
   };
   // Evidence is opt-in. Never offer the remainder of the selected message,
   // later replies, tool events, private reasoning or inline attachment data.
   const evidence = source.selection ? turns.slice(Math.max(0, at - 3), at).reverse().flatMap(m => {
-    const body = "role" in m && m.role === "user" ? parseUserMessageAttachments(m.content).body : m.content;
+    const body = "role" in m && m.role === "user" ? parseUserMessageAttachments(m.content).body : reply(m);
     return body.trim() ? [{ id: m.id, label: author(m) + " · " + body.replace(/\s+/g, " ").slice(0, 48),
       text: quote(author(m), body) }] : [];
   }) : [];

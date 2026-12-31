@@ -1,7 +1,7 @@
 import { closeSync, existsSync, lstatSync, openSync, readSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { contextUsage, type AgentContextUsage, type AgentProviderId, type SessionToolEvent } from "@flow/shared";
+import { contextUsage, type AgentContextUsage, type AgentProviderId, type ReplyPart, type SessionToolEvent } from "@flow/shared";
 import { resolveCatalogTranscript } from "./catalogTranscripts.js";
 import { nativeUserText } from "./nativePrompt.js";
 
@@ -10,6 +10,7 @@ export interface ParsedTranscriptTurn {
   role: "user" | "assistant";
   content: string;
   thinking?: string;
+  replyParts?: ReplyPart[];
   toolEvents: SessionToolEvent[];
   timestamp: string;
 }
@@ -176,6 +177,33 @@ function parseClaudeJsonl(filePath: string) {
   return { turns, cwd };
 }
 
+// Join only complete native commentary → answer runs. A CLI session can be
+// adopted mid-turn, so never re-import rows already adopted individually.
+export function groupCodexReplies(rows: ParsedTranscriptTurn[], imported = new Set<string>()) {
+  const result: ParsedTranscriptTurn[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const first = rows[i];
+    if (first.replyParts?.[0].phase !== "commentary") { result.push(first); continue; }
+    let end = i + 1;
+    while (rows[end]?.replyParts?.[0].phase === "commentary") end++;
+    const group = rows.slice(i, end + 1);
+    if (rows[end]?.replyParts?.[0].phase !== "final_answer" || group.slice(0, -1).some(row => imported.has(row.externalId))) {
+      result.push(...rows.slice(i, end));
+      i = end - 1;
+      continue;
+    }
+    let content = "";
+    const replyParts = group.map(row => {
+      const offset = content.length;
+      content += (offset ? "\n" : "") + row.content;
+      return { ...row.replyParts![0], offset };
+    });
+    result.push({ ...rows[end], content, replyParts });
+    i = end;
+  }
+  return result;
+}
+
 function parseCodexJsonl(filePath: string, currentTurn?: CurrentTurn) {
   const turns: ParsedTranscriptTurn[] = [];
   let sessionId: string | undefined;
@@ -238,8 +266,12 @@ function parseCodexJsonl(filePath: string, currentTurn?: CurrentTurn) {
           matchesPrompt = text.trim() === currentTurn.prompt.trim() && !!fresh(obj.timestamp);
           usage = undefined;
         }
+        const externalId = String(payload.id || `codex-${idx}`);
+        const phase = payload.phase;
         turns.push({
-          externalId: String(payload.id || `codex-${idx}`),
+          externalId,
+          replyParts: role === "assistant" && (phase === "commentary" || phase === "final_answer")
+            ? [{ id: externalId, phase, offset: 0 }] : undefined,
           role,
           content: text.trim(),
           toolEvents: [],

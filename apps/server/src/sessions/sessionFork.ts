@@ -54,7 +54,7 @@ function installHistory(store: FlowSqliteStore, cmd: Fork, sessionId: string, hi
   for (const m of history) {
     const copy: HistoryRow = {
       id: ids.get(m.id)!, sessionId, role: m.role, source: m.source, externalId: m.externalId,
-      content: m.content, thinking: m.thinking, toolEvents: m.toolEvents, status: m.status, createdAt: m.createdAt,
+      content: m.content, thinking: m.thinking, replyParts: m.replyParts, toolEvents: m.toolEvents, status: m.status, createdAt: m.createdAt,
       steeredTo: m.steeredTo && ids.get(m.steeredTo),
     };
     store.insertSessionMessage(copy);

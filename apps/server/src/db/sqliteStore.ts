@@ -660,6 +660,9 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'steered_to'").get()) {
       this.db.exec("ALTER TABLE session_messages ADD COLUMN steered_to TEXT");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'reply_parts_json'").get()) {
+      this.db.exec("ALTER TABLE session_messages ADD COLUMN reply_parts_json TEXT");
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'duration_ms'").get()) {
       this.db.exec("ALTER TABLE session_messages ADD COLUMN duration_ms INTEGER");
     }
@@ -1396,8 +1399,8 @@ export class FlowSqliteStore {
         .prepare(
           `INSERT INTO session_messages (
              id, session_id, role, source, external_id, content, thinking,
-             tool_events_json, status, created_at, steered_to, duration_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             tool_events_json, status, created_at, steered_to, duration_ms, reply_parts_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           message.id,
@@ -1411,7 +1414,8 @@ export class FlowSqliteStore {
           message.status,
           message.createdAt,
           message.steeredTo ?? null,
-          message.durationMs ?? null
+          message.durationMs ?? null,
+          JSON.stringify(message.replyParts) ?? null
         );
       if (images?.length) this.insertMessageImages(message.id, images);
     });
@@ -1435,7 +1439,7 @@ export class FlowSqliteStore {
     patch: Partial<
       Pick<
         import("@flow/shared").SessionMessageRecord,
-        "content" | "thinking" | "toolEvents" | "status" | "externalId" | "durationMs"
+        "content" | "thinking" | "toolEvents" | "replyParts" | "status" | "externalId" | "durationMs"
       >
     >
   ): void {
@@ -1449,7 +1453,7 @@ export class FlowSqliteStore {
       this.db
         .prepare(
           `UPDATE session_messages
-           SET content = ?, thinking = ?, tool_events_json = ?, status = ?, external_id = ?, duration_ms = ?
+           SET content = ?, thinking = ?, tool_events_json = ?, status = ?, external_id = ?, duration_ms = ?, reply_parts_json = ?
            WHERE id = ?`
         )
         .run(
@@ -1459,6 +1463,7 @@ export class FlowSqliteStore {
           next.status,
           next.externalId ?? null,
           next.durationMs ?? null,
+          JSON.stringify(next.replyParts) ?? null,
           messageId
         );
     });
@@ -2560,12 +2565,24 @@ export class FlowSqliteStore {
 
   nextTempId(projectId: string) {
     const row = this.db.prepare("SELECT last_number FROM local_temp_counters WHERE project_id=?").get(projectId);
-    return "TMP-" + String(Number(row?.last_number ?? 0) + 1).padStart(2, "0");
+    let maxNumber = Number(row?.last_number ?? 0);
+    for (const existing of this.db.prepare("SELECT id FROM local_temp_tickets WHERE project_id=?")
+      .all(projectId) as Array<{ id: string }>) {
+      const match = /^(?:DEMO|TMP)-(\d+)$/.exec(String(existing.id));
+      if (match) maxNumber = Math.max(maxNumber, Number(match[1]));
+    }
+    return "DEMO-" + String(maxNumber + 1).padStart(2, "0");
+  }
+
+  hasTempTicket(projectId: string, id: string): boolean {
+    return Boolean(
+      this.db.prepare("SELECT 1 FROM local_temp_tickets WHERE project_id=? AND id=?").get(projectId, id)
+    );
   }
 
   getTempTicket(projectId: string, id: string): LocalTempTicketRecord {
     const row = this.db.prepare("SELECT record_json FROM local_temp_tickets WHERE project_id=? AND id=?").get(projectId, id);
-    if (!row) throw new Error("找不到本地临时单");
+    if (!row) throw new Error("找不到本地 Demo 单");
     const temp = JSON.parse(String(row.record_json)) as LocalTempTicketRecord;
     return temp.kind === undefined ? { ...temp, kind: "bug" } : temp;
   }
@@ -2575,19 +2592,44 @@ export class FlowSqliteStore {
       .run(ticket.projectId, ticket.id, JSON.stringify(ticket));
   }
 
-  saveTemp(ticket: LocalTempTicketRecord, create = false) {
+  saveTemp(ticket: LocalTempTicketRecord, create = false, addedFiles: TicketAttachmentPayload[] = []) {
     this.appendEvent(create ? "ticket.temp.created" : "ticket.temp.updated", ticket.id, { projectId: ticket.projectId }, () => {
-      if (create) this.db.prepare("INSERT OR REPLACE INTO local_temp_counters VALUES (?,?)")
-        .run(ticket.projectId, Number(ticket.id.slice(4)));
+      if (create) {
+        const match = /^(?:DEMO|TMP)-(\d+)$/.exec(ticket.id);
+        if (!match) throw new Error(`无效的 Demo 单编号：${ticket.id}`);
+        this.db.prepare(
+          `INSERT INTO local_temp_counters VALUES (?,?)
+           ON CONFLICT(project_id) DO UPDATE SET last_number = MAX(last_number, excluded.last_number)`
+        ).run(ticket.projectId, Number(match[1]));
+      }
       this.writeTemp(ticket);
+      if (addedFiles.length) {
+        const insertAttachment = this.db.prepare(
+          "INSERT OR REPLACE INTO local_ticket_attachments VALUES (?,?,?,?)"
+        );
+        for (const file of addedFiles) {
+          insertAttachment.run(ticket.projectId, ticket.id, file.id, JSON.stringify(file));
+        }
+      }
+      const validIds = new Set((ticket.attachments ?? []).map(a => a.id));
+      const removeAttachment = this.db.prepare(
+        "DELETE FROM local_ticket_attachments WHERE project_id=? AND ticket_id=? AND id=?"
+      );
+      for (const row of this.db.prepare(
+        "SELECT id FROM local_ticket_attachments WHERE project_id=? AND ticket_id=?"
+      ).all(ticket.projectId, ticket.id) as Array<{ id: string }>) {
+        const aid = String(row.id);
+        if (!validIds.has(aid)) removeAttachment.run(ticket.projectId, ticket.id, aid);
+      }
     });
   }
 
   deleteTemp(projectId: string, id: string) {
     this.appendEvent("ticket.temp.deleted", id, { projectId }, () => {
       if (!this.db.prepare("DELETE FROM local_temp_tickets WHERE project_id=? AND id=?").run(projectId, id).changes) {
-        throw new Error("找不到本地临时单");
+        throw new Error("找不到本地 Demo 单");
       }
+      this.db.prepare("DELETE FROM local_ticket_attachments WHERE project_id=? AND ticket_id=?").run(projectId, id);
       this.unlinkUiReviews(projectId, id);
     });
   }
@@ -2684,6 +2726,15 @@ export class FlowSqliteStore {
         const validByTicket = new Map<string, Set<string>>();
         for (const ticket of mergedTickets) {
           validByTicket.set(ticket.id, new Set((ticket.attachments ?? []).map(a => a.id)));
+        }
+        // Preserve attachments belonging to local Demo tickets (DEMO-N / legacy TMP-N).
+        for (const row of this.db.prepare(
+          "SELECT id, record_json FROM local_temp_tickets WHERE project_id=?"
+        ).all(projectId) as Array<{ id: string; record_json: string }>) {
+          try {
+            const temp = JSON.parse(String(row.record_json)) as LocalTempTicketRecord;
+            validByTicket.set(String(row.id), new Set((temp.attachments ?? []).map(a => a.id)));
+          } catch { /* ignore malformed row */ }
         }
         const removeAttachment = this.db.prepare(
           "DELETE FROM local_ticket_attachments WHERE project_id=? AND ticket_id=? AND id=?"
@@ -3655,6 +3706,7 @@ export class FlowSqliteStore {
       imageCount: Number(r.image_count) || undefined,
       content: String(r.content),
       thinking: r.thinking ? String(r.thinking) : undefined,
+      replyParts: r.reply_parts_json ? JSON.parse(String(r.reply_parts_json)) : undefined,
       toolEvents: JSON.parse(String(r.tool_events_json || "[]")),
       durationMs: r.duration_ms == null ? undefined : Number(r.duration_ms),
       status: String(r.status) as import("@flow/shared").SessionMessageRecord["status"],

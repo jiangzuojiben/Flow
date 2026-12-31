@@ -225,6 +225,7 @@ export class CatalogAdapter implements AgentAdapter {
       env.OPENCODE_ENABLE_QUESTION_TOOL = "false";
     }
     let outputText = "", thinkingText = "", sessionId = req.providerSessionId;
+    let textRun = 0;
     const output = new ReplyImages();
     let provisional: { id: string; entries: ReturnType<typeof reportedCatalog> } | undefined;
     let commands = req.cachedCommands;
@@ -286,7 +287,16 @@ export class CatalogAdapter implements AgentAdapter {
           case "agent_message_chunk": {
             const block = record(update.content);
             if (block.type === "image") output.add(block.data, block.mimeType);
-            else if (text) { outputText += text; emit({ type: "text_delta", text }); }
+            else if (text) {
+              outputText += text;
+              if (this.providerId === "antigravity") {
+                // ACP may omit a message ID. A new tool call separates text
+                // runs, whereas a tool output update never splits prose.
+                const id = stringValue(update.messageId) || "run-" + textRun;
+                const phase = update.phase === "commentary" || update.phase === "final_answer" ? update.phase : undefined;
+                emit({ type: "text_delta", text, item: { id, phase } });
+              } else emit({ type: "text_delta", text });
+            }
             break;
           }
           case "agent_thought_chunk":
@@ -294,6 +304,7 @@ export class CatalogAdapter implements AgentAdapter {
             break;
           case "tool_call": case "tool_call_update": {
             if (typeof update.toolCallId !== "string") return;
+            if (!tools.has(update.toolCallId)) textRun++;
             const tool = toolFromUpdate(update, tools.get(update.toolCallId));
             tools.set(tool.id, tool);
             emit({ type: "tool_activity", tool });

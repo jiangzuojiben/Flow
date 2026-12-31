@@ -1,4 +1,4 @@
-import type { AgentStreamEvent, SessionToolEvent } from "@flow/shared";
+import type { AgentStreamEvent, ReplyPart, SessionToolEvent } from "@flow/shared";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { askQuestions } from "./agentQuestions.js";
 import type { AgentSettingsService } from "./agentSettings.js";
@@ -49,11 +49,13 @@ export async function runCodexChat(
   const auto = req.policy === "auto";
   const plan = req.policy === "plan_readonly";
   const writable = req.policy === "worktree_write";
-  // Match exec's workspace sandbox and no escalation. A question is not
-  // authorization to grant the model additional tools or file access.
-  const noGrants = plan || writable;
+  // Match the previously selected exec sandbox. A prediction must never
+  // select a different permission profile or grant extra permissions.
+  const full = req.policy === "full-access";
+  const noGrants = plan || writable || full;
   const permission = {
-    approvalPolicy: noGrants ? "never" : "on-request", sandbox: auto || writable ? "workspace-write" : "read-only",
+    approvalPolicy: noGrants ? "never" : "on-request",
+    sandbox: full ? "danger-full-access" : auto || writable ? "workspace-write" : "read-only",
     approvalsReviewer: auto ? "auto_review" : "user",
   };
   let finishTurn!: (turn: ObjectValue) => void;
@@ -67,6 +69,7 @@ export async function runCodexChat(
   const messages = new Map<string, string>();
   const output = new CodexReplyImages();
   const thoughts = new Map<string, string>();
+  const phases = new Map<string, ReplyPart["phase"]>();
   function append(text: string, thinking: boolean, itemId: string, snapshot = false) {
     if (!text) return;
     const seen = thinking ? thoughts : messages;
@@ -81,7 +84,8 @@ export async function runCodexChat(
     seen.set(itemId, next);
     if (thinking) thinkingText += text;
     else outputText += text;
-    emit({ type: thinking ? "thinking_delta" : "text_delta", text });
+    if (thinking) emit({ type: "thinking_delta", text });
+    else emit({ type: "text_delta", text, item: { id: itemId, phase: phases.get(itemId) } });
   }
   function activity(tool: SessionToolEvent) {
     tools.set(tool.id, tool);
@@ -130,8 +134,16 @@ export async function runCodexChat(
           if (done && item.type === "imageGeneration") output.generated(item);
         }
         if (!done && item.type === "reasoning") emit({ type: "turn_progress", progress: "thinking" });
-        if (done && (item.type === "agentMessage" || item.type === "plan"))
-          append(stringValue(item.text), false, id, true);
+        if (item.type === "agentMessage" || item.type === "plan") {
+          const phase = item.type === "plan" ? "plan" :
+            item.phase === "commentary" || item.phase === "final_answer" ? item.phase : undefined;
+          if (phase && phases.get(id) !== phase) {
+            phases.set(id, phase);
+            // Some versions only report the phase on the completion snapshot.
+            if (messages.has(id)) emit({ type: "text_delta", text: "", item: { id, phase } });
+          }
+          if (done) append(stringValue(item.text), false, id, true);
+        }
         if (done && item.type === "reasoning" && Array.isArray(item.summary))
           append(item.summary.map(stringValue).join("\n"), true, id, true);
         const tool = toolEvent(item, done);
@@ -216,8 +228,9 @@ export async function runCodexChat(
     // transport for that case and let the CLI enforce its local policy.
     if (process.platform === "win32" && writable && (sandbox === "readOnly" || sandbox === "read-only") &&
         thread.approvalPolicy === "never" && thread.approvalsReviewer === "user") return;
+    const nativeSandbox = full ? "dangerFullAccess" : auto || writable ? "workspaceWrite" : "readOnly";
     if ((noGrants && (!sandbox || !thread.approvalPolicy)) ||
-        (sandbox && sandbox !== permission.sandbox && sandbox !== (auto || writable ? "workspaceWrite" : "readOnly")) ||
+        (sandbox && sandbox !== permission.sandbox && sandbox !== nativeSandbox) ||
         (thread.approvalPolicy && thread.approvalPolicy !== permission.approvalPolicy) ||
         (thread.approvalsReviewer && thread.approvalsReviewer !== permission.approvalsReviewer)) {
       const observed = [sandbox, thread.approvalPolicy, thread.approvalsReviewer].map(value =>
@@ -245,9 +258,8 @@ export async function runCodexChat(
     if (!turnId) throw new Error("Codex 未启动本轮对话");
     context.start(turnId);
     if (req.interactiveChat && record(result.turn).status === "inProgress" && !finished && !signal.aborted) {
-      // Workspace-write has always asked before interrupting the existing
-      // turn. Enabling questions must not reinterpret a follow-up as steer.
-      if (writable) req.onInput?.("interrupt");
+      // Preserve the existing interruption semantics of exec sessions.
+      if (writable || full) req.onInput?.("interrupt");
       else req.onInput?.(({ id, prompt, images }) => {
         if (finished || signal.aborted) return Promise.resolve("rejected");
         // Keep sandbox, reviewer and approvals on the original thread. Unlike
@@ -280,12 +292,18 @@ export async function runCodexChat(
     emit({ type: "turn_done", outputText, exitCode: 0, durationMs });
     // Sampling is read-only, bound to the exact completed turn and never
     // appended to its history. Older CLIs may reject it. Don't hold up the UI.
-    sampling = req.sampleSuggestion === true && req.interactiveChat === true && !signal.aborted;
+    sampling = !!req.interactiveChat && !steering && !signal.aborted && req.shouldSampleSuggestion?.() === true;
     const suggestion = sampling ? rpc.call("thread/sample", {
       threadId, expectedTurnId: turnId, effort: "low",
       threadSource: "composer_predictions", turnTrigger: "composer_predictions",
       responsesapiClientMetadata: { generation_trigger: "composer_prediction" },
-      prompt: "Predict the user's next message in their language and style. Give only one short, specific follow-up (under 20 words). Do not use tools or perform any work. Return NO_PREDICTION if finished.",
+      prompt: [
+        "Predict the user's next message in their language and style. Only predict a highly likely, concrete next action.",
+        "Base it on the latest request and final outcome. Ignore resolved errors, retries and examples.",
+        "Never repeat a recent request, invent a new task, or assume consent to a risky action.",
+        "Return NO_PREDICTION when the task is complete, the next step is uncertain or it needs a user decision.",
+        "Otherwise output one short plain-text line under 20 words. No labels, quotes, explanation, tool calls or work.",
+      ].join(" "),
     }, 15_000).then(res => stringValue(res.text)).finally(() => rpc.close()).catch(() => undefined) : undefined;
     return { outputText, outputImages: output.items, suggestion, thinkingText, providerSessionId: threadId,
       providerTurnId: turnId, durationMs, exitCode: 0 };

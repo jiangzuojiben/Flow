@@ -279,12 +279,34 @@ function cleanGitDelivery(delivery?: TicketGitDeliveryRecord): TicketGitDelivery
   };
 }
 
+function optionalLinkedText(
+  value: unknown,
+  label: string,
+  maxLength: number,
+  allowNewlines = false,
+): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Error(`无效的${label}`);
+  if (value.includes("\0") || (!allowNewlines && /[\x00-\x1f]/.test(value))) {
+    throw new Error(`${label}包含非法字符`);
+  }
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (Array.from(trimmed).length > maxLength || value.length > maxLength * 4) {
+    throw new Error(`${label}请控制在 ${maxLength} 字以内`);
+  }
+  return trimmed;
+}
+
 export function validateTicket(ticket: TeamTicketRecord) {
   if (!["open", "in_progress", "in_review", "done"].includes(ticket.status)) throw new Error("无效的单子状态");
   const ref = ticket.linkedTempRef;
-  const originKey = ref?.originKey === undefined ? undefined : required(ref.originKey, "临时单指纹");
-  if (originKey && originKey.length > 64) throw new Error("临时单指纹过长");
-  if (ref && !/^TMP-\d+$/.test(ref.tempId)) throw new Error("无效的来源临时单");
+  const originKey = ref?.originKey === undefined ? undefined : required(ref.originKey, "Demo 单指纹");
+  if (originKey && originKey.length > 64) throw new Error("Demo 单指纹过长");
+  if (ref && !/^(?:DEMO|TMP)-\d+$/.test(ref.tempId)) throw new Error("无效的来源 Demo 单");
+  const demoBranch = ref ? optionalLinkedText(ref.branch, "关联 Demo 分支", 256, false) : undefined;
+  const demoTitle = ref ? optionalLinkedText(ref.title, "关联 Demo 标题", 200, false) : undefined;
+  const demoSummary = ref ? optionalLinkedText(ref.summary, "关联 Demo 说明", descriptionLimit, true) : undefined;
   const gitDelivery = cleanGitDelivery(ticket.gitDelivery);
   const { id, epicId, projectId, status, worktreeId, branch, sessionId, createdAt, updatedAt } = ticket;
   const comments = ticketComments(ticket.comments);
@@ -293,7 +315,14 @@ export function validateTicket(ticket: TeamTicketRecord) {
     ...ticketFields(ticket), acceptance: checklist(ticket.acceptance),
     ...(comments ? { comments } : {}),
     attachments: ticket.attachments && metadata(ticket.attachments),
-    linkedTempRef: ref && { tempId: ref.tempId, reporter: required(ref.reporter, "发起人"), originKey },
+    linkedTempRef: ref && {
+      tempId: ref.tempId,
+      reporter: required(ref.reporter, "发起人"),
+      ...(originKey ? { originKey } : {}),
+      ...(demoBranch ? { branch: demoBranch } : {}),
+      ...(demoTitle ? { title: demoTitle } : {}),
+      ...(demoSummary ? { summary: demoSummary } : {}),
+    },
     ...(gitDelivery ? { gitDelivery } : {}),
   };
 }

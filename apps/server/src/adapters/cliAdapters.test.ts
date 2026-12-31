@@ -51,13 +51,16 @@ describe("local CLI handoff", () => {
       { type: "item.started", item: { type: "reasoning", id: "r" } },
       { type: "item.updated", item: { type: "reasoning", id: "r", text: "读取" } },
       { type: "item.completed", item: { type: "reasoning", id: "r", text: "读取入口" } },
-      { type: "item.updated", item: { type: "agent_message", id: "a", text: "找到" } },
+      { type: "item.updated", item: { type: "agent_message", id: "a", text: "找到", phase: "commentary" } },
       { type: "item.completed", item: { type: "agent_message", id: "a", text: "找到了" } },
-      { type: "item.completed", item: { type: "agent_message", id: "b", text: "已核对" } },
+      { type: "item.updated", item: { type: "agent_message", id: "b", text: "已核对" } },
+      { type: "item.completed", item: { type: "agent_message", id: "b", text: "已核对", phase: "final_answer" } },
     ]);
     const result = await new CodexCliAdapter().runTurn(request, emit, new AbortController().signal);
     expect(result).toMatchObject({ outputText: "找到了\n已核对", thinkingText: "读取入口" });
     expect(events.filter(e => e.type === "text_delta").map(e => e.text).join("")).toBe(result.outputText);
+    expect(events.filter(e => e.type === "text_delta").map(e => e.item?.phase))
+      .toEqual(["commentary", "commentary", undefined, "final_answer"]);
     expect(events.filter(e => e.type === "thinking_delta").map(e => e.text).join("")).toBe(result.thinkingText);
     expect(events).toContainEqual({ type: "turn_progress", progress: "thinking" });
   });

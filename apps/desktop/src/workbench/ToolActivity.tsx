@@ -111,7 +111,7 @@ export function activityState(expanded: Set<string>, messageId: string) {
 }
 export type Details = ReturnType<typeof activityState>;
 
-function Tool({ tool, wt, details, hit }: { tool: SessionToolEvent; wt?: Checkout; details: Details; hit?: TimelineHit }) {
+export function Tool({ tool, wt, details, hit }: { tool: SessionToolEvent; wt?: Checkout; details: Details; hit?: TimelineHit }) {
   const part = hit?.toolId === tool.id ? hit.part : undefined;
   const Icon = tool.name === "todo_list" ? ListChecks : ["shell", "Bash", "execute"].includes(tool.name) ? Terminal :
     tool.files?.length || ["read", "Read", "edit", "Edit"].includes(tool.name) ? FileCode : Wrench;
@@ -317,6 +317,13 @@ function ToolImageFilmstrip({
   </section>;
 }
 
+export function ToolImages({ tools, wt, sessionId }: {
+  tools: SessionToolEvent[]; wt?: Checkout; sessionId?: string;
+}) {
+  const entries = useMemo(() => extractToolImages(tools, wt?.path), [tools, wt?.path]);
+  return wt && entries.length ? <ToolImageFilmstrip entries={entries} wt={wt} sessionId={sessionId}/> : null;
+}
+
 export function ToolActivity({
   tools,
   wt,
@@ -330,7 +337,6 @@ export function ToolActivity({
   sessionId?: string;
   hit?: TimelineHit;
 }) {
-  const detectedImages = useMemo(() => extractToolImages(tools, wt?.path), [tools, wt?.path]);
   if (!tools.length) return null;
   const { earlier, recent } = toolGroups(tools);
   const errors = earlier.filter(t => t.status === "error").length;
@@ -352,6 +358,6 @@ export function ToolActivity({
       {earlier.map(renderTool)}
     </details>}
     {recent.map(renderTool)}
-    {wt && detectedImages.length > 0 && <ToolImageFilmstrip entries={detectedImages} wt={wt} sessionId={sessionId}/>}
+    <ToolImages tools={tools} wt={wt} sessionId={sessionId}/>
   </>;
 }

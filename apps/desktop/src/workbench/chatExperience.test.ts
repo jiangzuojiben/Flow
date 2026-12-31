@@ -13,6 +13,7 @@ import { TurnStatus } from "./TurnStatus";
 import Reply from "./Reply";
 import { blankPrompt, updatePrompt, useBuffers, useDesk } from "./desk";
 import { nextPrompt } from "./nextPrompt";
+import { usePredictionHistory } from "./usePromptPrediction";
 import { retainPendingDrafts } from "./pendingDrafts";
 import { useNoticeTarget } from "./notifications";
 import { resolveMedia } from "./media";
@@ -33,6 +34,8 @@ const chat: AgentSessionRecord = {
 
 afterEach(() => {
   cleanup();
+  sessionStorage.clear();
+  usePredictionHistory.setState({ seen: [] });
   vi.unstubAllGlobals();
   useFlowStore.setState(useFlowStore.getInitialState(), true);
   useNoticeTarget.setState(useNoticeTarget.getInitialState(), true);
@@ -124,7 +127,7 @@ it("uses the latest completed reply, respects native suggestions and filters inv
 
 const field = () => screen.getByLabelText("聊天输入框") as HTMLTextAreaElement;
 const ghost = () => screen.queryByRole("button", { name: /^接受预测消息/ });
-it("keeps read-only requests ahead of native suggestions, offers, failures and implementation fallbacks", () => {
+it("stays silent for read-only requests, even with offers, failures and native suggestions", () => {
   for (const content of ["只分析，不修改。请列出方案和回归步骤", "/plan 请列出方案", "请给出方案\n不要执行命令", "仅分析本次改动",
     "暂缓执行，列出步骤", "先评审，等我确认后再动手", "请检查失败情况，先别动手"]) {
     for (const reply of [
@@ -133,17 +136,17 @@ it("keeps read-only requests ahead of native suggestions, offers, failures and i
       { ...answer, content: "测试失败" },
       { ...answer, content: "建议分两步处理。" },
     ]) {
-      expect(nextPrompt([{ ...question, content }, reply], "worktree_write")).toBe("请列出主要风险、验收标准和待确认事项");
+      expect(nextPrompt([{ ...question, content }, reply], "worktree_write")).toBeUndefined();
     }
   }
-  expect(nextPrompt([{ ...question, content: "Plan only. Do not edit files." }, answer], "ask")).toContain("risks");
-  expect(nextPrompt([{ ...question, content: "Hold off on implementation." }, answer], "ask")).toContain("risks");
-  expect(nextPrompt([{ ...question, content: "Please do a read-only review." }, answer], "ask")).toContain("risks");
+  expect(nextPrompt([{ ...question, content: "Plan only. Do not edit files." }, answer], "ask")).toBeUndefined();
+  expect(nextPrompt([{ ...question, content: "Hold off on implementation." }, answer], "ask")).toBeUndefined();
+  expect(nextPrompt([{ ...question, content: "Please do a read-only review." }, answer], "ask")).toBeUndefined();
   expect(nextPrompt([{ ...question, content: "Implement a read-only preview." },
     { ...answer, promptSuggestion: "Run the tests" }], "worktree_write")).toBe("Run the tests");
   const initial = { ...question, content: "只分析，不修改" };
   const steer = { ...question, id: "steer", content: "再补充回归步骤", steeredTo: answer.id };
-  expect(nextPrompt([initial, steer, answer], "worktree_write")).toContain("验收标准");
+  expect(nextPrompt([initial, steer, answer], "worktree_write")).toBeUndefined();
   expect(nextPrompt([initial, answer, question, { ...answer, id: "next" }], "worktree_write")).toBe("请补充几个边界用例");
   expect(nextPrompt([{ ...question, content: "请实现只读预览" }, { ...answer, promptSuggestion: "请运行测试" }], "worktree_write"))
     .toBe("请运行测试");
@@ -153,16 +156,20 @@ it.each([
   ["plan_readonly", "请列出方案", undefined],
   ["worktree_write", "只分析，不修改", undefined],
   ["worktree_write", "请修改代码", true],
+  ["full-access", "请修复窄窗口下的布局", true],
+  ["ask", "/review", undefined],
+  ["ask", "谢谢", undefined],
+  ["own", "使用原有配置", undefined],
 ] as const)("requests optional native sampling only for eligible prompts (%s, %s)", async (policy, text, sample) => {
   const dispatch = setup();
   useDesk.getState().configure({ sampleCodexSuggestions: true });
   updatePrompt(chat.id, { text });
   render(createElement(Composer, { wt, chat: { ...chat, policy }, focused: true }));
   await act(async () => { fireEvent.keyDown(field(), { key: "Enter", ctrlKey: true }); });
-  expect(dispatch).toHaveBeenCalledOnce();
-  expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "session.send", prompt: text }));
-  const [sent] = dispatch.mock.calls[0];
-  expect(sent.type === "session.send" && sent.sampleSuggestion).toBe(sample);
+  const sends = dispatch.mock.calls.map(([cmd]) => cmd).filter(cmd => cmd.type === "session.send");
+  expect(sends).toHaveLength(1);
+  expect(sends[0].prompt).toBe(text);
+  expect(sends[0].sampleSuggestion).toBe(sample);
 });
 
 it("rechecks native suggestions when permissions change, with Tab filling and Escape dismissing only", () => {
@@ -172,13 +179,15 @@ it("rechecks native suggestions when permissions change, with Tab filling and Es
   const view = render(createElement(Composer, { wt, chat, focused: true }));
   expect(ghost()?.getAttribute("aria-label")).toContain("执行修复");
   view.rerender(createElement(Composer, { wt, chat: { ...chat, policy: "plan_readonly" }, focused: true }));
-  expect(ghost()?.getAttribute("aria-label")).toContain("待确认");
+  expect(ghost()).toBeNull();
+  view.rerender(createElement(Composer, { wt, chat, focused: true }));
+  expect(ghost()?.getAttribute("aria-label")).toContain("执行修复");
   fireEvent.keyDown(field(), { key: "Escape" });
   expect(ghost()).toBeNull();
   expect(field().value).toBe("");
-  act(() => useFlowStore.setState({ messagesBySession: { chat: [question, { ...native, id: "new" }] } }));
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [question, { ...native, id: "new", promptSuggestion: "检查修复结果" }] } }));
   fireEvent.keyDown(field(), { key: "Tab" });
-  expect(field().value).toBe("请列出主要风险、验收标准和待确认事项");
+  expect(field().value).toBe("检查修复结果");
   expect(dispatch).not.toHaveBeenCalled();
 });
 
@@ -229,6 +238,75 @@ it("never overwrites a draft or reopens a dismissed suggestion for the same repl
   expect(ghost()).toBeTruthy();
   fireEvent.click(ghost()!);
   expect(field().value).toBe("更晚返回的消息");
+});
+
+it("remembers visible and dismissed hints across tabs, but never across sessions or servers", () => {
+  setup();
+  const view = render(createElement(Composer, { wt, chat, focused: true }));
+  expect(ghost()).toBeTruthy();
+  expect(sessionStorage.getItem("flow.promptPredictions.v1")).not.toContain("补充几个边界用例");
+  fireEvent.click(screen.getByRole("button", { name: "忽略预测消息" }));
+  expect(ghost()).toBeNull();
+  view.unmount();
+  const reopened = render(createElement(Composer, { wt, chat, focused: true }));
+  expect(ghost()).toBeNull();
+  act(() => useFlowStore.setState({ serverUrl: "http://other-server" }));
+  expect(ghost()).toBeTruthy();
+  act(() => useFlowStore.setState({ serverUrl, messagesBySession: {
+    chat: [question, answer], other: [{ ...question, sessionId: "other" }, { ...answer, sessionId: "other" }],
+  } }));
+  expect(ghost()).toBeNull();
+  reopened.rerender(createElement(Composer, { wt, chat: { ...chat, id: "other" }, focused: true }));
+  expect(ghost()).toBeTruthy();
+  reopened.rerender(createElement(Composer, { wt, chat, focused: true }));
+  const original = [question, answer];
+  const repeat = [{ ...question, id: "q2" }, { ...answer, id: "a2", promptSuggestion: "补充几个边界用例！" }];
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [...original, ...repeat] } }));
+  expect(ghost()).toBeNull();
+  const interlude = Array.from({ length: 10 }, (_, i) =>
+    [{ ...question, id: "x" + i }, { ...answer, id: "y" + i, content: "已通过。" }]).flat();
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [...original, ...interlude.slice(0, 10), ...repeat] } }));
+  expect(ghost()).toBeNull();
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [...original, ...interlude, ...repeat] } }));
+  expect(ghost()).toBeTruthy();
+});
+
+it("does not repeat an ignored or accepted suggestion on a new turn even after the provider drops it", () => {
+  const dispatch = setup();
+  render(createElement(Composer, { wt, chat, focused: true }));
+  expect(ghost()).toBeTruthy();
+  const history = [question, answer, { ...question, id: "q2" }];
+  const next = { ...answer, id: "a2" };
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [...history, next] } }));
+  expect(ghost()).toBeNull();
+  const suggested = { ...next, promptSuggestion: "请检查边框颜色" };
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [...history, suggested] } }));
+  expect(ghost()).toBeTruthy();
+  fireEvent.keyDown(field(), { key: "ArrowRight" });
+  expect(field().value).toBe("请检查边框颜色");
+  expect(dispatch).not.toHaveBeenCalled();
+  act(() => updatePrompt(chat.id, blankPrompt));
+  expect(ghost()).toBeNull();
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [
+    ...history, next, { ...question, id: "q3" }, { ...suggested, id: "a3", promptSuggestion: "检查边框颜色。" },
+  ] } }));
+  expect(ghost()).toBeNull();
+});
+
+it("keeps the composer empty while sampling and when a model declines, without overriding typed text", () => {
+  setup();
+  const pending = { ...answer, promptSuggestion: null };
+  useFlowStore.setState({ messagesBySession: { chat: [question, pending] } });
+  render(createElement(Composer, { wt, chat, focused: true }));
+  expect(ghost()).toBeNull();
+  act(() => updatePrompt(chat.id, { text: "先保留这段" }));
+  act(() => useFlowStore.setState({ messagesBySession: { chat: [
+    question, { ...pending, promptSuggestion: "请补充窄窗口用例" },
+  ] } }));
+  expect(ghost()).toBeNull();
+  expect(field().value).toBe("先保留这段");
+  act(() => updatePrompt(chat.id, blankPrompt));
+  expect(ghost()).toBeTruthy();
 });
 
 const request: AgentApproval = {

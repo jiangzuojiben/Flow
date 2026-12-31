@@ -378,16 +378,51 @@ export class TicketService {
     } catch (err) { console.warn("回滚新建单子工作区失败", err); }
   }
 
+  private validateTempSummary(value: unknown, label: string): string {
+    const cleaned = required(value, label);
+    if (cleaned.includes("\0")) throw new Error(`${label}包含非法字符`);
+    if (Array.from(cleaned).length > 8000 || (typeof value === "string" && value.length > 32000)) {
+      throw new Error(`${label}请控制在 8000 字以内`);
+    }
+    return cleaned;
+  }
+
+  private async resolveLiveDemoBranch(project: ProjectRecord, temp: LocalTempTicketRecord): Promise<string | undefined> {
+    if (temp.worktreeId) {
+      const wt = this.store.getWorktree(temp.worktreeId);
+      if (wt && wt.projectId === project.id) {
+        if (project.isGitRepo && existsSync(wt.path)) {
+          try {
+            const live = (await runGit(wt.path, ["symbolic-ref", "--short", "HEAD"])).stdout.trim();
+            if (live) return live;
+          } catch {
+            // Detached HEAD or unavailable git dir; fall back to stored branch
+          }
+        }
+        if (wt.branch?.trim()) return wt.branch.trim();
+      }
+    }
+    return temp.branch?.trim() || undefined;
+  }
+
   createTemp(cmd: Command<"ticket.temp.create">) {
     return this.serial(cmd.projectId, async project => {
       const id = this.store.nextTempId(project.id);
       const now = new Date().toISOString();
       const status = cmd.status ?? (cmd.startLocalFix ? "local_fixing" : "pending_handoff");
-      if (!["pending_handoff", "local_fixing"].includes(status)) throw new Error("无效的临时单初始状态");
+      if (!["pending_handoff", "local_fixing"].includes(status)) throw new Error("无效的 Demo 单初始状态");
+      const files = cmd.attachments !== undefined ? prepareAttachments(cmd.attachments) : [];
       const tempTicket: LocalTempTicketRecord = {
-        id, projectId: project.id, title: required(cmd.title, "标题"), summary: required(cmd.summary, "现象或修复说明"),
+        id,
+        projectId: project.id,
+        title: required(cmd.title, "标题"),
+        summary: this.validateTempSummary(cmd.summary, "Demo 说明"),
         kind: ticketKind(cmd.kind, DEFAULT_TEMP_TICKET_KIND),
-        priority: priority(cmd.priority ?? "P1"), status, createdAt: now, updatedAt: now,
+        priority: priority(cmd.priority ?? "P1"),
+        status,
+        ...(files.length ? { attachments: metadata(files) } : {}),
+        createdAt: now,
+        updatedAt: now,
       };
       let worktree: WorktreeRecord | undefined;
       let session: AgentSessionRecord | undefined;
@@ -396,7 +431,7 @@ export class TicketService {
           const base = this.store.listWorktreesForProject(project.id).find(w => w.status !== "archived" &&
             (cmd.baseWorktreeId ? w.id === cmd.baseWorktreeId : w.isMainCheckout));
           if (!base) throw new Error("找不到起始工作区");
-          if (!project.isGitRepo) throw new Error("创建隔离修复会话需要 Git 项目");
+          if (!project.isGitRepo) throw new Error("创建 Demo 隔离会话需要 Git 项目");
           worktree = await this.worktrees.createIsolatedWorktree({
             project, name: id.toLowerCase(), parentWorktreeId: base.id, baseRef: base.branch, comment: tempTicket.title,
           });
@@ -406,7 +441,7 @@ export class TicketService {
           })).session;
           Object.assign(tempTicket, { worktreeId: worktree.id, branch: worktree.branch, sessionId: session.id });
         }
-        this.store.saveTemp(tempTicket, true);
+        this.store.saveTemp(tempTicket, true, files);
         return { tempTicket, worktree, session };
       } catch (err) {
         await this.rollbackWorkspace(project, session, worktree);
@@ -419,13 +454,36 @@ export class TicketService {
     return this.serial(cmd.projectId, async project => {
       const current = this.store.getTempTicket(project.id, cmd.tempTicketId);
       const status = cmd.status ?? current.status;
-      if (!["pending_handoff", "local_fixing", "done"].includes(status)) throw new Error("无效的临时单状态");
-      const tempTicket = {
-        ...current, title: required(cmd.title ?? current.title, "标题"), summary: required(cmd.summary ?? current.summary, "说明"),
+      if (!["pending_handoff", "local_fixing", "done"].includes(status)) throw new Error("无效的 Demo 单状态");
+      const removeIds = new Set<string>();
+      if (cmd.removeAttachmentIds !== undefined) {
+        if (!Array.isArray(cmd.removeAttachmentIds)) throw new Error("待删除附件列表无效");
+        for (const rawId of cmd.removeAttachmentIds) {
+          const aid = required(rawId, "附件编号");
+          if (!(current.attachments ?? []).some(a => a.id === aid)) {
+            throw new Error("找不到要删除的附件");
+          }
+          removeIds.add(aid);
+        }
+      }
+      const newFiles = cmd.addAttachments !== undefined
+        ? (cmd.addAttachments.length ? prepareAttachments(cmd.addAttachments) : [])
+        : [];
+      const remainingExisting = (current.attachments ?? []).filter(a => !removeIds.has(a.id));
+      const combinedMeta = [...remainingExisting, ...metadata(newFiles)];
+      const nextAttachments = combinedMeta.length ? metadata(combinedMeta) : undefined;
+      const { attachments: _prevAttachments, ...rest } = current;
+      const tempTicket: LocalTempTicketRecord = {
+        ...rest,
+        title: required(cmd.title ?? current.title, "标题"),
+        summary: this.validateTempSummary(cmd.summary ?? current.summary, "Demo 说明"),
         kind: cmd.kind !== undefined ? ticketKind(cmd.kind) : ticketKind(current.kind, DEFAULT_TEMP_TICKET_KIND),
-        priority: priority(cmd.priority ?? current.priority), status, updatedAt: new Date().toISOString(),
+        priority: priority(cmd.priority ?? current.priority),
+        status,
+        ...(nextAttachments ? { attachments: nextAttachments } : {}),
+        updatedAt: new Date().toISOString(),
       };
-      this.store.saveTemp(tempTicket);
+      this.store.saveTemp(tempTicket, false, newFiles);
       return { tempTicket };
     });
   }
@@ -453,26 +511,59 @@ export class TicketService {
       if (prior) {
         const epic = data.epics.find(e => e.id === prior.epicId);
         if (!epic) throw new Error("找不到关联正式单的母单");
-        if (temp.linkedFormalTicketId === prior.id && temp.linkedFormalCreatedAt === prior.createdAt) {
+        if (
+          temp.linkedFormalTicketId === prior.id &&
+          temp.linkedFormalCreatedAt === prior.createdAt &&
+          temp.status === "done"
+        ) {
           return { tempTicket: temp, epic, formalTicket: prior };
         }
-        const tempTicket = {
-          ...temp, linkedFormalTicketId: prior.id, linkedFormalCreatedAt: prior.createdAt, updatedAt: new Date().toISOString(),
+        const tempTicket: LocalTempTicketRecord = {
+          ...temp,
+          ...(prior.linkedTempRef?.branch ? { branch: prior.linkedTempRef.branch } : {}),
+          status: "done",
+          linkedFormalTicketId: prior.id,
+          linkedFormalCreatedAt: prior.createdAt,
+          updatedAt: new Date().toISOString(),
         };
         this.store.replaceTickets(projectId, data.epics, data.tickets, "ticket.handoff.recovered", prior.id, tempTicket);
         return { tempTicket, epic, formalTicket: prior };
       }
       if (temp.linkedFormalTicketId && data.tickets.some(t => t.id === temp.linkedFormalTicketId &&
         t.linkedTempRef?.tempId === temp.id && (!temp.linkedFormalCreatedAt || temp.linkedFormalCreatedAt === t.createdAt))) {
-        throw new Error("此临时单已关联正式单 " + temp.linkedFormalTicketId);
+        throw new Error("此 Demo 单已关联正式单 " + temp.linkedFormalTicketId);
       }
-      const files = prepareAttachments(cmd.attachments ?? []);
+      if (temp.status !== "pending_handoff") {
+        throw new Error(
+          temp.status === "local_fixing"
+            ? "请先将 Demo 单标记为已完成（待发布正式单），再顺序发布正式单"
+            : "仅待发布正式单状态的 Demo 单可顺序发布正式单",
+        );
+      }
+      const demoBranch = await this.resolveLiveDemoBranch(project, temp);
+      const existingAttachments = temp.attachments ?? [];
+      const inheritedMetas = (() => {
+        if (!existingAttachments.length) return [];
+        if (cmd.inheritAttachmentIds === undefined) return existingAttachments;
+        if (!Array.isArray(cmd.inheritAttachmentIds)) throw new Error("继承附件列表无效");
+        const wanted = new Set(cmd.inheritAttachmentIds.map(id => required(id, "继承附件编号")));
+        const selected = existingAttachments.filter(a => wanted.has(a.id));
+        if (selected.length !== wanted.size) throw new Error("找不到要继承的 Demo 单附件");
+        return selected;
+      })();
+      const inheritedInputs = inheritedMetas.map(att => {
+        const payload = this.store.readLocalAttachment(project.id, temp.id, att.id);
+        return payload.kind === "image"
+          ? { name: payload.name, mime: payload.mime, base64: payload.base64 }
+          : { name: payload.name, mime: payload.mime, text: payload.text };
+      });
+      const files = prepareAttachments([...inheritedInputs, ...(cmd.attachments ?? [])]);
       const title = cmd.epicTitle?.trim() || "缺陷与协作流转";
       const existing = data.epics.find(e => cmd.epicId ? e.id === cmd.epicId : e.title === title);
       if (cmd.epicId && !existing) throw new Error("找不到指定的母单");
       const now = new Date().toISOString();
       const epic: TicketEpicRecord = existing ? { ...existing, updatedAt: now } : {
-        id: nextEpicId(data), projectId, title, summary: "跟进本地发现的问题，交接复现信息并验收正式修复。",
+        id: nextEpicId(data), projectId, title, summary: "跟进本地 Demo 验证沉淀的问题与方案，交接分支与图文信息并验收正式实现。",
         createdBy: creator, createdAt: now, updatedAt: now,
       };
       const number = data.tickets.reduce((n, t) => t.epicId === epic.id
@@ -481,20 +572,37 @@ export class TicketService {
       const id = `${epic.id}-T${number}`;
       const agentSpec = cleanAgentSpec(cmd.agentSpec);
       const branchSlug = validateBranchSlug(cmd.branchSlug, "分支别名");
+      const safeDemoTitle = Array.from(temp.title.replace(/[\x00-\x1f]/g, " ").trim()).slice(0, 200).join("") || undefined;
+      const safeDemoSummary = Array.from(temp.summary.replaceAll("\0", "").trim()).slice(0, 8000).join("") || undefined;
+      const description = cmd.description !== undefined ? cmd.description : safeDemoSummary;
       const formalTicket = validateTicket({
         id, projectId, epicId: epic.id, title: cmd.title, kind,
         ...(branchSlug ? { branchSlug } : {}),
         priority: cmd.priority, status: "open",
         assignee, reporter, reviewer,
         ...(agentSpec ? { agentSpec } : {}),
-        useCase: cmd.useCase, description: cmd.description, tags: cmd.tags,
+        useCase: cmd.useCase, description, tags: cmd.tags,
         dependsOn: [], verifyCommand: verifyCommandFor(project, cmd.verifyCommand), uiVerify: cmd.uiVerify,
         acceptance: cmd.acceptance.map(text => ({ id: randomUUID(), text, checked: false })),
-        linkedTempRef: { tempId: temp.id, reporter: creator, originKey },
+        linkedTempRef: {
+          tempId: temp.id,
+          reporter: creator,
+          originKey,
+          ...(demoBranch ? { branch: demoBranch } : {}),
+          ...(safeDemoTitle ? { title: safeDemoTitle } : {}),
+          ...(safeDemoSummary ? { summary: safeDemoSummary } : {}),
+        },
         ...(files.length ? { attachments: metadata(files) } : {}),
         createdAt: now, updatedAt: now,
       });
-      const tempTicket = { ...temp, linkedFormalTicketId: id, linkedFormalCreatedAt: now, updatedAt: now };
+      const tempTicket: LocalTempTicketRecord = {
+        ...temp,
+        ...(demoBranch ? { branch: demoBranch } : {}),
+        status: "done",
+        linkedFormalTicketId: id,
+        linkedFormalCreatedAt: now,
+        updatedAt: now,
+      };
       const epics = existing ? data.epics.map(e => e === existing ? epic : e) : [...data.epics, epic];
       const tickets = [...data.tickets, formalTicket];
       await this.repository.save(project, data, { epics, tickets }, files.map(f => ({ ...f, ticketId: id })));
@@ -506,7 +614,8 @@ export class TicketService {
   readAttachment(cmd: Command<"ticket.attachment.read">) {
     return this.serial(cmd.projectId, async project => {
       const { ticketId, attachmentId } = cmd;
-      const attachment = this.repository.readAttachment
+      const isLocalDemo = /^(?:DEMO|TMP)-\d+$/.test(ticketId) || this.store.hasTempTicket(project.id, ticketId);
+      const attachment = !isLocalDemo && this.repository.readAttachment
         ? await this.repository.readAttachment(project, ticketId, attachmentId)
         : this.store.readLocalAttachment(project.id, ticketId, attachmentId);
       return { attachment };
