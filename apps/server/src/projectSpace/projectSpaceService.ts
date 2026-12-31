@@ -142,6 +142,7 @@ export class ProjectSpaceService {
       entityId = this.workflows.saveWorkflow({
         projectId, id: existing?.id, kind: wf.kind,
         ...(wf.kind === "ts_code" ? { name: basename(relativePath), tsSource: wf.tsSource }
+          : wf.kind === "graph_v2" ? { name: wf.name, description: wf.description, graph: wf.graph }
           : { name: wf.name, description: wf.description, nodes: wf.nodes }),
       }, "repository").id;
     }

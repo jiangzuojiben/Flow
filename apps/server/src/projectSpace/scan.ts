@@ -12,6 +12,7 @@ function executionReasons(file: FlowFile): ExecutionReason[] {
     return reasons;
   }
   if (file.workflow.kind === "ts_code") return ["ts"];
+  if (file.workflow.kind === "graph_v2") return ["dag"];
   // Only a pure decision gate is passive. A shell node without a command
   // still runs the engine's default verification command.
   return file.workflow.nodes.some(node => node.kind !== "decision_gate" || node.config.command?.trim()) ? ["dag"] : [];

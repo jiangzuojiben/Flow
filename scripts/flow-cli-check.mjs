@@ -352,6 +352,24 @@ try {
     await flow("terminal", "close", session.handle, "--yes");
   }
   console.log("Native launch passes prompt as one argument and injects the active instance, worktree, session and terminal");
+  const catalog = await flow("rpc", "workflow.catalog.list");
+  assert.ok(catalog.nodes.find(n => n.type.id === "flow.check"));
+  const { workflow } = await flow("rpc", "workflow.save", "--input-json", JSON.stringify({
+    projectId: project.id, name: "CLI graph", kind: "graph_v2", graph: catalog.example,
+  }));
+  const graphArgs = { workflowId: workflow.id, expectedVersion: workflow.version, worktreeId: tree.id,
+    plan: { range: { scope: "through", nodeId: "check" } } };
+  const { plan: preview } = await flow("rpc", "workflow.run.plan", "--input-json", JSON.stringify(graphArgs));
+  assert.ok(preview.excluded.includes("review"));
+  const { run: execution } = await flow("rpc", "workflow.run.start", "--input-json",
+    JSON.stringify({ ...graphArgs, digest: preview.digest }));
+  const { attempts } = await flow("rpc", "workflow.history.list", workflow.id, "check");
+  assert.equal(attempts[0].runId, execution.id);
+  const frozen = await flow("rpc", "workflow.attempt.get", workflow.id, attempts[0].id);
+  assert.equal(frozen.node.params.ignoreCase, true);
+  const { value } = await flow("rpc", "workflow.artifact.read", workflow.id, attempts[0].outputs[0].id);
+  assert.equal(value.title, "已覆盖 3 / 3 项");
+  console.log("Node graph discovery, scoped plan, run, history and immutable artifact read passed");
   await server.close();
   server = undefined;
   assert.equal(existsSync(join(dataDir, "cli-runtime.json")), false);

@@ -55,6 +55,9 @@ import { SessionForks } from "./sessions/sessionFork.js";
 import { SessionRewinds } from "./sessions/sessionRewind.js";
 import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
+import { WorkflowGraphService } from "./workflow/graph/service.js";
+import { WorkflowAgentTools } from "./workflow/graph/agentTools.js";
+import { createReviewGraph } from "@flow/shared";
 import { ProjectSpaceService } from "./projectSpace/projectSpaceService.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
 import { TaskDispatcher } from "./teamwork/taskDispatcher.js";
@@ -213,7 +216,6 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     },
     confirm: (request, signal) => desktop.confirmPlugin(request, signal),
   }, new PluginNetwork(proxySettings, options.pluginFetch));
-  const pluginBridge = new PluginAgentBridge(plugins);
 
   const ptys = new PtySessionManager({
     onOutput: (terminalId, data) => {
@@ -261,6 +263,9 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
   const forks = new SessionForks(store, adapters);
   const plans = new PlanService(store, worktrees, adapters);
   const workflows = new WorkflowEngine(store, worktrees, adapters);
+  const workflowGraphs = new WorkflowGraphService(store, workflows, adapters);
+  const graphTools = new WorkflowAgentTools(store, workflows, workflowGraphs, () => plugins.registry.enabled);
+  const pluginBridge = new PluginAgentBridge(plugins, session => graphTools.open(session));
   const teamwork = new TeamWorkEngine(store, worktrees, adapters, {
     onRoomMessagesUpdated: (roomId, messages) => {
       broadcastWs({ kind: "team.room.messages", roomId, messages });
@@ -430,6 +435,11 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     cmd: C, signal: AbortSignal = shutdown.signal, onSideText?: (delta: string) => void
   ): Promise<FlowCommandResultMap[C["type"]]> {
     if (closing) throw new Error("服务正在关闭，请稍后重试。");
+    if (cmd.type === "workflow.graph.decide" && cmd.decision === "apply") {
+      const def = workflows.planner.definition(cmd.workflowId, cmd.expectedVersion);
+      ensureGitIdle(store.listWorktreesForProject(def.projectId).find(w => w.isMainCheckout)?.id);
+    }
+    if (cmd.type === "workflow.graph.assist") ensureGitIdle(cmd.worktreeId);
     if (cmd.type === "workflow.save" || cmd.type === "workflow.seedTemplates" || cmd.type === "workflow.fromPlan") {
       // These commands mirror files in the project root, even when their UI
       // was opened in another checkout.
@@ -452,7 +462,12 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           [...landings.values()].includes(cmd.projectId)) throw new Error("母单正在合入，请稍后再启动任务。");
     }
     switch (cmd.type) {
-      case "plugin.list": case "plugin.system": case "plugin.inspect": case "plugin.install":
+      case "plugin.system": {
+        const result = await plugins.execute(cmd, signal);
+        if (!cmd.enabled) graphTools.revokeAll();
+        return result as FlowCommandResultMap[C["type"]];
+      }
+      case "plugin.list": case "plugin.inspect": case "plugin.install":
       case "plugin.catalog.list": case "plugin.catalog.inspect": case "plugin.catalog.add": case "plugin.catalog.remove":
       case "plugin.uninstall": case "plugin.enable": case "plugin.disable": case "plugin.settings":
       case "plugin.login": case "plugin.cancelLogin": case "plugin.disconnect": case "plugin.refresh":
@@ -1216,6 +1231,32 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "workflow.save": {
         return { workflow: workflows.saveWorkflow(cmd) } as FlowCommandResultMap[C["type"]];
       }
+      case "workflow.catalog.list":
+        return { nodes: workflows.registry.catalog(), example: createReviewGraph() } as FlowCommandResultMap[C["type"]];
+      case "workflow.graph.get":
+        return { ...workflowGraphs.get(cmd), access: cmd.runId ? [] : graphTools.access(cmd.workflowId) } as FlowCommandResultMap[C["type"]];
+      case "workflow.graph.access":
+        return graphTools.configure(cmd) as FlowCommandResultMap[C["type"]];
+      case "workflow.history.list":
+        return store.graphs.history(cmd.workflowId, cmd.nodeId, cmd.beforeId, cmd.limit) as FlowCommandResultMap[C["type"]];
+      case "workflow.attempt.get": {
+        const attempt = store.graphs.attempt(cmd.workflowId, cmd.attemptId);
+        const node = attempt && store.getRunDefinition(attempt.runId)?.graph?.nodes.find(n => n.id === attempt.nodeId);
+        if (!attempt || !node) throw new Error("找不到本次节点执行与冻结参数。");
+        return { attempt, node } as FlowCommandResultMap[C["type"]];
+      }
+      case "workflow.artifact.read":
+        return store.graphs.read(cmd.workflowId, cmd.artifactId) as FlowCommandResultMap[C["type"]];
+      case "workflow.run.plan":
+        return { plan: workflows.planner.preview(cmd) } as FlowCommandResultMap[C["type"]];
+      case "workflow.branch.create":
+        return { branch: workflows.planner.createBranch(cmd) } as FlowCommandResultMap[C["type"]];
+      case "workflow.graph.propose":
+        return workflowGraphs.propose(cmd) as FlowCommandResultMap[C["type"]];
+      case "workflow.graph.assist":
+        return await workflowGraphs.assist(cmd, signal) as FlowCommandResultMap[C["type"]];
+      case "workflow.graph.decide":
+        return workflowGraphs.decide(cmd) as FlowCommandResultMap[C["type"]];
 
       case "workflow.fromPlan": {
         return { workflow: workflows.createFromPlan(cmd.planId) } as FlowCommandResultMap[C["type"]];
@@ -1636,6 +1677,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           cmd.type === "files.find" ||
           cmd.type === "files.search" ||
           cmd.type === "session.sideQuestion" ||
+          cmd.type === "workflow.graph.assist" ||
           cmd.type === "ticket.split.propose" ||
           cmd.type === "plugin.call" || cmd.type === "plugin.refresh" || cmd.type.startsWith("plugin.catalog.") ||
           cmd.type === "ticket.verify.run" ||

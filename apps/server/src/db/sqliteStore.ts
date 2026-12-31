@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { WorkflowGraphStore } from "./workflowGraphStore.js";
 import {
   botsForProject,
   contextUsage,
@@ -137,6 +138,7 @@ export interface HubConfig {
 
 export class FlowSqliteStore {
   readonly db: DatabaseSync;
+  readonly graphs: WorkflowGraphStore;
   private listeners = new Set<StoreListener>();
   private pendingEvents?: DomainEventRecord[];
   private agentState: () => Pick<AppStateSnapshot, "installedAgents" | "agentSettings" | "agentApprovals" | "agentQuotas"> =
@@ -153,6 +155,7 @@ export class FlowSqliteStore {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+    this.graphs = new WorkflowGraphStore(this.db);
   }
 
   private initSchema(): void {
@@ -620,6 +623,7 @@ export class FlowSqliteStore {
     // Apply the same defaults to new databases and to each missing column in older ones.
     const hasColumn = this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?");
     for (const [table, column, definition] of [
+      ["workflow_definitions", "graph_json", "TEXT"],
       ["projects", "memory_rules_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["projects", "default_verify_command", "TEXT"],
       ["projects", "worktree_setup_json", "TEXT"],
@@ -1705,8 +1709,8 @@ export class FlowSqliteStore {
           .prepare(
             `INSERT INTO workflow_definitions (
                id, project_id, name, description, kind, version, file_path,
-               nodes_json, ts_source, source_plan_id, validation_error, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               nodes_json, ts_source, source_plan_id, validation_error, created_at, updated_at, graph_json
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                name = excluded.name,
                description = excluded.description,
@@ -1714,6 +1718,7 @@ export class FlowSqliteStore {
                version = excluded.version,
                file_path = excluded.file_path,
                nodes_json = excluded.nodes_json,
+               graph_json = excluded.graph_json,
                ts_source = excluded.ts_source,
                source_plan_id = excluded.source_plan_id,
                validation_error = excluded.validation_error,
@@ -1732,7 +1737,8 @@ export class FlowSqliteStore {
             def.sourcePlanId ?? null,
             def.validationError ?? null,
             def.createdAt,
-            def.updatedAt
+            def.updatedAt,
+            def.graph ? JSON.stringify(def.graph) : null
           );
       }
     );
@@ -1818,6 +1824,9 @@ export class FlowSqliteStore {
     const mutate = () => {
       if (patch.status && ["canceled", "completed", "stopped", "failed"].includes(patch.status)) {
         this.cancelPendingGates("workflow", runId);
+        if (existing.workflowKind === "graph_v2") {
+          this.graphs.interrupt(runId, patch.status === "canceled" ? "canceled" : "interrupted", next.error || "运行已结束");
+        }
       }
       this.db
         .prepare(
@@ -2201,6 +2210,7 @@ export class FlowSqliteStore {
       if (entry?.status === "completed") {
         return { ...node, status: "completed" as const, output: entry.output, completedAt: entry.updatedAt };
       }
+      if (run.workflowKind === "graph_v2") this.graphs.interrupt(run.id, "interrupted", interrupted, node.nodeId);
       return { ...node, status: "failed" as const, error: interrupted, gateId: undefined };
     });
     if (pause) this.updateWorkflowRun(run.id, { status: "paused", error: interrupted, nodes }, "workflow.run.interrupted");
@@ -3768,6 +3778,7 @@ export class FlowSqliteStore {
       version: Number(r.version),
       filePath: r.file_path ? String(r.file_path) : undefined,
       nodes: JSON.parse(String(r.nodes_json || "[]")),
+      graph: r.graph_json ? JSON.parse(String(r.graph_json)) : undefined,
       tsSource: r.ts_source ? String(r.ts_source) : undefined,
       sourcePlanId: r.source_plan_id ? String(r.source_plan_id) : undefined,
       validationError: r.validation_error ? String(r.validation_error) : undefined,

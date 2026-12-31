@@ -7,6 +7,7 @@ import {
 function document(wf: WorkflowDefinitionRecord): FlowDocument {
   return { kind: "workflow", workflow: wf.kind === "ts_code"
     ? { kind: wf.kind, tsSource: wf.tsSource ?? "" }
+    : wf.kind === "graph_v2" ? { kind: wf.kind, name: wf.name, description: wf.description, version: wf.version, graph: wf.graph! }
     : { kind: wf.kind, name: wf.name, description: wf.description, version: wf.version, nodes: wf.nodes } };
 }
 
@@ -15,7 +16,7 @@ function document(wf: WorkflowDefinitionRecord): FlowDocument {
 export function mirrorWorkflow(root: string, wf: WorkflowDefinitionRecord, previous?: WorkflowDefinitionRecord) {
   try {
     const data = document(wf);
-    const ext = wf.kind === "ts_code" ? ".ts" : ".dag.json";
+    const ext = wf.kind === "ts_code" ? ".ts" : wf.kind === "graph_v2" ? ".flowgraph" : ".dag.json";
     const stem = flowFileStem(wf.name, ext, "workflow");
     if (previous?.filePath && previous.projectId === wf.projectId && previous.id === wf.id &&
         previous.name === wf.name && previous.kind === wf.kind) {

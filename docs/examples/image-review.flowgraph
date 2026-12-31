@@ -1,0 +1,35 @@
+{
+  "name": "截图对比与人工复核",
+  "description": "使用 Flow 仓库自带的两张截图。选中基准图按 1，选中候选图按 2，然后打开图片对比。报告只描述文件信息，视觉判断由复核人作出。",
+  "version": 1,
+  "schemaVersion": 2,
+  "nodes": [
+    { "id": "before", "type": { "id": "flow.workspace-image", "major": 1 }, "params": { "path": "apps/server/assets/ui-review/search-before.png" } },
+    { "id": "after", "type": { "id": "flow.workspace-image", "major": 1 }, "params": { "path": "apps/server/assets/ui-review/search-after.png" } },
+    { "id": "beforeInfo", "type": { "id": "flow.image-info", "major": 1 }, "params": {} },
+    { "id": "afterInfo", "type": { "id": "flow.image-info", "major": 1 }, "params": {} },
+    { "id": "beforeReport", "type": { "id": "flow.report", "major": 1 }, "params": { "heading": "基准截图" } },
+    { "id": "afterReport", "type": { "id": "flow.report", "major": 1 }, "params": { "heading": "候选截图" } },
+    { "id": "merge", "type": { "id": "flow.join", "major": 1 }, "params": {} },
+    { "id": "review", "type": { "id": "flow.review", "major": 1 }, "params": { "question": "请对比两张归档截图。搜索高亮和换行是否符合要求？" } }
+  ],
+  "edges": [
+    { "kind": "data", "from": { "node": "before", "port": "image" }, "to": { "node": "beforeInfo", "port": "image" } },
+    { "kind": "data", "from": { "node": "after", "port": "image" }, "to": { "node": "afterInfo", "port": "image" } },
+    { "kind": "data", "from": { "node": "beforeInfo", "port": "report" }, "to": { "node": "beforeReport", "port": "report" } },
+    { "kind": "data", "from": { "node": "afterInfo", "port": "report" }, "to": { "node": "afterReport", "port": "report" } },
+    { "kind": "data", "from": { "node": "beforeReport", "port": "text" }, "to": { "node": "merge", "port": "text" }, "order": 0 },
+    { "kind": "data", "from": { "node": "afterReport", "port": "text" }, "to": { "node": "merge", "port": "text" }, "order": 1 },
+    { "kind": "data", "from": { "node": "merge", "port": "text" }, "to": { "node": "review", "port": "text" } }
+  ],
+  "presentation": {
+    "before": { "x": 0, "y": 0, "label": "基准截图" },
+    "after": { "x": 0, "y": 150, "label": "候选截图" },
+    "beforeInfo": { "x": 226, "y": 0, "label": "基准信息" },
+    "afterInfo": { "x": 226, "y": 150, "label": "候选信息" },
+    "beforeReport": { "x": 452, "y": 0, "label": "基准报告" },
+    "afterReport": { "x": 452, "y": 150, "label": "候选报告" },
+    "merge": { "x": 678, "y": 75, "label": "汇总信息" },
+    "review": { "x": 904, "y": 75, "label": "人工复核" }
+  }
+}

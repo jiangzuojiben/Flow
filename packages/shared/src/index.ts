@@ -41,3 +41,7 @@ export * from "./projectSpace.ts";
 export type * from "./plugins.js";
 export * from "./meshy.ts";
 export * from "./ticketNaming.ts";
+export type * from "./workflow/types.js";
+export type { GraphAccess } from "./workflow/commands.js";
+export * from "./workflow/catalog.ts";
+export * from "./workflow/graph.ts";

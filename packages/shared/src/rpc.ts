@@ -87,6 +87,8 @@ import type { DispatchControl, DispatchPlan, DispatchSummary, TaskDispatch } fro
 import type { IntegrationCommand, IntegrationResults } from "./integration.js";
 import type { DeliveryCommand, DeliveryResults } from "./delivery.js";
 import type { PluginCommand, PluginConsent, PluginResults } from "./plugins.js";
+import type { GraphCommand, GraphResults } from "./workflow/commands.js";
+import type { WorkflowGraph, WorkflowPlanRequest } from "./workflow/types.js";
 import type { FlowConfigFile, ProjectConfig, WorktreeSetup } from "./projectSpace.js";
 
 export type FlowPreviewFile = Pick<FlowConfigFile, "relativePath" | "contentHash"> & {
@@ -101,6 +103,7 @@ export type FlowPreviewFile = Pick<FlowConfigFile, "relativePath" | "contentHash
       "name" | "role" | "providerId" | "model" | "effort" | "policy" | "systemPrompt" | "memoryRules"> }
   | { kind: "workflow"; workflow:
       | ({ kind: "json_dag" } & Pick<WorkflowDefinitionRecord, "name" | "description" | "version" | "nodes">)
+      | { kind: "graph_v2"; name: string; description: string; version: number; graph: WorkflowGraph }
       | { kind: "ts_code"; tsSource: string } }
 );
 
@@ -230,6 +233,7 @@ export type FlowCommand =
   | IntegrationCommand
   | DeliveryCommand
   | PluginCommand
+  | GraphCommand
   | { type: "team.tasks.start"; plan: DispatchPlan }
   | { type: "team.tasks.control"; command: DispatchControl }
   | { type: "team.tasks.get"; runId: string }
@@ -623,6 +627,7 @@ export type FlowCommand =
       description?: string;
       kind: WorkflowKind;
       nodes?: WorkflowNodeDef[];
+      graph?: WorkflowGraph;
       tsSource?: string;
       sourcePlanId?: string;
     }
@@ -644,6 +649,8 @@ export type FlowCommand =
       expectedVersion?: number;
       worktreeId: string;
       input?: Record<string, unknown>;
+      plan?: WorkflowPlanRequest;
+      digest?: string;
     }
   | {
       type: "workflow.run.resume";
@@ -1140,7 +1147,7 @@ export type MainPreviewStopResult =
   | { status: "stopped"; projectId: string; restoredBranch?: string; restoredHead: string }
   | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
 
-export type FlowCommandResultMap = IntegrationResults & DeliveryResults & PluginResults & {
+export type FlowCommandResultMap = IntegrationResults & DeliveryResults & PluginResults & GraphResults & {
   "desktop.request": DesktopResult;
   "team.tasks.start": { run: TaskDispatch };
   "team.tasks.control": { run: TaskDispatch };
