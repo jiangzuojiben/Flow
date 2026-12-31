@@ -25,6 +25,9 @@ jobs:
       docs_only: ${{ steps.finalize.outputs.docs_only }}
       version_only: ${{ steps.finalize.outputs.version_only }}
       changed_count: ${{ steps.classify.outputs.changed_count }}
+      ui_regression_hint: ${{ steps.finalize.outputs.ui_regression_hint }}
+      ui_regression_count: ${{ steps.classify.outputs.ui_regression_count }}
+      ui_regression_suites: ${{ steps.classify.outputs.ui_regression_suites }}
     steps:
       - name: Check source repository
         if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
@@ -63,6 +66,12 @@ jobs:
               /onboarding/i,
               /^\.github\/workflows\/(pr-ci|release|release-auto-ship)\.yml$/i,
             ];
+            const uiRegressionPatterns = [
+              /^apps\/desktop\/src\/(App\.tsx|styles\/|workbench\/|components\/)/i,
+              /^apps\/desktop\/src\/.*\.css$/i,
+              /^scripts\/(desktop-check|desktop-tabs-check|desktop-tab-input|desktop-check-harness|chat-experience-check|content-search-check|agent-check|start-check)\.mjs$/i,
+            ];
+            const testOnlyFileRe = /\.test\.(ts|tsx|js|mjs|cjs)$/i;
 
             let files = [];
             let conservativeAll = false;
@@ -111,6 +120,18 @@ jobs:
               ? ['(conservative fallback)']
               : files.filter(f => packagingPatterns.some(re => re.test(f)));
             const runPackaging = conservativeAll || matchedPackaging.length > 0;
+            const matchedUiFiles = conservativeAll
+              ? []
+              : files.filter(f => !testOnlyFileRe.test(f) && uiRegressionPatterns.some(re => re.test(f)));
+            const uiSuites = new Set();
+            for (const f of matchedUiFiles) {
+              if (/agent-check\.mjs$|settings\/|ActivityInbox|Agent/i.test(f)) uiSuites.add('agents');
+              if (/Editor|Git|Diff|editor-git/i.test(f)) uiSuites.add('editor-git');
+              if (/teamwork\/|ActivityInbox|Sidebar|Room|Group|content-search-check\.mjs$/i.test(f)) uiSuites.add('collab-workspaces');
+              if (/App\.tsx$|workbench\/(Chat|Composer|ToolActivity|Tab|Workbench|Layout|chat\.css|timeline\.css)|desktop-check|chat-experience-check|desktop-tabs-check|desktop-tab-input|start-check/i.test(f)) uiSuites.add('core');
+            }
+            if (matchedUiFiles.length > 0 && uiSuites.size === 0) uiSuites.add('core');
+            const orderedUiSuites = ['core', 'editor-git', 'collab-workspaces', 'agents'].filter(s => uiSuites.has(s));
 
             core.setOutput('run_code', String(runCode));
             core.setOutput('run_packaging', String(runPackaging));
@@ -119,6 +140,9 @@ jobs:
             core.setOutput('base_sha', baseSha);
             core.setOutput('head_sha', headSha);
             core.setOutput('changed_count', String(files.length));
+            core.setOutput('ui_regression_hint', String(matchedUiFiles.length > 0));
+            core.setOutput('ui_regression_count', String(matchedUiFiles.length));
+            core.setOutput('ui_regression_suites', orderedUiSuites.join(', '));
 
       - name: Checkout base to verify strict pure version-bump candidate
         if: steps.classify.outputs.version_candidate == 'true'
@@ -156,18 +180,24 @@ jobs:
           BASE_RUN_CODE: ${{ steps.classify.outputs.run_code }}
           BASE_RUN_PACKAGING: ${{ steps.classify.outputs.run_packaging }}
           CHANGED_COUNT: ${{ steps.classify.outputs.changed_count }}
+          BASE_UI_HINT: ${{ steps.classify.outputs.ui_regression_hint }}
+          UI_COUNT: ${{ steps.classify.outputs.ui_regression_count }}
+          UI_SUITES: ${{ steps.classify.outputs.ui_regression_suites }}
         run: |
           if [ "$VERSION_ONLY" = "true" ]; then
             RUN_CODE="false"
             RUN_PACKAGING="false"
+            UI_HINT="false"
           else
             RUN_CODE="$BASE_RUN_CODE"
             RUN_PACKAGING="$BASE_RUN_PACKAGING"
+            UI_HINT="$BASE_UI_HINT"
           fi
           echo "docs_only=$DOCS_ONLY" >> "$GITHUB_OUTPUT"
           echo "version_only=$VERSION_ONLY" >> "$GITHUB_OUTPUT"
           echo "run_code=$RUN_CODE" >> "$GITHUB_OUTPUT"
           echo "run_packaging=$RUN_PACKAGING" >> "$GITHUB_OUTPUT"
+          echo "ui_regression_hint=$UI_HINT" >> "$GITHUB_OUTPUT"
 
           {
             echo "## Change Classification"
@@ -179,6 +209,7 @@ jobs:
             echo "| Pure version-bump fast path | $VERSION_ONLY |"
             echo "| Run Windows code checks | $RUN_CODE |"
             echo "| Run onboarding & packaging smoke | $RUN_PACKAGING |"
+            echo "| UI / E2E regression hint | $UI_HINT (${UI_COUNT:-0} files${UI_SUITES:+ -> $UI_SUITES}) |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   build_and_smoke:
@@ -340,6 +371,7 @@ jobs:
       - name: Record revisions and aggregate results
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           DETECT_RESULT: ${{ needs.detect_changes.result }}
           RUN_CODE: ${{ needs.detect_changes.outputs.run_code }}
@@ -347,6 +379,9 @@ jobs:
           DOCS_ONLY: ${{ needs.detect_changes.outputs.docs_only }}
           VERSION_ONLY: ${{ needs.detect_changes.outputs.version_only }}
           CHANGED_COUNT: ${{ needs.detect_changes.outputs.changed_count }}
+          UI_HINT: ${{ needs.detect_changes.outputs.ui_regression_hint }}
+          UI_COUNT: ${{ needs.detect_changes.outputs.ui_regression_count }}
+          UI_SUITES: ${{ needs.detect_changes.outputs.ui_regression_suites }}
           BUILD_RESULT: ${{ needs.build_and_smoke.result }}
           UNIT_RESULT: ${{ needs.test_unit.result }}
           CONPTY_RESULT: ${{ needs.test_conpty.result }}
@@ -365,6 +400,15 @@ jobs:
             echo "| Vitest unit & integration | ${RUN_CODE:-false} | $UNIT_RESULT |"
             echo "| Vitest Windows ConPTY | ${RUN_CODE:-false} | $CONPTY_RESULT |"
             echo "| Onboarding & Windows packaging smoke | ${RUN_PACKAGING:-false} | $PKG_RESULT |"
+            if [ "${UI_HINT:-false}" = "true" ]; then
+              echo ""
+              echo "> **UI / E2E 回归提示**：本次改动涉及 **${UI_COUNT:-0}** 个桌面工作台或回归脚本文件，PR 阶段仅运行了快速 \`smoke\` 门禁。"
+              echo "> 建议合入前确认重点切片（\`${UI_SUITES:-core}\`）："
+              if [ -n "${PR_NUMBER:-}" ]; then
+                echo "> - 手动触发云端完整回归：\`gh workflow run regression.yml -f pr=${PR_NUMBER}\`（或在 Actions → **Windows regression** → Run workflow 输入 \`${PR_NUMBER}\`）"
+              fi
+              echo "> - 本地快速验证：\`npm run build && node scripts/desktop-check.mjs --suite=core\` / \`node scripts/agent-check.mjs\`"
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$DETECT_RESULT" != "success" ]; then

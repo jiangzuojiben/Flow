@@ -393,9 +393,18 @@ jobs:
       group: flow-report-${{ needs.target.outputs.sha }}
       queue: max
     permissions:
+      contents: read
       issues: write
     steps:
-      # This fresh job never checks out or runs the tested branch.
+      # Security boundary: only check out the report helper from protected `main`,
+      # never from the tested PR/commit revision.
+      - name: Checkout regression report helper from main
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          sparse-checkout: scripts/lib/regression-report.mjs
+          persist-credentials: false
+
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           SHA: ${{ needs.target.outputs.sha }}
@@ -405,146 +414,28 @@ jobs:
           JOBS: ${{ toJSON(needs) }}
         with:
           script: |
+            const path = require('node:path');
+            const { pathToFileURL } = require('node:url');
+            const helperUrl = pathToFileURL(path.resolve('scripts/lib/regression-report.mjs')).href;
+            const { reconcileRegressionIssues } = await import(helperUrl);
+
             const { SHA, PR, AUTHOR, IS_PR, JOBS } = process.env;
-            const repo = context.repo;
             const base = process.env.GITHUB_SERVER_URL + '/' + process.env.GITHUB_REPOSITORY;
-            const run = base + '/actions/runs/' + context.runId + '/attempts/' + process.env.GITHUB_RUN_ATTEMPT;
-            const revision = '[' + SHA.slice(0, 12) + '](' + base + '/commit/' + SHA + ')';
-            const ref = IS_PR === 'true' ? '手动 PR' : 'main';
-            const origin = ref + (PR ? ' · #' + PR : '') + ' · ' + revision;
-
-            const needs = JSON.parse(JOBS);
-            const workers = ['desktop_core', 'desktop_editor_git', 'desktop_collab_workspaces', 'agents'];
-            const norm = v => ['success', 'flaky', 'failure', 'skipped'].includes(v) ? v : 'unknown';
-            const combine = values => {
-              if (values.includes('failure')) return 'failure';
-              if (values.includes('flaky')) return 'flaky';
-              if (values.every(v => v === 'success')) return 'success';
-              if (values.every(v => v === 'skipped')) return 'skipped';
-              return 'unknown';
-            };
-
-            const desktopSuites = [
-              ['core', norm(needs.desktop_core?.outputs?.suite)],
-              ['editor-git', norm(needs.desktop_editor_git?.outputs?.suite)],
-              ['collab-workspaces', norm(needs.desktop_collab_workspaces?.outputs?.suite)],
-            ];
-            const results = {
-              install: combine(workers.map(w => norm(needs[w]?.outputs?.install))),
-              build: combine(workers.map(w => norm(needs[w]?.outputs?.build))),
-              startup: norm(needs.desktop_core?.outputs?.startup),
-              desktop: combine(desktopSuites.map(([, s]) => s)),
-              agents: norm(needs.agents?.outputs?.suite),
-            };
-            const labels = {
-              install: '依赖安装',
-              build: '构建',
-              startup: 'Electron 启动',
-              desktop: '桌面交互',
-              agents: '智能体交互',
-            };
-            const anyJobFailed = workers.some(w => needs[w]?.result === 'failure');
-            const anyTrackedFailure = Object.keys(labels).some(k => results[k] === 'failure');
-            if (anyJobFailed && !anyTrackedFailure) {
-              labels.runner = '回归运行环境';
-              results.runner = 'failure';
-            }
-
-            const renderState = s => s === 'flaky' ? '⚠️ flaky (passed on retry)' : s;
-            const summaryRows = [
-              ['依赖安装', renderState(results.install)],
-              ['构建', renderState(results.build)],
-              ['Electron 启动', renderState(results.startup)],
-              ['桌面交互 · core', renderState(desktopSuites[0][1])],
-              ['桌面交互 · editor-git', renderState(desktopSuites[1][1])],
-              ['桌面交互 · collab-workspaces', renderState(desktopSuites[2][1])],
-              ['智能体交互', renderState(results.agents)],
-            ];
-            if (results.runner) summaryRows.push(['回归运行环境', renderState(results.runner)]);
-            core.summary.addHeading('Windows 回归').addRaw(origin, true).addTable(summaryRows);
-
-            const flakyItems = [
-              ...desktopSuites.filter(([, s]) => s === 'flaky').map(([n]) => `desktop (${n})`),
-              ...(results.agents === 'flaky' ? ['agents'] : []),
-            ];
-            if (flakyItems.length) {
-              core.warning('Flaky suites passed on retry: ' + flakyItems.join(', '));
-              core.summary.addRaw('⚠️ 首次失败但重试通过（未自动建单，请查看首轮截图）：' + flakyItems.join(', '), true);
-            }
-
-            const failedDesktopNames = desktopSuites.filter(([, s]) => s === 'failure').map(([n]) => n);
-            const api = github.rest.issues;
             try {
-              const issues = await github.paginate(api.listForRepo, {
-                ...repo, state: 'all', creator: 'github-actions[bot]', per_page: 100
+              await reconcileRegressionIssues({
+                github,
+                repo: context.repo,
+                serverUrl: process.env.GITHUB_SERVER_URL,
+                repository: process.env.GITHUB_REPOSITORY,
+                runId: String(context.runId),
+                runAttempt: String(process.env.GITHUB_RUN_ATTEMPT || '1'),
+                sha: SHA,
+                pr: PR || '',
+                author: AUTHOR || '',
+                isPr: IS_PR === 'true',
+                needs: JSON.parse(JOBS),
+                core,
               });
-              for (const [key, label] of Object.entries(labels)) {
-                const marker = '<!-- flow-regression:' + SHA + ':' + key + ' -->';
-                const issue = issues.find(i => !i.pull_request && i.user?.login === 'github-actions[bot]' &&
-                  i.body?.startsWith(marker));
-                const broken = results[key] === 'failure';
-                const passed = results[key] === 'success' || results[key] === 'flaky';
-                if (!broken && !(passed && issue?.state === 'open')) continue;
-                const detail = key === 'desktop' && failedDesktopNames.length
-                  ? `（切片: ${failedDesktopNames.join(', ')}）` : '';
-                const message = origin + ' · ' + label + detail +
-                  (broken ? '失败' : (results[key] === 'flaky' ? '重试复测通过（存在抖动），请负责人确认' : '复测通过，请负责人确认')) +
-                  ' · [运行记录](' + run + ')';
-                let current = issue;
-                if (issue) {
-                  if (broken && issue.state === 'closed') {
-                    await api.update({ ...repo, issue_number: issue.number, state: 'open' });
-                  }
-                  await api.createComment({ ...repo, issue_number: issue.number, body: message });
-                } else {
-                  const body = marker + '\n' + message +
-                    '\n\n请原作者排查并关联修复 PR，由负责人根据复测结果决定是否关闭。';
-                  current = (await api.create({
-                    ...repo,
-                    title: '[回归失败] ' + label + ' · ' + (PR ? 'PR #' + PR : SHA.slice(0, 12)),
-                    body,
-                  })).data;
-                }
-                core.summary.addLink('#' + current.number, current.html_url).addEOL();
-                if (!broken || current.assignees?.length) continue;
-                let assigned = false;
-                if (AUTHOR) {
-                  try {
-                    const { data } = await api.addAssignees({ ...repo, issue_number: current.number, assignees: [AUTHOR] });
-                    assigned = data.assignees.some(a => a.login === AUTHOR);
-                  } catch { core.warning('Automatic assignment failed.'); }
-                }
-                if (!assigned) {
-                  core.warning('Owner triage required for #' + current.number);
-                  core.summary.addRaw('请负责人分派 #' + current.number, true);
-                }
-              }
-
-              // When main passes all regression suites cleanly, notify older OPEN
-              // regression failure issues so maintainers can confirm & close them.
-              if (IS_PR !== 'true' && !anyJobFailed && !anyTrackedFailure) {
-                const openOlder = issues.filter(i =>
-                  !i.pull_request &&
-                  i.state === 'open' &&
-                  i.user?.login === 'github-actions[bot]' &&
-                  i.body?.startsWith('<!-- flow-regression:') &&
-                  !i.body?.startsWith('<!-- flow-regression:' + SHA + ':')
-                );
-                const recoveryMarker = '<!-- flow-regression-recovered:' + SHA + ' -->';
-                for (const older of openOlder) {
-                  const comments = await github.paginate(api.listComments, {
-                    ...repo, issue_number: older.number, per_page: 100
-                  });
-                  if (comments.some(c => c.body?.includes(recoveryMarker))) continue;
-                  await api.createComment({
-                    ...repo,
-                    issue_number: older.number,
-                    body: recoveryMarker + '\n✅ 后续主干提交 ' + origin +
-                      ' 已全量通过 Windows 回归，请负责人确认此历史回归问题是否已修复并关闭。 · [运行记录](' + run + ')',
-                  });
-                  core.summary.addRaw('已提醒历史回归单 #' + older.number + ' 确认关闭', true);
-                }
-              }
             } catch (error) {
               core.summary.addRaw('Issue 操作失败，请先检查是否已有记录。HTTP ' + (error.status || 'unknown'), true)
                 .addLink('查看或补建 Issue', base + '/issues').addEOL();

@@ -341,6 +341,14 @@ const PACKAGING_PATTERNS = [
   /^\.github\/workflows\/(pr-ci|release|release-auto-ship)\.yml$/i,
 ];
 
+const UI_REGRESSION_PATTERNS = [
+  /^apps\/desktop\/src\/(App\.tsx|styles\/|workbench\/|components\/)/i,
+  /^apps\/desktop\/src\/.*\.css$/i,
+  /^scripts\/(desktop-check|desktop-tabs-check|desktop-tab-input|desktop-check-harness|chat-experience-check|content-search-check|agent-check|start-check)\.mjs$/i,
+];
+
+const TEST_ONLY_FILE_RE = /\.test\.(ts|tsx|js|mjs|cjs)$/i;
+
 export function isDocsOnlyFile(filePath) {
   const normalized = String(filePath ?? "").replaceAll("\\", "/");
   return DOCS_ONLY_PATTERNS.some((re) => re.test(normalized));
@@ -349,6 +357,52 @@ export function isDocsOnlyFile(filePath) {
 export function isPackagingOrOnboardingFile(filePath) {
   const normalized = String(filePath ?? "").replaceAll("\\", "/");
   return PACKAGING_PATTERNS.some((re) => re.test(normalized));
+}
+
+export function isUiRegressionFile(filePath) {
+  const normalized = String(filePath ?? "").replaceAll("\\", "/");
+  if (TEST_ONLY_FILE_RE.test(normalized)) return false;
+  return UI_REGRESSION_PATTERNS.some((re) => re.test(normalized));
+}
+
+export function detectUiRegressionImpact(files) {
+  const normalized = (files ?? []).map((f) => String(f).replaceAll("\\", "/")).filter(Boolean);
+  const matchedFiles = normalized.filter(isUiRegressionFile);
+  if (matchedFiles.length === 0) {
+    return {
+      hint: false,
+      matchedCount: 0,
+      matchedFiles: [],
+      suggestedSuites: [],
+    };
+  }
+
+  const suites = new Set();
+  for (const file of matchedFiles) {
+    if (/agent-check\.mjs$|settings\/|ActivityInbox|Agent/i.test(file)) {
+      suites.add("agents");
+    }
+    if (/Editor|Git|Diff|editor-git/i.test(file)) {
+      suites.add("editor-git");
+    }
+    if (/teamwork\/|ActivityInbox|Sidebar|Room|Group|content-search-check\.mjs$/i.test(file)) {
+      suites.add("collab-workspaces");
+    }
+    if (/App\.tsx$|workbench\/(Chat|Composer|ToolActivity|Tab|Workbench|Layout|chat\.css|timeline\.css)|desktop-check|chat-experience-check|desktop-tabs-check|desktop-tab-input|start-check/i.test(file)) {
+      suites.add("core");
+    }
+  }
+  if (suites.size === 0) {
+    suites.add("core");
+  }
+
+  const ordered = ["core", "editor-git", "collab-workspaces", "agents"].filter((s) => suites.has(s));
+  return {
+    hint: true,
+    matchedCount: matchedFiles.length,
+    matchedFiles,
+    suggestedSuites: ordered,
+  };
 }
 
 export function classifyChangedFiles(files) {
@@ -360,16 +414,23 @@ export function classifyChangedFiles(files) {
       docsOnly: false,
       changedCount: 0,
       matchedPackagingFiles: [],
+      uiRegressionHint: false,
+      uiRegressionCount: 0,
+      uiRegressionSuites: [],
     };
   }
 
   const docsOnly = normalized.every(isDocsOnlyFile);
   const matchedPackagingFiles = normalized.filter(isPackagingOrOnboardingFile);
+  const uiImpact = detectUiRegressionImpact(normalized);
   return {
     runCode: !docsOnly,
     runPackaging: matchedPackagingFiles.length > 0,
     docsOnly,
     changedCount: normalized.length,
     matchedPackagingFiles,
+    uiRegressionHint: uiImpact.hint,
+    uiRegressionCount: uiImpact.matchedCount,
+    uiRegressionSuites: uiImpact.suggestedSuites,
   };
 }
