@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AGENT_CATALOG, type AppStateSnapshot, type MessageMatch } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
 import { useMessageTarget, useOverlay } from "./actions";
+import { useActivity } from "./activity";
 import { Timeline, type DisplayMessage } from "./Chat";
 import { useDesk } from "./desk";
 import { invalidateFiles } from "./fileCache";
@@ -50,6 +51,7 @@ afterEach(() => {
   useDesk.setState(useDesk.getInitialState(), true);
   useOverlay.setState({ overlay: null });
   useMessageTarget.setState({ target: undefined });
+  useActivity.setState({ unread: [] });
 });
 
 it("ranks all ten commands in the top three, routes them and explains missing Git", () => {
@@ -87,6 +89,63 @@ it("shows all settings sections before providers, and expands named providers", 
   expect(useOverlay.getState().overlay).toEqual({ type: "settings", agent: "codex" });
 });
 
+it.each([
+  ["待处理", "attention"], ["待回应", "attention"], ["未读", "unread"],
+    ["异常", "exception"], ["近期动态", "activity"],
+  ["草稿", "hasDraft"], ["有草稿", "hasDraft"],
+  ["待决策", "attention", "待决策"], ["待审批", "attention", "待审批"], ["待回答", "attention", "待回答"],
+])("opens %s in the selected project without turning the status into a title query", (word, filter, requestStatus?: string) => {
+  render(createElement(Search));
+  range("B");
+  query("  " + word + " ");
+  expect(options()[0].textContent).toContain("会话中心");
+  expect(options()[0].textContent).toContain("B · " + word);
+  if (word === "草稿") expect(options().some(row => row.textContent?.includes("设置"))).toBe(true);
+  fireEvent.keyDown(field(), { key: "Enter" });
+  expect(useOverlay.getState().overlay).toEqual({ type: "sessionCenter", saved: {
+    scope: "b", query: "", agent: "", surface: "", filter, ...(requestStatus ? { requestStatus } : {}),
+  } });
+});
+
+it("keeps exact title and message hits selectable after the scoped status action", async () => {
+  const snap = useFlowStore.getState().snapshot;
+  act(() => useFlowStore.setState({ snapshot: { ...snap,
+    agentSessions: snap.agentSessions.map(s => ({ ...s, title: "待决策" })),
+  } }));
+  dispatch.mockResolvedValue({ matches: ["sa", "sb"].map((id, i) => ({ ...hit(i, id), preview: "发布待决策" })) });
+  render(createElement(Search, { range: "wt:wb", initialQuery: "待决策" }));
+  fireEvent.keyDown(field(), { key: "ArrowDown" });
+  await waitFor(() => expect(options()).toHaveLength(3));
+  expect(options()[0].textContent).toContain("B / main · 待决策");
+  expect(options()[1].getAttribute("aria-selected")).toBe("true");
+  fireEvent.keyDown(field(), { key: "Enter" });
+  expect(useDesk.getState().open).toHaveBeenCalledWith("wb", { kind: "session", id: "sb" });
+  fireEvent.click(options()[2]);
+  expect(useMessageTarget.getState().target).toMatchObject({
+    conversationId: "sb", messageId: "m1", back: { range: "wt:wb", query: "待决策" },
+  });
+});
+
+it("keeps the worktree on plain, partial and expired session center commands", () => {
+  render(createElement(Search, { range: "wt:wb", initialQuery: "会话中心" }));
+  for (const word of ["会话中心", "未读 会话", "队列"]) {
+    query(word);
+    fireEvent.click(screen.getByText("会话中心"));
+    expect(useOverlay.getState().overlay).toMatchObject({ type: "sessionCenter", saved: {
+      scope: "wt:wb", filter: "all", query: "",
+    } });
+  }
+  query("待审批");
+  const snap = useFlowStore.getState().snapshot;
+  act(() => useFlowStore.setState({ snapshot: { ...snap, worktrees: [snap.worktrees[0]] } }));
+  expect(options()[0].textContent).toContain("筛选范围已移除");
+  fireEvent.keyDown(field(), { key: "Enter" });
+  expect(useOverlay.getState().overlay).toMatchObject({ type: "sessionCenter", saved: {
+    scope: "wt:wb", filter: "attention", requestStatus: "待审批",
+  } });
+  expect(dispatch).not.toHaveBeenCalled();
+});
+
 it("limits main to the chosen project and never opens a foreign file locally", async () => {
   render(createElement(Search, { scope: "workspace", initialQuery: "main" }));
   expect(options()).toHaveLength(2);
@@ -108,6 +167,19 @@ function Switcher() {
   if (overlay?.type === "search") return createElement(Search, { ...overlay, initialQuery: overlay.query });
   return createElement(SessionCenter, { ...(overlay?.type === "sessionCenter" ? overlay : {}), Editor: () => null });
 }
+
+it.each(["b", "wt:wb", "removed", "wt:removed"])("keeps empty or removed scope %s out of other projects' unread sessions", scope => {
+  useActivity.setState({ unread: ["sa"] });
+  useOverlay.setState({ overlay: { type: "search", query: "未读", range: scope } });
+  render(createElement(Switcher));
+  fireEvent.keyDown(field(), { key: "Enter" });
+  expect((screen.getByLabelText("按项目筛选会话") as HTMLSelectElement).value).toBe(scope);
+  expect((screen.getByLabelText("搜索会话") as HTMLInputElement).value).toBe("");
+  expect(screen.getByRole("button", { name: /^未读/ }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.queryByRole("button", { name: /^打开会话 / })).toBeNull();
+  expect(screen.queryByText("结果标为已读")).toBeNull();
+  expect(useActivity.getState().unread).toEqual(["sa"]);
+});
 
 it("restores Session Center filters, switches 1 to 2 and sends the tree with the project", async () => {
   dispatch.mockResolvedValue({ matches: [hit(1), hit(2, "sb")] });

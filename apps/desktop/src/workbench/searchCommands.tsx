@@ -1,7 +1,9 @@
 import type { WorktreeRecord } from "@flow/shared";
-import { Activity, Files, GitBranch, Search, Server, TestTubeDiagonal } from "lucide-react";
+import { Activity, Files, GitBranch, MessagesSquare, Search, Server, TestTubeDiagonal } from "lucide-react";
 import { desk, flow, show } from "./actions";
 import { shortcutLabel, shortcuts, type ShortcutOverrides } from "./keybindings";
+import type { SessionRequest } from "./sessionRequests";
+import type { SessionFilter } from "./sessionRows";
 import { pages } from "./settings/pages";
 
 const panels = [
@@ -14,6 +16,30 @@ const panels = [
 const priority = ["appearance", "shortcuts", "general", "agents", "providers"];
 const rank = (id: string) => priority.includes(id) ? priority.indexOf(id) : priority.length;
 const sections = [...pages].sort((a, b) => rank(a.id) - rank(b.id));
+
+function sessionFiltersFor(query: string): { filter: SessionFilter; requestStatus?: SessionRequest["status"] } {
+  switch (query) {
+    case "待处理": case "待回应": return { filter: "attention" };
+    case "待决策": case "待审批": case "待回答": return { filter: "attention", requestStatus: query };
+    case "未读": return { filter: "unread" };
+    case "异常": return { filter: "exception" };
+    case "近期动态": return { filter: "activity" };
+    case "草稿": case "有草稿": return { filter: "hasDraft" };
+    default: return { filter: "all" };
+  }
+}
+
+export function sessionCenterCommand(query: string, range: string, rangeName: string, overrides: ShortcutOverrides) {
+  // Keep the original scope even if it just expired. Only exact status words select a filter.
+  const saved = { query: "", scope: range, agent: "", surface: "", ...sessionFiltersFor(query) };
+  const exact = saved.filter !== "all";
+  return {
+    command: true, exact, label: shortcuts.sessionCenter.label.replace("切换", ""), icon: <MessagesSquare/>,
+    hint: exact ? rangeName + " · " + query : shortcutLabel("sessionCenter", overrides, true),
+    keywords: "智能体 协作 群聊 草稿 未读 队列 待处理 agent sessions chat cli",
+    run: () => show({ type: "sessionCenter", saved }),
+  };
+}
 
 export function searchCommands(wt: WorktreeRecord | undefined, overrides: ShortcutOverrides) {
   const needsTree = wt ? undefined : "请先选择工作区";
