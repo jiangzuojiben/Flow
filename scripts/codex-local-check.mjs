@@ -247,6 +247,32 @@ trust_level = "trusted"
     assert.equal(latest().promptSuggestion, "请检查窄窗口中标签的位置");
     assert.equal(runtime.store.listSessionMessages(plan.id).at(-1).promptSuggestion, undefined);
     console.log("Installed Codex CLI · thread/sample returned an ephemeral suggestion");
+
+    // This disposable session talks only to the text-only loopback fixture.
+    // A sampled turn must resume the original exec thread without changing its policy.
+    const { session: full } = await cmd({ type: "session.create", worktreeId: mainWorktree.id,
+      providerId: "codex", surface: "chat", policy: "full-access", confirmFullAccess: true, model: "gpt-5.3-codex" });
+    const getFull = () => runtime.store.getAgentSession(full.id);
+    let nativeId;
+    for (const sampleSuggestion of [false, true, false]) {
+      const expected = calls.length + 1;
+      await cmd({ type: "session.send", sessionId: full.id, prompt: "Check the isolated preview " + expected,
+        nativeQuestions: true, sampleSuggestion });
+      await runtime.sessions.waitForTurnIdle(full.id);
+      const current = getFull();
+      assert.equal(current.status, "idle", current.lastError);
+      nativeId ??= current.providerSessionId;
+      assert.ok(nativeId);
+      assert.equal(current.providerSessionId, nativeId);
+      assert.equal(current.policy, "full-access");
+      const reply = () => runtime.sessions.listMessages(full.id).at(-1);
+      const deadline = Date.now() + 12_000;
+      while (sampleSuggestion && !reply().promptSuggestion && Date.now() < deadline) await pause(50);
+      assert.equal(reply().content, "Flow local reply " + expected);
+      assert.equal(calls.length, expected + Number(sampleSuggestion));
+      assert.equal(reply().promptSuggestion, sampleSuggestion ? "请检查窄窗口中标签的位置" : undefined);
+    }
+    console.log("Installed Codex CLI · full-access exec, native prediction and exec resume stayed on one thread");
   }
   if (process.argv.includes("--phases")) {
     phaseProbe = true;

@@ -48,6 +48,7 @@ export function applyTurnDelta(previous: SessionMessageRecord, event: AgentStrea
     }
     case "turn_done": return {
       ...message, content: event.outputText || message.content,
+      ...(event.nativeSuggestion && { promptSuggestion: null }),
       replyParts: event.outputText && event.outputText !== message.content ? undefined : message.replyParts, status: "completed", durationMs: event.durationMs,
     };
     case "turn_error": return { ...message, content: message.content || "[Error] " + event.message, status: "error" };

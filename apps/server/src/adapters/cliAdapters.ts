@@ -404,7 +404,10 @@ export class CodexCliAdapter implements AgentAdapter {
     }
     return withImagePaths(req.images, async paths => {
       const plan = req.policy === "plan_readonly" && req.interactiveChat;
-      const interactiveWrite = req.policy === "worktree_write" && req.interactiveChat && (req.nativeQuestions || req.sampleSuggestion);
+      const interactiveWrite = req.interactiveChat && (
+        (req.policy === "worktree_write" && req.nativeQuestions) ||
+        ((req.policy === "worktree_write" || req.policy === "full-access") && req.shouldSampleSuggestion)
+      );
       if (this.settings && this.approvals && (req.policy === "ask" || req.policy === "auto" || plan || interactiveWrite)) {
         const reply = await runCodexChat(req, onEvent, signal, paths, this.settings, this.approvals);
         if (reply) return reply;

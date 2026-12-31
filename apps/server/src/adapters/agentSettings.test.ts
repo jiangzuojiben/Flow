@@ -761,6 +761,77 @@ describe("launch settings and isolated CLI processes", () => {
     }
   }, 18000);
 
+  it("samples on an explicitly selected full-access chat, preserving native permissions and binding", async () => {
+    const { cmd, file, worktreeId, server, log } = await prepare();
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {
+      command: file, args: "--test-chat-output", permission: "ask",
+    } } });
+    const create = { type: "session.create", providerId: "codex", worktreeId, policy: "full-access" } as const;
+    await expect(cmd(create)).rejects.toThrow("确认");
+    const { session } = await cmd({ ...create, confirmFullAccess: true });
+    const sessionId = session.id;
+    await cmd({ type: "session.send", sessionId, prompt: "生成截图", sampleSuggestion: true });
+    const last = () => server.sessions.listMessages(sessionId).at(-1)!;
+    await vi.waitFor(() => expect(last().promptSuggestion).toBe("请补充图片预览测试"), { timeout: 6000 });
+    expect(log().find(l => l.method === "thread/start").params).toMatchObject({
+      sandbox: "danger-full-access", approvalPolicy: "never", approvalsReviewer: "user",
+    });
+    const samples = log().filter(l => l.method === "thread/sample");
+    expect(samples).toHaveLength(1);
+    expect(samples[0].params).toMatchObject({ expectedTurnId: last().externalId, effort: "low",
+      threadSource: "composer_predictions", prompt: expect.stringContaining("NO_PREDICTION") });
+    expect(server.store.listSessionMessages(sessionId).at(-1)?.promptSuggestion).toBeUndefined();
+    expect(log().filter(l => l.method === "turn/start")).toHaveLength(1);
+  }, 12000);
+
+  it("never replays the prompt when a sampled session receives the wrong sandbox", async () => {
+    const { cmd, file, worktreeId, server, log } = await prepare();
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {
+      command: file, args: "--test-mismatch", permission: "ask",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: "codex", worktreeId,
+      policy: "full-access", confirmFullAccess: true });
+    await cmd({ type: "session.send", sessionId: session.id, prompt: "检查文件", sampleSuggestion: true });
+    await server.sessions.waitForTurnIdle(session.id);
+    expect(server.store.getAgentSession(session.id)?.lastError).toContain("未应用所选权限");
+    expect(log().filter(l => l.method === "turn/start" || l.method === "thread/sample")).toHaveLength(0);
+  }, 10000);
+
+  it("respects NO_PREDICTION and never samples closed or read-only requests even from a direct RPC", async () => {
+    const { cmd, file, worktreeId, server, log } = await prepare();
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {
+      command: file, args: "--test-chat-output --test-abstain", permission: "ask",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: "codex", worktreeId });
+    const sessionId = session.id;
+    for (const prompt of ["谢谢！", "只分析，不修改", "展示界面"]) {
+      await cmd({ type: "session.send", sessionId, prompt, sampleSuggestion: true });
+      await server.sessions.waitForTurnIdle(sessionId);
+      expect(server.store.getAgentSession(sessionId)?.status).toBe("idle");
+      if (prompt !== "展示界面") expect(log().some(l => l.method === "thread/sample")).toBe(false);
+    }
+    await vi.waitFor(() => expect(log().filter(l => l.method === "thread/sample")).toHaveLength(1));
+    expect(server.sessions.listMessages(sessionId).at(-1)?.promptSuggestion).toBeNull();
+    expect(server.store.listSessionMessages(sessionId).at(-1)?.promptSuggestion).toBeUndefined();
+  }, 15000);
+
+  it("skips the sampling call itself when another message was queued during the turn", async () => {
+    const { cmd, file, worktreeId, server, log, snap } = await prepare();
+    await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {
+      command: file, permission: "ask",
+    } } });
+    const { session } = await cmd({ type: "session.create", providerId: "codex", worktreeId });
+    const sessionId = session.id;
+    await cmd({ type: "session.send", sessionId, prompt: "检查工作区", sampleSuggestion: true });
+    await vi.waitFor(() => expect(snap().agentApprovals).toHaveLength(1), { timeout: 5000 });
+    await cmd({ type: "session.queue", sessionId, operation: { action: "add", prompt: "下一项" } });
+    await cmd({ type: "session.queue", sessionId, operation: { action: "pause" } });
+    await cmd({ type: "agents.respond", id: snap().agentApprovals![0].id, optionId: "decline" });
+    await server.sessions.waitForTurnIdle(sessionId);
+    expect(server.store.getAgentSession(sessionId)?.status).toBe("idle");
+    expect(log().some(l => l.method === "thread/sample")).toBe(false);
+  }, 12000);
+
   it("does not block a new turn on an unanswered sample or attach predictions to a later reply", async () => {
     const { cmd, file, worktreeId, server, log } = await prepare();
     await cmd({ type: "agents.update", change: { kind: "profile", id: "codex", patch: {

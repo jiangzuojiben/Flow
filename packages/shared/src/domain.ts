@@ -193,8 +193,8 @@ export interface SessionMessageRecord {
   source: "chat" | "cli_imported";
   externalId?: string;
   imageCount?: number;
-  /** Ephemeral hint bound to this reply, excluded from history and prompts. */
-  promptSuggestion?: string;
+  /** Ephemeral, excluded from history. null reserves a native turn even if the provider abstains. */
+  promptSuggestion?: string | null;
   /** Assistant message of the running turn that acknowledged this input. */
   steeredTo?: string;
   content: string;
@@ -230,7 +230,7 @@ export type AgentStreamEvent =
   | { type: "thinking_delta"; text: string }
   | { type: "text_delta"; text: string; item?: Pick<ReplyPart, "id" | "phase"> }
   | { type: "tool_activity"; tool: SessionToolEvent }
-  | { type: "turn_done"; outputText: string; exitCode: number; durationMs: number }
+  | { type: "turn_done"; outputText: string; exitCode: number; durationMs: number; nativeSuggestion?: boolean }
   | { type: "turn_error"; message: string };
 
 export interface QueuedPrompt {

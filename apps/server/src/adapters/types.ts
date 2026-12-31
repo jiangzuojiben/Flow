@@ -35,8 +35,8 @@ export interface AgentTurnRequest {
   interactiveChat?: boolean;
   /** This direct chat explicitly opts in to a two-way question transport. */
   nativeQuestions?: boolean;
-  /** Only set by an explicit opt-in on a direct user send. */
-  sampleSuggestion?: boolean;
+  /** Opt-in on a direct user send. Recheck the queue just before sampling. */
+  shouldSampleSuggestion?: () => boolean;
   /** A draft may have seen ACP commands before the new session reports them. */
   cachedCommands?: ComposerEntry[];
   /** Offered by a live transport only after it can accept a follow-up. */

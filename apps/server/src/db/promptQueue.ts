@@ -24,6 +24,10 @@ export function queuePreviews(db: DatabaseSync) {
   return result;
 }
 
+export function hasQueuedPrompt(db: DatabaseSync, sessionId: string) {
+  return !!db.prepare("SELECT 1 FROM queued_prompts WHERE session_id = ? LIMIT 1").get(sessionId);
+}
+
 export function nextPrompt(db: DatabaseSync, sessionId: string, selectedId?: string) {
   const row = db.prepare(`SELECT id, revision, content, images_json FROM queued_prompts
     WHERE session_id = ? AND unconfirmed = 0 AND (CASE WHEN ? IS NULL THEN paused = 0 ELSE id = ? END)

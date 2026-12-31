@@ -92,11 +92,13 @@ if (args.includes("--test-credential-error")) {
       case "thread/start": case "thread/resume":
         write({ id, result: { thread: { id: threadId }, model: "offline",
           ...(method === "thread/resume" ? { model: "test-pro", reasoningEffort: "high" } : {}), ...params, sandbox: {
-          type: args.includes("--test-mismatch") ? "dangerFullAccess" : params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly",
+          type: args.includes("--test-mismatch") ? (params.sandbox === "danger-full-access" ? "readOnly" : "dangerFullAccess")
+            : params.sandbox === "danger-full-access" ? "dangerFullAccess" : params.sandbox === "workspace-write" ? "workspaceWrite" : "readOnly",
         } } });
         break;
       case "thread/sample":
-        if (!args.includes("--test-slow-sample")) write({ id, result: { responseId: "guess", text: "请补充图片预览测试" } });
+        if (!args.includes("--test-slow-sample")) write({ id, result: { responseId: "guess",
+          text: args.includes("--test-abstain") ? "NO_PREDICTION" : "请补充图片预览测试" } });
         break;
       case "turn/start":
         write({ id, result: { turn: { id: turnId, status: "inProgress" } } });

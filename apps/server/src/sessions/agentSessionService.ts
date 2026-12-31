@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { AGENT_CATALOG, appendReplyPart, agentPermissions, agentPolicy, agentSurface, canLaunch, containsExcerpt, formatReply, isAgentId,
+import { AGENT_CATALOG, appendReplyPart, agentPermissions, agentPolicy, agentSurface, canLaunch, canSampleCodex, containsExcerpt, formatReply, isAgentId,
   messageRevision, nextProgress, promptSuggestion, supportsEffort } from "@flow/shared";
 import type {
   AgentProviderId,
@@ -26,7 +26,7 @@ import type {
   WorktreeRecord,
 } from "@flow/shared";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
-import { allowSelected, changeQueue, findSubmission, hasReceipt, nextPrompt, readQueuedPrompt, rememberSubmission, type QueueOperation, type Selection } from "../db/promptQueue.js";
+import { allowSelected, changeQueue, findSubmission, hasQueuedPrompt, hasReceipt, nextPrompt, readQueuedPrompt, rememberSubmission, type QueueOperation, type Selection } from "../db/promptQueue.js";
 import { finishReviews, linkReviews } from "../db/reviewNotes.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
@@ -214,7 +214,7 @@ export class AgentSessionService {
   private readonly sideLifetime = new AbortController();
   private readonly activeTurns = new Map<string, RunningTurn>();
   private readonly samples = new Map<string, AbortController>();
-  private readonly suggestions = new Map<string, { messageId: string; text: string }>();
+  private readonly suggestions = new Map<string, { messageId: string; text: string | null }>();
   private readonly catalogs = new Map<string, {
     providerSessionId: string; revision: number; branch: string; entries: ComposerEntry[];
   }>();
@@ -505,15 +505,19 @@ export class AgentSessionService {
   private receiveSuggestion(session: AgentSessionRecord, messageId: string, controller: AbortController,
     result: string | Promise<string | undefined>, env: Record<string, string>) {
     const { id } = session;
+    // Reserve the slot before publishing the completed reply. Both live and
+    // reconnected clients stay quiet while sampling or if the model abstains.
+    if (this.suggestions.size >= 128) this.suggestions.delete(this.suggestions.keys().next().value!);
+    this.suggestions.set(id, { messageId, text: null });
     this.samples.set(id, controller);
     const task = Promise.resolve(result).then(raw => {
       if (this.stopping || controller.signal.aborted || this.samples.get(id) !== controller) return;
       const text = promptSuggestion(raw);
       const current = this.store.getAgentSession(id);
       if (!text || diagnostic(text, env) !== text || current?.status !== "idle" || current.surface !== "chat" ||
-          current.model !== session.model || current.providerId !== session.providerId || current.queue?.items.length) return;
+          current.model !== session.model || current.providerId !== session.providerId ||
+          current.policy !== session.policy || hasQueuedPrompt(this.store.db, id)) return;
       if (!this.store.isLatestReply(id, messageId)) return;
-      if (this.suggestions.size >= 128) this.suggestions.delete(this.suggestions.keys().next().value!);
       this.suggestions.set(id, { messageId, text });
       this.events.onStreamEvent(id, messageId, { type: "prompt_suggestion", text });
     }).catch(() => { /* A missing prediction never changes a completed turn. */ }).finally(() => {
@@ -1004,7 +1008,10 @@ export class AgentSessionService {
           ...(plugins && { pluginMcp: plugins.mcp }),
           interactiveChat: !bot || !!assignment,
           nativeQuestions: options.nativeQuestions && !assignment && !bot && !queued,
-          sampleSuggestion: options.sampleSuggestion && !assignment && !bot && !queued,
+          shouldSampleSuggestion: options.sampleSuggestion && currentSession.providerId === "codex" &&
+            !assignment && !bot && !queued && canSampleCodex(prompt, currentSession.policy)
+            ? () => !this.stopping && this.activeTurns.get(sessionId) === turn && !hasQueuedPrompt(this.store.db, sessionId)
+            : undefined,
           ...(currentSession.providerId === "mock" && assignment ? { mockAssignment: assignment } : {}),
           ...(assignment?.readOnly ? { readOnly: true } : {}),
           cachedCommands: prompt.startsWith("/") ? this.adapters.settings.cachedCommands(currentSession.providerId, catalogScope) : undefined,
@@ -1146,11 +1153,12 @@ export class AgentSessionService {
           return true;
         });
         if (!completed) return;
-        if (finished) this.events.onStreamEvent(sessionId, assistantMessage.id, finished);
-        this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
-        if (res.suggestion && !bot && !assignment) {
+        if (res.suggestion && !bot && !assignment && !queued) {
           this.receiveSuggestion(currentSession, assistantMessage.id, controller, res.suggestion, launchEnv);
+          if (finished) finished = { ...finished, nativeSuggestion: true };
         }
+        if (finished) this.events.onStreamEvent(sessionId, assistantMessage.id, finished);
+        this.events.onMessagesUpdated(sessionId, this.listMessages(sessionId));
         if (currentSession.policy !== "plan_readonly") {
           this.events.onWorktreeMayHaveChanged(wt.id);
         }
