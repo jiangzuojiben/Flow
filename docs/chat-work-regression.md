@@ -12,6 +12,8 @@ npm run typecheck:electron
 npm test -- --maxWorkers=2
 npm run build
 node scripts/chat-work-check.mjs
+node scripts/reply-timeline-check.mjs
+node scripts/prompt-suggestion-check.mjs
 node scripts/activity-experience-check.mjs
 node scripts/timeline-check.mjs
 node scripts/selection-reply-check.mjs
@@ -19,6 +21,25 @@ node scripts/desktop-check.mjs --suite=chat
 ```
 
 需要快速排查时可只运行对应的脚本或在 `npm test --` 后指定表中的测试文件名。发布前另按 [Windows 必需检查](../CONTRIBUTING.md) 验证。
+
+## 长回合与工作过程
+
+参照 Orca 的[回合分组](https://github.com/stablyai/orca/blob/v1.4.322/src/shared/native-chat/transcript/turns/native-chat-turn-grouping.ts)和[回合状态](https://github.com/stablyai/orca/blob/v1.4.322/src/shared/native-chat/transcript/turns/native-chat-turn-status.ts)，并核对本机 Orca 1.4.327 的耗时与详情控件。Flow 在同一条助手消息上保存文本边界和工具首次出现的位置，原始正文仍用于 CLI 对账、分叉和引用。
+
+- 运行 `node scripts/reply-timeline-check.mjs`。隔离的 Electron 窗口会按顺序收到 53 条进度、359 次操作和最终答复。运行时能看到最新进度和未结束的操作。结束后检查工作过程默认收起，21 次操作失败可单独定位，复制只包含答复。再查找进度和工具输出，缩窄窗口并刷新。截图位于 `output/playwright/reply-*.png`。
+- 安装了 Codex CLI 时，运行 `node scripts/codex-local-check.mjs --phases`。脚本使用临时主目录和本机模拟服务，验证 app-server 和 exec 的消息阶段、历史同步与终端恢复。
+- Codex 提供明确阶段时，进度和最终答复分开处理。原生记录与旧正文完全匹配时可恢复文字分段。没有工具时序的旧记录把操作集中列出。Antigravity 的 ACP 流按消息 ID 分段，没有 ID 时以新工具调用为分界，同一消息的增量保持连续。没有阶段标识的文字保留在正文中。
+- 回合停止或出错时，最近进度保持可见。用 `replyTimeline.test.ts` 复核中断、Markdown 代码、延迟阶段和重复出现的搜索词。
+
+## 下一条消息预测
+
+参考 Orca 1.4.322 的[预测条件](https://github.com/stablyai/orca/blob/v1.4.322/src/shared/native-chat/prompt-suggestions/prompt-suggestion-eligibility.ts)和 [Codex 采样](https://github.com/stablyai/orca/blob/v1.4.322/src/main/codex/structured/turns/codex-composer-predictions.ts)，并核对本机 Orca 1.4.327 的预测请求和输入框按键。Flow 在「设置 → 聊天与输入」分别控制显示和模型采样。
+
+- 默认开启显示预测，关闭额外的 Codex 请求。仅在当前聊天空闲、最新回合完成且没有草稿、附件、引用、输入法组字、待发消息或审批时显示。按 Tab、→ 或点击 Tab 只填入草稿。按 Esc 或点击 × 忽略。
+- 本机提取最终答复里的具体下一步、确实未解决的失败、明确未运行测试的本轮改动和生成的图片。Git 项目需等当前分支的变更快照确认文件仍有改动。仅有失败的中间命令、已完成的提交、只读要求、补充指令或含糊结论时保持空白。
+- 同一会话最近 5 轮展示过或发送过的文本参与去重，忽略礼貌前缀、空格和常见标点。主动忽略后延长到 10 轮。当前窗口的会话存储只保留指纹和操作类型，刷新后仍然生效。不同服务器和会话相互隔离。
+- 可选的 Codex 预测在询问、自动、工作树写入和已确认完全访问的互动聊天中使用 `thread/sample`，可能消耗额度。只对符合条件的直接发送请求采样一次。等待中、预测失败或模型返回 `NO_PREDICTION` 时不填本机建议。采样不会改变权限或新增对话消息。开始新回合后丢弃旧结果。
+- 运行 `node scripts/prompt-suggestion-check.mjs` 验证离线 Electron 场景。截图位于 `output/playwright/prediction-*.png`。安装了 Codex CLI 时另运行 `node scripts/codex-local-check.mjs --predictions --phases`，用本机模拟响应核对采样次数、线程续接和最终答复分段，无需线上凭据。
 
 ## 验收场景
 
@@ -33,7 +54,7 @@ node scripts/desktop-check.mjs --suite=chat
 | 07 | 1000 × 650 窗口中放入两道问题、两条待发和草稿，切换提问与输入区，另测长审批 | 目标为聊天记录区至少 200 px。收起和恢复保留答案、草稿和队列。完整审批内容可滚动到末行，提交前无答复请求 | `activity-experience-check.mjs`、`chat-work-check.mjs` |
 | 08 | 选段追问，切换标签后恢复，换范围、模型和智能体，再升级为独立会话 | 仅选段时首问、续问、升级和升级后首次续聊均不包含同条回复的未选部分或主草稿。切换接收方回到仅选段。升级时未发送的下一问进入新草稿 | `selection-reply-check.mjs`、桌面、服务端和适配器的 `sideQuestion.test.ts` |
 | 09 | 选中同条回答中第二处重复短语，分别引用和交接。在评审草稿补字，定位原文后返回 | 两次均高亮 2/2，原稿和补字均保留。链接不拼入发送正文。来源被改写、删除、回退或无法读取时不误跳。慢响应不能抢走另一个标签的焦点 | `chat-work-check.mjs`、`selection-reply-check.mjs`、`SourceLinks.test.ts` |
-| 10 | 比较只读、暂缓执行、普通开发及补充指令后的建议 | 只读和明确限制优先于智能体建议。普通开发可保留下一步建议。Tab 只填入草稿，Esc 忽略，不切换权限 | `chat-experience-check.mjs`、`chatExperience.test.ts` |
+| 10 | 比较只读、暂缓执行、普通开发及补充指令后的建议 | 只读和明确限制优先于智能体建议。普通开发可保留下一步建议。Tab 只填入草稿，Esc 忽略，不切换权限 | `prompt-suggestion-check.mjs`、`nextPrompt.test.ts`、`chatExperience.test.ts` |
 
 ## 兼容性复测
 

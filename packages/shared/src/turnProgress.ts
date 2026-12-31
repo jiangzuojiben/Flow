@@ -1,4 +1,4 @@
-import type { AgentStreamEvent, SessionMessageRecord, TurnProgress } from "./domain.js";
+import type { AgentStreamEvent, ReplyPart, SessionMessageRecord, TurnProgress } from "./domain.js";
 
 /** The same projection is used for a live stream, a reopened tab and the CLI. */
 export function nextProgress(current: TurnProgress | undefined, event: AgentStreamEvent): TurnProgress | undefined {
@@ -13,12 +13,32 @@ export function nextProgress(current: TurnProgress | undefined, event: AgentStre
   }
 }
 
+// Keep content byte-for-byte compatible with native transcript matching,
+// selection links and old clients. Record boundaries only, never a second copy.
+export function appendReplyPart(parts: ReplyPart[] | undefined, event: Extract<AgentStreamEvent, { type: "text_delta" }>,
+  offset: number, toolCount: number) {
+  const item = event.item;
+  if (!item) return parts;
+  const previous = parts?.at(-1);
+  if (parts && previous?.id === item.id) {
+    if (!item.phase || previous.phase === item.phase) return parts;
+    return [...parts.slice(0, -1), { ...previous, phase: item.phase }];
+  }
+  if (!event.text) {
+    // A completion can arrive after the next item has already started.
+    if (!parts || !item.phase) return parts;
+    return parts.map(part => part.id === item.id ? { ...part, phase: item.phase } : part);
+  }
+  return [...parts ?? [], { ...item, offset, toolCount }];
+}
+
 /** A reconnecting client can see a newer snapshot before an earlier delta. */
 export function applyTurnDelta(previous: SessionMessageRecord, event: AgentStreamEvent, revision?: number): SessionMessageRecord {
   if (previous.status !== "streaming" || (revision !== undefined && revision <= (previous.streamRevision ?? 0))) return previous;
   const message = { ...previous, progress: nextProgress(previous.progress, event), streamRevision: revision };
   switch (event.type) {
-    case "text_delta": return { ...message, content: message.content + event.text };
+    case "text_delta": return { ...message, content: message.content + event.text,
+      replyParts: appendReplyPart(message.replyParts, event, message.content.length, message.toolEvents.length) };
     case "thinking_delta": return { ...message, thinking: (message.thinking ?? "") + event.text };
     case "tool_activity": {
       const tools = message.toolEvents.slice();
@@ -27,7 +47,9 @@ export function applyTurnDelta(previous: SessionMessageRecord, event: AgentStrea
       return { ...message, toolEvents: tools };
     }
     case "turn_done": return {
-      ...message, content: event.outputText || message.content, status: "completed", durationMs: event.durationMs,
+      ...message, content: event.outputText || message.content,
+      ...(event.nativeSuggestion && { promptSuggestion: null }),
+      replyParts: event.outputText && event.outputText !== message.content ? undefined : message.replyParts, status: "completed", durationMs: event.durationMs,
     };
     case "turn_error": return { ...message, content: message.content || "[Error] " + event.message, status: "error" };
     default: return message;

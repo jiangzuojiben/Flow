@@ -107,13 +107,28 @@
 .composer-field:has(.prompt-suggestion) .cm-placeholder { visibility: hidden; }
 .prompt-suggestion {
   position: absolute; top: 0; left: 7px; right: 7px; pointer-events: none; color: var(--subtle);
-  display: flex; gap: 7px; align-items: center; line-height: 1.5; font-weight: 410;
+  max-height: 3em; overflow: hidden; line-height: 1.5; font-weight: 410; overflow-wrap: anywhere; text-wrap: balance;
+}
+.prompt-suggestion[data-clamp] { display: flex; align-items: flex-end; text-wrap: wrap; }
+.prompt-suggestion[data-clamp] .prediction-text {
+  min-width: 0; overflow: hidden;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.prediction-actions {
+  display: inline-flex; align-items: center; flex: none; gap: 4px; height: 1lh;
+  vertical-align: top; margin-inline-start: 7px;
 }
 .prompt-suggestion button {
   flex: none; pointer-events: auto; border: 1px solid var(--border); border-radius: 5px;
   font: 500 11px/16px var(--font-sans, sans-serif); padding: 0 5px; background: var(--button); color: var(--secondary);
 }
 .prompt-suggestion button:hover { color: var(--text); border-color: var(--focus); }
+.prompt-suggestion .prediction-dismiss {
+  display: grid; place-items: center; padding: 2px; border: 0; color: inherit;
+  background: transparent; opacity: 0;
+}
+.composer-field:hover .prediction-dismiss, .prediction-dismiss:focus-visible { opacity: 1; }
+.prompt-suggestion .prediction-dismiss:hover { background: var(--button); color: var(--text); }
 .composer-tools { display: flex; align-items: center; min-width: 0; height: 32px; gap: 1px; margin-top: 4px; }
 .composer-tools .icon-btn { width: 31px; height: 31px; border-radius: 50%; color: var(--subtle); }
 .composer-tools .icon-btn svg { width: 16px; height: 16px; }
@@ -792,7 +807,8 @@
   font-size: 10.5px;
   color: var(--muted);
 }
-.timeline-wrap .jump { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); background: var(--button); border: 1px solid var(--border); border-radius: 50%; height: 30px; width: 30px; }
+.timeline-wrap:has(> .jump) .timeline { height: calc(100% - 36px); }
+.timeline-wrap .jump { position: absolute; bottom: 3px; right: 14px; background: var(--button); border: 1px solid var(--border); border-radius: 50%; height: 30px; width: 30px; }
 .inline-find { position: absolute; right: 8px; top: 26px; padding: 4px 6px; border: 1px solid var(--border); box-shadow: var(--shadow); display: flex; align-items: center; background: var(--field); border-radius: 6px; z-index: 2; max-width: calc(100% - 16px); }
 .inline-find input { min-width: 0; flex: 1; font-size: 13px; padding: 0 6px; outline: none; }
 .inline-find small { font-size: 11px; color: var(--subtle); font-variant-numeric: tabular-nums; white-space: nowrap; }

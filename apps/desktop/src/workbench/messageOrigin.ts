@@ -22,14 +22,20 @@ function revision(message: Message) {
 
 // A range belongs to the mounted row only. Retain its match number, never
 // the range, the surrounding paragraph or the text of an earlier match.
-function beforeSelection(range: Range, part: string) {
+function beforeSelection(range: Range, part: string, message: Message) {
   const node = range.startContainer;
   const body = (node instanceof Element ? node : node.parentElement)?.closest(".user-message-text, .message-body");
   if (!body) return 0;
   const prefix = range.cloneRange();
   prefix.selectNodeContents(body);
   prefix.setEnd(node, range.startOffset);
-  const text = prefix.toString();
+  let text = prefix.toString();
+  if ("role" in message && message.replyParts) {
+    const index = body.getAttribute("data-progress-index");
+    const offset = index === null ? message.replyParts.find(p => p.phase !== "commentary")?.offset :
+      message.replyParts[Number(index)]?.offset;
+    if (offset) text = searchableBody(message.role, message.content.slice(0, offset)) + "\n" + text;
+  }
   const pattern = literal(part);
   let count = 0;
   while (pattern.test(text)) count++;
@@ -47,7 +53,7 @@ export function messageOrigin(owner: { id: string; worktreeId: string; projectId
   const content = searchableBody(role(message), message.content);
   let part = (selection ?? content).trim().split(/[\r\n]/, 1)[0].slice(0, 48);
   while (part && !content.includes(part)) part = part.slice(0, -1);
-  const occurrence = !part ? 0 : typeof target === "number" ? target : beforeSelection(target, part);
+  const occurrence = !part ? 0 : typeof target === "number" ? target : beforeSelection(target, part, message);
   const from = matchOffset(content, part, occurrence);
   return { projectId: owner.projectId, worktreeId: owner.worktreeId, kind, conversationId: owner.id,
     messageId: message.id, revision: revision(message), from, length: part.length, ...(occurrence ? { occurrence } : {}) };

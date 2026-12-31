@@ -16,6 +16,8 @@ describe("live agent replies", () => {
     const final = applyTurnDelta(current, { type: "turn_done", outputText: "", durationMs: 3456, exitCode: 0 }, 6);
     expect(final).toMatchObject({ progress: undefined, content: delta.text, status: "completed", durationMs: 3456 });
     expect(applyTurnDelta(final, delta, 7)).toBe(final);
+    expect(applyTurnDelta(live, { type: "turn_done", outputText: "Next step: run tests",
+      durationMs: 10, exitCode: 0, nativeSuggestion: true }).promptSuggestion).toBeNull();
     expect(applyTurnDelta({ ...current, status: "aborted" }, delta, 8).content).toBe(delta.text);
   });
 

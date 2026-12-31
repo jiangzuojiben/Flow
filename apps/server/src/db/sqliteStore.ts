@@ -660,6 +660,9 @@ export class FlowSqliteStore {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'steered_to'").get()) {
       this.db.exec("ALTER TABLE session_messages ADD COLUMN steered_to TEXT");
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'reply_parts_json'").get()) {
+      this.db.exec("ALTER TABLE session_messages ADD COLUMN reply_parts_json TEXT");
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('session_messages') WHERE name = 'duration_ms'").get()) {
       this.db.exec("ALTER TABLE session_messages ADD COLUMN duration_ms INTEGER");
     }
@@ -1396,8 +1399,8 @@ export class FlowSqliteStore {
         .prepare(
           `INSERT INTO session_messages (
              id, session_id, role, source, external_id, content, thinking,
-             tool_events_json, status, created_at, steered_to, duration_ms
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+             tool_events_json, status, created_at, steered_to, duration_ms, reply_parts_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           message.id,
@@ -1411,7 +1414,8 @@ export class FlowSqliteStore {
           message.status,
           message.createdAt,
           message.steeredTo ?? null,
-          message.durationMs ?? null
+          message.durationMs ?? null,
+          JSON.stringify(message.replyParts) ?? null
         );
       if (images?.length) this.insertMessageImages(message.id, images);
     });
@@ -1435,7 +1439,7 @@ export class FlowSqliteStore {
     patch: Partial<
       Pick<
         import("@flow/shared").SessionMessageRecord,
-        "content" | "thinking" | "toolEvents" | "status" | "externalId" | "durationMs"
+        "content" | "thinking" | "toolEvents" | "replyParts" | "status" | "externalId" | "durationMs"
       >
     >
   ): void {
@@ -1449,7 +1453,7 @@ export class FlowSqliteStore {
       this.db
         .prepare(
           `UPDATE session_messages
-           SET content = ?, thinking = ?, tool_events_json = ?, status = ?, external_id = ?, duration_ms = ?
+           SET content = ?, thinking = ?, tool_events_json = ?, status = ?, external_id = ?, duration_ms = ?, reply_parts_json = ?
            WHERE id = ?`
         )
         .run(
@@ -1459,6 +1463,7 @@ export class FlowSqliteStore {
           next.status,
           next.externalId ?? null,
           next.durationMs ?? null,
+          JSON.stringify(next.replyParts) ?? null,
           messageId
         );
     });
@@ -3701,6 +3706,7 @@ export class FlowSqliteStore {
       imageCount: Number(r.image_count) || undefined,
       content: String(r.content),
       thinking: r.thinking ? String(r.thinking) : undefined,
+      replyParts: r.reply_parts_json ? JSON.parse(String(r.reply_parts_json)) : undefined,
       toolEvents: JSON.parse(String(r.tool_events_json || "[]")),
       durationMs: r.duration_ms == null ? undefined : Number(r.duration_ms),
       status: String(r.status) as import("@flow/shared").SessionMessageRecord["status"],

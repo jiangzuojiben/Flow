@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { AGENT_CATALOG, agentPermissions, agentPolicy, agentSurface, canLaunch, containsExcerpt, formatReply, isAgentId,
+import { AGENT_CATALOG, appendReplyPart, agentPermissions, agentPolicy, agentSurface, canLaunch, canSampleCodex, containsExcerpt, formatReply, isAgentId,
   messageRevision, nextProgress, promptSuggestion, supportsEffort } from "@flow/shared";
 import type {
   AgentProviderId,
@@ -26,14 +26,14 @@ import type {
   WorktreeRecord,
 } from "@flow/shared";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
-import { allowSelected, changeQueue, findSubmission, hasReceipt, nextPrompt, readQueuedPrompt, rememberSubmission, type QueueOperation, type Selection } from "../db/promptQueue.js";
+import { allowSelected, changeQueue, findSubmission, hasQueuedPrompt, hasReceipt, nextPrompt, readQueuedPrompt, rememberSubmission, type QueueOperation, type Selection } from "../db/promptQueue.js";
 import { finishReviews, linkReviews } from "../db/reviewNotes.js";
 import type { PtySessionManager } from "../pty/ptyManager.js";
 import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { discoverComposerCatalog } from "../adapters/composerCatalog.js";
 import { quoteArg } from "../adapters/agentLaunch.js";
 import type { InteractiveCliLaunchSpec, TaskAssignment } from "../adapters/types.js";
-import { TranscriptResolver } from "./transcriptResolver.js";
+import { groupCodexReplies, TranscriptResolver } from "./transcriptResolver.js";
 import { legacyChatText } from "./nativePrompt.js";
 import { captureCheckpoint } from "./workspaceCheckpoint.js";
 import { imageValidationForProvider, sessionScratchDir, validateImages } from "./chatImages.js";
@@ -214,7 +214,7 @@ export class AgentSessionService {
   private readonly sideLifetime = new AbortController();
   private readonly activeTurns = new Map<string, RunningTurn>();
   private readonly samples = new Map<string, AbortController>();
-  private readonly suggestions = new Map<string, { messageId: string; text: string }>();
+  private readonly suggestions = new Map<string, { messageId: string; text: string | null }>();
   private readonly catalogs = new Map<string, {
     providerSessionId: string; revision: number; branch: string; entries: ComposerEntry[];
   }>();
@@ -453,8 +453,40 @@ export class AgentSessionService {
     return { message, approvals: [] };
   }
 
+  private readonly checkedHistories = new Set<string>();
+
+  // Pre-upgrade chats have a single string. Recover only metadata for exact
+  // matches against the bound local transcript, never guess from prose or LF.
+  private restoreReplyParts(sessionId: string, messages: SessionMessageRecord[]) {
+    if (this.checkedHistories.has(sessionId)) return;
+    const legacy = messages.filter(m => m.role === "assistant" && !m.replyParts &&
+      m.status === "completed" && m.source === "chat" && m.content.includes("\n"));
+    if (!legacy.length) return;
+    const session = this.store.getAgentSession(sessionId);
+    if (session?.providerId !== "codex" || !session.providerSessionId || !session.transcriptPath) return;
+    const wt = this.store.getWorktree(session.worktreeId);
+    if (!wt) return;
+    this.checkedHistories.add(sessionId);
+    try {
+      const transcript = this.resolveTranscript(session, wt.path);
+      if (!transcript) return;
+      const replies = new Map(groupCodexReplies(transcript.turns)
+        .filter(t => t.replyParts && t.replyParts.length > 1).map(t => [t.content, t.replyParts]));
+      for (const m of legacy) {
+        const parts = replies.get(m.content);
+        if (!parts) continue;
+        const restored = this.store.db.prepare(`UPDATE session_messages SET reply_parts_json = ?
+          WHERE id = ? AND content = ? AND reply_parts_json IS NULL`).run(JSON.stringify(parts), m.id, m.content);
+        if (restored.changes) m.replyParts = parts;
+      }
+    } catch {
+      // Missing, truncated or unavailable native history must not block chat.
+    }
+  }
+
   listMessages(sessionId: string): SessionMessageRecord[] {
     const messages = this.store.listSessionMessages(sessionId);
+    this.restoreReplyParts(sessionId, messages);
     const turn = this.activeTurns.get(sessionId);
     const pending = turn && messages.find(m => m.id === turn.id && m.status === "streaming");
     if (turn && pending) Object.assign(pending, turn.partial());
@@ -473,15 +505,19 @@ export class AgentSessionService {
   private receiveSuggestion(session: AgentSessionRecord, messageId: string, controller: AbortController,
     result: string | Promise<string | undefined>, env: Record<string, string>) {
     const { id } = session;
+    // Reserve the slot before publishing the completed reply. Both live and
+    // reconnected clients stay quiet while sampling or if the model abstains.
+    if (this.suggestions.size >= 128) this.suggestions.delete(this.suggestions.keys().next().value!);
+    this.suggestions.set(id, { messageId, text: null });
     this.samples.set(id, controller);
     const task = Promise.resolve(result).then(raw => {
       if (this.stopping || controller.signal.aborted || this.samples.get(id) !== controller) return;
       const text = promptSuggestion(raw);
       const current = this.store.getAgentSession(id);
       if (!text || diagnostic(text, env) !== text || current?.status !== "idle" || current.surface !== "chat" ||
-          current.model !== session.model || current.providerId !== session.providerId || current.queue?.items.length) return;
+          current.model !== session.model || current.providerId !== session.providerId ||
+          current.policy !== session.policy || hasQueuedPrompt(this.store.db, id)) return;
       if (!this.store.isLatestReply(id, messageId)) return;
-      if (this.suggestions.size >= 128) this.suggestions.delete(this.suggestions.keys().next().value!);
       this.suggestions.set(id, { messageId, text });
       this.events.onStreamEvent(id, messageId, { type: "prompt_suggestion", text });
     }).catch(() => { /* A missing prediction never changes a completed turn. */ }).finally(() => {
@@ -839,6 +875,7 @@ export class AgentSessionService {
     const elapsed = () => Math.max(0, Date.now() - started);
     let progress: SessionMessageRecord["progress"];
     let streamRevision = 0;
+    let replyParts: SessionMessageRecord["replyParts"];
     const publish = (event: AgentStreamEvent) => {
       progress = nextProgress(progress, event);
       this.events.onStreamEvent(sessionId, assistantMessage.id, event, ++streamRevision);
@@ -906,7 +943,7 @@ export class AgentSessionService {
     const revision = this.adapters.settings.settings.revision;
     const turn: RunningTurn = {
       id: assistantMessage.id, controller, settingsRevision: revision,
-      partial: () => ({ content: accText, thinking: accThinking, toolEvents: [...toolMap.values()], progress, streamRevision }),
+      partial: () => ({ content: accText, replyParts, thinking: accThinking, toolEvents: [...toolMap.values()], progress, streamRevision }),
     };
     this.activeTurns.set(sessionId, turn);
     let lease: { releaseWriter?: () => void; endClaim: () => void };
@@ -971,7 +1008,10 @@ export class AgentSessionService {
           ...(plugins && { pluginMcp: plugins.mcp }),
           interactiveChat: !bot || !!assignment,
           nativeQuestions: options.nativeQuestions && !assignment && !bot && !queued,
-          sampleSuggestion: options.sampleSuggestion && !assignment && !bot && !queued,
+          shouldSampleSuggestion: options.sampleSuggestion && currentSession.providerId === "codex" &&
+            !assignment && !bot && !queued && canSampleCodex(prompt, currentSession.policy)
+            ? () => !this.stopping && this.activeTurns.get(sessionId) === turn && !hasQueuedPrompt(this.store.db, sessionId)
+            : undefined,
           ...(currentSession.providerId === "mock" && assignment ? { mockAssignment: assignment } : {}),
           ...(assignment?.readOnly ? { readOnly: true } : {}),
           cachedCommands: prompt.startsWith("/") ? this.adapters.settings.cachedCommands(currentSession.providerId, catalogScope) : undefined,
@@ -1030,6 +1070,7 @@ export class AgentSessionService {
           // after cleanup so the user cannot send into a still-owned turn.
           if (ev.type === "turn_error") return;
           if (ev.type === "text_delta") {
+            replyParts = appendReplyPart(replyParts, ev, accText.length, toolMap.size);
             accText += ev.text;
           } else if (ev.type === "thinking_delta") {
             accThinking += ev.text;
@@ -1089,6 +1130,7 @@ export class AgentSessionService {
           if (res.outputImages?.length) this.store.insertMessageImages(assistantMessage.id, res.outputImages);
           this.store.updateSessionMessage(assistantMessage.id, {
             content: res.outputText || accText,
+            replyParts: res.outputText && res.outputText !== accText ? undefined : replyParts,
             externalId: res.providerTurnId,
             thinking: res.thinkingText || accThinking || undefined,
             toolEvents: finishTools("done"),
@@ -1111,11 +1153,12 @@ export class AgentSessionService {
           return true;
         });
         if (!completed) return;
-        if (finished) this.events.onStreamEvent(sessionId, assistantMessage.id, finished);
-        this.events.onMessagesUpdated(sessionId, this.store.listSessionMessages(sessionId));
-        if (res.suggestion && !bot && !assignment) {
+        if (res.suggestion && !bot && !assignment && !queued) {
           this.receiveSuggestion(currentSession, assistantMessage.id, controller, res.suggestion, launchEnv);
+          if (finished) finished = { ...finished, nativeSuggestion: true };
         }
+        if (finished) this.events.onStreamEvent(sessionId, assistantMessage.id, finished);
+        this.events.onMessagesUpdated(sessionId, this.listMessages(sessionId));
         if (currentSession.policy !== "plan_readonly") {
           this.events.onWorktreeMayHaveChanged(wt.id);
         }
@@ -1127,6 +1170,9 @@ export class AgentSessionService {
         changeQueue(this.store, sessionId, { action: "pause" }, false, pauseReason);
         const errMsg = diagnostic(err instanceof Error ? err.message : String(err), launchEnv);
         this.store.updateSessionMessage(assistantMessage.id, {
+          replyParts: !isAborted && replyParts && accText ? [
+            ...replyParts, { id: "flow-error", offset: accText.length, toolCount: toolMap.size },
+          ] : replyParts,
           content: isAborted ? accText : [accText, "请求失败 · " + errMsg].filter(Boolean).join("\n\n"),
           thinking: accThinking || undefined,
           toolEvents: finishTools("error"),
@@ -1424,7 +1470,9 @@ export class AgentSessionService {
       const bot = session.botId ? this.store.getRoleBot(session.botId, wt?.projectId) : undefined;
       const context = bot && [bot.systemPrompt, ...bot.memoryRules].join("\n");
 
-      for (const turn of resolved.turns) {
+      const turns = session.providerId === "codex" ? groupCodexReplies(resolved.turns,
+        new Set(existingMessages.flatMap(m => m.source === "cli_imported" && m.externalId ? [m.externalId] : []))) : resolved.turns;
+      for (const turn of turns) {
         if (external.has(turn.externalId)) continue;
         external.add(turn.externalId);
         // Claude and Gemini can write one assistant record for a tool and
@@ -1454,6 +1502,7 @@ export class AgentSessionService {
           externalId: turn.externalId,
           content,
           thinking: turn.thinking,
+          replyParts: turn.replyParts,
           toolEvents: turn.toolEvents,
           status: "completed",
           createdAt: turn.timestamp,

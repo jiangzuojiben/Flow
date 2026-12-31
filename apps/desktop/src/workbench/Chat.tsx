@@ -19,8 +19,9 @@ import { DecisionHistory, DecisionList, useMessageDecisions, type DecisionGroup 
 import { ChatForks, ForkAction, ForkOrigin } from "./ChatFork";
 import { SelectionReply } from "./SelectionReply";
 import { hasTimelineSelection, type TimelineMemory, useTimelineMemory, useTimelineWindow } from "./useTimelineWindow";
-import { timelineSearch, type TimelineHit } from "./timelineSearch";
-import { activityState, ToolActivity } from "./ToolActivity";
+import { sourceHit, timelineSearch, type TimelineHit } from "./timelineSearch";
+import { replyTimeline, type WorkRow } from "./replyTimeline";
+import { activityState, ToolActivity, ToolImages, Tool, type Details } from "./ToolActivity";
 import { Thinking, TurnStatus } from "./TurnStatus";
 import { checkLimits, imageSource } from "./attachments";
 import { openDispatch } from "./notifications";
@@ -162,6 +163,69 @@ export function RewindDialog({ message, worktreeId, close }: {
 
 export type DisplayMessage = SessionMessageRecord & { author?: { name: string; bot?: RoleBotRecord } };
 type Checkout = Pick<WorktreeRecord, "id" | "path" | "projectId">;
+type WorkProps = { wt?: Checkout; sessionId: string; details: Details; hit?: TimelineHit };
+
+function WorkLog({ rows, preview, live, duration, ...props }: WorkProps & {
+  rows: WorkRow[]; preview: WorkRow[]; live: boolean; duration?: number;
+}) {
+  const { details, hit } = props;
+  const ref = useRef<HTMLDetailsElement>(null);
+  const reveal = !!hit && rows.some(row => "tool" in row ? row.tool.id === hit.toolId :
+    hit.part === "progress" && hit.progressIndex === row.index);
+  const state = details(live ? "earlier-work" : "work", reveal);
+  const [expanded, setExpanded] = useState(state.open && !reveal);
+  const [jumpToError, setJumpToError] = useState(0);
+  const progress = rows.filter(row => "text" in row).length;
+  const failures = rows.filter(row => "tool" in row && row.tool.status === "error").length;
+  const open = expanded || reveal;
+  useLayoutEffect(() => {
+    if (!jumpToError) return;
+    const failed = ref.current?.querySelector<HTMLDetailsElement>('[data-tool-state="error"]');
+    if (!failed) return;
+    failed.open = true;
+    failed.querySelector("summary")?.focus({ preventScroll: true });
+    const view = failed.closest<HTMLElement>(".timeline");
+    if (view) view.scrollTop += failed.getBoundingClientRect().top - view.getBoundingClientRect().top - 72;
+  }, [jumpToError]);
+  return <>
+    <details className="activity-detail work-log" ref={ref} open={open} onToggle={event => {
+      if (event.target !== event.currentTarget) return;
+      state.onToggle(event);
+      if (!reveal) setExpanded(event.currentTarget.open);
+    }}>
+      <summary><span>{live ? "全部进展" : "工作过程"}</span>
+        {duration !== undefined && <span>用时 {formatTurnDuration(duration)}</span>}
+        {!!progress && <span>{progress} 条进度</span>}
+        {rows.length > progress && <span>{rows.length - progress} 次操作</span>}
+        {!!failures && <button type="button" className="tool-failures"
+          aria-label={failures + " 次操作失败，定位首个失败操作"} onClick={event => {
+            event.preventDefault();
+            setJumpToError(n => n + 1);
+            // Opening via the native toggle also updates the virtual row memory.
+            if (ref.current) ref.current.open = true;
+            setExpanded(true);
+          }}>{failures} 次操作失败</button>}
+      </summary>
+      {open && <div className="work-thread">
+        <WorkRows rows={rows} {...props} streaming={live}/>
+      </div>}
+    </details>
+    {!open && <WorkRows rows={preview} {...props} streaming={live}/>}
+  </>;
+}
+
+function WorkRows({ rows, wt, sessionId, details, hit, streaming }: WorkProps & {
+  rows: WorkRow[]; streaming?: boolean;
+}) {
+  return <>{rows.map((row, index) => "tool" in row
+    ? <Tool key={"tool:" + row.tool.id} tool={row.tool} wt={wt} details={details} hit={hit}/>
+    : <div key={row.index} className="message-body work-progress" data-progress-index={row.index}>
+      <Suspense fallback={row.text}>
+        <Reply content={row.text} wt={wt} sessionId={sessionId} streaming={!!streaming && index === rows.length - 1}/>
+      </Suspense>
+    </div>)}</>;
+}
+
 const Message = memo(function Message({ message, hit, wt, memory, decisions }: {
   message: DisplayMessage; hit?: TimelineHit; wt?: Checkout; memory: TimelineMemory; decisions?: DecisionGroup;
 }) {
@@ -169,6 +233,11 @@ const Message = memo(function Message({ message, hit, wt, memory, decisions }: {
   const rewind = useContext(RewindContext);
   if (message.role === "system") return <p data-message={message.id} className={"room-note" + (hit ? " found" : "")}>{message.content}</p>;
   const details = activityState(memory.expanded, message.id);
+  const timeline = replyTimeline(message);
+  const body = timeline?.body ?? message.content;
+  const work = { wt, details, sessionId: message.sessionId, hit };
+  const live = message.status === "streaming" && !body;
+  const grouped = timeline && timeline.preview.length < timeline.work.length;
   return <article className={`message ${user ? "from-user" : "from-agent"} ${hit ? "found" : ""}`}
     data-message={message.id} data-status={message.status} data-find-part={hit?.part}>
     {!user && message.author && <div className="room-author">
@@ -176,22 +245,26 @@ const Message = memo(function Message({ message, hit, wt, memory, decisions }: {
     </div>}
     {message.status === "streaming" && <TurnStatus message={message}/>}
     <Thinking message={message} details={details}/>
-    <ToolActivity wt={wt} tools={message.toolEvents} details={details} sessionId={message.sessionId} hit={hit}/>
+    {timeline ? <>
+      {grouped ? <WorkLog key={live ? "running" : "settled"} rows={timeline.work} preview={timeline.preview}
+        {...work} live={live} duration={message.durationMs}/> : <WorkRows rows={timeline.work} {...work} streaming={live}/>}
+      <ToolImages tools={message.toolEvents} wt={wt} sessionId={message.sessionId}/>
+    </> : <ToolActivity tools={message.toolEvents} {...work}/>}
     {message.steeredTo && <span className="turn-status">本轮补充指令</span>}
     {!!message.imageCount && <Images messageId={message.id} heights={memory.imageHeights}/>}
-    {message.content && <div className={"message-body " + message.status}>
-      {user ? <UserAttachmentStrip text={message.content} worktreeId={wt?.id}/> : <Suspense fallback={message.content}>
-        <Reply content={message.content} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
+    {body && <div className={"message-body " + message.status}>
+      {user ? <UserAttachmentStrip text={message.content} worktreeId={wt?.id}/> : <Suspense fallback={body}>
+        <Reply content={body} wt={wt} sessionId={message.sessionId} streaming={message.status === "streaming"}/>
       </Suspense>}
     </div>}
     {decisions && <DecisionList group={decisions} details={details} reveal={hit?.part === "decision"}/>}
     {message.status === "aborted" && <div className="turn-status">已停止</div>}
-    {(message.status !== "streaming" || !!message.content) && <div className="message-actions">
+    {(message.status !== "streaming" || !!body) && <div className="message-actions">
       {message.source === "cli_imported" && <span>来自 CLI</span>}
       <time>{new Date(message.createdAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</time>
-      {message.durationMs !== undefined && <span>用时 {formatTurnDuration(message.durationMs)}</span>}
-      {!!message.content && <IconButton label="复制消息" onClick={() => copyText(message.content)}><Copy/></IconButton>}
-      {message.status === "completed" && message.content.trim() && <IconButton label="交接给智能体"
+      {!grouped && message.durationMs !== undefined && <span>用时 {formatTurnDuration(message.durationMs)}</span>}
+      {!!body && <IconButton label={timeline ? "复制答复" : "复制消息"} onClick={() => copyText(body)}><Copy/></IconButton>}
+      {message.status === "completed" && body.trim() && <IconButton label="交接给智能体"
         className="message-handoff" onClick={() => show({ type: "handoff", source: { id: message.sessionId, messageId: message.id } })}>
         <Forward/>交接
       </IconButton>}
@@ -243,7 +316,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName, 
   const current = index >= 0 ? matches.at(index) : find && search.external ? cursor : undefined;
   // Repeating Enter on a single result must still refresh its DOM Range.
   const hit = useMemo(() => current && { ...current, query },
-    [search, current?.id, current?.part, current?.toolId, current?.occurrence]);
+    [search, current?.id, current?.part, current?.toolId, current?.progressIndex, current?.occurrence]);
   const { first, end, before, after, jump, unread, unreadCount, beginSend, scrollToEnd, inspectActivity, onScroll } =
     useTimelineWindow(ref, messages, memory, find, hit, search);
   useImperativeHandle(handle, () => ({ beginSend }));
@@ -276,12 +349,13 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName, 
     return () => window.removeEventListener("flow:find", open);
   }, [focused, setFind]);
   useEffect(() => {
-    if (!target || focused === false || messages[0]?.sessionId !== target.conversationId ||
-      !messages.some(message => message.id === target.messageId)) return;
+    if (!target || focused === false || messages[0]?.sessionId !== target.conversationId) return;
+    const message = messages.find(m => m.id === target.messageId);
+    if (!message) return;
     setBack(target.back);
     previousFocus.current = ref.current?.closest<HTMLElement>(".history-body") ?? ref.current;
     setSearch({ query: target.query, external: true });
-    setCursor({ id: target.messageId, part: "body", occurrence: target.occurrence ?? 0 });
+    setCursor(sourceHit(message, target.query, target.occurrence));
     setFind(true);
     field.current?.focus({ preventScroll: true });
     useMessageTarget.setState({ target: undefined });
@@ -318,7 +392,7 @@ export function Timeline({ messages, find, setFind, wt, focused, assistantName, 
     <div ref={ref} role="log" tabIndex={-1} aria-label="聊天记录" className="timeline" onScroll={onScroll}
       onClickCapture={e => {
         const target = e.target as Element;
-        if (target.closest('.message:not([data-status="streaming"]) details:not([open]) > summary, .tool-failures') ||
+        if (target.closest('.message:not([data-status="streaming"]) details:not([open]) > summary, .work-log:not([open]) > summary, .tool-failures') ||
           find && target.closest(".activity-detail > summary")) {
           inspectActivity();
         }

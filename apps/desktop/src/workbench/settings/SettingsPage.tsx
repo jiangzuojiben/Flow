@@ -323,10 +323,10 @@ function Preferences({ page, go, projectId }: {
         description="点击对话标签的 × 时选择仅关闭标签页或删除会话。运行中、CLI 或已置顶标签仍会提示。"
         onChange={confirmSessionClose => configure({ confirmSessionClose })}/>
       <ToggleRow title="显示预测消息" value={prefs.showPromptSuggestions}
-        description="根据对话内容预测你的下一条消息。按 Tab 键即可接受。"
+        description="有明确的下一步时，在空输入框显示建议。按 Tab 或 → 填入，按 Esc 忽略。"
         onChange={showPromptSuggestions => configure({ showPromptSuggestions })}/>
       {prefs.showPromptSuggestions && <ToggleRow title="使用 Codex 模型预测" value={prefs.sampleCodexSuggestions}
-        description="在支持的 Codex 互动聊天中，回复完成后额外请求一次预测，可能消耗额度。其他情况使用本机建议。"
+        description="在支持的 Codex 聊天中，每次符合条件的回复完成后额外请求一次预测，可能消耗额度。模型没有建议时保持空白。"
         onChange={sampleCodexSuggestions => configure({ sampleCodexSuggestions })}/>}
       <div className="pref-row">
         <div><h3>只读追问默认智能体与模型</h3>

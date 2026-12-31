@@ -70,7 +70,7 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
     if (position && view && position.offset > 0) {
       const row = Array.from(view.querySelectorAll<HTMLElement>(".conversation > [data-message]"))
         .find(el => el.dataset.message === position.id);
-      const body = row?.querySelector(".message-body")?.getBoundingClientRect();
+      const body = row?.querySelector(":scope > .message-body:not(.work-progress)")?.getBoundingClientRect();
       if (body) {
         const bodyOffset = view.getBoundingClientRect().top - body.top;
         if (bodyOffset >= 0 && bodyOffset < body.height) memory.position = { ...position, bodyOffset };
@@ -156,7 +156,7 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
     const body = row && hit && hitElement(row, hit);
     if (target && body && hit?.part !== "body") {
       // A user may have closed the native details since the previous Enter.
-      const earlier = body.closest<HTMLDetailsElement>(".earlier-tools");
+      const earlier = body.closest<HTMLDetailsElement>(".earlier-tools, .work-log");
       const tool = (hit?.part === "output" || hit?.part === "decision") && body.closest("details");
       if (earlier && !earlier.open) earlier.open = true;
       if (tool && !tool.open) tool.open = true;
@@ -194,7 +194,7 @@ export function useTimelineWindow(ref: RefObject<HTMLDivElement | null>, rows: R
     const position = memory.position;
     if (position?.bodyOffset !== undefined) {
       const anchor = elements.find(el => el.dataset.message === position.id);
-      const body = anchor?.querySelector(".message-body");
+      const body = anchor?.querySelector(":scope > .message-body:not(.work-progress)");
       if (anchor && body) position.offset = body.getBoundingClientRect().top - anchor.getBoundingClientRect().top + position.bodyOffset;
     }
     move(view, position ? padding.current + layout.offset(position) : view.scrollHeight);
