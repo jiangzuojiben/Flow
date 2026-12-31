@@ -1,10 +1,10 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import {
   ArrowUp, AtSign, ChevronDown, CircleHelp, File, FilePlus, Folder,
-  ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal,
+  ListPlus, LockKeyhole, Mic, Plus, Server, Slash, Sparkles, Square, SquareTerminal, X,
 } from "lucide-react";
 import {
-  agentAttachmentCapabilities, agentPermissions, botAllowsPolicy, canLaunch, chooseBotAgent, DEFAULT_AGENTS, formatReply,
+  agentAttachmentCapabilities, agentPermissions, botAllowsPolicy, canLaunch, canSampleCodex, chooseBotAgent, DEFAULT_AGENTS, formatReply,
   isBotVisibleInProject, permissionLabels, type AgentSessionRecord, type SendNow, type WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../store/useFlowStore";
@@ -44,7 +44,7 @@ import { reviewsForSend } from "./reviewDraft";
 import { ComposerInput } from "./ComposerInput";
 import { QuotePreview } from "./SelectionReply";
 import { useComposerField } from "./useComposerField";
-import { nextPrompt, readOnlyRequest } from "./nextPrompt";
+import { usePromptPrediction } from "./usePromptPrediction";
 import { agentDeclares, choiceGroup, completionToken, mentionQuery, mentionText, slashChoices, type ComposerChoice } from "./composerChoices";
 import { useComposerCatalog } from "./useComposerCatalog";
 import { useFileMatches } from "./useFiles";
@@ -63,7 +63,6 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
   const sendWithMod = useDesk(s => s.prefs.sendWithMod);
   const showPredictions = useDesk(s => s.prefs.showPromptSuggestions);
   const messages = useFlowStore(s => s.messagesBySession[chat.id]);
-  const [dismissed, setDismissed] = useState<string>();
   const switching = useFlowStore(s => s.switchingSessionId === chat.id);
   const sending = useSending(s => s.ids.has(chat.id)) || switching;
   const submitting = useRef(false);
@@ -130,16 +129,17 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
     : slashChoices(token, permissions, catalog.entries);
   const showHints = Boolean(token) && (!tentative || !!choices.length || files.loading);
   const selected = choices[index] ? index : 0;
-  const source = messages?.at(-1)?.id;
   const eligible = showPredictions && focused && connected && !draft && chat.status === "idle" &&
     !queued && !approval && !sending && !reading && !isolated && !revoked && !unavailable && !unsupportedPolicy &&
     !text && !prompt.attachments.length && !prompt.quotes?.length && !prompt.pasteMissing &&
-    !composing && !showHints && !!source && source !== dismissed;
-  const prediction = useMemo(() => eligible ? nextPrompt(messages, chat.policy) : undefined, [eligible, messages, chat.policy]);
+    !composing && !showHints && !bot && messages?.at(-1)?.sessionId === chat.id;
+  const { prediction, accept, dismissPrediction } = usePromptPrediction(messages, chat.policy, eligible,
+    project?.isGitRepo ? wt : undefined);
   const acceptPrediction = () => {
-    if (!prediction || (useBuffers.getState().prompts[chat.id] ?? blankPrompt) !== prompt) return;
+    if (!prediction || (useBuffers.getState().prompts[chat.id] ?? blankPrompt) !== prompt ||
+        useFlowStore.getState().messagesBySession[chat.id]?.at(-1) !== messages?.at(-1)) return;
     insert(prediction);
-    setDismissed(source);
+    accept();
   };
 
   useEffect(() => {
@@ -278,7 +278,7 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
           type: "session.send", sessionId: id, prompt: content, images, reviewRefs,
           ...(providerId === "codex" && { nativeQuestions: true }),
           ...(showPredictions && desk().prefs.sampleCodexSuggestions && providerId === "codex" &&
-            !readOnlyRequest(content, chat.policy) && { sampleSuggestion: true }),
+            !bot && canSampleCodex(content, chat.policy) && { sampleSuggestion: true }),
         });
         follow?.();
       }
@@ -327,7 +327,7 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
         (e.key === "Tab" || e.key === "ArrowRight" || e.key === "Escape")) {
       e.preventDefault();
       if (!e.repeat) {
-        if (e.key === "Escape") setDismissed(source);
+        if (e.key === "Escape") { e.stopPropagation(); dismissPrediction(); }
         else acceptPrediction();
       }
       return;
@@ -428,11 +428,7 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
           clearMissing={prompt.pasteMissing ? () => update({ pasteMissing: undefined }) : undefined}
           onFiles={files => report(attach(files))}
           onKeyDown={keyDown}/>
-        {prediction && <div className="prompt-suggestion" style={fieldProps.style}>
-          <span className="truncate" role="status">{prediction}</span>
-          <button type="button" title={prediction + " · Tab 接受"} aria-label={"接受预测消息 " + prediction}
-            onMouseDown={e => e.preventDefault()} onClick={acceptPrediction}>Tab</button>
-        </div>}
+        {prediction && <PredictionHint text={prediction} style={fieldProps.style} accept={acceptPrediction} dismiss={dismissPrediction}/>}
       </div>
       <div className="composer-tools">
         <input hidden multiple type="file" ref={upload} aria-label="选择附件" onChange={e => {
@@ -480,4 +476,34 @@ export function Composer({ wt, chat, focused, beginSend }: Props) {
       </Popup>
     </div>
   </PromptDock>;
+}
+
+function PredictionHint({ text, style, accept, dismiss }: {
+  text: string; style: CSSProperties; accept: () => void; dismiss: () => void;
+}) {
+  const hint = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const el = hint.current!;
+    // Keep Tab next to the last word. Reserve a column for the controls
+    // only when the inline version would overflow the two empty lines.
+    const measure = () => {
+      el.removeAttribute("data-clamp");
+      if (el.scrollHeight > el.clientHeight + 1) el.setAttribute("data-clamp", "");
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el.parentElement!);
+    return () => observer.disconnect();
+  }, [text, style.fontFamily, style.fontSize]);
+  return <div ref={hint} className="prompt-suggestion" style={style}>
+    <span className="prediction-text" role="status" dir="auto">{text}</span>
+    <span className="prediction-actions">
+      <button type="button" tabIndex={-1} title={text + " · Tab 或 → 填入，Esc 忽略"}
+        aria-label={"接受预测消息 " + text} aria-keyshortcuts="Tab ArrowRight"
+        onMouseDown={e => e.preventDefault()} onClick={accept}>Tab</button>
+      <button type="button" tabIndex={-1} className="prediction-dismiss" title="忽略预测消息 · Esc"
+        aria-label="忽略预测消息" aria-keyshortcuts="Escape"
+        onMouseDown={e => e.preventDefault()} onClick={dismiss}><X size={13}/></button>
+    </span>
+  </div>;
 }

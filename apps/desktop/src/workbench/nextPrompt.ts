@@ -1,68 +1,110 @@
+import { promptSuggestion, suggestiblePrompt, type AgentPermission, type SessionMessageRecord, type WorktreeDiffSnapshot } from "@flow/shared";
 import { replyTimeline } from "./replyTimeline";
-import { promptSuggestion, type AgentPermission, type SessionMessageRecord } from "@flow/shared";
 
-// Check the whole request, including constraints below the first line. Do not
-// try to infer whether an arbitrary agent suggestion is safe to execute.
-export function readOnlyRequest(text: string, policy?: AgentPermission) {
-  return policy === "plan_readonly" || /^[ \t]*\/plan\b/im.test(text) ||
-    /(?:只|仅)(?:需|要|做|进行)?(?:分析|规划|评估|审查|审阅|讨论|解释|列出|给出?方案|提供方案)/.test(text) ||
-    /(?:^|[\s，。；：])只读(?:模式|规划|分析|评审|[\s，。；：]|$)/m.test(text) ||
-    /(?:不要?|不用|不许|不得|不需要?|别|禁止|无需)\s*(?:直接|实际|进行|做任何)?(?:改(?!变)|修改|更改|变更|动代码|动文件|动手|写入|写代码|实施|实现|执行|运行|落地)/.test(text) ||
-    /(?:^|[\s，。；：])(?:请)?(?:暂缓|推迟|等我确认后?再|确认后再)\s*(?:执行|实施|修改|动手|写入|运行|改代码)/m.test(text) ||
-    /\b(?:hold off on|wait for (?:my )?(?:approval|confirmation) before)\s+(?:edit|writ|chang|modif|implement|execut|run)/i.test(text) ||
-    /\b(?:(?:analysis|plan(?:ning)?|review)[ -]only|(?:only|just)\s+(?:analy[sz]e|plan|review|explain))\b/i.test(text) ||
-    /(?:^[ \t]*|\b(?:stay|remain|strictly|keep (?:it|this))\s+)read[ -]only\b|\bread[ -]only\s+(?:analysis|review|audit|mode)\b/im.test(text) ||
-    /\b(?:do not|don['’]t|never|without|no)\s+(?:edit|writ|chang|modif|implement|execut|run|touch)/i.test(text);
+export const recentTurns = 5;
+
+export function promptKey(text: string) {
+  return text.normalize("NFKC").toLowerCase().trim()
+    .replace(/^(?:请(?:帮我)?|帮我|麻烦(?:你)?|please\b|(?:can|could|would) you\b)\s*/, "")
+    .replace(/[\s，,。！？!?、：:；;“”"'‘’*\x60]/g, "").replace(/\.+$/, "");
 }
 
-// This fallback never launches a CLI or sends chat history anywhere. Prefer
-// the agent's explicit next step, then the last turn's artifacts or failures.
-export function nextPrompt(messages: SessionMessageRecord[] | undefined, policy?: AgentPermission) {
-  const reply = messages?.at(-1);
-  if (!messages || !reply || reply.role !== "assistant" || reply.status !== "completed") return;
-  const request = messages.findLast(m => m.role === "user");
-  if (!request || request.sessionId !== reply.sessionId) return;
-  const question = request.content.trim().split("\n")[0].slice(0, 600);
-  const timeline = replyTimeline(reply);
-  const answer = (timeline?.body ?? reply.content).slice(-4000).trim();
-  if (/^(?:好(?:的|了)?|谢谢.*|不用了|结束|thanks?(?: you)?|done|stop)[.。!！\s]*$/i.test(question)) return;
-  const chinese = /[\u3400-\u9fff]/.test(question.replace(/^\/plan\b/i, "").trim() || answer);
-  const choose = (zh: string, en: string) => chinese ? zh : en;
-  // A steer is displayed as a second user message before the same reply.
-  // Keep the original constraints until the next independent request.
-  const start = messages.findLastIndex(m => m.role === "user" && !m.steeredTo);
-  const inputs = request.steeredTo === reply.id ? messages.slice(Math.max(start, 0)) : [request];
-  if (inputs.some(m => m.role === "user" && m.sessionId === reply.sessionId && readOnlyRequest(m.content, policy)))
-    return choose("请列出主要风险、验收标准和待确认事项", "List the main risks, acceptance criteria and open questions");
-  const native = promptSuggestion(reply.promptSuggestion);
-  if (native) return native;
-  if (!answer && !reply.imageCount && !reply.toolEvents.length) return;
-  const tail = answer.replace(/^\s*>.*$/gm, "").replace(/\*\*/g, "").trim();
+// Only use the conclusion. A failed command (even the last one) isn't a
+// failed task. Historical transcripts may also lack native phase markers.
+function conclusion(reply: SessionMessageRecord) {
+  const body = replyTimeline(reply)?.body ?? reply.content;
+  return body.slice(-4000)
+    .replace(/(?:\x60{3}|~~~)[\s\S]*?(?:\x60{3}|~~~|$)/g, "")
+    .replace(/^[ \t]*(?:>|#|\|).*$/gm, "")
+    .replace(/\x60([^\x60\n]*)\x60/g, (_, code: string) => /^[\w.-]+\.\w+$/.test(code) ? code : "")
+    .replace(/\*\*/g, "").trim();
+}
+
+// null means a Git checkout is waiting for a fresh diff. undefined is a
+// plain project where the turn's own file events are the only evidence.
+type Changes = Pick<WorktreeDiffSnapshot, "capturedAt" | "changedFiles" | "isClean" | "error"> & { root: string };
+
+function untestedFile(reply: SessionMessageRecord, answer: string, diff?: Changes | null) {
+  if (diff === null || diff?.error || diff?.isClean ||
+      (diff && Date.parse(diff.capturedAt) < Date.parse(reply.createdAt) + (reply.durationMs ?? 0))) return;
+  // Intersect this turn's edits with the current checkout. Providers may
+  // report absolute paths, including ones outside the active worktree.
+  const root = diff?.root.replaceAll("\\", "/").replace(/\/?$/, "/");
+  const pending = diff && new Set(diff.changedFiles.filter(f => f.status !== "D" && f.status !== "U").map(f => f.path));
+  const edited = new Set<string>();
+  for (const tool of reply.toolEvents) {
+    if (tool.status !== "done") continue;
+    for (const change of tool.files ?? []) {
+      if (change.action !== "add" && change.action !== "update") continue;
+      let path = change.path.replaceAll("\\", "/").replace(/^\.\//, "");
+      if (root && /^(?:[a-z]:)?\//i.test(path)) {
+        if (!path.startsWith(root)) continue;
+        path = path.slice(root.length);
+      }
+      if (!pending || pending.has(path)) edited.add(path);
+    }
+  }
+  const files = [...edited];
+  const path = files.length === 1 ? files[0] : files.find(file => answer.includes(file));
+  const name = path?.split("/").at(-1);
+  if (name && /^[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,63}$/u.test(name)) return name;
+}
+
+function localSuggestion(reply: SessionMessageRecord, chinese: boolean, diff?: Changes | null) {
+  const answer = conclusion(reply);
+  const last = answer.split(/[。！？!?\n]|\.\s+/).filter(line => line.trim()).at(-1)?.trim().replace(/\.$/, "") ?? "";
   const offer = chinese
-    ? /(?:接下来(?:我)?可以|下一步(?:建议|可以|是)?|我(?:还)?可以(?:继续)?(?:帮你)?|是否需要我)[：:，, ]*([^。\n？！!?]{3,55})[。？！!?]?\s*$/.exec(tail)
-    : /(?:I can (?:also )?|Next(?: step)?:\s+|Would you like me to )([^.!?\n]{3,100})[.!?]?\s*$/i.exec(tail);
-  if (offer && !/[<>{}\[\]\x60]|(?:删除|推送|发布|部署|付费|授权|delete|publish|deploy|push|pay|grant)/i.test(offer[1])) {
-    const suggestion = promptSuggestion(choose("请" + offer[1].replace(/吗$/, ""), "Please " + offer[1]));
-    if (suggestion) return suggestion;
+    ? /(?:^|[，,；;]\s*)(?:接下来(?:我)?可以|下一步(?:建议|可以|是|(?=[：:]))|我(?:还)?可以|(?:是否)?需要我)[：:，, ]*([^。]{3,60})$/.exec(last)
+    : /^(?:I can (?:also )?|Next(?: step)?:\s+|Would you like me to )(.{3,110})$/i.exec(last);
+  if (offer) {
+    const action = offer[1].replace(/^(?:继续)?(?:帮你|为你)?/, "").replace(/吗$/, "").trim();
+    if (action.length < 3 || /^(?:不|没|暂无|无需|你|我|已|继续|下一步|是否|可以|no\b|nothing\b)/i.test(action)) return;
+    if (!/[<>{}\[\]@/\\|$;\x60]|(?:删除|推送|发布|部署|付费|授权|提交|合并|delete|publish|deploy|push|pay|grant|commit|merge)/i.test(action) &&
+        !/^(?:continue|proceed)$/i.test(action))
+      return chinese ? "请" + action : "Please " + action;
+    return;
   }
-  const final = timeline && reply.replyParts?.some(part => part.phase === "final_answer");
-  const failed = (!final && reply.toolEvents.some(t => t.status === "error")) || /(?:未通过|仍然失败|报错|测试失败|\d+ failing|tests? failed)/i.test(tail);
-  if (failed) return choose("请定位失败原因，修复后重新验证", "Please diagnose the failure, fix it and rerun the checks");
-  const changed = reply.toolEvents.flatMap(t => t.files ?? []).findLast(f => f.action === "add" || f.action === "update");
-  const filename = changed?.path.split(/[\\/]/).at(-1);
-  if (filename && /^[\p{L}\p{N}_. -]{1,64}$/u.test(filename)) {
-    return choose("请检查 " + filename + " 的改动并补充测试", "Review the changes in " + filename + " and add tests");
+
+  // Match an explicit, unresolved outcome, not mentions, examples, negated
+  // failures, zero counts, or an earlier failure followed by a recovery.
+  if (/[?？]$/.test(answer)) return;
+  const result = last.split(/[，,；;]/).at(-1)?.trim().replace(/^(?:[-*] |验证结果[：:]\s*)/, "") ?? "";
+  const zh = /^(?:(?:目前|仍有|还有|剩余|共)\s*)?(?:[1-9]\d*\s*[个项条]?\s*)?(单元测试|回归测试|集成测试|测试|构建|编译|类型检查|验证)(?:仍然?|依然|还是|尚)?(?:未通过|失败|报错)$/.exec(result);
+  const en = /^(?:(?:the|[1-9]\d*)\s+)?((?:unit |integration )?tests?|build|type ?check|compilation) (?:is |are )?(?:still )?(?:failed|failing|did not pass)$/i.exec(result);
+  if (zh || en) {
+    if (chinese) return "请定位失败原因，修复后重新运行" + (zh?.[1] ?? "检查");
+    return "Please diagnose the failing " + (en?.[1] ?? "checks") + ", fix the issue and rerun the checks";
   }
-  if (reply.imageCount || /!\[[^\]]*\]\(|\.(?:png|jpe?g|webp|mp4|webm)\)/i.test(tail))
-    return choose("请对照原始需求检查画面，列出还需要调整的细节", "Compare the preview with my request and list any remaining visual issues");
-  if (/[?？]$/.test(tail)) return choose("你推荐哪个方案？请说明理由", "Which approach do you recommend and why?");
-  if (/方案|计划|步骤|plan\b|approach/i.test(question))
-    return choose("请按这个方案实现并验证", "Implement this plan and verify it");
-  if (/测试|验证|回归|test\b|verify/i.test(question))
-    return choose("请补充边界情况的测试并汇总结果", "Cover the edge cases and summarize the test results");
-  if (/解释|什么|原因|如何|why\b|explain|how\b/i.test(question))
-    return choose("请用一个具体例子说明", "Show me a concrete example");
-  if (/实现|修复|更新|修改|重构|添加|优化|[a-z]+\.(?:tsx?|js|py|go)|\b(?:fix|add|update|implement|refactor)\b/i.test(question + "\n" + tail))
-    return choose("请检查这次改动是否有遗漏，并运行相关测试", "Review the changes for gaps and run the relevant tests");
-  return choose("请给出下一步的具体建议", "What would you recommend as the next step?");
+
+  if (/(?:未(?:运行|执行|进行)|还没(?:有)?(?:跑|运行)|尚未跑)(?:相关)?(?:单元|回归)?测试|\btests? (?:were |have )?not (?:been )?run\b/i.test(result)) {
+    const file = untestedFile(reply, answer, diff);
+    if (file)
+      return chinese ? "请运行 " + file + " 的相关测试" : "Please run the tests for " + file;
+  }
+  if (reply.imageCount)
+    return chinese ? "请对照原始需求检查画面，列出还需要调整的细节" : "Compare the preview with my request and list any remaining visual issues";
+}
+
+export function nextPrompt(messages: SessionMessageRecord[] | undefined, policy?: AgentPermission, diff?: Changes | null) {
+  const reply = messages?.at(-1);
+  const request = messages?.at(-2);
+  if (!messages || reply?.role !== "assistant" || reply.status !== "completed" || reply.source !== "chat" ||
+      request?.role !== "user" || request.status !== "completed" || request.source !== "chat" || request.steeredTo ||
+      request.sessionId !== reply.sessionId || !suggestiblePrompt(request.content, policy)) return;
+  // null explicitly reserves the turn for a native prediction. A provider
+  // may decline to suggest anything. Never fill the wait with a local guess.
+  const suggestion = promptSuggestion(reply.promptSuggestion === undefined
+    ? localSuggestion(reply, /[\u3400-\u9fff]/.test(request.content), diff) : reply.promptSuggestion);
+  if (!suggestion) return;
+  const key = promptKey(suggestion);
+  if (!key || key === promptKey(reply.content.slice(-300))) return;
+  let turns = 0;
+  for (let i = messages.length - 2; i >= 0; i--) {
+    const m = messages[i];
+    if (m.sessionId !== reply.sessionId) break;
+    if (m.role === "assistant" && ++turns > recentTurns) break;
+    const text = m.role === "user" ? m.content : m.promptSuggestion;
+    if (text && text.length < 512 && promptKey(text) === key) return;
+  }
+  return suggestion;
 }

@@ -32,8 +32,8 @@ it("keeps native text intact and separates live work from an answer with a late 
   expect(matches.indexOf(matches.at(0)!)).toBe(0);
   expect(sourceHit(done, "入口", 0)).toMatchObject({ part: "progress", progressIndex: 0 });
   expect(sourceHit(done, "入口", 1)).toMatchObject({ part: "body", occurrence: 0 });
-  const question = { ...empty, role: "user" as const, content: "验证入口" };
-  expect(nextPrompt([question, done])).not.toContain("失败");
+  const question: SessionMessageRecord = { ...empty, id: "user", role: "user", status: "completed", content: "验证入口" };
+  expect(nextPrompt([question, done])).toBeUndefined();
   expect(nextPrompt([question, { ...done, content: done.content + "测试失败" }])).toContain("失败");
 });
 
