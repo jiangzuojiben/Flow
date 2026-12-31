@@ -171,8 +171,8 @@ try {
   await expectTitles(alerts);
   await click(2);
   await page.getByRole("tab", { name: "后台会话", selected: true }).waitFor();
-  await page.getByRole("button", { name: /^活动 · .*项待处理/ }).click();
-  await button("仅看未读").click();
+  await page.getByRole("button", { name: /^活动 · .*项待回应/ }).click();
+  await button("未读与待办").click();
   server.store.insertDecisionGate({
     id: "gate", projectId: original.projectId, sourceType: "session", sourceId: session.id,
     title: "待决目标", question: "确认范围", options: [], status: "needs_you", createdAt: new Date().toISOString(),

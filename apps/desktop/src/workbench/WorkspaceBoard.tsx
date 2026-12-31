@@ -12,6 +12,7 @@ import { useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { matchShortcut } from "./keybindings";
 import { openNotice } from "./notifications";
+import { isRequestFilter } from "./sessionRequests";
 import { StageIcon, StageMenu } from "./StageMenu";
 import { worktreeName } from "./tabs";
 import { Action, AgentIcon, IconButton, Modal, Popup, relativeTime } from "./ui";
@@ -44,8 +45,8 @@ function enter(wt: WorktreeRecord) {
   requestAnimationFrame(focusActiveSurface);
 }
 
-function BoardCard({ row, current, busy, move, drag, navigate, edit }: {
-  row: BoardRow; current: boolean; busy: boolean;
+function BoardCard({ row, current, connected, busy, move, drag, navigate, edit }: {
+  row: BoardRow; current: boolean; connected: boolean; busy: boolean;
   edit: (row: WorkspaceItem) => void;
   move: (move: Move) => void; drag: (wt?: WorktreeRecord) => void;
   navigate: (e: KeyboardEvent<HTMLButtonElement>, row: BoardRow) => void;
@@ -83,8 +84,8 @@ function BoardCard({ row, current, busy, move, drag, navigate, edit }: {
           <Action icon={<MessageSquarePlus/>} onClick={() => { close(); flow().selectWorktree(wt.id); newChat(); }}>新建聊天</Action>
           {conversations.length > 0 && <>
             <hr/><div className="menu-title">会话 · {conversations.length}</div>
-            {conversations.map(({ item, title, unread, running }) => <Action key={item.id} icon={icon(item)} onClick={() => open(item)}
-              hint={unread ? "未读" : running ? "运行中" : undefined}>
+            {conversations.map(({ item, title, unread, running, statuses, issue }) => <Action key={item.id} icon={icon(item)} onClick={() => open(item)}
+              hint={statuses[0] ?? issue ?? (unread ? "未读" : running ? "运行中" : undefined)}>
               {title}
             </Action>)}
           </>}
@@ -106,13 +107,15 @@ function BoardCard({ row, current, busy, move, drag, navigate, edit }: {
         {conversation.running && <span className="running-dot" aria-label="会话运行中"/>}
         <span className="truncate">{conversation.title}</span>
       </button>}
-      {row.requests.length > 1 ? <Popup label={name + " · " + row.requests.length + " 项待处理"} className="wb-decision"
-        width={300} align="end" trigger={<><Bell size={11}/>{row.requests.length} 项待处理</>}>
-        {row.requests.map(({ target, status, text }, i) => <Action key={target.kind + target.id} title={text}
+      {row.exception && <span className="wb-issue">{conversation?.issue ?? (row.failed ? "失败" : "异常")}</span>}
+      {row.requests.length > 1 ? <Popup label={name + " · " + row.requests.length + " 项请求"} className="wb-decision"
+        disabled={!connected} width={300} align="end" trigger={<><Bell size={11}/>{row.requests.length} 项请求</>}>
+        {row.requests.map(({ target, status, text }, i) => <Action key={target.kind + target.id} title={text} disabled={!connected}
           onClick={() => openNotice(target)}>
           {i + 1} · {status}{"sessionId" in target && " #" + target.sessionId.slice(-6)} · {text}
         </Action>)}
-      </Popup> : decision && <button type="button" className="wb-decision" onClick={() => openNotice(decision)}>
+      </Popup> : decision && <button type="button" className="wb-decision" disabled={!connected}
+        aria-label={row.requests[0].status + " · " + name} title={row.requests[0].text} onClick={() => openNotice(decision)}>
         <Bell size={11}/>{row.requests[0].status}
       </button>}
       <time>{relativeTime(row.activity ? new Date(row.activity).toISOString() : undefined)}</time>
@@ -126,6 +129,7 @@ export default function WorkspaceBoard({ Editor }: {
   }>;
 }) {
   const snap = useFlowStore(s => s.snapshot);
+  const connected = useFlowStore(s => !!s.socketSnapshot);
   const current = useFlowStore(s => s.selectedWorktreeId);
   const pinned = useDesk(s => s.prefs.pinned);
   const shortcuts = useDesk(s => s.prefs.shortcuts);
@@ -152,6 +156,8 @@ export default function WorkspaceBoard({ Editor }: {
   const columns = useMemo(() => boardColumns(snap, pinned, unread, followUp), [snap, pinned, unread, followUp]);
   const visible = useMemo(() => filterBoard(columns, query, projectId, filter), [columns, query, projectId, filter]);
   const matches = visible.reduce((n, col) => n + col.rows.length, 0);
+  const requests = filter === "pending" || isRequestFilter(filter)
+    ? visible.reduce((n, col) => n + col.rows.reduce((sum, row) => sum + row.requests.length, 0), 0) : undefined;
   const filtering = !!(query.trim() || projectId || filter !== "all");
   const [busy, setBusy] = useState(false);
   const [editor, setEditor] = useState<BoardEditor>();
@@ -271,7 +277,9 @@ export default function WorkspaceBoard({ Editor }: {
           {filters.map(([id, label]) => <button key={id} type="button" aria-pressed={id === filter}
             onClick={() => select({ filter: id })}>{label}</button>)}
         </div>
-        <span className="wb-count" role="status">{filtering ? matches + " / " : ""}{snap.worktrees.length} 个工作区</span>
+        <span className="wb-count" role="status" title={"共 " + snap.worktrees.length + " 个工作区"}>
+          {matches} 个工作区{requests !== undefined ? " · " + requests + " 项请求" : filtering && " · 共 " + snap.worktrees.length + " 个"}
+        </span>
       </div>
       <div className="wb-selection">
         <label title="仅恢复项目和状态，搜索词不会保存">
@@ -311,7 +319,7 @@ export default function WorkspaceBoard({ Editor }: {
             <div className="spacer"/><CreateInLane projects={projects} stage={stage} edit={setEditor}/>
           </header>
           <div className="wb-cards">
-            {rows.map(row => <BoardCard key={row.wt.id} row={row} current={current === row.wt.id}
+            {rows.map(row => <BoardCard key={row.wt.id} row={row} current={current === row.wt.id} connected={connected}
               busy={busy} move={move} navigate={navigate} drag={drag} edit={edit}/>)}
             {!rows.length && <div className="wb-drop">{total ? "无匹配项" : "拖到此列"}</div>}
           </div>

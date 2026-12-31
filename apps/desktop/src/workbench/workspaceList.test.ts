@@ -222,8 +222,57 @@ describe("workspace list", () => {
     const ordered = prefs({ groupBy: "status", sortBy: "recent" }, ["status:other", "b"]);
     expect(ids(ordered, unread)).toEqual(["topic", "alpha", "main"]);
     expect(workspaceGroups(snapshot, ordered, unread).map(g => [g.label, g.expanded, g.rows.length]))
-      .toEqual([["待审批", true, 2], ["未读", true, 1], ["其他", false, 3]]);
+      .toEqual([["待回应", true, 2], ["未读", true, 1], ["其他", false, 3]]);
     expect(ids(prefs({ status: "pending", projectIds: ["c"] }), unread)).toEqual([]);
+  });
+
+  test("matches all live request types to their own conversation, even behind another unread chat", () => {
+    const question = { ...snapshot.agentApprovals[0], id: "second",
+      questions: [{ header: "", question: "继续吗？", multiple: false, options: [] }] };
+    const snap = { ...snapshot, agentApprovals: [...snapshot.agentApprovals, question] };
+    const columns = boardColumns(snap, [], ["other"]);
+    const matching = (filter: "pending" | "approval" | "decision" | "question", query = "") =>
+      filterBoard(columns, query, "", filter).flatMap(c => c.rows);
+    for (const status of ["pending", "approval", "decision", "question"] as const) {
+      const view = readWorkspaceView({ status });
+      expect(view.status).toBe(status);
+      expect(workspaceShortcuts(snap, prefs(view)).map(w => w.id).sort())
+        .toEqual(matching(status).map(r => r.wt.id).sort());
+    }
+    expect(matching("question")).toMatchObject([{ wt: { id: "alpha" }, conversation: { item: { id: "chat" } },
+      decision: { id: "second", kind: "question" } }]);
+    expect(matching("question", "other")).toEqual([]);
+    expect(matching("approval")[0].decision?.id).toBe("request");
+    expect(matching("decision")[0].conversation?.item.id).toBe("room");
+    expect(matching("pending", "alpha")[0].requests.map(r => r.target.id)).toEqual(["request", "second"]);
+  });
+
+  test("filters exceptions independently and groups each workspace only once", () => {
+    const snap = { ...snapshot, agentSessions: [
+      { ...session("chat", "alpha", 1), queue: { paused: true, items: [{ id: "q", preview: "", imageCount: 0 }] } },
+      { ...session("cli", "main", 2), surface: "cli" as const }, session("other", "main", 3),
+      { ...session("error", "beta", 4), status: "error" as const },
+    ] };
+    const status = readWorkspaceView({ status: "exception" });
+    expect(workspaceShortcuts(snap, prefs(status)).map(w => w.id)).toEqual(["main", "alpha", "beta"]);
+    const groups = workspaceGroups(snap, prefs({ groupBy: "status" }), ["other", "chat"]);
+    expect(groups.map(g => [g.label, g.rows.map(r => r.wt.id)])).toEqual([
+      ["待回应", ["alpha", "topic"]], ["异常", ["main", "beta"]], ["其他", ["trunk", "folder"]],
+    ]);
+    const columns = boardColumns(snap, [], ["other"]);
+    const issues = filterBoard(columns, "", "", "exception").flatMap(c => c.rows);
+    expect(issues.map(r => r.conversation?.issue).sort()).toEqual(["失败", "队列暂停", "CLI 离线"].sort());
+    expect(filterBoard(columns, "other", "", "exception").flatMap(c => c.rows)).toEqual([]);
+    expect(filterBoard(columns, "", "", "pending").flatMap(c => c.rows)).toHaveLength(2);
+  });
+
+  test("keeps interleaved requests in runtime order when several chats share a card", () => {
+    const first = { ...snapshot.agentApprovals[0], id: "first", sessionId: "other" };
+    const second = { ...first, sessionId: "chat", id: "second" };
+    const snap = { ...snapshot, agentApprovals: [first, second, { ...first, id: "third" }] };
+    const [card] = filterBoard(boardColumns(snap, [], []), "alpha", "", "pending").flatMap(c => c.rows);
+    expect(card.requests.map(r => r.target.id)).toEqual(["first", "second", "third"]);
+    expect(card.decision).toMatchObject({ id: "first", sessionId: "other" });
   });
 
   test("resolves live decisions by project, source type and ID, including plan races", () => {

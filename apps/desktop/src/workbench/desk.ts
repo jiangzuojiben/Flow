@@ -6,6 +6,7 @@ import { draft, emptyLayout, openTab, reconcile, type DraftTab, type Layout, typ
 import { defaultWorkspaceView, stageGroups, statusGroups, type WorkspaceView } from "./workspaceList";
 import { tabAppearance } from "./tabAppearance";
 import { liveBoardSelection, type BoardSelection } from "./boardFilters";
+import type { RequestFilter } from "./sessionRequests";
 import { keepWorkflowDrafts } from "./workflowDrafts";
 import { restoreAppearance, type Appearance } from "./appearance";
 import type { ShortcutOverrides } from "./keybindings";
@@ -16,7 +17,7 @@ import { draftTargets, retainedTabs, separateConflicts, separateDrafts, withHeld
 
 export type Panel = "files" | "search" | "diff" | "events" | "services";
 export type SidebarBody = "workspaces" | "activity";
-export type ActivityStatusFilter = "all" | "attention" | "done" | "failed";
+export type ActivityStatusFilter = "all" | "attention" | "done" | "failed" | RequestFilter;
 export type Preferences = Appearance & {
   leftOpen: boolean;
   sidebarBody: SidebarBody;

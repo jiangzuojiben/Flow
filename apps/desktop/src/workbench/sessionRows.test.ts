@@ -47,7 +47,8 @@ describe("session center", () => {
   it("puts decisions ahead of read state and separates waiting from active work", () => {
     const filtered = filterSessions(rows, "", "", "", "");
     expect(ids(rows.slice(0, 2)).sort()).toEqual(["ask", "group"]);
-    expect(ids(filtered.attention).sort()).toEqual(["ask", "failure", "group", "mismatched", "paused"]);
+    expect(ids(filtered.attention).sort()).toEqual(["ask", "group"]);
+    expect(ids(filtered.exception).sort()).toEqual(["failure", "mismatched", "paused"]);
     expect(ids(filtered.running)).toEqual(["writing"]);
     expect(ids(filtered.unread)).toEqual(["group", "new"]);
     expect(rows.find(r => r.tab.id === "ask")?.decision).toEqual({
@@ -61,7 +62,36 @@ describe("session center", () => {
     expect(ids(terminals.all).sort()).toEqual(["linked", "mismatched"]);
     expect(terminals.running).toHaveLength(0);
     expect(terminals.all.find(r => r.tab.id === "linked")?.status).toBe("终端在线");
-    expect(ids(terminals.attention)).toEqual(["mismatched"]);
+    expect(terminals.attention).toHaveLength(0);
+    expect(ids(terminals.exception)).toEqual(["mismatched"]);
+    expect(terminals.exception[0].status).toBe("CLI 离线");
+  });
+
+  it("keeps missing and withdrawn gates out of requests, without hiding a concurrent queue issue", () => {
+    const snap = { ...snapshot, teamRooms: [], agentSessions: [
+      chat("stale", { status: "waiting_gate" }), chat("empty", { queue: { paused: true, items: [] } }),
+      chat("ask", { queue: { paused: true, items: [{ id: "q", preview: "待发", imageCount: 0 }] } }),
+      chat("done", { lastTurnCompletedAt: "2026-03-02" }),
+    ], decisionGates: [{ ...snapshot.decisionGates[0], sourceType: "session" as const, sourceId: "stale", status: "canceled" as const }] };
+    const result = filterSessions(sessionRows(snap, {}, ["ask", "done"], {}), "", "", "", "");
+    expect(ids(result.attention)).toEqual(["ask"]);
+    expect(ids(result.exception)).toEqual(["ask", "stale"]);
+    expect(result.exception[0]).toMatchObject({ issue: "队列暂停", status: "待回答" });
+    expect(result.exception[1]).toMatchObject({ status: "决策请求缺失", attention: false, requests: [] });
+    expect(ids(result.unread)).toEqual(["ask", "done"]);
+  });
+
+  it("narrows by actual request type and keeps pending gates in arrival order, without changing the source", () => {
+    const gate = { ...snapshot.decisionGates[0], sourceType: "session" as const, sourceId: "ask" };
+    const snap = { ...snapshot, teamRooms: [], agentSessions: [chat("ask"), chat("named", { title: "待决策" })],
+      decisionGates: [{ ...gate, id: "late", createdAt: "2026-03-02" }, { ...gate, id: "early", createdAt: "2026-03-01" }] };
+    const current = sessionRows(snap, {}, [], {});
+    const result = filterSessions(current, "", "p", "", "", "wt", "待决策");
+    expect(ids(result.attention)).toEqual(["ask"]);
+    expect(result.attention[0].requests.map(r => r.target.id)).toEqual(["early", "late"]);
+    expect(result.attention[0].decision?.id).toBe("early");
+    expect(current[0].requests.map(r => r.target.id)).toEqual(["approval", "early", "late"]);
+    expect(snap.decisionGates.map(g => g.id)).toEqual(["late", "early"]);
   });
 
   it("preserves same-session requests, named work, privacy and the primary request order", () => {
@@ -72,6 +102,10 @@ describe("session center", () => {
     const snap = { ...snapshot, teamRooms: [], agentSessions: [session], agentApprovals: [a, b] };
     const [row] = sessionRows(snap, {}, [], {});
     expect(row.requests.map(r => r.target.id)).toEqual(["first", "second"]);
+    const byType = (status: "待审批" | "待回答" | "待决策") => filterSessions([row], "", "", "", "", "", status).attention;
+    expect(byType("待审批")[0].decision?.id).toBe("first");
+    expect(byType("待回答")[0]).toMatchObject({ decision: { id: "second" }, status: "待回答", preview: "检查登录？" });
+    expect(byType("待决策")).toEqual([]);
     expect(row).toMatchObject({ title: "#123456 · Flow Mock Chat", status: "待审批", preview: a.title, running: false });
     expect(row.title + row.preview + row.index).not.toMatch(/secret CLI arguments|token=private|native-sensitive/);
     expect(filterSessions([row], "123", "", "", "").all).toEqual([]);

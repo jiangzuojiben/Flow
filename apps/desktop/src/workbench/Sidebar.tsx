@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft, ArrowRight, Bell, BellOff, BookOpen, CalendarClock, ChevronDown, ChevronRight, ChevronsDownUp, Flag,
   CircleDot, CodeXml, Copy, Crosshair, Ellipsis, EyeOff, FolderClosed, FolderOpen, FolderPlus, GitBranch, GitMerge, House, Layers,
@@ -25,8 +25,9 @@ import {
 import { worktreeName, type DraftTab } from "./tabs";
 import { formatRunningSummary, revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
 import { FilterSummary, HiddenProjects, setProjectHidden, WorkspaceControls } from "./WorkspaceControls";
+import { useWorkspaceSessions, WorkspaceSessionList, type SidebarSessions } from "./WorkspaceSessions";
 import { StageMenu } from "./StageMenu";
-import { Action, AgentIcon, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
+import { Action, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
 
 export const navigation = [
   { key: "workspace", label: "工作区", icon: Layers },
@@ -82,8 +83,8 @@ export function SideHeader() {
       <SidebarToggleIcon side="left"/>
     </IconButton>
     <div className="spacer"/>
-    <IconButton label="返回" shortcut="back" disabled={!back} onClick={() => flow().navigate("back")}><ArrowLeft/></IconButton>
-    <IconButton label="前进" shortcut="forward" disabled={!forward} onClick={() => flow().navigate("forward")}><ArrowRight/></IconButton>
+    <IconButton label="返回上一工作区" shortcut="back" disabled={!back} onClick={() => flow().navigate("back")}><ArrowLeft/></IconButton>
+    <IconButton label="前进到下一工作区" shortcut="forward" disabled={!forward} onClick={() => flow().navigate("forward")}><ArrowRight/></IconButton>
   </div>;
 }
 
@@ -147,7 +148,7 @@ export function Rail() {
   const selectedWt = useFlowStore(s => s.snapshot.worktrees.find(w => w.id === selectedId));
   const revealUnavailable = !selectedWt ? "当前没有打开的工作区" : null;
   const activityLabel = pending + unread > 0
-    ? `活动 · ${[pending && `${pending} 项待处理`, unread && `${unread} 条未读`].filter(Boolean).join(" · ")}`
+    ? `活动 · ${[pending && `${pending} 项待回应`, unread && `${unread} 条未读`].filter(Boolean).join(" · ")}`
     : "活动";
   const reveal = () => {
     if (!selectedWt) return;
@@ -171,7 +172,7 @@ export function Rail() {
         onClick={() => navigateTo(key)}
       >
         <Icon strokeWidth={1.7}/>
-        {key === "inbox" && pending + unread > 0 && <span className="unread" aria-label={pending + " 项待处理，" + unread + " 条未读"}/>}
+        {key === "inbox" && pending + unread > 0 && <span className="unread" aria-label={pending + " 项待回应，" + unread + " 条未读"}/>}
       </IconButton>;
     })}
     <Popup label="更多工具" trigger={<Ellipsis/>}>
@@ -270,13 +271,16 @@ function BotRow({ bot }: { bot: RoleBotRecord }) {
   </div>;
 }
 
-function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: boolean }) {
-  const { wt, sessions, terminals, pinned } = row;
+function WorkspaceRow({ row, showProject, sessions }: { row: WorkspaceItem; showProject: boolean; sessions: SidebarSessions }) {
+  const { wt, terminals, pinned } = row;
   const mute = useMuteLabel(wt.id);
   const selected = useFlowStore(s => s.selectedWorktreeId === wt.id);
   const highlighted = useRevealHighlight(s => s.worktreeId === wt.id);
-  const layout = useDesk(s => s.layouts[wt.id]);
-  const drafts = layout?.groups.flatMap(g => g.tabs).filter((t): t is DraftTab => t.kind === "draft") ?? [];
+  const chats = sessions.byWorktree.get(wt.id);
+  const expanded = !!chats && sessions.expanded.includes(wt.id);
+  const listId = useId();
+  const disclosure = useRef<HTMLButtonElement>(null);
+  const returnFocus = useRef<HTMLButtonElement>(null);
   const snap = useFlowStore(s => s.snapshot);
   const project = row.project;
   const activePreview = findProjectPreview(snap, wt.projectId);
@@ -289,6 +293,16 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
   const runningLabel = formatRunningSummary(row.runningCount, row.runningBreakdown);
   const browse = () => show({ type: "sessionCenter", worktreeId: wt.id });
   const ref = useRef<HTMLDivElement>(null);
+  const expand = (opener: HTMLButtonElement, focus = false) => {
+    returnFocus.current = opener;
+    if (!expanded) sessions.toggle(wt.id);
+    requestAnimationFrame(() => {
+      const first = document.getElementById(listId)?.querySelector("button");
+      if (!first || !opener.isConnected) return;
+      if (focus && !first.disabled && document.activeElement === opener) first.focus();
+      else first.scrollIntoView({ block: "nearest" });
+    });
+  };
   const selectRow = () => {
     const keep = keepFeatureNav();
     if (flow().activeNav === "teamwork") useTicketScope.getState().setScope("project");
@@ -296,7 +310,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
     return keep;
   };
   const editRow = () => show({ type: "editWorktree", wt });
-  return <div id={"wt-" + wt.id} ref={ref}
+  const card = <div id={"wt-" + wt.id} ref={ref}
     data-reveal-highlight={highlighted ? "true" : undefined}
     className={"wt-card hover-row" + (selected ? " selected" : "") + (highlighted ? " reveal-highlight" : "") + (isMainPreviewing ? " is-previewing" : "")}
     onClick={e => {
@@ -312,6 +326,8 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         if (event.ctrlKey || event.metaKey || event.altKey || inputMethodActive(event.nativeEvent)) return;
         if (event.key === "Escape") { event.preventDefault(); focusActiveSurface(); return; }
         if (event.key === "F2") { event.preventDefault(); editRow(); return; }
+        if (chats && event.key === "ArrowRight") { event.preventDefault(); expand(event.currentTarget, true); return; }
+        if (expanded && event.key === "ArrowLeft") { event.preventDefault(); sessions.toggle(wt.id); return; }
         if (event.key === "Enter") {
           event.preventDefault();
           if (!selectRow()) requestAnimationFrame(focusActiveSurface);
@@ -349,7 +365,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
       {pinned && <Pin/>}
       {row.followUp && <Flag className="workspace-pending" aria-label="稍后跟进"/>}
       {mute && <BellOff aria-label={mute}><title>{mute}</title></BellOff>}
-      {row.pending && <Bell className="workspace-pending" aria-label="待审批"/>}
+      {row.pending && <Bell className="workspace-pending" aria-label={row.requests.length + " 项待回应"}/>}
       {row.unread && <span className="message-dot" title="有未读消息"/>}
       <time>{relativeTime(row.activity ? new Date(row.activity).toISOString() : undefined)}</time>
     </button>
@@ -365,16 +381,25 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
         type: "worktree.update", worktreeId: wt.id, stage, expectedStage: wt.stage,
       }))}/>
       {showProject && <span className="workspace-project truncate" title={row.project.repoPath}>{row.project.name}</span>}
-      {sessions.slice(0, 7).map(s => <button type="button" key={s.id} className={"tiny-agent " + s.status}
-        title={s.title + " · " + (s.surface === "cli" ? "CLI" : "聊天")}
-        onClick={e => { e.stopPropagation(); openChat(wt.id, s.id); }}
-        onDoubleClick={e => e.stopPropagation()}>
-        <AgentIcon id={s.providerId} size={12}/>
-      </button>)}
-      {sessions.length > 7 && <button type="button" className="tiny-agent" title="查看此工作区的全部会话"
-        aria-label={"查看 " + name + " 的全部会话"}
-        onClick={e => { e.stopPropagation(); browse(); }}
-        onDoubleClick={e => e.stopPropagation()}>+{sessions.length - 7}</button>}
+      {chats && <>
+        <button type="button" className="tiny-agent wt-session-toggle" ref={disclosure}
+          aria-expanded={expanded} aria-controls={expanded ? listId : undefined}
+          aria-label={`${expanded ? "收起" : "展开"} ${name} 的会话 · ${chats.sessions} 会话 · ${chats.drafts} 草稿`}
+          onKeyDown={e => {
+            if (e.ctrlKey || e.metaKey || e.altKey || inputMethodActive(e.nativeEvent)) return;
+            if (e.key === "ArrowRight" || e.key === "ArrowDown") { e.preventDefault(); expand(e.currentTarget, true); }
+            if (expanded && (e.key === "ArrowLeft" || e.key === "Escape")) { e.preventDefault(); sessions.toggle(wt.id); }
+          }}
+          onClick={e => { e.stopPropagation(); expanded ? sessions.toggle(wt.id) : expand(e.currentTarget); }}
+          onDoubleClick={e => e.stopPropagation()}>
+          {expanded ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}
+          <span>{chats.sessions} 会话</span> · <span className={chats.drafts ? "wt-session-draft" : undefined}>{chats.drafts} 草稿</span>
+        </button>
+        <button type="button" className="wt-session-center" title="在会话中心查看此工作区的全部会话"
+          aria-label={"查看 " + name + " 的全部会话"}
+          onClick={e => { e.stopPropagation(); browse(); }}
+          onDoubleClick={e => e.stopPropagation()}><MessagesSquare size={13}/></button>
+      </>}
       {terminals.length > 0 && <button type="button" className="tiny-agent" title="显示终端"
         onClick={e => {
           e.stopPropagation();
@@ -382,13 +407,7 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
           desk().open(wt.id, { kind: "terminal", id: terminals[0].id });
         }}
         onDoubleClick={e => e.stopPropagation()}><SquareTerminal size={13}/>{terminals.length}</button>}
-      {drafts.slice(0, Math.max(0, 7 - sessions.length)).map(d => <button type="button" key={d.id} className="tiny-agent"
-        title={d.title || "未发送的聊天"}
-        onClick={e => { e.stopPropagation(); flow().selectWorktree(wt.id); desk().open(wt.id, d); }}
-        onDoubleClick={e => e.stopPropagation()}>
-        <AgentIcon id={d.providerId} size={12}/>
-      </button>)}
-      {!sessions.length && !terminals.length && !drafts.length && <GitBranch size={12}/>}
+      {!chats && !terminals.length && <GitBranch size={12}/>}
       {!wt.isMainCheckout && name !== wt.branch && <span className="wt-branch truncate" title={wt.branch}>{wt.branch}</span>}
       <button type="button" className="spacer" aria-label={"选择 " + name} onClick={e => { e.stopPropagation(); selectRow(); }}/>
       <IconButton label="在此工作区新建聊天" className="quick-chat"
@@ -433,6 +452,13 @@ function WorkspaceRow({ row, showProject }: { row: WorkspaceItem; showProject: b
           onClick={() => removeWorktree(wt)}>移除工作区</Action></>}
       </Popup>
     </div>
+  </div>;
+  return <div className="wt-entry">
+    {card}
+    {expanded && <WorkspaceSessionList id={listId} name={name} rows={chats.rows} onCollapse={() => {
+      sessions.toggle(wt.id);
+      (returnFocus.current?.isConnected ? returnFocus.current : disclosure.current)?.focus();
+    }}/>}
   </div>;
 }
 
@@ -488,7 +514,7 @@ function ProjectHeading({ project, expanded }: { project: ProjectRecord; expande
   );
 }
 
-function WorkspaceSection({ group }: { group: WorkspaceGroup }) {
+function WorkspaceSection({ group, sessions }: { group: WorkspaceGroup; sessions: SidebarSessions }) {
   const { id, project, expanded, rows } = group;
   return <section className="project">
     {project ? <ProjectHeading project={project} expanded={expanded}/> : id !== "projects" &&
@@ -497,7 +523,8 @@ function WorkspaceSection({ group }: { group: WorkspaceGroup }) {
         {expanded ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}
         {group.label} · {rows.length}
       </button>}
-    {expanded && <div className="worktrees">{rows.map(row => <WorkspaceRow key={row.wt.id} row={row} showProject={!project}/>)}</div>}
+    {expanded && <div className="worktrees">{rows.map(row =>
+      <WorkspaceRow key={row.wt.id} row={row} showProject={!project} sessions={sessions}/>)}</div>}
   </section>;
 }
 
@@ -512,6 +539,7 @@ export function Sidebar() {
   const visibleProjects = snap.projects.filter(p => !hiddenProjectIds.includes(p.id));
   const groups = useMemo(() => workspaceGroups(snap, { collapsed, pinned, workspaceView, followUp, hiddenProjectIds }, unread),
     [snap, collapsed, pinned, workspaceView, followUp, hiddenProjectIds, unread]);
+  const sessions = useWorkspaceSessions(snap, unread, sidebarBody === "workspaces" && groups.some(group => group.expanded));
   const clear = () => revealWorktree(snap.worktrees.find(w => w.id === wtId), true, true);
   const [query, setQuery] = useState<string | null>(null);
   const botsRef = useRef<HTMLElement>(null);
@@ -608,7 +636,7 @@ export function Sidebar() {
         {projectsOpen && snap.projects.length > 0 && <FilterSummary projects={visibleProjects} view={workspaceView} clear={clear}
           hidden={!!wtId && !groups.some(group => group.rows.some(row => row.wt.id === wtId))}/>}
         {projectsOpen && <div className="side-scroll project-list">
-          {groups.map(group => <WorkspaceSection key={group.id} group={group}/>)}
+          {groups.map(group => <WorkspaceSection key={group.id} group={group} sessions={sessions}/>)}
           {!!snap.projects.length && !groups.length && <p className="empty-note" role="status">
             {visibleProjects.length ? "没有匹配的工作区" : "项目均已隐藏，可在上方恢复"}
           </p>}

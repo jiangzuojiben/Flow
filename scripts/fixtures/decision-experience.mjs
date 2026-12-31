@@ -37,9 +37,10 @@ export async function checkDecisionExperience({ app, page, server, worktreeId })
         { header: "补充", question: "还有哪些要求？", multiple: false, options: [] },
       ], controller.signal));
     }
-    await page.locator(".status-item").filter({ hasText: "3 项待处理" }).click();
+    await page.locator(".status-item").filter({ hasText: "3 项待回答" }).click();
     await button("按状态筛选").click();
-    await page.getByRole("menuitem", { name: "需要你", exact: true }).click();
+    await page.getByRole("menuitem", { name: "待回应", exact: true }).click();
+    await page.locator(".activity-header").getByText("待回应 · 3 项请求").waitFor();
     const rows = page.locator(".activity-list .activity-item");
     assert.equal(await rows.count(), 3);
     assert.equal(new Set(await rows.locator("strong").allTextContents()).size, 3);
@@ -112,7 +113,7 @@ export async function checkDecisionExperience({ app, page, server, worktreeId })
     const detail = "检查内容\n".repeat(180) + "末行仅用于核对";
     const permission = approvals.request({ sessionId: chats[0].id, title: "核对工具操作", detail,
       options: [{ optionId: "fixture-reject", kind: "reject_once", name: "拒绝" }] }, controller.signal);
-    await page.locator(".status-item").filter({ hasText: "3 项待处理" }).click();
+    await page.locator(".status-item").filter({ hasText: "3 项待回应" }).click();
     const extra = page.locator('[data-activity-key="session:' + chats[0].id + '"] .activity-extra-request');
     await extra.press("Enter");
     const card = page.locator(".agent-approval:focus").filter({ hasText: "核对工具操作" });

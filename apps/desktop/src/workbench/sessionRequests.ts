@@ -1,9 +1,19 @@
 import type { AgentSessionRecord, AppStateSnapshot, DecisionGateRecord } from "@flow/shared";
 import type { ConversationNotice } from "../types/desktop";
 
+export const requestLabels = { decision: "待决策", approval: "待审批", question: "待回答" } as const;
+export type RequestFilter = keyof typeof requestLabels;
+export type RequestStatus = typeof requestLabels[RequestFilter];
+export const requestFilters = Object.entries(requestLabels) as [RequestFilter, RequestStatus][];
+
+export function isRequestFilter(value: unknown): value is RequestFilter {
+  return typeof value === "string" && Object.hasOwn(requestLabels, value);
+}
+
 export type SessionRequest = {
   target: ConversationNotice;
-  status: "待回答" | "待审批" | "待决策";
+  order: number;
+  status: RequestStatus;
   text: string;
   gate?: DecisionGateRecord;
 };
@@ -27,30 +37,35 @@ export function currentApproval(snap: AppStateSnapshot, sessionId: string, targe
   return selected ?? snap.agentApprovals?.find(a => a.sessionId === sessionId);
 }
 
-// The runtime lists live requests in arrival order. Keep that order in every
-// list and in the chat, even when a second question has exactly the same text.
+// Use the runtime's arrival order for approvals/questions (which have no
+// timestamps), then oldest gate first. Keep that order across conversations.
 export function sessionRequests(snap: Partial<AppStateSnapshot>) {
-  const approvals = group(snap.agentApprovals ?? [], a => a.sessionId);
+  const live = snap.agentApprovals ?? [];
+  const approvals = group(live.map((approval, order) => ({ approval, order })), r => r.approval.sessionId);
   const key = (project: string, type: string, id: string) => JSON.stringify([project, type, id]);
-  const gates = group((snap.decisionGates ?? []).filter(g => g.status === "needs_you"),
-    g => key(g.projectId, g.sourceType, g.sourceId));
+  const gates = group((snap.decisionGates ?? []).filter(g => g.status === "needs_you")
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
+    .map((gate, i) => ({ gate, order: live.length + i })),
+    ({ gate }) => key(gate.projectId, gate.sourceType, gate.sourceId));
   return (item: Source, type: DecisionGateRecord["sourceType"] = "topic" in item ? "teamwork" : "session",
     arenaGroupId?: string) => {
     const { projectId, worktreeId, id } = item;
     const requests: SessionRequest[] = [];
     if (type === "session" && "surface" in item && item.surface === "chat") {
-      for (const a of approvals.get(id) ?? []) {
+      for (const { approval: a, order } of approvals.get(id) ?? []) {
         requests.push({
           target: { kind: a.questions ? "question" : "approval", id: a.id, sessionId: id, worktreeId },
-          status: a.questions ? "待回答" : "待审批",
-          text: a.questions?.[0]?.question || a.title || "等待处理",
+          order,
+          status: a.questions ? requestLabels.question : requestLabels.approval,
+          text: a.questions?.[0]?.question || a.title || "等待回应",
         });
       }
     }
     const linked = gates.get(key(projectId, type, id)) ?? [];
     const shared = arenaGroupId && arenaGroupId !== id ? gates.get(key(projectId, type, arenaGroupId)) : undefined;
-    for (const gate of shared ? [...linked, ...shared] : linked) {
-      requests.push({ target: { kind: "gate", id: gate.id, worktreeId }, status: "待决策",
+    const decisions = shared ? [...linked, ...shared].sort((a, b) => a.order - b.order) : linked;
+    for (const { gate, order } of decisions) {
+      requests.push({ target: { kind: "gate", id: gate.id, worktreeId }, status: requestLabels.decision, order,
         text: [gate.title, gate.question].filter(Boolean).join(" · ") || "等待你的决策", gate });
     }
     return requests;

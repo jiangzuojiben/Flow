@@ -8,6 +8,7 @@ import { loadDrafts, useDraftStatus } from "./promptDrafts";
 import { getChat, openTab, restoreLayout, type DraftTab, type Layout, type Tab } from "./tabs";
 import { readWorkspaceView, type WorkspaceView } from "./workspaceList";
 import { readBoardSelection } from "./boardFilters";
+import { isRequestFilter } from "./sessionRequests";
 
 export type Workbench = { prefs: Preferences; layouts: Record<string, Layout> };
 type Buffers = Record<string, PromptDraft>;
@@ -20,6 +21,10 @@ function readIds(value: unknown): string[] {
   return Array.isArray(value) ? [...new Set(value.filter(id => typeof id === "string" && id.length > 0))] : [];
 }
 
+function isActivityFilter(value: unknown): value is Preferences["activityStatusFilter"] {
+  return value === "all" || value === "attention" || value === "done" || value === "failed" || isRequestFilter(value);
+}
+
 function validPreferences(prefs: Preferences, defaults: Preferences) {
   const strings = (list: unknown) => Array.isArray(list) && list.every(v => typeof v === "string");
   return Object.entries(defaults).every(([name, value]) => typeof prefs[name as keyof Preferences] === typeof value) &&
@@ -28,7 +33,7 @@ function validPreferences(prefs: Preferences, defaults: Preferences) {
     Object.hasOwn(agentNames, prefs.preferred) && ["plan_readonly", "worktree_write"].includes(prefs.policy) &&
     ["used", "remaining"].includes(prefs.quotaDisplay) &&
     ["workspaces", "activity"].includes(prefs.sidebarBody) &&
-    ["all", "attention", "done", "failed"].includes(prefs.activityStatusFilter) &&
+    isActivityFilter(prefs.activityStatusFilter) &&
     ["diff", "files", "search", "events", "services"].includes(prefs.panel);
 }
 
@@ -91,8 +96,7 @@ export function readWorkbench(defaults: Preferences, reviewLegacy = false) {
       quotaDisplay: (state.prefs.quotaDisplay === "remaining" ? "remaining" : "used") as Preferences["quotaDisplay"],
       sidebarBody: (state.prefs.sidebarBody === "activity" ? "activity" : "workspaces") as Preferences["sidebarBody"],
       activityUnreadOnly: state.prefs.activityUnreadOnly === true,
-      activityStatusFilter: (["attention", "done", "failed"].includes(String(state.prefs.activityStatusFilter))
-        ? state.prefs.activityStatusFilter : "all") as Preferences["activityStatusFilter"],
+      activityStatusFilter: isActivityFilter(state.prefs.activityStatusFilter) ? state.prefs.activityStatusFilter : "all",
       confirmSessionClose: typeof state.prefs.confirmSessionClose === "boolean"
         ? state.prefs.confirmSessionClose : defaults.confirmSessionClose,
       workspaceView: readWorkspaceView(state.prefs.workspaceView as Partial<WorkspaceView> | undefined),

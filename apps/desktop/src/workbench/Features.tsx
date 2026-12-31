@@ -85,7 +85,7 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return <div className="inbox">
     <div className="scope-tabs">
-      <button aria-pressed={filter === "pending"} onClick={() => setFilter("pending")}>需要你{count ? " " + count : ""}</button>
+      <button aria-pressed={filter === "pending"} onClick={() => setFilter("pending")}>待回应{count ? " " + count : ""}</button>
       <button aria-pressed={filter === "unread"} onClick={() => setFilter("unread")}>未读{unread.length ? " " + unread.length : ""}</button>
       <button aria-pressed={filter === "all"} onClick={() => setFilter("all")}>全部</button>
       <span className="spacer"/>
@@ -95,7 +95,7 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
       const project = snap.projects.find(p => p.id === chat.projectId);
       const wt = snap.worktrees.find(w => w.id === chat.worktreeId);
       const title = requestTitle(snap, chat, snap.roleBots.find(b => b.id === chat.botId));
-      const label = requests.length > 1 ? requests.length + " 项待处理" : requests[0].status;
+      const label = requests.length > 1 ? requests.length + " 项待回应" : requests[0].status;
       const content = <>
         <AgentIcon id={chat.providerId} size={20}/>
         <span className="activity-caption">
@@ -132,7 +132,7 @@ function Inbox({ gates }: { gates: DecisionGateRecord[] }) {
     })}
     {!shown.length && !chats.length && !approvals.length &&
       <div className="chat-empty"><div className="empty-icon"><Check/></div>
-        <h2>{filter === "pending" ? "暂无待处理事项" : filter === "unread" ? "没有未读消息" : "暂无活动"}</h2>
+        <h2>{filter === "pending" ? "暂无待回应的请求" : filter === "unread" ? "没有未读消息" : "暂无活动"}</h2>
       </div>}
   </div>;
 }

@@ -33,6 +33,11 @@
 .session-filters span { font-variant-numeric: tabular-nums; opacity: .83; font-size: 11px; }
 .session-filters button:hover, .session-center footer button:hover { background: var(--hover); color: var(--text); }
 .session-filters button[aria-pressed=true] { color: var(--link); background: var(--diff-header-bg); font-weight: 550; }
+.session-request-filter { display: flex; align-items: center; gap: 2px; }
+.session-request-filter select { padding: 4px 6px; border: 1px solid var(--line); background: var(--field); border-radius: 6px; cursor: pointer; }
+.session-request-filter select:focus-visible { outline: 1px solid var(--focus); }
+.session-request-filter .icon-btn { padding: 4px; }
+.session-request-filter .icon-btn svg { width: 13px; height: 13px; }
 .session-results { min-height: 0; flex: 1; overflow-y: auto; padding: 4px 8px; overscroll-behavior: contain; }
 .session-empty { height: 100%; flex-direction: column; justify-content: center; gap: 12px; color: var(--muted); }
 .session-item { padding: 0 6px 0 0; border-radius: 8px; position: relative; content-visibility: auto; contain-intrinsic-block-size: auto 64px; }
@@ -58,8 +63,10 @@
 .session-line small:first-of-type { background: var(--field); border: 1px solid var(--line); border-radius: 4px; padding-inline: 4px; }
 .session-title > .truncate, .session-location > :last-child, .session-time time { color: var(--muted); font-size: 11.5px; }
 .session-time { grid-template-rows: 17px 17px; text-align: right; color: var(--muted); }
+.session-time > span { white-space: nowrap; font-size: 11px; }
 .session-time time { grid-row: 2; }
-.session-time [data-tone=warning], .session-handle { color: var(--warning); }
+.session-time [data-tone=warning], .session-line .session-issue { color: var(--danger); }
+.session-handle { color: var(--warning); }
 .session-time [data-tone=running] { color: var(--link); }
 .session-handle { position: absolute; top: 9px; right: 36px; padding: 2px 7px; line-height: 17px; border-radius: 6px; background: color-mix(in srgb, var(--warning) 10%, transparent); }
 .session-handle:hover { background: color-mix(in srgb, var(--warning) 20%, transparent); }

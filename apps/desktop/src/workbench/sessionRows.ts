@@ -1,7 +1,7 @@
 import type { AgentProviderId, AgentSessionRecord, AppStateSnapshot, ProjectRecord, RoleBotRecord, TeamRoomRecord, WorktreeRecord } from "@flow/shared";
 import type { ConversationNotice } from "../types/desktop";
 import { matchesSessionPart, normalizeSessionText as normalize } from "./conversationSearch";
-import { sessionRequests, type SessionRequest } from "./sessionRequests";
+import { sessionRequests, type RequestStatus, type SessionRequest } from "./sessionRequests";
 import { chatTitle, providerNames, worktreeName, type Layout, type Tab } from "./tabs";
 
 export type SessionRow = {
@@ -21,6 +21,7 @@ export type SessionRow = {
   decision?: ConversationNotice;
   requests: SessionRequest[];
   attention: boolean;
+  issue?: SessionIssue;
   running: boolean;
   unread: boolean;
   open: boolean;
@@ -29,6 +30,24 @@ export type SessionRow = {
   index: string;
   identifiers: string[];
 };
+
+export type SessionIssue = "失败" | "队列暂停" | "CLI 离线" | "决策请求缺失";
+
+// A status flag alone is never an actionable request. A CLI is online only
+// while its own terminal on this checkout is still running.
+export function sessionIssueLookup(snap: Partial<AppStateSnapshot>) {
+  const terminals = new Map(snap.terminals?.map(t => [t.id, t]));
+  return (session: AgentSessionRecord, hasRequest: boolean): SessionIssue | undefined => {
+    if (session.status === "error") return "失败";
+    if (session.queue?.paused && session.queue.items.length) return "队列暂停";
+    if (session.surface === "cli") {
+      const terminal = session.activeTerminalId && terminals.get(session.activeTerminalId);
+      if (!terminal || terminal.worktreeId !== session.worktreeId || terminal.linkedAgentSessionId !== session.id ||
+          terminal.status !== "running") return "CLI 离线";
+    }
+    if (session.status === "waiting_gate" && !hasRequest) return "决策请求缺失";
+  };
+}
 
 // A display hint only. Never rename the tab or consult unsent text, queued
 // prompts, tool arguments, native session IDs or an approval's detail.
@@ -55,7 +74,7 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
   prompts: Record<string, unknown>) {
   const projects = new Map(snap.projects.map(p => [p.id, p]));
   const worktrees = new Map(snap.worktrees.map(w => [w.id, w]));
-  const terminals = new Map(snap.terminals.map(t => [t.id, t]));
+  const issueFor = sessionIssueLookup(snap);
   const pending = sessionRequests(snap);
   const bots = new Map(snap.roleBots.map(bot => [bot.id, bot]));
   const sessions = new Map(snap.agentSessions.map(s => [s.id, s]));
@@ -101,17 +120,12 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
       : [parent && "分叉自 " + parentName, bot?.name !== title && bot?.name, provider, item.model].filter(Boolean).join(" · ");
     const recent = room ? item.deliverableSummary || item.topic : session?.lastError || session?.lastMessage || "";
     const preview = requests[0]?.text ?? recent;
-    const terminal = session?.activeTerminalId && terminals.get(session.activeTerminalId);
-    const online = terminal && terminal.worktreeId === wtId && terminal.linkedAgentSessionId === id && terminal.status === "running";
     const running = !draft && !decision && item.status === "running" && surface !== "cli";
     const queue = session?.queue?.items.length ?? 0;
-    const paused = !!queue && !!session?.queue?.paused;
-    const failed = session?.status === "error";
-    const waiting = session?.status === "waiting_gate";
-    const attention = !!decision || paused || failed || waiting || surface === "cli" && !online;
-    const status = requests[0]?.status ?? (waiting ? "待决策" : failed ? "出错" : paused ? "队列暂停"
-      : running ? room ? "讨论中" : "运行中"
-      : surface === "cli" ? online ? "终端在线" : "终端已退出"
+    const attention = requests.length > 0;
+    const issue = session && issueFor(session, attention);
+    const status = requests[0]?.status ?? issue ?? (running ? room ? "讨论中" : "运行中"
+      : surface === "cli" ? "终端在线"
       : draft ? "草稿" : room && item.status === "converged" ? "已完成"
       : session?.lastMessageStatus === "aborted" ? "已停止" : queue ? "待发送" : "空闲");
     // Keep short issue numbers out of the display-only ID hint. Match the
@@ -120,12 +134,12 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
     const indexedTitle = decision && title.startsWith(hint + " · ") ? title.slice(hint.length + 3)
       : decision && title.endsWith(" · " + hint) ? title.slice(0, -hint.length - 3) : title;
     const index = normalize([indexedTitle, subtitle, children ? "分叉" : "",
-      providerId, members, surface, room ? "群聊" : "", status, decision ? "" : recent,
+      providerId, members, surface, room ? "群聊" : "", status, issue, decision ? "待回应" : recent,
       ...requests.map(r => r.status + " " + r.text), room ? item.topic : "", project.name, worktreeName(wt), wt.branch].join(" "));
     const identifiers = [normalize(id)];
     if (indexedTitle !== title) identifiers.push(normalize(hint));
     if (session?.providerSessionId) identifiers.push(normalize(session.providerSessionId));
-    rows.push({ tab, wt, project, title, subtitle, preview, providerId, surface, status, decision, requests, running, attention,
+    rows.push({ tab, wt, project, title, subtitle, preview, providerId, surface, status, decision, requests, running, attention, issue,
       parentId: parent?.id, forks: children, nativeId: session?.providerSessionId,
       unread: messages.has(id), open: !!current, hasDraft: !!prompts[id], queue, index, identifiers,
       updatedAt: draft ? undefined : item.updatedAt });
@@ -137,24 +151,35 @@ export function sessionRows(snap: AppStateSnapshot, layouts: Record<string, Layo
       if (tab.kind === "draft" && !tab.recoveryOnly && prompts[tab.id]) add(tab, wtId);
     }
   }
-  return rows.sort((a, b) => Number(!!b.decision) - Number(!!a.decision) ||
-    Number(b.attention) - Number(a.attention) || Number(b.unread) - Number(a.unread) ||
+  return rows.sort((a, b) => Number(b.attention) - Number(a.attention) ||
+    Number(!!b.issue) - Number(!!a.issue) || Number(b.unread) - Number(a.unread) ||
     Number(b.running) - Number(a.running) || Number(!!b.tab.pinned) - Number(!!a.tab.pinned) ||
     (b.updatedAt ?? "").localeCompare(a.updatedAt ?? ""));
 }
 
 export const sessionFilters = {
-  all: "全部", activity: "需要我", attention: "待处理", running: "运行中", unread: "未读", hasDraft: "有草稿", closed: "未打开",
+  all: "全部", attention: "待回应", exception: "异常", activity: "近期动态",
+  running: "运行中", unread: "未读", hasDraft: "有草稿", closed: "未打开",
 };
 export type SessionFilter = keyof typeof sessionFilters;
 
-export function filterSessions(rows: SessionRow[], query: string, project: string, provider: string, surface: string, wtId?: string) {
+export function filterSessions(rows: SessionRow[], query: string, project: string, provider: string, surface: string,
+  wtId?: string, requestStatus?: RequestStatus) {
   const parts = normalize(query).trim().split(/\s+/).filter(Boolean);
   const filtered = rows.filter(row => (!project || row.project.id === project) && (!wtId || row.wt.id === wtId) &&
     (!provider || row.providerId === provider) && (!surface || row.surface === surface) &&
     parts.every(part => matchesSessionPart(part, row.index, row.identifiers, row.wt.path)));
+  // Narrow only this bucket. Preserve arrival order and point the preview and
+  // action at the same matching request, even when it was not the first one.
+  const attention = filtered.filter(r => r.attention);
   return {
-    all: filtered, attention: filtered.filter(r => r.attention), running: filtered.filter(r => r.running),
+    all: filtered,
+    attention: !requestStatus ? attention : attention.flatMap(row => {
+      const requests = row.requests.filter(r => r.status === requestStatus);
+      const first = requests[0];
+      return first ? [{ ...row, requests, status: first.status, decision: first.target, preview: first.text }] : [];
+    }),
+    exception: filtered.filter(r => r.issue), running: filtered.filter(r => r.running),
     unread: filtered.filter(r => r.unread), hasDraft: filtered.filter(r => r.hasDraft), closed: filtered.filter(r => !r.open),
   };
 }

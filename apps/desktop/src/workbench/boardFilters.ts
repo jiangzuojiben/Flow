@@ -1,5 +1,7 @@
+import { requestFilters } from "./sessionRequests";
+
 export const boardFilters = [
-  ["all", "全部"], ["running", "会话运行中"], ["pending", "待审批"],
+  ["all", "全部"], ["running", "会话运行中"], ["pending", "待回应"], ...requestFilters, ["exception", "异常"],
   ["unread", "未读"], ["pinned", "置顶"], ["followUp", "稍后跟进"],
 ] as const;
 export type BoardFilter = typeof boardFilters[number][0];

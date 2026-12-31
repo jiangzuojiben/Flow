@@ -61,6 +61,8 @@ export function StatusBar() {
   const activeDispatches = snap.dispatches?.filter(r => dispatchActive(r.state)) ?? [];
   const progress = dispatchCounts({ tasks: activeDispatches.flatMap(r => r.tasks) });
   const pending = new Set(snap.agentApprovals?.map(a => a.sessionId));
+  const requestLabel = snap.agentApprovals?.every(a => a.questions) ? "待回答"
+    : snap.agentApprovals?.some(a => a.questions) ? "待回应" : "待审批";
   const needsInput = activeDispatches.some(r => r.tasks.some(t => t.state === "running" && t.sessionId && pending.has(t.sessionId)));
   const recentDispatches = snap.dispatches?.filter(r => !dispatchActive(r.state)).slice(0, 3) ?? [];
   const floating = useDesk(s => current ? s.layouts[current]?.floating : undefined);
@@ -159,7 +161,7 @@ export function StatusBar() {
       <TestTubeDiagonal/>测试中 {activeTests.length}
     </button>}
     {!!snap.agentApprovals?.length && <button className="status-item" title="查看智能体提问和工具审批"
-      onClick={() => openActivitySidebar()}><Hand/>{snap.agentApprovals.length} 项{snap.agentApprovals.some(a => a.questions) ? "待处理" : "待审批"}</button>}
+      onClick={() => openActivitySidebar()}><Hand/>{snap.agentApprovals.length} 项{requestLabel}</button>}
     {current && <IconButton label="浮动终端" shortcut="floating" className="icon-btn floating-toggle"
       aria-pressed={!!floating?.visible} onClick={() => report(toggleFloating())}><SquareTerminal/></IconButton>}
     {diff?.gitOperation && diff.worktreeId === current ? <button className="status-item status-operation"
