@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { rm } from "node:fs/promises";
-import { AGENT_CATALOG, agentPermissions, agentPolicy, agentSurface, canLaunch, containsExcerpt, formatReply, isAgentId,
+import { AGENT_CATALOG, appendReplyPart, agentPermissions, agentPolicy, agentSurface, canLaunch, containsExcerpt, formatReply, isAgentId,
   messageRevision, nextProgress, promptSuggestion, supportsEffort } from "@flow/shared";
 import type {
   AgentProviderId,
@@ -33,7 +33,7 @@ import { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { discoverComposerCatalog } from "../adapters/composerCatalog.js";
 import { quoteArg } from "../adapters/agentLaunch.js";
 import type { InteractiveCliLaunchSpec, TaskAssignment } from "../adapters/types.js";
-import { TranscriptResolver } from "./transcriptResolver.js";
+import { groupCodexReplies, TranscriptResolver } from "./transcriptResolver.js";
 import { legacyChatText } from "./nativePrompt.js";
 import { captureCheckpoint } from "./workspaceCheckpoint.js";
 import { imageValidationForProvider, sessionScratchDir, validateImages } from "./chatImages.js";
@@ -453,8 +453,40 @@ export class AgentSessionService {
     return { message, approvals: [] };
   }
 
+  private readonly checkedHistories = new Set<string>();
+
+  // Pre-upgrade chats have a single string. Recover only metadata for exact
+  // matches against the bound local transcript, never guess from prose or LF.
+  private restoreReplyParts(sessionId: string, messages: SessionMessageRecord[]) {
+    if (this.checkedHistories.has(sessionId)) return;
+    const legacy = messages.filter(m => m.role === "assistant" && !m.replyParts &&
+      m.status === "completed" && m.source === "chat" && m.content.includes("\n"));
+    if (!legacy.length) return;
+    const session = this.store.getAgentSession(sessionId);
+    if (session?.providerId !== "codex" || !session.providerSessionId || !session.transcriptPath) return;
+    const wt = this.store.getWorktree(session.worktreeId);
+    if (!wt) return;
+    this.checkedHistories.add(sessionId);
+    try {
+      const transcript = this.resolveTranscript(session, wt.path);
+      if (!transcript) return;
+      const replies = new Map(groupCodexReplies(transcript.turns)
+        .filter(t => t.replyParts && t.replyParts.length > 1).map(t => [t.content, t.replyParts]));
+      for (const m of legacy) {
+        const parts = replies.get(m.content);
+        if (!parts) continue;
+        const restored = this.store.db.prepare(`UPDATE session_messages SET reply_parts_json = ?
+          WHERE id = ? AND content = ? AND reply_parts_json IS NULL`).run(JSON.stringify(parts), m.id, m.content);
+        if (restored.changes) m.replyParts = parts;
+      }
+    } catch {
+      // Missing, truncated or unavailable native history must not block chat.
+    }
+  }
+
   listMessages(sessionId: string): SessionMessageRecord[] {
     const messages = this.store.listSessionMessages(sessionId);
+    this.restoreReplyParts(sessionId, messages);
     const turn = this.activeTurns.get(sessionId);
     const pending = turn && messages.find(m => m.id === turn.id && m.status === "streaming");
     if (turn && pending) Object.assign(pending, turn.partial());
@@ -839,6 +871,7 @@ export class AgentSessionService {
     const elapsed = () => Math.max(0, Date.now() - started);
     let progress: SessionMessageRecord["progress"];
     let streamRevision = 0;
+    let replyParts: SessionMessageRecord["replyParts"];
     const publish = (event: AgentStreamEvent) => {
       progress = nextProgress(progress, event);
       this.events.onStreamEvent(sessionId, assistantMessage.id, event, ++streamRevision);
@@ -906,7 +939,7 @@ export class AgentSessionService {
     const revision = this.adapters.settings.settings.revision;
     const turn: RunningTurn = {
       id: assistantMessage.id, controller, settingsRevision: revision,
-      partial: () => ({ content: accText, thinking: accThinking, toolEvents: [...toolMap.values()], progress, streamRevision }),
+      partial: () => ({ content: accText, replyParts, thinking: accThinking, toolEvents: [...toolMap.values()], progress, streamRevision }),
     };
     this.activeTurns.set(sessionId, turn);
     let lease: { releaseWriter?: () => void; endClaim: () => void };
@@ -1030,6 +1063,7 @@ export class AgentSessionService {
           // after cleanup so the user cannot send into a still-owned turn.
           if (ev.type === "turn_error") return;
           if (ev.type === "text_delta") {
+            replyParts = appendReplyPart(replyParts, ev, accText.length, toolMap.size);
             accText += ev.text;
           } else if (ev.type === "thinking_delta") {
             accThinking += ev.text;
@@ -1089,6 +1123,7 @@ export class AgentSessionService {
           if (res.outputImages?.length) this.store.insertMessageImages(assistantMessage.id, res.outputImages);
           this.store.updateSessionMessage(assistantMessage.id, {
             content: res.outputText || accText,
+            replyParts: res.outputText && res.outputText !== accText ? undefined : replyParts,
             externalId: res.providerTurnId,
             thinking: res.thinkingText || accThinking || undefined,
             toolEvents: finishTools("done"),
@@ -1127,6 +1162,9 @@ export class AgentSessionService {
         changeQueue(this.store, sessionId, { action: "pause" }, false, pauseReason);
         const errMsg = diagnostic(err instanceof Error ? err.message : String(err), launchEnv);
         this.store.updateSessionMessage(assistantMessage.id, {
+          replyParts: !isAborted && replyParts && accText ? [
+            ...replyParts, { id: "flow-error", offset: accText.length, toolCount: toolMap.size },
+          ] : replyParts,
           content: isAborted ? accText : [accText, "请求失败 · " + errMsg].filter(Boolean).join("\n\n"),
           thinking: accThinking || undefined,
           toolEvents: finishTools("error"),
@@ -1424,7 +1462,9 @@ export class AgentSessionService {
       const bot = session.botId ? this.store.getRoleBot(session.botId, wt?.projectId) : undefined;
       const context = bot && [bot.systemPrompt, ...bot.memoryRules].join("\n");
 
-      for (const turn of resolved.turns) {
+      const turns = session.providerId === "codex" ? groupCodexReplies(resolved.turns,
+        new Set(existingMessages.flatMap(m => m.source === "cli_imported" && m.externalId ? [m.externalId] : []))) : resolved.turns;
+      for (const turn of turns) {
         if (external.has(turn.externalId)) continue;
         external.add(turn.externalId);
         // Claude and Gemini can write one assistant record for a tool and
@@ -1454,6 +1494,7 @@ export class AgentSessionService {
           externalId: turn.externalId,
           content,
           thinking: turn.thinking,
+          replyParts: turn.replyParts,
           toolEvents: turn.toolEvents,
           status: "completed",
           createdAt: turn.timestamp,

@@ -718,6 +718,13 @@ describe("launch settings and isolated CLI processes", () => {
     await server.sessions.waitForTurnIdle(sessionId);
     const done = (await cmd({ type: "session.turn", messageId: assistantMessage.id })).message;
     expect(done.content.split(reply)).toHaveLength(2);
+    if (id === "codex") {
+      expect(message.replyParts).toEqual([{ id: "first", phase: "commentary", offset: 0, toolCount: 1 }]);
+      expect(done.replyParts).toEqual([...message.replyParts!,
+        { id: "m", phase: "final_answer", offset: reply.length, toolCount: 2 }]);
+    } else {
+      expect(done.replyParts?.map(part => [part.offset, part.toolCount])).toEqual([[0, 1], [reply.length, 2]]);
+    }
     expect(done.status).toBe("completed");
     expect(done.durationMs).toBeGreaterThan(0);
     expect(done.progress).toBeUndefined();

@@ -452,7 +452,7 @@ export class CodexCliAdapter implements AgentAdapter {
     let thinkingText = "";
 
     let wrongThread = false;
-    const partialItems = new Map<string, string>();
+    const partialItems = new Map<string, { text: string; id: string; phase?: "commentary" | "final_answer" }>();
     const output = new CodexReplyImages();
     let failure = "";
     const runOnce = (currentArgs: string[]) => runJsonlProcess({
@@ -487,15 +487,26 @@ export class CodexCliAdapter implements AgentAdapter {
             if (thinking && type === "item.started") onEvent({ type: "turn_progress", progress: "thinking" });
             // exec sends whole item snapshots. Append only the newly observed suffix.
             const key = itemType + ":" + stringValue(item.id);
-            const prior = partialItems.get(key) ?? "";
+            const partial = partialItems.get(key);
+            const prior = partial?.text ?? "";
+            const id = stringValue(item.id) || partial?.id || randomUUID();
+            const phase = item.phase === "commentary" || item.phase === "final_answer" ? item.phase : partial?.phase;
             const text = stringValue(item.text);
             if (type === "item.completed") partialItems.delete(key);
-            if (!text || !text.startsWith(prior) || text.length === prior.length) return;
-            if (type !== "item.completed") partialItems.set(key, text);
+            if (type !== "item.completed" && text.startsWith(prior)) partialItems.set(key, { text, id, phase });
+            if (!text || !text.startsWith(prior) || text.length === prior.length) {
+              if (!thinking && prior && phase && phase !== partial?.phase)
+                onEvent({ type: "text_delta", text: "", item: { id, phase } });
+              return;
+            }
             const delta = (!prior && (thinking ? thinkingText : outputText) ? "\n" : "") + text.slice(prior.length);
-            if (thinking) thinkingText += delta;
-            else outputText += delta;
-            onEvent({ type: thinking ? "thinking_delta" : "text_delta", text: delta });
+            if (thinking) {
+              thinkingText += delta;
+              onEvent({ type: "thinking_delta", text: delta });
+            } else {
+              outputText += delta;
+              onEvent({ type: "text_delta", text: delta, item: { id, phase } });
+            }
           } else if (itemType === "command_execution" || itemType === "file_change") {
             const files = itemType === "file_change" ? fileChanges(item) : undefined;
             const tool: SessionToolEvent = {

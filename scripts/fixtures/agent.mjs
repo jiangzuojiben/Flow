@@ -107,6 +107,7 @@ if (args.includes("--test-credential-error")) {
           notify("item/started", { item: { type: "reasoning", id: "summary" } });
           notify("item/reasoning/summaryTextDelta", { itemId: "summary", delta: "检查当前分支" });
           notify("item/completed", { item: { type: "reasoning", id: "summary", summary: ["检查当前分支和文件状态"] } });
+          notify("item/started", { item: { type: "agentMessage", id: "first", phase: "commentary" } });
           notify("item/agentMessage/delta", { itemId: "first", delta: "我会先检查工作区" });
           notify("item/completed", { item: { type: "agentMessage", id: "first", text: "我会先检查工作区的改动。" } });
           notify("item/started", { item });
@@ -154,7 +155,7 @@ if (args.includes("--test-credential-error")) {
         const text = ok ? "没有改动" : "已取消";
         notify("item/reasoning/summaryTextDelta", { itemId: "t", delta: "检查状态" });
         notify("item/agentMessage/delta", { itemId: "m", delta: text });
-        notify("item/completed", { item: { type: "agentMessage", id: "m", text } });
+        notify("item/completed", { item: { type: "agentMessage", id: "m", text, phase: "final_answer" } });
         notify("turn/completed", { turn: { id: turnId, status: "completed" } });
       }
     }

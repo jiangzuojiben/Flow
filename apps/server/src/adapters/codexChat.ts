@@ -1,4 +1,4 @@
-import type { AgentStreamEvent, SessionToolEvent } from "@flow/shared";
+import type { AgentStreamEvent, ReplyPart, SessionToolEvent } from "@flow/shared";
 import type { AgentApprovals } from "./agentApprovals.js";
 import { askQuestions } from "./agentQuestions.js";
 import type { AgentSettingsService } from "./agentSettings.js";
@@ -67,6 +67,7 @@ export async function runCodexChat(
   const messages = new Map<string, string>();
   const output = new CodexReplyImages();
   const thoughts = new Map<string, string>();
+  const phases = new Map<string, ReplyPart["phase"]>();
   function append(text: string, thinking: boolean, itemId: string, snapshot = false) {
     if (!text) return;
     const seen = thinking ? thoughts : messages;
@@ -81,7 +82,8 @@ export async function runCodexChat(
     seen.set(itemId, next);
     if (thinking) thinkingText += text;
     else outputText += text;
-    emit({ type: thinking ? "thinking_delta" : "text_delta", text });
+    if (thinking) emit({ type: "thinking_delta", text });
+    else emit({ type: "text_delta", text, item: { id: itemId, phase: phases.get(itemId) } });
   }
   function activity(tool: SessionToolEvent) {
     tools.set(tool.id, tool);
@@ -130,8 +132,16 @@ export async function runCodexChat(
           if (done && item.type === "imageGeneration") output.generated(item);
         }
         if (!done && item.type === "reasoning") emit({ type: "turn_progress", progress: "thinking" });
-        if (done && (item.type === "agentMessage" || item.type === "plan"))
-          append(stringValue(item.text), false, id, true);
+        if (item.type === "agentMessage" || item.type === "plan") {
+          const phase = item.type === "plan" ? "plan" :
+            item.phase === "commentary" || item.phase === "final_answer" ? item.phase : undefined;
+          if (phase && phases.get(id) !== phase) {
+            phases.set(id, phase);
+            // Some versions only report the phase on the completion snapshot.
+            if (messages.has(id)) emit({ type: "text_delta", text: "", item: { id, phase } });
+          }
+          if (done) append(stringValue(item.text), false, id, true);
+        }
         if (done && item.type === "reasoning" && Array.isArray(item.summary))
           append(item.summary.map(stringValue).join("\n"), true, id, true);
         const tool = toolEvent(item, done);

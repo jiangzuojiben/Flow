@@ -19,6 +19,7 @@ mkdirSync(home);
 mkdirSync(cwd);
 const calls = [];
 let receivedExecInstructions = false;
+let phaseProbe = false;
 let planProbe = false, defaultProbe = false, questionSent = false, answerSeen = false, offeredQuestion = false;
 const endpoint = createServer(async (req, res) => {
   if (req.method !== "POST" || !req.url?.endsWith("/responses")) {
@@ -59,13 +60,23 @@ const endpoint = createServer(async (req, res) => {
   res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
   const event = (type, data) => res.write("event: " + type + "\ndata: " + JSON.stringify({ type, ...data }) + "\n\n");
   event("response.created", { response: { id, status: "in_progress" } });
-  if (item.type === "message") {
-    event("response.output_item.added", { output_index: 0, item });
-    event("response.output_text.delta", { output_index: 0, item_id: item.id, content_index: 0, delta: text });
-    item.content.push({ type: "output_text", text });
+  const output = [];
+  function send(entry, value) {
+    const output_index = output.length;
+    if (entry.type === "message") {
+      event("response.output_item.added", { output_index, item: entry });
+      event("response.output_text.delta", { output_index, item_id: entry.id, content_index: 0, delta: value });
+      entry.content.push({ type: "output_text", text: value });
+    }
+    event("response.output_item.done", { output_index, item: entry });
+    output.push(entry);
   }
-  event("response.output_item.done", { output_index: 0, item });
-  event("response.completed", { response: { id, status: "completed", output: [item],
+  if (phaseProbe) {
+    send({ ...item, id: item.id + "_progress", phase: "commentary", content: [] }, "Checking locally.");
+    item.phase = "final_answer";
+  }
+  send(item, text);
+  event("response.completed", { response: { id, status: "completed", output,
     usage: { input_tokens: 2, output_tokens: 4, total_tokens: 6 } } });
   res.end();
 });
@@ -236,6 +247,23 @@ trust_level = "trusted"
     assert.equal(latest().promptSuggestion, "请检查窄窗口中标签的位置");
     assert.equal(runtime.store.listSessionMessages(plan.id).at(-1).promptSuggestion, undefined);
     console.log("Installed Codex CLI · thread/sample returned an ephemeral suggestion");
+  }
+  if (process.argv.includes("--phases")) {
+    phaseProbe = true;
+    for (const policy of ["ask", "worktree_write"]) {
+      const { session: probe } = await cmd({ type: "session.create", worktreeId: mainWorktree.id,
+        providerId: "codex", policy, surface: "chat", model: "gpt-5.3-codex" });
+      await cmd({ type: "session.send", sessionId: probe.id, prompt: "Check reply phases" });
+      await runtime.sessions.waitForTurnIdle(probe.id);
+      const reply = runtime.store.listSessionMessages(probe.id).at(-1);
+      assert.equal(reply.status, "completed");
+      assert.equal(reply.content, "Checking locally.\nFlow local reply " + calls.length);
+      assert.deepEqual(reply.replyParts?.map(p => [p.phase, p.offset]), [
+        ["commentary", 0], ["final_answer", "Checking locally.".length],
+      ]);
+      console.log("Installed Codex CLI · reply phases preserved", policy);
+    }
+    phaseProbe = false;
   }
   checkCliHistory(runtime, home, cwd);
   await checkNativeTerminal(runtime, session.id, /Flow-Approval-Test|Flowlocalreply|Localprotocolcheck/);

@@ -549,6 +549,40 @@ describe("chat attachments", () => {
 });
 
 describe("local CLI integration", () => {
+  it("recovers only exact legacy replies and imports phased Codex messages once", async () => {
+    const home = temp(), cwd = temp();
+    vi.stubEnv("CODEX_HOME", home);
+    mkdirSync(join(home, "sessions"));
+    const transcriptPath = join(home, "sessions", "rollout-demo-thread.jsonl");
+    const runtime = server = await createFlowServer({ port: 0, dataDir: temp() });
+    const { mainWorktree } = await runtime.executeCommand({ type: "project.import", repoPath: cwd });
+    const { session } = await runtime.executeCommand({
+      type: "session.create", worktreeId: mainWorktree.id, providerId: "codex",
+    });
+    runtime.store.updateAgentSession(session.id, { providerSessionId: "demo-thread", transcriptPath });
+    for (const [id, content] of [["old", "准备\n完成"], ["unmatched", "准备\n其他"]]) {
+      runtime.store.insertSessionMessage({
+        id, sessionId: session.id, status: "completed", role: "assistant", source: "chat", content,
+        toolEvents: [], createdAt: new Date().toISOString(),
+      });
+    }
+    writeFileSync(transcriptPath, [
+      { type: "session_meta", payload: { id: "demo-thread", cwd } },
+      ...["准备", "完成", "核对", "结果"].map((text, i) => ({ type: "response_item", payload: {
+        type: "message", role: "assistant", phase: i % 2 ? "final_answer" : "commentary", content: [{ text }],
+      } })),
+    ].map(row => JSON.stringify(row)).join("\n"));
+    const [old, untouched] = runtime.sessions.listMessages(session.id);
+    expect(old.replyParts?.map(p => p.offset)).toEqual([0, 2]);
+    expect(untouched.replyParts).toBeUndefined();
+    const first = runtime.sessions.syncTranscriptFromDisk(session.id);
+    expect(first.importedCount).toBe(1);
+    expect(first.messages.at(-1)?.content).toBe("核对\n结果");
+    expect(first.messages.at(-1)?.replyParts?.map(p => p.phase)).toEqual(["commentary", "final_answer"]);
+    expect(runtime.sessions.syncTranscriptFromDisk(session.id).importedCount).toBe(0);
+    expect(runtime.store.listSessionMessages(session.id)[0].replyParts).toEqual(old.replyParts);
+  });
+
   it("imports repeated CLI prompts exactly once each, without launcher metadata or prior chat echoes", async () => {
     const home = temp();
     vi.stubEnv("CODEX_HOME", home);

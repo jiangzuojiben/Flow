@@ -177,6 +177,15 @@ export interface ChatImage {
   base64: string;
 }
 
+/** Offset in the original transcript, before the inter-item LF. Tool order is
+ * unknown for histories restored from native text-only records. */
+export interface ReplyPart {
+  id: string;
+  phase?: "commentary" | "final_answer" | "plan";
+  offset: number;
+  toolCount?: number;
+}
+
 export interface SessionMessageRecord {
   id: string;
   sessionId: string;
@@ -190,6 +199,7 @@ export interface SessionMessageRecord {
   steeredTo?: string;
   content: string;
   thinking?: string;
+  replyParts?: ReplyPart[];
   toolEvents: SessionToolEvent[];
   /** Only present on an active reply. Never inject transport status into a prompt. */
   progress?: TurnProgress;
@@ -218,7 +228,7 @@ export type AgentStreamEvent =
   | { type: "prompt_suggestion"; text: string }
   | { type: "context_usage"; providerSessionId: string; usage?: AgentContextUsage }
   | { type: "thinking_delta"; text: string }
-  | { type: "text_delta"; text: string }
+  | { type: "text_delta"; text: string; item?: Pick<ReplyPart, "id" | "phase"> }
   | { type: "tool_activity"; tool: SessionToolEvent }
   | { type: "turn_done"; outputText: string; exitCode: number; durationMs: number }
   | { type: "turn_error"; message: string };
