@@ -26,6 +26,7 @@ import { Chat } from "./Chat";
 import { Composer } from "./Composer";
 import { BrowserTab, usePreviews } from "./BrowserTab";
 import { NewTabMenu } from "./NewTabMenu";
+import { openStartTask } from "./startTaskDraft";
 import { Room } from "./Room";
 import { TerminalShellMenu } from "./TerminalShells";
 import { QuickCommandLauncher } from "./TerminalQuickCommands";
@@ -47,6 +48,7 @@ function NewTab({ index, wt }: { index: number; wt: WorktreeRecord }) {
     <Action icon={preferred ? <AgentIcon id={preferred.providerId}/> : <SquareTerminal/>}
       shortcut="newAgent" onClick={() => newAgent(undefined, index)}>新建智能体</Action>
     <Action icon={<MessageSquarePlus/>} onClick={() => newChat(undefined, undefined, index)}>新建聊天</Action>
+    <Action icon={<Pencil/>} onClick={openStartTask}>先写任务</Action>
     <Action icon={<SquareTerminal/>} shortcut="newTerminal" onClick={() => report(newTerminal(undefined, index))}>新建终端</Action>
     <Action icon={<Globe/>} shortcut="newBrowser" onClick={() => newBrowser(index)}>新建浏览器标签</Action>
     <Action icon={<FileText/>} shortcut="openFile" onClick={() => show({ type: "search", scope: "files" })}>打开文件</Action>
@@ -88,6 +90,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
   const popup = useRef<HTMLDivElement>(null);
   const group = groups[index];
   const tab = activeTab(group);
+  const recentKey = group.tabs.length > 1 && shortcutLabel("recentTab", prefs.shortcuts);
   const detached = useDetachedReviews(s => tab.kind === "diff" && s[reviewKey(wt.id, tab.path)]);
   const chat = getChat(tab, snap);
   useLayoutEffect(() => {
@@ -129,7 +132,7 @@ function TabStrip({ wt, groups, index, top, topRight, setDrag }: {
           data-pinned={t.pinned || undefined} data-color={color?.id}
           data-running={running || undefined} data-pending={!!pending || undefined} data-failed={failed || undefined}
           style={color && { boxShadow: "inset 0 -2px " + color.value }}
-          key={t.id} className="tab" draggable title={tabTitle}
+          key={t.id} className="tab" draggable title={active && recentKey ? `${tabTitle}\n最近标签 (${recentKey})` : tabTitle}
           onDragStart={e => { e.dataTransfer.setData(tabDragType, t.id); e.dataTransfer.effectAllowed = "move"; setDrag(t.id); }}
           onDragEnd={() => setDrag()}
           onDrop={e => drop(e, t.id)}

@@ -1,10 +1,12 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
-import { CircleAlert, FolderOpen, GitBranch, LoaderCircle, Play, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
+import { CircleAlert, GitBranch, LoaderCircle, Play, Plus, RefreshCw, RotateCcw, X } from "lucide-react";
 import { TerminalShellError, type AppStateSnapshot, type WorktreeRecord } from "@flow/shared";
 import type { StartupContext } from "../types/desktop";
 import { useFlowStore } from "../store/useFlowStore";
 import { flushDrafts, useBuffers, useDesk } from "./desk";
 import { DraftReadWarning } from "./DraftWarning";
+import { StartTask, WelcomeTask } from "./StartTask";
+import { useStartTask } from "./startTaskDraft";
 import { addProject, desk, flow, report, show, useOverlay } from "./actions";
 import {
   findProjectPreview, previewRestoreTargetLabel, previewSourceInfo, refreshMainPreview, stopMainPreview,
@@ -44,18 +46,7 @@ function Welcome() {
       </div>
       <div className="surface">
         <div className="chat-empty">
-          {ready ? <>
-            <div className="empty-icon"><FolderOpen/></div>
-            <h2>打开项目，开始聊天</h2>
-            <p>选择本地 Git 仓库或文件夹作为工作区。</p>
-            <div className="row">
-              <button className="primary" onClick={() => report(addProject())}><Plus size={15}/>添加项目</button>
-              {window.flowDesktop && <button className="secondary" onClick={() => show({ type: "import" })}>输入路径</button>}
-            </div>
-            {window.flowDesktop?.listOrcaProjects && <button className="orca-import"
-              onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</button>}
-            <button className="orca-import" onClick={() => show({ type: "onboarding", replay: true })}>运行设置引导</button>
-          </> : <><LoaderCircle size={20} className="animate-spin"/><p>正在连接本地运行时…</p></>}
+          {ready ? <WelcomeTask/> : <><LoaderCircle size={20} className="animate-spin"/><p>正在连接本地运行时…</p></>}
         </div>
       </div>
     </section>
@@ -176,9 +167,10 @@ function useCloseGuardSync() {
   const activeAiTasks = useFlowStore(s => countActiveAiTasks(s.snapshot));
   const hasUnsavedFiles = useBuffers(s => Object.keys(s.files).length > 0);
   const hasUnsavedWorkflows = useWorkflowDrafts(s => Object.keys(s.drafts).length > 0);
+  const hasStartTask = useStartTask(s => !!s.text);
   const hasDraftRisk = useDraftStatus(s => !!(s.pending || s.restoring || s.skipped.size || s.failed.size
     || s.textError || s.indexError || s.cleanupError || s.preferencesError || s.readError));
-  const hasUnsavedChanges = hasUnsavedFiles || hasUnsavedWorkflows || hasDraftRisk;
+  const hasUnsavedChanges = hasUnsavedFiles || hasUnsavedWorkflows || hasStartTask || hasDraftRisk;
 
   useEffect(() => {
     window.flowDesktop?.setCloseGuardState?.({ activeAiTasks, hasUnsavedChanges });
@@ -271,7 +263,8 @@ export function Workspace() {
     const resize = () => setWidth(innerWidth);
     const preventDrop = (e: DragEvent) => { if (e.dataTransfer?.types.includes("Files")) e.preventDefault(); };
     const checkUnsaved = (e: BeforeUnloadEvent) => {
-      if (flushDrafts() || Object.keys(useBuffers.getState().files).length || Object.keys(useWorkflowDrafts.getState().drafts).length) {
+      if (flushDrafts() || useStartTask.getState().text || Object.keys(useBuffers.getState().files).length ||
+          Object.keys(useWorkflowDrafts.getState().drafts).length) {
         e.preventDefault();
         e.returnValue = true;
       }
@@ -316,6 +309,7 @@ export function Workspace() {
           <Panes wt={wt} key={wt.id + wt.branch}/>
           <TicketReview wt={wt}/>
         </div>
+        <StartTask/>
       </div> : <Welcome/>}
       {right && <div className={"inspector-host" + (compact ? " floating" : "")} style={{ width: rightWidth }}>
         <Inspector wt={wt} key={wt.id + wt.branch}/>
