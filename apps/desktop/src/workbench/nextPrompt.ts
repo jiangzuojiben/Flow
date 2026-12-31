@@ -1,3 +1,4 @@
+import { replyTimeline } from "./replyTimeline";
 import { promptSuggestion, type AgentPermission, type SessionMessageRecord } from "@flow/shared";
 
 // Check the whole request, including constraints below the first line. Do not
@@ -22,7 +23,8 @@ export function nextPrompt(messages: SessionMessageRecord[] | undefined, policy?
   const request = messages.findLast(m => m.role === "user");
   if (!request || request.sessionId !== reply.sessionId) return;
   const question = request.content.trim().split("\n")[0].slice(0, 600);
-  const answer = reply.content.slice(-4000).trim();
+  const timeline = replyTimeline(reply);
+  const answer = (timeline?.body ?? reply.content).slice(-4000).trim();
   if (/^(?:好(?:的|了)?|谢谢.*|不用了|结束|thanks?(?: you)?|done|stop)[.。!！\s]*$/i.test(question)) return;
   const chinese = /[\u3400-\u9fff]/.test(question.replace(/^\/plan\b/i, "").trim() || answer);
   const choose = (zh: string, en: string) => chinese ? zh : en;
@@ -43,7 +45,8 @@ export function nextPrompt(messages: SessionMessageRecord[] | undefined, policy?
     const suggestion = promptSuggestion(choose("请" + offer[1].replace(/吗$/, ""), "Please " + offer[1]));
     if (suggestion) return suggestion;
   }
-  const failed = reply.toolEvents.some(t => t.status === "error") || /(?:未通过|仍然失败|报错|测试失败|\d+ failing|tests? failed)/i.test(tail);
+  const final = timeline && reply.replyParts?.some(part => part.phase === "final_answer");
+  const failed = (!final && reply.toolEvents.some(t => t.status === "error")) || /(?:未通过|仍然失败|报错|测试失败|\d+ failing|tests? failed)/i.test(tail);
   if (failed) return choose("请定位失败原因，修复后重新验证", "Please diagnose the failure, fix it and rerun the checks");
   const changed = reply.toolEvents.flatMap(t => t.files ?? []).findLast(f => f.action === "add" || f.action === "update");
   const filename = changed?.path.split(/[\\/]/).at(-1);

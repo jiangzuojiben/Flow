@@ -1,8 +1,9 @@
 import type { SessionMessageRecord } from "@flow/shared";
 import { parseUserMessageAttachments } from "./attachments";
+import { replyTimeline } from "./replyTimeline";
 import { toolGroups, toolSummary } from "./toolSummary";
 
-type Field = { id: string; part: "body" | "summary" | "output" | "decision"; toolId?: string };
+type Field = { id: string; part: "body" | "summary" | "output" | "decision" | "progress"; toolId?: string; progressIndex?: number };
 export type TimelineHit = Field & { occurrence: number };
 type Group = Field & { count: number };
 
@@ -53,12 +54,21 @@ export function timelineSearch(query: string, decisions?: ReadonlyMap<string, { 
     const known = cache.get(message);
     if (known) return known;
     const groups: Group[] = [];
-    const add = (part: Field["part"], text: string, toolId?: string) => {
+    const add = (part: Field["part"], text: string, toolId?: string, progressIndex?: number) => {
       let count = 0;
       while (pattern.test(text)) count++;
-      if (count) groups.push({ id: message.id, part, toolId, count });
+      if (count) groups.push({ id: message.id, part, toolId, progressIndex, count });
     };
-    if (message.role !== "system" && message.toolEvents.length) {
+    const timeline = replyTimeline(message);
+    if (timeline) {
+      for (const row of timeline.work) {
+        if ("text" in row) add("progress", markdownText(row.text), undefined, row.index);
+        else {
+          add("summary", toolSummary(row.tool), row.tool.id);
+          if (row.tool.outputPreview) add("output", row.tool.outputPreview, row.tool.id);
+        }
+      }
+    } else if (message.role !== "system" && message.toolEvents.length) {
       const { earlier, recent } = toolGroups(message.toolEvents);
       for (const tool of [...earlier, ...recent]) {
         add("summary", toolSummary(tool), tool.id);
@@ -66,7 +76,7 @@ export function timelineSearch(query: string, decisions?: ReadonlyMap<string, { 
         if (tool.outputPreview) add("output", tool.outputPreview, tool.id);
       }
     }
-    add("body", searchableBody(message.role, message.content));
+    add("body", searchableBody(message.role, timeline?.body ?? message.content));
     const local = message.role === "assistant" && decisions?.get(message.id);
     if (local) add("decision", local.searchText);
     cache.set(message, groups);
@@ -78,15 +88,15 @@ export function timelineSearch(query: string, decisions?: ReadonlyMap<string, { 
     function at(index: number): TimelineHit | undefined {
       if (!total) return;
       let occurrence = (index % total + total) % total;
-      for (const { id, part, toolId, count } of groups) {
-        if (occurrence < count) return { id, part, toolId, occurrence };
+      for (const { id, part, toolId, progressIndex, count } of groups) {
+        if (occurrence < count) return { id, part, toolId, progressIndex, occurrence };
         occurrence -= count;
       }
     }
     function indexOf(hit: TimelineHit) {
       let index = 0;
       for (const group of groups) {
-        if (group.id === hit.id && group.toolId === hit.toolId && group.part === hit.part)
+        if (group.id === hit.id && group.toolId === hit.toolId && group.part === hit.part && group.progressIndex === hit.progressIndex)
           return index + Math.min(hit.occurrence, group.count - 1);
         index += group.count;
       }
@@ -96,10 +106,27 @@ export function timelineSearch(query: string, decisions?: ReadonlyMap<string, { 
   };
 }
 
+// Global search and quote links count text occurrences in the canonical
+// content. Tool matches must not shift a link into another item.
+export function sourceHit(message: SessionMessageRecord, query: string, occurrence = 0): TimelineHit {
+  const timeline = replyTimeline(message);
+  if (timeline && query) {
+    const pattern = literal(query);
+    for (const row of timeline.work) {
+      if (!("text" in row)) continue;
+      const count = markdownText(row.text).match(pattern)?.length ?? 0;
+      if (occurrence < count) return { id: message.id, part: "progress", progressIndex: row.index, occurrence };
+      occurrence -= count;
+    }
+  }
+  return { id: message.id, part: "body", occurrence };
+}
+
 export function hitElement(row: HTMLElement, hit: TimelineHit) {
   if (hit.part === "decision") return row.querySelector<HTMLElement>(".decision-history ol");
+  if (hit.part === "progress") return row.querySelector<HTMLElement>(`[data-progress-index="${hit.progressIndex}"]`);
   if (hit.part === "body") return row.matches(".room-note") ? row :
-    row.querySelector<HTMLElement>(".user-message-text") ?? row.querySelector<HTMLElement>(".message-body");
+    row.querySelector<HTMLElement>(".user-message-text") ?? row.querySelector<HTMLElement>(":scope > .message-body:not(.work-progress)");
   const tool = row.querySelector<HTMLElement>("[data-tool-hit]");
   return tool?.querySelector<HTMLElement>(hit.part === "summary" ? "summary > span" : "pre");
 }

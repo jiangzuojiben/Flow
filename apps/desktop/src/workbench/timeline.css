@@ -21,3 +21,17 @@
 .activity-detail[data-tool-hit="summary"] > summary,
 .activity-detail[data-tool-hit="output"] > pre { outline: 1px solid var(--warning); border-radius: 4px; }
 .activity-detail .tool-failures { text-decoration: underline; text-underline-offset: 2px; }
+
+.work-log { width: 100%; margin: 2px 0 8px; }
+.work-log > summary { width: fit-content; max-width: 100%; flex-wrap: wrap; gap: 2px 8px; line-height: 22px; }
+.work-log > summary:hover, .work-log[open] > summary { color: var(--body); }
+.work-log > summary > span + span::before { content: "·"; margin-right: 8px; color: var(--subtle); }
+.work-log .tool-failures { color: var(--muted); padding-left: 8px; border-left: 1px solid var(--border); }
+.work-log .tool-failures:hover { color: var(--danger); }
+.work-thread { margin: 8px 0 6px 3px; padding-left: 15px; border-left: 1px solid var(--border); min-width: 0; }
+.work-thread .work-progress { position: relative; color: var(--muted); font-size: .95em; }
+.work-thread .work-progress::before { content: ""; position: absolute; top: .65em; left: -19px; width: 7px; height: 7px; border-radius: 50%; background: var(--subtle); }
+.work-thread .work-progress:not(:first-child) { margin-top: 16px; }
+.work-thread .work-progress:not(:last-child) { margin-bottom: 6px; }
+.from-agent > .work-progress { margin: 6px 0; }
+.message.found[data-find-part="body"] .work-progress { outline: none; }

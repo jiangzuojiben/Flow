@@ -12,6 +12,7 @@ npm run typecheck:electron
 npm test -- --maxWorkers=2
 npm run build
 node scripts/chat-work-check.mjs
+node scripts/reply-timeline-check.mjs
 node scripts/activity-experience-check.mjs
 node scripts/timeline-check.mjs
 node scripts/selection-reply-check.mjs
@@ -19,6 +20,15 @@ node scripts/desktop-check.mjs --suite=chat
 ```
 
 需要快速排查时可只运行对应的脚本或在 `npm test --` 后指定表中的测试文件名。发布前另按 [Windows 必需检查](../CONTRIBUTING.md) 验证。
+
+## 长回合与工作过程
+
+参照 Orca 的[回合分组](https://github.com/stablyai/orca/blob/v1.4.322/src/shared/native-chat/transcript/turns/native-chat-turn-grouping.ts)和[回合状态](https://github.com/stablyai/orca/blob/v1.4.322/src/shared/native-chat/transcript/turns/native-chat-turn-status.ts)，并核对本机 Orca 1.4.327 的耗时与详情控件。Flow 在同一条助手消息上保存文本边界和工具首次出现的位置，原始正文仍用于 CLI 对账、分叉和引用。
+
+- 运行 `node scripts/reply-timeline-check.mjs`。隔离的 Electron 窗口会按顺序收到 53 条进度、359 次操作和最终答复。运行时能看到最新进度和未结束的操作。结束后检查工作过程默认收起，21 次操作失败可单独定位，复制只包含答复。再查找进度和工具输出，缩窄窗口并刷新。截图位于 `output/playwright/reply-*.png`。
+- 安装了 Codex CLI 时，运行 `node scripts/codex-local-check.mjs --phases`。脚本使用临时主目录和本机模拟服务，验证 app-server 和 exec 的消息阶段、历史同步与终端恢复。
+- Codex 提供明确阶段时，进度和最终答复分开处理。原生记录与旧正文完全匹配时可恢复文字分段。没有工具时序的旧记录把操作集中列出。Antigravity 的 ACP 流按消息 ID 分段，没有 ID 时以新工具调用为分界，同一消息的增量保持连续。没有阶段标识的文字保留在正文中。
+- 回合停止或出错时，最近进度保持可见。用 `replyTimeline.test.ts` 复核中断、Markdown 代码、延迟阶段和重复出现的搜索词。
 
 ## 验收场景
 

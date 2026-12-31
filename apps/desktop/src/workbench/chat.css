@@ -792,7 +792,8 @@
   font-size: 10.5px;
   color: var(--muted);
 }
-.timeline-wrap .jump { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); background: var(--button); border: 1px solid var(--border); border-radius: 50%; height: 30px; width: 30px; }
+.timeline-wrap:has(> .jump) .timeline { height: calc(100% - 36px); }
+.timeline-wrap .jump { position: absolute; bottom: 3px; right: 14px; background: var(--button); border: 1px solid var(--border); border-radius: 50%; height: 30px; width: 30px; }
 .inline-find { position: absolute; right: 8px; top: 26px; padding: 4px 6px; border: 1px solid var(--border); box-shadow: var(--shadow); display: flex; align-items: center; background: var(--field); border-radius: 6px; z-index: 2; max-width: calc(100% - 16px); }
 .inline-find input { min-width: 0; flex: 1; font-size: 13px; padding: 0 6px; outline: none; }
 .inline-find small { font-size: 11px; color: var(--subtle); font-variant-numeric: tabular-nums; white-space: nowrap; }
