@@ -39,7 +39,8 @@ const confirmed = new Set<Method>([
   "plan.delete", "workflow.delete", "bot.delete", "team.room.delete", "team.hub.disconnect",
   "workflow.graph.decide", "workflow.graph.assist", "workflow.graph.access",
   "ticket.split.publish", "ticket.create",
-  "ticket.temp.delete", "ticket.attachment.delete", "ticket.delete", "ticket.git.push",
+  "ticket.temp.delete", "ticket.temp.pushBranch", "ticket.temp.cleanup",
+  "ticket.attachment.delete", "ticket.delete", "ticket.git.push",
   "ticket.epic.land", "ticket.epic.cleanup", "ticket.epic.git.push",
   "uiReview.delete", "uiReview.seedDemo", "delivery.publish", "worktree.integrate",
 ]);

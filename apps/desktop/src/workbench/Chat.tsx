@@ -1,6 +1,6 @@
 import { createContext, lazy, memo, Suspense, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
 import {
-  ArrowDown, ArrowLeft, ArrowUp, Columns2, Copy, Forward, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
+  ArrowDown, ArrowLeft, ArrowUp, Columns2, Copy, Forward, GitBranch, GitFork, LoaderCircle, MessageSquare, MessageSquarePlus,
   RefreshCw, RotateCcw, Search, Settings, SquareTerminal, Tickets, Timer, Trash2, X,
 } from "lucide-react";
 import { agentAttachmentCapabilities, formatTurnDuration, isRewindPoint, type AgentSessionRecord, type ChatImage, type FlowCommandResultMap,
@@ -8,6 +8,10 @@ import { agentAttachmentCapabilities, formatTurnDuration, isRewindPoint, type Ag
 import { useFlowStore, useTicketScope } from "../store/useFlowStore";
 import { enterTicket, STATUS_LABELS, TicketAgentBadge } from "../components/teamwork/ticketShared";
 import { setTicketStatus } from "../components/teamwork/TicketReview";
+import {
+  DEMO_STATUS_LABELS, DemoCleanupConfirmDialog, DemoPushDialog, formatDemoRemoteBranch, PublishFormalDialog,
+  useDemoCleanup,
+} from "../components/teamwork/TempTickets";
 import { useBuffers, useDesk } from "./desk";
 import { inputMethodActive } from "./inputMethod";
 import { copyText, deleteChat, flow, newChat, notice, report, show, split, splitFromChat, useMessageTarget } from "./actions";
@@ -436,6 +440,131 @@ function PromptCacheTimer({ completed }: { completed: string }) {
   </span>;
 }
 
+function ChatDemoTicketBar({ temp, goBoard }: {
+  temp: NonNullable<ReturnType<typeof useFlowStore.getState>["snapshot"]["localTempTickets"][number]>;
+  goBoard: () => void;
+}) {
+  const [dialog, setDialog] = useState<"push" | "publish">();
+  const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === temp.projectId));
+  const ticketEpics = useFlowStore(s => s.snapshot.ticketEpics);
+  const epics = useMemo(
+    () => ticketEpics.filter(e => e.projectId === temp.projectId),
+    [ticketEpics, temp.projectId],
+  );
+  const liveWt = useFlowStore(s =>
+    temp.worktreeId ? s.snapshot.worktrees.find(w => w.id === temp.worktreeId && w.status !== "archived") : undefined,
+  );
+  const liveSession = useFlowStore(s =>
+    temp.sessionId ? s.snapshot.agentSessions.find(sess => sess.id === temp.sessionId) : undefined,
+  );
+  const cleanup = useDemoCleanup(temp);
+  const remoteRef = formatDemoRemoteBranch(temp);
+  const isCleaned = Boolean(temp.cleanedUpAt) || (!liveWt && !liveSession);
+  const canPushBranch = Boolean(project?.isGitRepo && liveWt && !liveWt.isMainCheckout);
+  const canCleanup = Boolean((liveWt && !liveWt.isMainCheckout) || liveSession);
+
+  return <>
+    <div className="chat-ticket-bar is-temp is-demo" role="status" aria-label={`Demo 单 ${temp.id} 状态条`}>
+      <div className="chat-demo-meta">
+        <span className="ticket-status" data-status={temp.status}>{DEMO_STATUS_LABELS[temp.status]}</span>
+        <code>{temp.id}</code>
+        <span className="chat-ticket-title truncate" title={temp.title}>{temp.title}</span>
+        {remoteRef && (
+          <span
+            className="chat-demo-branch is-retained"
+            title={`已留存远端 Demo 分支：${remoteRef}${isCleaned ? "（本地已清理 · 待替换）" : ""}`}
+          >
+            <GitBranch size={11}/>
+            <code className="truncate">{remoteRef}</code>
+            <span className="chat-demo-branch-tag">{isCleaned ? "待替换" : "已留存"}</span>
+            <button
+              type="button"
+              className="chat-demo-copy-btn"
+              aria-label="复制远端 Demo 分支"
+              title={`复制分支名 ${temp.pushedBranch}`}
+              onClick={() => copyText(temp.pushedBranch!)}
+            >
+              <Copy size={11}/>
+            </button>
+          </span>
+        )}
+      </div>
+      <div className="chat-demo-actions">
+        {canPushBranch && (
+          <button
+            type="button"
+            className="chat-ticket-btn"
+            title="仅推送 Demo 隔离分支到远端留存，绝不合入默认分支"
+            onClick={() => setDialog("push")}
+          >
+            推送 Demo 分支到远端
+          </button>
+        )}
+        {canCleanup && (
+          <button
+            type="button"
+            className="chat-ticket-btn"
+            disabled={cleanup.cleaning}
+            title="关闭该 Demo 的本地会话并清理本地隔离工作树"
+            onClick={() => void cleanup.runCleanup()}
+          >
+            {cleanup.cleaning ? "清理中…" : "清理本地工作区并关闭会话"}
+          </button>
+        )}
+        {temp.status === "local_fixing" && (
+          <>
+            <button
+              type="button"
+              className="chat-ticket-btn is-accent"
+              onClick={() => report(
+                flow().dispatchCommand({
+                  type: "ticket.temp.update",
+                  projectId: temp.projectId,
+                  tempTicketId: temp.id,
+                  status: "pending_handoff",
+                }).then(() => notice(`${temp.id} 已标记完成，可顺序发布正式单`)),
+              )}
+            >
+              完成 Demo
+            </button>
+            <button
+              type="button"
+              className="chat-ticket-btn"
+              disabled
+              title="请先点击「完成 Demo」标记完成后，再顺序发布正式单"
+            >
+              发布正式单
+            </button>
+          </>
+        )}
+        {temp.status === "pending_handoff" && (
+          <button type="button" className="chat-ticket-btn is-accent" onClick={() => setDialog("publish")}>
+            发布正式单
+          </button>
+        )}
+        {temp.status === "done" && temp.linkedFormalTicketId && (
+          <button type="button" className="chat-ticket-btn is-accent" onClick={goBoard}>
+            定位正式单 {temp.linkedFormalTicketId}
+          </button>
+        )}
+        <button type="button" className="chat-ticket-btn" onClick={goBoard}>打开 Demo 看板</button>
+      </div>
+    </div>
+    {dialog === "push" && <DemoPushDialog temp={temp} close={() => setDialog(undefined)}/>}
+    {dialog === "publish" && <PublishFormalDialog temp={temp} epics={epics} close={() => setDialog(undefined)}/>}
+    {cleanup.confirmReason && (
+      <DemoCleanupConfirmDialog
+        temp={temp}
+        reason={cleanup.confirmReason}
+        canPushFirst={canPushBranch}
+        onPushFirst={() => setDialog("push")}
+        onConfirm={cleanup.forceCleanup}
+        close={cleanup.clearConfirm}
+      />
+    )}
+  </>;
+}
+
 function ChatTicketBar({ wt, chat }: { wt: WorktreeRecord; chat: DraftTab | AgentSessionRecord }) {
   const draft = "kind" in chat;
   const linkedTicket = useFlowStore(s => {
@@ -496,13 +625,7 @@ function ChatTicketBar({ wt, chat }: { wt: WorktreeRecord; chat: DraftTab | Agen
   }
 
   if (linkedTemp) {
-    return <div className="chat-ticket-bar is-temp" role="status">
-      <span className="ticket-status" data-status={linkedTemp.status}>本地临时单</span>
-      <code>{linkedTemp.id}</code>
-      <span className="chat-ticket-title truncate" title={linkedTemp.title}>{linkedTemp.title}</span>
-      <span className="spacer"/>
-      <button type="button" className="chat-ticket-btn" onClick={goBoard}>打开单子看板</button>
-    </div>;
+    return <ChatDemoTicketBar temp={linkedTemp} goBoard={goBoard}/>;
   }
 
   return null;

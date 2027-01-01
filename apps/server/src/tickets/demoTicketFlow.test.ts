@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TicketAttachmentInput } from "@flow/shared";
@@ -27,9 +27,18 @@ function initGitRepo(repoPath: string) {
   git("init", "-b", "main", "--template=");
   git("config", "user.name", "Flow Tester");
   git("config", "user.email", "tester@flow.local");
+  git("config", "commit.gpgSign", "false");
   writeFileSync(join(repoPath, "README.md"), "# demo test\n");
   git("add", ".");
   git("-c", "commit.gpgSign=false", "commit", "-m", "init");
+  return git;
+}
+
+function initBareRemote(remotePath: string) {
+  mkdirSync(remotePath, { recursive: true });
+  const git = (...args: string[]) =>
+    execFileSync("git", args, { cwd: remotePath, encoding: "utf8", windowsHide: true }).trim();
+  git("init", "--bare", "-b", "main", "--template=");
   return git;
 }
 
@@ -52,6 +61,25 @@ describe("E-17 Demo ticket model, local attachments, sequential spawnFormal, and
     const git = initGitRepo(dir);
     const imported = await server.executeCommand({ type: "project.import", repoPath: dir });
     return { projectId: imported.project.id, worktreeId: imported.mainWorktree.id, repoPath: dir, git };
+  }
+
+  async function importGitProjectWithRemote() {
+    const dir = join(root, `git-remote-${++seq}`);
+    const remoteDir = join(root, `bare-remote-${seq}.git`);
+    mkdirSync(dir, { recursive: true });
+    const git = initGitRepo(dir);
+    const remoteGit = initBareRemote(remoteDir);
+    git("remote", "add", "origin", remoteDir);
+    git("push", "-u", "origin", "main");
+    const imported = await server.executeCommand({ type: "project.import", repoPath: dir });
+    return {
+      projectId: imported.project.id,
+      worktreeId: imported.mainWorktree.id,
+      repoPath: dir,
+      remoteDir,
+      git,
+      remoteGit,
+    };
   }
 
   beforeAll(async () => {
@@ -661,5 +689,306 @@ describe("E-17 Demo ticket model, local attachments, sequential spawnFormal, and
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("pushes isolated Demo branch to remote without touching main, supports uncommitted guard & autoCommit, and persists push receipt", async () => {
+    const { projectId, worktreeId, git, remoteGit } = await importGitProjectWithRemote();
+    const mainHeadBefore = git("rev-parse", "refs/heads/main");
+    const remoteMainBefore = remoteGit("rev-parse", "refs/heads/main");
+
+    const created = await server.executeCommand({
+      type: "ticket.temp.create",
+      projectId,
+      baseWorktreeId: worktreeId,
+      title: "远端留存推分支 Demo",
+      summary: "验证仅推 Demo 隔离分支到远端而不触碰 main",
+      startLocalFix: true,
+      providerId: "mock",
+    });
+    const demo = created.tempTicket;
+    const wt = created.worktree!;
+    expect(demo.branch).toBe(wt.branch);
+
+    // 1. Uncommitted changes without autoCommit must prompt clearly instead of pushing
+    writeFileSync(join(wt.path, "demo-prototype.ts"), "export const prototypeVersion = 1;\n");
+    await expect(server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId,
+      tempTicketId: demo.id,
+    })).rejects.toThrow(/未提交改动/);
+
+    // 2. Pushing Demo branch into main or flow-tickets is strictly forbidden
+    await expect(server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId,
+      tempTicketId: demo.id,
+      targetBranch: "main",
+      autoCommit: true,
+    })).rejects.toThrow(/严禁推送或合入主分支/);
+
+    await expect(server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId,
+      tempTicketId: demo.id,
+      targetBranch: "flow-tickets",
+      autoCommit: true,
+    })).rejects.toThrow(/flow-tickets/);
+
+    // 3. Push with autoCommit commits on the Demo branch and pushes only the Demo branch to origin
+    const pushed = await server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId,
+      tempTicketId: demo.id,
+      autoCommit: true,
+      commitMessage: "demo: prototype retention check",
+    });
+    const wtHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: wt.path,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+
+    expect(pushed.committed).toBe(true);
+    expect(pushed.remote).toBe("origin");
+    expect(pushed.branch).toBe(wt.branch);
+    expect(pushed.commitSha).toBe(wtHead);
+    expect(Number.isFinite(Date.parse(pushed.pushedAt))).toBe(true);
+    expect(pushed.tempTicket).toMatchObject({
+      id: demo.id,
+      branch: wt.branch,
+      pushedRemote: "origin",
+      pushedBranch: wt.branch,
+      pushedCommit: wtHead,
+      pushedAt: pushed.pushedAt,
+    });
+
+    // Bare remote has the Demo branch at wtHead; local & remote main are completely untouched
+    expect(remoteGit("rev-parse", `refs/heads/${wt.branch}`)).toBe(wtHead);
+    expect(git("rev-parse", "refs/heads/main")).toBe(mainHeadBefore);
+    expect(remoteGit("rev-parse", "refs/heads/main")).toBe(remoteMainBefore);
+    expect(existsSync(join(server.store.getProject(projectId)!.repoPath, "demo-prototype.ts"))).toBe(false);
+
+    // Persisted in SQLite snapshot
+    const persisted = server.store.getTempTicket(projectId, demo.id);
+    expect(persisted.pushedRemote).toBe("origin");
+    expect(persisted.pushedBranch).toBe(wt.branch);
+    expect(persisted.pushedCommit).toBe(wtHead);
+    expect(persisted.pushedAt).toBe(pushed.pushedAt);
+
+    // 4. Subsequent clean manual commit pushes without needing autoCommit
+    writeFileSync(join(wt.path, "demo-prototype.ts"), "export const prototypeVersion = 2;\n");
+    execFileSync("git", ["add", "demo-prototype.ts"], { cwd: wt.path, windowsHide: true });
+    execFileSync("git", ["-c", "commit.gpgSign=false", "commit", "-m", "demo: second commit"], {
+      cwd: wt.path,
+      windowsHide: true,
+    });
+    const secondHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: wt.path,
+      encoding: "utf8",
+      windowsHide: true,
+    }).trim();
+
+    const pushedAgain = await server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId,
+      tempTicketId: demo.id,
+    });
+    expect(pushedAgain.committed).toBe(false);
+    expect(pushedAgain.commitSha).toBe(secondHead);
+    expect(remoteGit("rev-parse", `refs/heads/${wt.branch}`)).toBe(secondHead);
+    expect(git("rev-parse", "refs/heads/main")).toBe(mainHeadBefore);
+    expect(remoteGit("rev-parse", "refs/heads/main")).toBe(remoteMainBefore);
+  });
+
+  it("enforces unpushed protection on cleanup, supports force discard, closes sessions & removes worktree while preserving remote branch info for spawnFormal", async () => {
+    const { projectId, worktreeId, git, remoteGit } = await importGitProjectWithRemote();
+    const mainHeadBefore = git("rev-parse", "refs/heads/main");
+
+    // --- Part A: Unpushed Demo protection & explicit force cleanup ---
+    const unpushedDemo = await server.executeCommand({
+      type: "ticket.temp.create",
+      projectId,
+      baseWorktreeId: worktreeId,
+      title: "未推送保护 Demo",
+      summary: "验证未推送分支默认拦截清理，传 force 显式确认后可清理",
+      startLocalFix: true,
+      providerId: "mock",
+    });
+    const unpushedWt = unpushedDemo.worktree!;
+    const unpushedSession = unpushedDemo.session!;
+
+    // Uncommitted change blocks cleanup
+    writeFileSync(join(unpushedWt.path, "scratch.txt"), "local draft\n");
+    await expect(server.executeCommand({
+      type: "ticket.temp.cleanup",
+      projectId,
+      tempTicketId: unpushedDemo.tempTicket.id,
+    })).rejects.toThrow(/未提交改动/);
+
+    // Committed but never pushed also blocks cleanup
+    execFileSync("git", ["add", "scratch.txt"], { cwd: unpushedWt.path, windowsHide: true });
+    execFileSync("git", ["-c", "commit.gpgSign=false", "commit", "-m", "local only"], {
+      cwd: unpushedWt.path,
+      windowsHide: true,
+    });
+    await expect(server.executeCommand({
+      type: "ticket.temp.cleanup",
+      projectId,
+      tempTicketId: unpushedDemo.tempTicket.id,
+    })).rejects.toThrow(/尚未推送到远端/);
+
+    // Worktree & session are still intact after blocked attempts
+    expect(existsSync(unpushedWt.path)).toBe(true);
+    expect(server.store.getAgentSession(unpushedSession.id)).toBeDefined();
+
+    // Explicit force: true succeeds, closes session, removes worktree, retains Demo record & branch
+    const forcedCleanup = await server.executeCommand({
+      type: "ticket.temp.cleanup",
+      projectId,
+      tempTicketId: unpushedDemo.tempTicket.id,
+      force: true,
+    });
+    expect(forcedCleanup.closedSessionIds).toEqual([unpushedSession.id]);
+    expect(forcedCleanup.removedWorktreeId).toBe(unpushedWt.id);
+    expect(forcedCleanup.branch).toBe(unpushedWt.branch);
+    expect(existsSync(unpushedWt.path)).toBe(false);
+    expect(server.store.getWorktree(unpushedWt.id)).toBeUndefined();
+    expect(server.store.getAgentSession(unpushedSession.id)).toBeUndefined();
+    expect(forcedCleanup.tempTicket.worktreeId).toBeUndefined();
+    expect(forcedCleanup.tempTicket.sessionId).toBeUndefined();
+    expect(forcedCleanup.tempTicket.branch).toBe(unpushedWt.branch);
+    expect(forcedCleanup.tempTicket.cleanedUpAt).toBeDefined();
+
+    // --- Part B: Pushed Demo -> new unpushed commit guard -> re-push -> clean cleanup -> spawnFormal ---
+    const pushedDemo = await server.executeCommand({
+      type: "ticket.temp.create",
+      projectId,
+      baseWorktreeId: worktreeId,
+      title: "远端留存后一键清理 Demo",
+      summary: "推分支留存 -> 清理本地工作树与会话 -> 转正式单携带远端分支信息",
+      startLocalFix: true,
+      providerId: "mock",
+      attachments: [pngInput("retained-shot.png"), textInput("retained-note.txt", "远端留存验证记录")],
+    });
+    const wt2 = pushedDemo.worktree!;
+    const primarySession = pushedDemo.session!;
+    // Create an extra session on the same Demo worktree to verify ALL associated sessions are closed
+    const extraSession = (await server.executeCommand({
+      type: "session.create",
+      worktreeId: wt2.id,
+      providerId: "mock",
+      title: "Demo 附加会话",
+    })).session;
+
+    writeFileSync(join(wt2.path, "demo-feature.ts"), "export const step = 1;\n");
+    const firstPush = await server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId,
+      tempTicketId: pushedDemo.tempTicket.id,
+      autoCommit: true,
+    });
+
+    // Adding a newer unpushed commit must block non-force cleanup
+    writeFileSync(join(wt2.path, "demo-feature.ts"), "export const step = 2;\n");
+    execFileSync("git", ["add", "demo-feature.ts"], { cwd: wt2.path, windowsHide: true });
+    execFileSync("git", ["-c", "commit.gpgSign=false", "commit", "-m", "demo: unpushed follow-up"], {
+      cwd: wt2.path,
+      windowsHide: true,
+    });
+    await expect(server.executeCommand({
+      type: "ticket.temp.cleanup",
+      projectId,
+      tempTicketId: pushedDemo.tempTicket.id,
+    })).rejects.toThrow(/尚未推送到远端的新提交/);
+
+    // Re-push so remote matches HEAD -> non-force cleanup now succeeds!
+    const finalPush = await server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId,
+      tempTicketId: pushedDemo.tempTicket.id,
+    });
+    expect(finalPush.commitSha).not.toBe(firstPush.commitSha);
+
+    const cleaned = await server.executeCommand({
+      type: "ticket.temp.cleanup",
+      projectId,
+      tempTicketId: pushedDemo.tempTicket.id,
+    });
+    expect(new Set(cleaned.closedSessionIds)).toEqual(new Set([primarySession.id, extraSession.id]));
+    expect(cleaned.removedWorktreeId).toBe(wt2.id);
+    expect(cleaned.branch).toBe(wt2.branch);
+    expect(existsSync(wt2.path)).toBe(false);
+    expect(server.store.getWorktree(wt2.id)).toBeUndefined();
+    expect(server.store.getAgentSession(primarySession.id)).toBeUndefined();
+    expect(server.store.getAgentSession(extraSession.id)).toBeUndefined();
+
+    // Demo record, branch, remote retention receipt, and attachments are all preserved
+    expect(cleaned.tempTicket).toMatchObject({
+      id: pushedDemo.tempTicket.id,
+      branch: wt2.branch,
+      pushedRemote: "origin",
+      pushedBranch: wt2.branch,
+      pushedCommit: finalPush.commitSha,
+      pushedAt: finalPush.pushedAt,
+    });
+    expect(cleaned.tempTicket.worktreeId).toBeUndefined();
+    expect(cleaned.tempTicket.sessionId).toBeUndefined();
+    expect(cleaned.tempTicket.cleanedUpAt).toBeDefined();
+    expect(cleaned.tempTicket.attachments).toHaveLength(2);
+    expect(remoteGit("rev-parse", `refs/heads/${wt2.branch}`)).toBe(finalPush.commitSha);
+    expect(git("rev-parse", "refs/heads/main")).toBe(mainHeadBefore);
+
+    // Second cleanup call is safely idempotent
+    const idempotent = await server.executeCommand({
+      type: "ticket.temp.cleanup",
+      projectId,
+      tempTicketId: pushedDemo.tempTicket.id,
+    });
+    expect(idempotent.closedSessionIds).toEqual([]);
+    expect(idempotent.removedWorktreeId).toBeUndefined();
+    expect(idempotent.tempTicket.pushedCommit).toBe(finalPush.commitSha);
+
+    // Mark Demo completed (pending_handoff) and spawnFormal after local worktree was cleaned up
+    await server.executeCommand({
+      type: "ticket.temp.update",
+      projectId,
+      tempTicketId: pushedDemo.tempTicket.id,
+      status: "pending_handoff",
+    });
+    const spawned = await server.executeCommand({
+      type: "ticket.temp.spawnFormal",
+      projectId,
+      tempTicketId: pushedDemo.tempTicket.id,
+      title: "承接已留存远端 Demo 分支的正式实现",
+      priority: "P1",
+      useCase: "正式单可携带并查阅已清理本地工作树的 Demo 远端留存分支",
+      assignee: server.tickets.currentMemberName,
+      acceptance: ["正式单携带远端留存分支信息与附件"],
+    });
+
+    expect(spawned.formalTicket.linkedTempRef).toMatchObject({
+      tempId: pushedDemo.tempTicket.id,
+      branch: wt2.branch,
+      pushedRemote: "origin",
+      pushedBranch: wt2.branch,
+      pushedCommit: finalPush.commitSha,
+      pushedAt: finalPush.pushedAt,
+      title: "远端留存后一键清理 Demo",
+      summary: "推分支留存 -> 清理本地工作树与会话 -> 转正式单携带远端分支信息",
+    });
+    expect(spawned.formalTicket.attachments?.map(a => a.name)).toEqual([
+      "retained-shot.png",
+      "retained-note.txt",
+    ]);
+    expect(spawned.tempTicket).toMatchObject({
+      id: pushedDemo.tempTicket.id,
+      status: "done",
+      linkedFormalTicketId: spawned.formalTicket.id,
+      branch: wt2.branch,
+      pushedRemote: "origin",
+      pushedBranch: wt2.branch,
+      pushedCommit: finalPush.commitSha,
+      pushedAt: finalPush.pushedAt,
+    });
   });
 });
