@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +11,7 @@ import * as runner from "../workflow/tsWorkflowRunner.js";
 import * as mirrors from "../workflow/workflowFile.js";
 import * as scanner from "./scan.js";
 import { readFlowFile, writeFlowFile } from "./files.js";
+import { buildVisualVerifyEnv, runProjectVisualVerify } from "../uiReview/visualVerify.js";
 
 const projectPath = ".flow/project.json";
 const botPath = ".flow/bots/review.json";
@@ -603,5 +605,168 @@ describe("visualVerifyCommand config, trust guardrails, env injection and auto-c
     });
     expect(sensitive.project.configSync).toBe("error");
     expect(sensitive.warning).toBeTruthy();
+  });
+
+  it("supports phase=before/after and skipMount without creating a premature gallery, and pairs before+after into compare", async () => {
+    const TINY_WEBP_B64 = "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA";
+    const scriptPath = join(repo, "phase-capture-fixture.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        `const png = Buffer.from(${JSON.stringify(TINY_PNG_B64)}, "base64");`,
+        `const webp = Buffer.from(${JSON.stringify(TINY_WEBP_B64)}, "base64");`,
+        'const outDir = process.env.FLOW_VISUAL_DIR;',
+        'const phase = process.env.FLOW_VISUAL_PHASE || "manual";',
+        'mkdirSync(outDir, { recursive: true });',
+        'if (phase === "before") {',
+        '  writeFileSync(join(outDir, "home-before.png"), png);',
+        '} else if (phase === "after") {',
+        '  writeFileSync(join(outDir, "home-after.webp"), webp);',
+        '} else {',
+        '  writeFileSync(join(outDir, "home.png"), png);',
+        '}',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const { project, mainWorktree } = await run({ type: "project.import", repoPath: repo });
+    await run({
+      type: "project.update",
+      projectId: project.id,
+      visualVerifyCommand: "node phase-capture-fixture.mjs",
+    });
+    const { ticket } = await run({
+      type: "ticket.create",
+      projectId: project.id,
+      title: "双阶段对比采图验证",
+      priority: "P1",
+      useCase: "改前拍基线不提前挂载，改后拍效果图自动配对 compare",
+      acceptance: ["生成 compare 对比项"],
+    });
+
+    // 1. buildVisualVerifyEnv injects FLOW_VISUAL_PHASE only for valid before/after phases
+    const envBefore = buildVisualVerifyEnv({
+      project,
+      ticket,
+      worktree: mainWorktree,
+      visualDirRel: `.flow/visual-review/${ticket.id}`,
+      visualDirAbs: join(repo, ".flow", "visual-review", ticket.id),
+      phase: "before",
+      baseEnv: {},
+    });
+    expect(envBefore.FLOW_VISUAL_PHASE).toBe("before");
+    const envAfter = buildVisualVerifyEnv({
+      project,
+      ticket,
+      worktree: mainWorktree,
+      visualDirRel: `.flow/visual-review/${ticket.id}`,
+      visualDirAbs: join(repo, ".flow", "visual-review", ticket.id),
+      phase: "after",
+      baseEnv: {},
+    });
+    expect(envAfter.FLOW_VISUAL_PHASE).toBe("after");
+    const envPlain = buildVisualVerifyEnv({
+      project,
+      ticket,
+      worktree: mainWorktree,
+      visualDirRel: `.flow/visual-review/${ticket.id}`,
+      visualDirAbs: join(repo, ".flow", "visual-review", ticket.id),
+      baseEnv: {},
+    });
+    expect(envPlain.FLOW_VISUAL_PHASE).toBeUndefined();
+
+    // 2. phase=before writes baseline file on disk without mounting a premature isolated gallery
+    const beforeRes = await runProjectVisualVerify(
+      server.store,
+      {
+        type: "uiReview.visualVerify.run",
+        projectId: project.id,
+        ticketId: ticket.id,
+        worktreeId: mainWorktree.id,
+      },
+      { phase: "before" },
+    );
+    expect(beforeRes.ok).toBe(true);
+    expect(beforeRes.capturedCount).toBe(0);
+    expect(beforeRes.createdItems).toEqual([]);
+    expect(existsSync(join(repo, ".flow", "visual-review", ticket.id, "home-before.png"))).toBe(true);
+    expect(server.store.getSnapshot().uiReviewItems.filter(item => item.ticketId === ticket.id)).toEqual([]);
+
+    // 3. Explicit skipMount=true on phase=after writes after file without mounting yet
+    const afterSkippedRes = await runProjectVisualVerify(
+      server.store,
+      {
+        type: "uiReview.visualVerify.run",
+        projectId: project.id,
+        ticketId: ticket.id,
+        worktreeId: mainWorktree.id,
+      },
+      { phase: "after", skipMount: true },
+    );
+    expect(afterSkippedRes.ok).toBe(true);
+    expect(afterSkippedRes.capturedCount).toBe(0);
+    expect(existsSync(join(repo, ".flow", "visual-review", ticket.id, "home-after.webp"))).toBe(true);
+    expect(server.store.getSnapshot().uiReviewItems.filter(item => item.ticketId === ticket.id)).toEqual([]);
+
+    // 4. phase=after (default skipMount=false) pairs before + after into a single compare item with no stray gallery
+    const afterRes = await runProjectVisualVerify(
+      server.store,
+      {
+        type: "uiReview.visualVerify.run",
+        projectId: project.id,
+        ticketId: ticket.id,
+        worktreeId: mainWorktree.id,
+      },
+      { phase: "after" },
+    );
+    expect(afterRes.ok).toBe(true);
+    expect(afterRes.capturedCount).toBe(2);
+    expect(afterRes.createdItems).toHaveLength(1);
+    const reviews = server.store.getSnapshot().uiReviewItems.filter(item => item.ticketId === ticket.id);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0].kind).toBe("compare");
+    expect(reviews[0].before?.name).toBe("home-before.png");
+    expect(reviews[0].after?.name).toBe("home-after.webp");
+    expect(reviews[0].frames.map(f => ({ label: f.label, sourcePath: f.sourcePath }))).toEqual([
+      { label: "Before", sourcePath: `.flow/visual-review/${ticket.id}/home-before.png` },
+      { label: "After", sourcePath: `.flow/visual-review/${ticket.id}/home-after.webp` },
+    ]);
+  });
+
+  it("reads valid FLOW_VISUAL_PHASE as default suffix in scripts/visual-capture.mjs unless --suffix is passed", () => {
+    const captureUrl = new URL("../../../../scripts/visual-capture.mjs", import.meta.url).href;
+    const raw = execFileSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        [
+          `import { parseCaptureArgs, buildOutputFilename } from ${JSON.stringify(captureUrl)};`,
+          `const cwd = ${JSON.stringify(repo)};`,
+          `const cases = [`,
+          `  { name: "before", opts: parseCaptureArgs([], { FLOW_VISUAL_PHASE: "before" }, cwd) },`,
+          `  { name: "after", opts: parseCaptureArgs([], { FLOW_VISUAL_PHASE: " AFTER " }, cwd) },`,
+          `  { name: "invalid", opts: parseCaptureArgs([], { FLOW_VISUAL_PHASE: "invalid-phase" }, cwd) },`,
+          `  { name: "override", opts: parseCaptureArgs(["--suffix=custom"], { FLOW_VISUAL_PHASE: "before" }, cwd) },`,
+          `  { name: "cleared", opts: parseCaptureArgs(["--suffix="], { FLOW_VISUAL_PHASE: "before" }, cwd) },`,
+          `];`,
+          `console.log(JSON.stringify(cases.map(c => ({`,
+          `  name: c.name,`,
+          `  suffix: c.opts.suffix,`,
+          `  file: buildOutputFilename("home", c.opts.suffix, new Set()),`,
+          `}))));`,
+        ].join("\n"),
+      ],
+      { encoding: "utf8", windowsHide: true },
+    );
+    expect(JSON.parse(raw)).toEqual([
+      { name: "before", suffix: "before", file: "home-before.png" },
+      { name: "after", suffix: "after", file: "home-after.png" },
+      { name: "invalid", suffix: "", file: "home.png" },
+      { name: "override", suffix: "custom", file: "home-custom.png" },
+      { name: "cleared", suffix: "", file: "home.png" },
+    ]);
   });
 });

@@ -51,7 +51,7 @@ export function printUsage() {
     "  --route=<spec>             Add a single route (repeatable)",
     "  --out=<dir>                Output directory (default: $FLOW_VISUAL_DIR or .flow/visual-review/<ticket>)",
     "  --ticket=<id>              Ticket ID used for default output dir (default: $FLOW_TICKET_ID or manual)",
-    "  --suffix=<name>            Optional filename suffix, e.g. before or after (<stem>-after.png)",
+    "  --suffix=<name>            Optional filename suffix, e.g. before or after (default: $FLOW_VISUAL_SUFFIX or $FLOW_VISUAL_PHASE)",
     "  --viewport=<WxH>           Viewport size (default: 1440x900)",
     "  --wait-ms=<ms>             Extra wait after page load (default: 600)",
     "  --selector=<css>           Optional CSS selector to wait for before capturing",
@@ -97,14 +97,20 @@ export function parseViewport(raw) {
   };
 }
 
+export function parseVisualPhase(raw) {
+  const normalized = String(raw || "").trim().toLowerCase();
+  return normalized === "before" || normalized === "after" ? normalized : "";
+}
+
 export function parseCaptureArgs(argv = process.argv.slice(2), env = process.env, cwd = process.cwd()) {
+  const envSuffix = env.FLOW_VISUAL_SUFFIX?.trim() || parseVisualPhase(env.FLOW_VISUAL_PHASE);
   const opts = {
     help: false,
     url: env.FLOW_VISUAL_URL?.trim() || "",
     routes: [],
     outDir: env.FLOW_VISUAL_DIR?.trim() || "",
     ticketId: env.FLOW_TICKET_ID?.trim() || "manual",
-    suffix: env.FLOW_VISUAL_SUFFIX?.trim() || "",
+    suffix: envSuffix,
     viewport: parseViewport(env.FLOW_VISUAL_VIEWPORT || "1440x900"),
     waitMs: Math.max(0, Number(env.FLOW_VISUAL_WAIT_MS ?? 600) || 600),
     selector: env.FLOW_VISUAL_SELECTOR?.trim() || "",
