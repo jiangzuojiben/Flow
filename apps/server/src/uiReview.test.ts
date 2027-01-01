@@ -8,6 +8,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import type { ChatImage, UiReviewItemRecord, WsServerMessage } from "@flow/shared";
 import { createFlowServer, type FlowServerHandle } from "./server.js";
+import { autoCaptureTicketVisualReview } from "./uiReview/artifacts.js";
+import { ensureVisualReviewGitExclude } from "./tickets/ticketService.js";
 
 const png: ChatImage = {
   mime: "image/png", name: "截图.png",
@@ -797,5 +799,213 @@ describe("local UI reviews", () => {
     const unchangedIdx = fullIsoScan.artifacts.findIndex(a => a.relativePath === "demo/builtin.webp");
     expect(unchangedIdx).toBe(fullIsoScan.artifacts.length - 1);
     expect(fullIsoScan.artifacts[unchangedIdx].changedInWorktree).toBe(false);
+  });
+
+  it("auto-captures .flow/visual-review/<ticketId>/ and current-round session images with Before/After pairing, gallery grouping, cross-ticket isolation, and idempotency", async () => {
+    const run = server.executeCommand;
+    const repoPath = mkdtempSync(join(root, "auto-capture-repo-"));
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
+      cwd,
+      encoding: "utf8",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Flow Test",
+        GIT_AUTHOR_EMAIL: "test@flow.local",
+        GIT_COMMITTER_NAME: "Flow Test",
+        GIT_COMMITTER_EMAIL: "test@flow.local",
+      },
+    });
+
+    git(repoPath, "init", "-b", "main");
+    writeFileSync(join(repoPath, "README.md"), "# auto capture\n");
+    git(repoPath, "add", ".");
+    git(repoPath, "commit", "-m", "init");
+
+    const imported = await run({ type: "project.import", repoPath });
+    const pid = imported.project.id;
+    const mainWt = imported.mainWorktree;
+
+    const { ticket: ticketA } = await run({
+      type: "ticket.create",
+      projectId: pid,
+      title: "弹窗视觉改造",
+      priority: "P0",
+      useCase: "自动挂载视觉验收图",
+      acceptance: ["自动配对对比图与画廊"],
+    });
+    const { ticket: ticketB } = await run({
+      type: "ticket.create",
+      projectId: pid,
+      epicId: ticketA.epicId,
+      title: "另一张子单",
+      priority: "P1",
+      useCase: "隔离不同子单的截图目录",
+      acceptance: ["不串图"],
+    });
+
+    // Populate .flow/visual-review/<ticketA>/ and <ticketB>/ and exclude it in .git/info/exclude
+    const dirA = join(repoPath, ".flow", "visual-review", ticketA.id);
+    const dirANested = join(dirA, "modal");
+    const dirB = join(repoPath, ".flow", "visual-review", ticketB.id);
+    mkdirSync(dirANested, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    mkdirSync(join(repoPath, "shots"), { recursive: true });
+
+    writeFileSync(join(dirA, "header-before.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(dirA, "header-after.webp"), Buffer.from(webp.base64, "base64"));
+    writeFileSync(join(dirANested, "login-before.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(dirANested, "login-after.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(dirA, "overview.jpg"), jpegBytes);
+    writeFileSync(join(dirA, "lonely-before.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(dirA, "corrupt.png"), "not-a-valid-png");
+    writeFileSync(join(dirB, "other-ticket.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(repoPath, "shots", "old-round.png"), Buffer.from(png.base64, "base64"));
+    writeFileSync(join(repoPath, "shots", "session-viewed.png"), Buffer.from(png.base64, "base64"));
+
+    ensureVisualReviewGitExclude(repoPath);
+    expect(git(repoPath, "status", "--porcelain")).not.toContain(".flow/visual-review");
+
+    // Manual scan must still discover .flow/visual-review/<ticketA.id>/ even when git-excluded
+    const manualScan = await run({
+      type: "uiReview.artifacts.scan",
+      projectId: pid,
+      worktreeId: mainWt.id,
+      ticketId: ticketA.id,
+    });
+    const manualPaths = manualScan.artifacts.map(a => a.relativePath).filter(Boolean);
+    expect(manualPaths).toContain(`.flow/visual-review/${ticketA.id}/header-before.png`);
+    expect(manualPaths).toContain(`.flow/visual-review/${ticketA.id}/header-after.webp`);
+    expect(manualPaths).not.toContain(`.flow/visual-review/${ticketB.id}/other-ticket.png`);
+
+    // Create session with one prior-round message and one current-round message
+    const sessionId = "sess-auto-capture";
+    const priorMsgId = "msg-prior";
+    const currentMsgId = "msg-current";
+    const now = new Date().toISOString();
+    server.store.insertAgentSession({
+      id: sessionId,
+      projectId: pid,
+      worktreeId: mainWt.id,
+      title: "自动挂载测试",
+      providerId: "codex",
+      surface: "chat",
+      policy: "worktree_write",
+      status: "idle",
+      createdAt: now,
+      updatedAt: now,
+    });
+    server.store.insertSessionMessage(
+      {
+        id: priorMsgId,
+        sessionId,
+        role: "assistant",
+        source: "chat",
+        content: "历史消息图片 `shots/old-round.png`",
+        toolEvents: [],
+        status: "completed",
+        createdAt: now,
+      },
+      [png],
+    );
+    server.store.insertSessionMessage(
+      {
+        id: currentMsgId,
+        sessionId,
+        role: "assistant",
+        source: "chat",
+        content: `已核对截图 \`.flow/visual-review/${ticketB.id}/other-ticket.png\` 与 \`shots/session-viewed.png\``,
+        toolEvents: [
+          {
+            id: "tool-view",
+            name: "read_file",
+            summary: "查看截图",
+            status: "done",
+            files: [{ path: "shots/session-viewed.png", action: "read" }],
+          },
+        ],
+        status: "completed",
+        createdAt: now,
+      },
+      [webp],
+    );
+
+    const priorMessageIds = new Set([priorMsgId]);
+    const first = await autoCaptureTicketVisualReview(server.store, {
+      projectId: pid,
+      ticketId: ticketA.id,
+      worktreeId: mainWt.id,
+      sessionId,
+      priorMessageIds,
+    });
+
+    expect(first.createdItems).toHaveLength(3); // 2 compare items + 1 gallery item
+    expect(first.updatedItems).toHaveLength(0);
+    expect(first.capturedCount).toBe(8); // 2*2 compare + 4 gallery
+    expect(first.skippedCount).toBe(0);
+
+    const ticketAReviews = items().filter(r => r.ticketId === ticketA.id);
+    const compares = ticketAReviews.filter(r => r.kind === "compare");
+    const galleries = ticketAReviews.filter(r => r.kind === "gallery");
+    expect(compares).toHaveLength(2);
+    expect(galleries).toHaveLength(1);
+
+    const headerCompare = compares.find(c => c.frames[0]?.sourcePath?.endsWith("/header-before.png"));
+    expect(headerCompare).toBeDefined();
+    expect(headerCompare!.before?.name).toBe("header-before.png");
+    expect(headerCompare!.after?.name).toBe("header-after.webp");
+    expect(await read(headerCompare!, headerCompare!.before!.id)).toEqual({
+      image: { ...png, name: "header-before.png" },
+    });
+    expect(await read(headerCompare!, headerCompare!.after!.id)).toEqual({
+      image: { ...webp, name: "header-after.webp" },
+    });
+
+    const modalCompare = compares.find(c => c.frames[0]?.sourcePath?.endsWith("/modal/login-before.png"));
+    expect(modalCompare).toBeDefined();
+    expect(modalCompare!.frames[1]?.sourcePath).toBe(`.flow/visual-review/${ticketA.id}/modal/login-after.png`);
+
+    const gallerySources = galleries[0].frames.map(f => f.sourcePath);
+    expect(gallerySources).toEqual([
+      `.flow/visual-review/${ticketA.id}/lonely-before.png`,
+      `.flow/visual-review/${ticketA.id}/overview.jpg`,
+      "shots/session-viewed.png",
+      `session://${sessionId}/${currentMsgId}#0`,
+    ]);
+    expect(gallerySources.some(s => s?.includes("other-ticket.png"))).toBe(false);
+    expect(gallerySources.some(s => s?.includes("old-round.png"))).toBe(false);
+    expect(gallerySources.some(s => s?.includes(priorMsgId))).toBe(false);
+    expect(gallerySources.some(s => s?.includes("corrupt.png"))).toBe(false);
+
+    // Idempotency: re-running must not duplicate any compare or gallery item/frame
+    const second = await autoCaptureTicketVisualReview(server.store, {
+      projectId: pid,
+      ticketId: ticketA.id,
+      worktreeId: mainWt.id,
+      sessionId,
+      priorMessageIds,
+    });
+    expect(second.createdItems).toEqual([]);
+    expect(second.updatedItems).toEqual([]);
+    expect(second.capturedCount).toBe(0);
+    expect(second.skippedCount).toBe(8);
+    expect(items().filter(r => r.ticketId === ticketA.id)).toHaveLength(3);
+
+    // Incremental capture: adding one new image appends to the existing gallery item only
+    writeFileSync(join(dirA, "extra-state.png"), Buffer.from(png.base64, "base64"));
+    const third = await autoCaptureTicketVisualReview(server.store, {
+      projectId: pid,
+      ticketId: ticketA.id,
+      worktreeId: mainWt.id,
+      sessionId,
+      priorMessageIds,
+    });
+    expect(third.createdItems).toEqual([]);
+    expect(third.updatedItems).toHaveLength(1);
+    expect(third.capturedCount).toBe(1);
+    expect(third.skippedCount).toBe(8);
+    const updatedGallery = items().find(r => r.id === galleries[0].id);
+    expect(updatedGallery?.frames).toHaveLength(5);
+    expect(updatedGallery?.frames.at(-1)?.sourcePath).toBe(`.flow/visual-review/${ticketA.id}/extra-state.png`);
   });
 });

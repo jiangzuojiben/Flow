@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   botsForProject,
@@ -31,6 +31,7 @@ import {
   requiredPerson, strings, ticketCommentBody, ticketCommentKind, ticketKind, ticketTags, validateDependencies, validateTicket,
 } from "./ticketData.js";
 import { metadata, prepareAttachments } from "./attachments.js";
+import { VISUAL_REVIEW_ROOT_DIR } from "../uiReview/artifacts.js";
 
 type Command<T extends FlowCommand["type"]> = Extract<FlowCommand, { type: T }>;
 
@@ -76,6 +77,53 @@ function resolveWorktreeGitDir(wtPath: string, hint?: string): string | undefine
     return undefined;
   }
   return undefined;
+}
+
+function resolveWorktreeCommonGitDir(wtPath: string, hint?: string): string | undefined {
+  const gitDir = resolveWorktreeGitDir(wtPath, hint);
+  if (!gitDir) return undefined;
+  const commonDirFile = join(gitDir, "commondir");
+  if (existsSync(commonDirFile)) {
+    try {
+      const rel = readFileSync(commonDirFile, "utf8").trim();
+      if (rel) {
+        const resolved = resolve(gitDir, rel);
+        if (existsSync(resolved)) return resolved;
+      }
+    } catch {
+      // Fall back to gitDir
+    }
+  }
+  return gitDir;
+}
+
+const VISUAL_REVIEW_GIT_EXCLUDE_RULE = `/${VISUAL_REVIEW_ROOT_DIR}/`;
+
+export function ensureVisualReviewGitExclude(wtPath: string, gitDirHint?: string): void {
+  const commonDir = resolveWorktreeCommonGitDir(wtPath, gitDirHint);
+  if (!commonDir) return;
+  try {
+    const infoDir = join(commonDir, "info");
+    mkdirSync(infoDir, { recursive: true });
+    const excludePath = join(infoDir, "exclude");
+    const existing = existsSync(excludePath) ? readFileSync(excludePath, "utf8") : "";
+    const lines = existing.split(/\r?\n/).map(line => line.trim());
+    if (
+      lines.includes(VISUAL_REVIEW_GIT_EXCLUDE_RULE) ||
+      lines.includes(`${VISUAL_REVIEW_ROOT_DIR}/`) ||
+      lines.includes(VISUAL_REVIEW_ROOT_DIR)
+    ) {
+      return;
+    }
+    const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+    writeFileSync(
+      excludePath,
+      `${existing}${prefix}# Flow visual review temporary artifacts\n${VISUAL_REVIEW_GIT_EXCLUDE_RULE}\n`,
+      "utf8",
+    );
+  } catch {
+    // Non-fatal: commitAutoTicket also excludes the pathspec explicitly when present.
+  }
 }
 
 function assertNoGitOperation(wt: WorktreeRecord, gitDir?: string): void {
@@ -1143,6 +1191,9 @@ export class TicketService {
     }
     const gitDir = resolveWorktreeGitDir(wt.path);
     assertNoGitOperation(wt, gitDir);
+    if (existsSync(join(wt.path, VISUAL_REVIEW_ROOT_DIR))) {
+      ensureVisualReviewGitExclude(wt.path, gitDir);
+    }
     const checkout = await this.worktrees.deliveryCheckout(wt);
     if (checkout.gitDir && checkout.gitDir !== gitDir) {
       assertNoGitOperation(wt, checkout.gitDir);
@@ -1158,6 +1209,10 @@ export class TicketService {
     signal: AbortSignal,
     options?: { allowCompleted?: boolean },
   ) {
+    const hasVisualReviewDir = existsSync(join(wt.path, VISUAL_REVIEW_ROOT_DIR));
+    if (hasVisualReviewDir) {
+      ensureVisualReviewGitExclude(wt.path);
+    }
     const before = await this.checkAutoCheckout(wt, ticket);
     signal.throwIfAborted();
     const statusValid = options?.allowCompleted
@@ -1173,6 +1228,16 @@ export class TicketService {
     const title = ticket.title.replace(/\s+/g, " ").trim();
     await runGit(wt.path, ["add", "-A"]);
     signal.throwIfAborted();
+    if (hasVisualReviewDir) {
+      await runGit(wt.path, ["reset", "-q", "HEAD", "--", VISUAL_REVIEW_ROOT_DIR]).catch(() => {});
+      signal.throwIfAborted();
+      const staged = (await runGit(wt.path, ["diff", "--cached", "--name-only"])).stdout.trim();
+      if (!staged) {
+        const cleanAfter = await this.worktrees.deliveryCheckout(wt);
+        if (cleanAfter.dirty) throw new Error(`${ticket.id} 提交后工作树仍有改动，请先核对。`);
+        return head;
+      }
+    }
     await runGit(wt.path, ["commit", "-m", `feat(${ticket.id}): ${title}`]);
     const after = await this.worktrees.deliveryCheckout(wt);
     if (after.dirty || after.head === head) throw new Error(`${ticket.id} 提交后工作树仍有改动，请先核对。`);

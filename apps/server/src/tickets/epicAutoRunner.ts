@@ -28,8 +28,62 @@ import {
   summarizeVerifyFailure,
   TicketVerifyService,
 } from "./ticketVerifyService.js";
+import {
+  autoCaptureTicketVisualReview,
+  VISUAL_REVIEW_ROOT_DIR,
+  visualReviewDirForTicket,
+} from "../uiReview/artifacts.js";
 
 export { cleanVerifyOutput, formatVerifyFailureLog, summarizeVerifyFailure };
+
+const VISUAL_FILE_EXTENSION_RE =
+  /\.(?:tsx|jsx|css|scss|sass|less|html|htm|vue|svelte|astro|tscn|tres|gd|shader|gdshader|glsl|hlsl|wgsl|frag|vert|uxml|uss|xaml|qml|qss|svg)$/i;
+const VISUAL_TITLE_CN_RE =
+  /(?:界面|样式|渲染|表格|弹窗|视觉|视图|布局|页面|画廊|面板|交互|组件|菜单|侧边栏|工具栏|导航|卡片|图标|配色|主题|动画|贴图|着色器|截图|效果图|对比图|看板|抽屉|对话框)/;
+const VISUAL_TITLE_EN_RE =
+  /(?:^|[^a-z0-9])(?:ui|ux|hud|css|modal|dialog|drawer|layout|theme|shader|canvas|visual|screenshot|frontend|webview)(?=$|[^a-z0-9])/i;
+const VISUAL_TAG_RE = /^(?:ui|ux|visual|frontend|css|界面|视觉|样式|渲染|前端)$/i;
+
+export function isVisualTicketPath(filePath: string): boolean {
+  const trimmed = filePath.trim().replaceAll("\\", "/");
+  return Boolean(trimmed) && VISUAL_FILE_EXTENSION_RE.test(trimmed);
+}
+
+export function isVisualReviewTicket(
+  ticket: Pick<TeamTicketRecord, "title" | "uiVerify" | "targetPaths" | "tags">,
+  changedPaths?: Iterable<string>,
+): boolean {
+  if (ticket.uiVerify) return true;
+  if (ticket.targetPaths?.some(p => isVisualTicketPath(p))) return true;
+  if (changedPaths) {
+    for (const p of changedPaths) {
+      if (isVisualTicketPath(p)) return true;
+    }
+  }
+  const title = ticket.title?.trim() ?? "";
+  if (title && (VISUAL_TITLE_CN_RE.test(title) || VISUAL_TITLE_EN_RE.test(title))) {
+    return true;
+  }
+  if (ticket.tags?.some(tag => VISUAL_TAG_RE.test(tag.trim()))) {
+    return true;
+  }
+  return false;
+}
+
+export function buildVisualReviewPromptBlock(ticketId: string): string {
+  let dir: string;
+  try {
+    dir = `${visualReviewDirForTicket(ticketId)}/`;
+  } catch {
+    dir = `${VISUAL_REVIEW_ROOT_DIR}/${ticketId.trim()}/`;
+  }
+  return [
+    "视觉验收留图与看图自检要求：",
+    `- 本单涉及视觉/UI/渲染改动，请将真实运行效果图（PNG/JPEG/WebP）保存到工作区临时目录 \`${dir}\`（该目录在自动提交时会自动排除，不会污染 Git 仓库，交单前会自动采集并挂载到本单的视觉验收面板）。`,
+    "- 如需展示改动前后对比，请按同名成对命名 `<场景名>-before.png` 与 `<场景名>-after.png`（自动配对为 Before/After 对比项）；其余效果图按清晰场景名保存即可（自动归入多图画廊）。",
+    "- 保存截图后请务必自行看图核对，确认布局、文字、控件与渲染内容无重叠、无裁切、无错位或异常空白后再结束本轮。",
+  ].join("\n");
+}
 
 function epicKey(projectId: string, epicId: string): string {
   return `${projectId}:${epicId}`;
@@ -455,8 +509,9 @@ export class EpicAutoRunner {
     ticket: TeamTicketRecord;
     epicWt: WorktreeRecord;
     windowsCodexSandboxed?: boolean;
+    changedPaths?: Iterable<string>;
   }): Promise<string> {
-    const { project, epic, ticket, epicWt, windowsCodexSandboxed } = params;
+    const { project, epic, ticket, epicWt, windowsCodexSandboxed, changedPaths } = params;
     const attachmentBlock = await this.readTextAttachments(project.id, ticket);
     const lines: string[] = [
       `[${ticket.id} · ${ticket.priority}] ${ticket.title}`,
@@ -476,6 +531,9 @@ export class EpicAutoRunner {
     if (ticket.uiVerify?.baselineNote?.trim()) {
       lines.push(`对比重点：${ticket.uiVerify.baselineNote.trim()}`);
     }
+    if (isVisualReviewTicket(ticket, changedPaths)) {
+      lines.push("", buildVisualReviewPromptBlock(ticket.id));
+    }
     lines.push(
       "",
       `当前处于母单 ${epic.id} 共享隔离工作树${project.isGitRepo ? `（分支 ${epicWt.branch}）` : ""}自动接力连跑模式：前序子单的改动已保存在当前工作树中，请直接在此基础上完成本单范围内的最小实现与自检。严禁执行 git commit、git push 或切换分支，保持改动留在工作树中供后续子单接力及最终统一总验收。`
@@ -492,14 +550,18 @@ export class EpicAutoRunner {
     ticket: TeamTicketRecord;
     epicWt: WorktreeRecord;
     windowsCodexSandboxed?: boolean;
+    changedPaths?: Iterable<string>;
   }): string {
-    const { project, epic, ticket, epicWt, windowsCodexSandboxed } = params;
+    const { project, epic, ticket, epicWt, windowsCodexSandboxed, changedPaths } = params;
     const lines: string[] = [
       `[${ticket.id}] 上次执行因中断已停止，请继续完成本单。`,
       `请先核对当前工作树${project.isGitRepo ? `（分支 ${epicWt.branch}）` : ""}已有改动与进度，避免重复劳动，在此基础上完成剩余实现与自检。`,
     ];
     if (ticket.verifyCommand?.trim()) {
       lines.push(`验收命令：${ticket.verifyCommand.trim()}`);
+    }
+    if (isVisualReviewTicket(ticket, changedPaths)) {
+      lines.push("", buildVisualReviewPromptBlock(ticket.id));
     }
     lines.push(
       `严禁执行 git commit、git push 或切换分支，保持改动留在母单 ${epic.id} 共享隔离工作树中供后续子单接力及最终统一总验收。`
@@ -932,20 +994,41 @@ export class EpicAutoRunner {
         });
 
         let finishedSession: AgentSessionRecord | undefined;
+        let priorMessageIds: Set<string> | undefined;
         if (alreadyRunning) {
           finishedSession = await this.sessions.waitForTurnIdle(session.id, signal);
         } else {
           const priorMessages = reusableSession ? this.sessions.listMessages(session.id) : [];
+          priorMessageIds = new Set<string>();
+          for (const msg of priorMessages) {
+            if (typeof msg.id === "string" && msg.id) priorMessageIds.add(msg.id);
+          }
+          let changedPaths: string[] | undefined;
+          if (checkout?.dirty && project.isGitRepo && typeof this.worktrees.listDirtyFiles === "function") {
+            try {
+              changedPaths = await this.worktrees.listDirtyFiles(epicWt.path);
+            } catch {
+              // Ignore git status failures when probing changed paths for prompt hints
+            }
+          }
           const priorAssistant = [...priorMessages].reverse().find(m => m.role === "assistant");
           const prompt =
             reusableSession && priorMessages.length > 0 && priorAssistant?.status === "aborted"
-              ? this.buildResumePrompt({ project, epic, ticket: claimedTicket, epicWt, windowsCodexSandboxed })
+              ? this.buildResumePrompt({
+                  project,
+                  epic,
+                  ticket: claimedTicket,
+                  epicWt,
+                  windowsCodexSandboxed,
+                  changedPaths,
+                })
               : await this.buildTicketPrompt({
                   project,
                   epic,
                   ticket: claimedTicket,
                   epicWt,
                   windowsCodexSandboxed,
+                  changedPaths,
                 });
 
           if (signal.aborted || this.closing) {
@@ -1058,6 +1141,19 @@ export class EpicAutoRunner {
             }
           }
         }
+
+        try {
+          await autoCaptureTicketVisualReview(this.store, {
+            projectId,
+            ticketId: freshTicket.id,
+            worktreeId: epicWt.id,
+            sessionId: session.id,
+            priorMessageIds,
+          });
+        } catch (err) {
+          console.warn(`自动采集 ${freshTicket.id} 视觉验收图失败，已忽略并继续交单`, err);
+        }
+        signal.throwIfAborted();
 
         let verifiedHead: string | undefined;
         if (checkout) {

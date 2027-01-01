@@ -1,18 +1,21 @@
 import { execFile } from "node:child_process";
 import { lstat, open, readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, join, posix } from "node:path";
 import { promisify } from "node:util";
 import type {
   ChatImage,
   FlowCommand,
   FlowCommandResultMap,
   UiReviewArtifactCandidate,
+  UiReviewCaptureSource,
   UiReviewFrameInput,
+  UiReviewItemRecord,
   UiReviewKind,
   WorktreeRecord,
 } from "@flow/shared";
 import {
   FlowSqliteStore,
+  UI_REVIEW_MAX_GALLERY_BYTES,
   UI_REVIEW_MAX_GALLERY_FRAMES,
   UI_REVIEW_MAX_IMAGE_BYTES,
 } from "../db/sqliteStore.js";
@@ -20,6 +23,28 @@ import { workspacePath } from "../git/workspacePath.js";
 import { mimeFromImageExtension, validateImageMagic } from "../sessions/chatImages.js";
 
 const exec = promisify(execFile);
+
+export const VISUAL_REVIEW_ROOT_DIR = ".flow/visual-review";
+const SAFE_TICKET_DIR_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const BEFORE_AFTER_FILE_RE = /^(.+)-(before|after)\.(?:png|jpe?g|webp)$/i;
+const BARE_BEFORE_AFTER_FILE_RE = /^(before|after)\.(?:png|jpe?g|webp)$/i;
+
+export function visualReviewDirForTicket(ticketId: string): string {
+  const trimmed = ticketId.trim();
+  if (!SAFE_TICKET_DIR_SEGMENT_RE.test(trimmed) || trimmed.includes("..")) {
+    throw new Error(`无效的单号目录名称：${ticketId}`);
+  }
+  return `${VISUAL_REVIEW_ROOT_DIR}/${trimmed}`;
+}
+
+function safeVisualReviewDirForTicket(ticketId?: string): string | undefined {
+  if (!ticketId) return undefined;
+  try {
+    return visualReviewDirForTicket(ticketId);
+  } catch {
+    return undefined;
+  }
+}
 
 const SKIPPED_DIRS = new Set([
   ".git",
@@ -299,7 +324,7 @@ export async function scanUiReviewArtifacts(
     }
   }
 
-  async function walk(relDir: string, depth: number): Promise<void> {
+  async function walk(relDir: string, depth: number, forceChanged = false): Promise<void> {
     if (depth > MAX_WALK_DEPTH || visited >= MAX_WALK_ENTRIES) {
       walkTruncated = true;
       return;
@@ -321,7 +346,7 @@ export async function scanUiReviewArtifacts(
       if (entry.isDirectory()) {
         if (SKIPPED_DIRS.has(entry.name)) continue;
         const nextRel = relDir ? `${relDir}/${entry.name}` : entry.name;
-        await walk(nextRel, depth + 1);
+        await walk(nextRel, depth + 1, forceChanged);
         continue;
       }
       if (!entry.isFile()) continue;
@@ -339,7 +364,7 @@ export async function scanUiReviewArtifacts(
           mime,
           sizeBytes: stat.size,
           modifiedAt: stat.mtime.toISOString(),
-          changedInWorktree: changedPaths.has(relPath),
+          changedInWorktree: forceChanged || changedPaths.has(relPath),
           tooLarge: stat.size > UI_REVIEW_MAX_IMAGE_BYTES,
         });
       } catch {
@@ -350,6 +375,13 @@ export async function scanUiReviewArtifacts(
 
   if (scanFullWorkspace) {
     await walk("", 0);
+  } else {
+    const visualReviewScanDir = cmd.ticketId
+      ? safeVisualReviewDirForTicket(cmd.ticketId)
+      : VISUAL_REVIEW_ROOT_DIR;
+    if (visualReviewScanDir) {
+      await walk(visualReviewScanDir, 0, true);
+    }
   }
   for (const relPath of changedPaths) {
     await addWorkspaceCandidate(relPath, true);
@@ -586,4 +618,360 @@ export async function captureUiReviewArtifacts(
     frames: capturedFrames,
   });
   return { item, capturedCount: capturedFrames.length };
+}
+
+function parseBeforeAfterFilename(relativePath: string): {
+  dir: string;
+  stem: string;
+  side: "before" | "after";
+} | undefined {
+  const norm = normalizeRelativePath(relativePath);
+  const name = basename(norm);
+  const dir = posix.dirname(norm);
+  const normalizedDir = dir === "." ? "" : dir;
+  const matched = BEFORE_AFTER_FILE_RE.exec(name);
+  if (matched) {
+    const stem = matched[1].trim();
+    if (stem) {
+      return {
+        dir: normalizedDir,
+        stem,
+        side: matched[2].toLowerCase() as "before" | "after",
+      };
+    }
+  }
+  const bare = BARE_BEFORE_AFTER_FILE_RE.exec(name);
+  if (bare) {
+    return {
+      dir: normalizedDir,
+      stem: "",
+      side: bare[1].toLowerCase() as "before" | "after",
+    };
+  }
+  return undefined;
+}
+
+export interface AutoCaptureTicketVisualReviewParams {
+  projectId: string;
+  ticketId: string;
+  worktreeId?: string;
+  sessionId?: string;
+  /** Optional message IDs already present before the current turn started. */
+  priorMessageIds?: ReadonlySet<string>;
+}
+
+export interface AutoCaptureTicketVisualReviewResult {
+  worktreeId: string;
+  createdItems: UiReviewItemRecord[];
+  updatedItems: UiReviewItemRecord[];
+  capturedCount: number;
+  skippedCount: number;
+}
+
+interface VerifiedWorkspaceArtifact {
+  relativePath: string;
+  sizeBytes: number;
+}
+
+interface VerifiedGalleryCandidate {
+  sourcePath: string;
+  sizeBytes: number;
+  captureSource: UiReviewCaptureSource;
+}
+
+export async function autoCaptureTicketVisualReview(
+  store: FlowSqliteStore,
+  params: AutoCaptureTicketVisualReviewParams
+): Promise<AutoCaptureTicketVisualReviewResult> {
+  const { projectId, ticketId } = params;
+  const project = store.getProject(projectId);
+  if (!project) throw new Error("找不到该项目");
+  const ticket = store.getTicketSummary(projectId, ticketId);
+  if (!ticket) throw new Error("当前项目中找不到该单子");
+
+  const resolvedSessionId = params.sessionId ?? ticket.sessionId;
+  const session = resolvedSessionId ? store.getAgentSession(resolvedSessionId) : undefined;
+  const activeSession = session && session.projectId === projectId ? session : undefined;
+  const wt = resolveWorktree(store, projectId, params.worktreeId, ticket.worktreeId, activeSession?.worktreeId);
+
+  const ticketVisualDir = safeVisualReviewDirForTicket(ticketId);
+  const ticketVisualPrefix = ticketVisualDir ? `${ticketVisualDir}/` : undefined;
+  const rootVisualPrefix = `${VISUAL_REVIEW_ROOT_DIR}/`;
+
+  const workspaceRelPaths = new Set<string>();
+  let visited = 0;
+
+  async function walkVisualDir(relDir: string, depth: number): Promise<void> {
+    if (depth > MAX_WALK_DEPTH || visited >= MAX_WALK_ENTRIES) return;
+    let entries;
+    try {
+      entries = await readdir(join(wt.path, relDir), { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      visited++;
+      if (visited > MAX_WALK_ENTRIES) return;
+      if (entry.isSymbolicLink() || /^\.git$/i.test(entry.name)) continue;
+      const nextRel = `${relDir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (SKIPPED_DIRS.has(entry.name)) continue;
+        await walkVisualDir(nextRel, depth + 1);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!mimeFromImageExtension(entry.name)) continue;
+      workspaceRelPaths.add(normalizeRelativePath(nextRel));
+    }
+  }
+
+  if (ticketVisualDir) {
+    await walkVisualDir(ticketVisualDir, 0);
+  }
+
+  const sessionImages: VerifiedGalleryCandidate[] = [];
+  if (activeSession) {
+    const messages = store.listSessionMessages(activeSession.id);
+    const currentMessages = params.priorMessageIds
+      ? messages.filter(m => !params.priorMessageIds!.has(m.id))
+      : messages;
+    const currentMessageIds = new Set(currentMessages.map(m => m.id));
+
+    for (const msg of currentMessages) {
+      const refs = new Set<string>();
+      for (const tool of msg.toolEvents ?? []) {
+        for (const file of tool.files ?? []) {
+          if (mimeFromImageExtension(file.path)) {
+            const norm = normalizeRelativePath(file.path);
+            if (norm) refs.add(norm);
+          }
+        }
+        extractImagePathsFromText(tool.outputPreview, refs);
+      }
+      extractImagePathsFromText(msg.content, refs);
+      for (const rel of refs) {
+        if (!rel || rel.startsWith("/") || rel.includes("..")) continue;
+        // Isolate .flow/visual-review/<otherTicketId>/ from this ticket
+        if (rel.startsWith(rootVisualPrefix) && (!ticketVisualPrefix || !rel.startsWith(ticketVisualPrefix))) {
+          continue;
+        }
+        workspaceRelPaths.add(rel);
+      }
+    }
+
+    for (const img of store.listSessionImageMeta(activeSession.id)) {
+      if (params.priorMessageIds && !currentMessageIds.has(img.messageId)) continue;
+      if (img.sizeBytes <= 0 || img.sizeBytes > UI_REVIEW_MAX_IMAGE_BYTES) continue;
+      const sourcePath = `session://${img.sessionId}/${img.messageId}#${img.imageIndex}`;
+      sessionImages.push({
+        sourcePath,
+        sizeBytes: img.sizeBytes,
+        captureSource: {
+          sessionImage: {
+            sessionId: img.sessionId,
+            messageId: img.messageId,
+            imageIndex: img.imageIndex,
+          },
+        },
+      });
+    }
+  }
+
+  // Validate workspace files up front so a single corrupt or oversized image never blocks valid ones.
+  const verifiedWorkspace: VerifiedWorkspaceArtifact[] = [];
+  for (const relPath of [...workspaceRelPaths].sort((a, b) => a.localeCompare(b))) {
+    try {
+      const { image, normalizedPath } = await readSafeWorkspaceImage(wt.path, relPath);
+      verifiedWorkspace.push({
+        relativePath: normalizedPath,
+        sizeBytes: Buffer.from(image.base64, "base64").length,
+      });
+    } catch {
+      // Skip invalid, missing, symlinked, or oversized files gracefully
+    }
+  }
+
+  if (verifiedWorkspace.length === 0 && sessionImages.length === 0) {
+    return {
+      worktreeId: wt.id,
+      createdItems: [],
+      updatedItems: [],
+      capturedCount: 0,
+      skippedCount: 0,
+    };
+  }
+
+  const existingTicketReviews = store
+    .getSnapshot()
+    .uiReviewItems.filter(item => item.projectId === projectId && item.ticketId === ticketId && !item.isDemo);
+  const existingSourcePaths = new Set<string>();
+  const existingComparePairs = new Set<string>();
+  for (const item of existingTicketReviews) {
+    for (const frame of item.frames) {
+      if (frame.sourcePath) {
+        existingSourcePaths.add(normalizeRelativePath(frame.sourcePath));
+      }
+    }
+    if (item.kind === "compare" && item.frames.length >= 2) {
+      const b = item.frames[0]?.sourcePath ? normalizeRelativePath(item.frames[0].sourcePath) : "";
+      const a = item.frames[1]?.sourcePath ? normalizeRelativePath(item.frames[1].sourcePath) : "";
+      if (b && a) existingComparePairs.add(`${b}\0${a}`);
+    }
+  }
+
+  // Pair matching *-before.* and *-after.* files within the same directory.
+  const pairGroups = new Map<
+    string,
+    { stem: string; before: VerifiedWorkspaceArtifact[]; after: VerifiedWorkspaceArtifact[] }
+  >();
+  for (const file of verifiedWorkspace) {
+    const parsed = parseBeforeAfterFilename(file.relativePath);
+    if (!parsed) continue;
+    const key = `${parsed.dir.toLowerCase()}::${parsed.stem.toLowerCase()}`;
+    let group = pairGroups.get(key);
+    if (!group) {
+      group = { stem: parsed.stem, before: [], after: [] };
+      pairGroups.set(key, group);
+    }
+    group[parsed.side].push(file);
+  }
+
+  const pairedPaths = new Set<string>();
+  const pairs: Array<{ stem: string; before: VerifiedWorkspaceArtifact; after: VerifiedWorkspaceArtifact }> = [];
+  for (const group of pairGroups.values()) {
+    if (group.before.length > 0 && group.after.length > 0) {
+      const before = group.before[0];
+      const after = group.after[0];
+      pairedPaths.add(before.relativePath);
+      pairedPaths.add(after.relativePath);
+      pairs.push({ stem: group.stem, before, after });
+    }
+  }
+
+  const createdItems: UiReviewItemRecord[] = [];
+  const updatedItems: UiReviewItemRecord[] = [];
+  let capturedCount = 0;
+  let skippedCount = 0;
+
+  for (const pair of pairs) {
+    const pairKey = `${pair.before.relativePath}\0${pair.after.relativePath}`;
+    if (
+      existingComparePairs.has(pairKey) ||
+      (existingSourcePaths.has(pair.before.relativePath) && existingSourcePaths.has(pair.after.relativePath))
+    ) {
+      skippedCount += 2;
+      continue;
+    }
+    const compareTitle = pair.stem
+      ? `${ticket.title} · ${pair.stem} 对比`.slice(0, 200)
+      : `${ticket.title} · Before/After 对比`.slice(0, 200);
+    const result = await captureUiReviewArtifacts(store, {
+      type: "uiReview.capture",
+      projectId,
+      worktreeId: wt.id,
+      ticketId,
+      kind: "compare",
+      title: compareTitle,
+      sources: [
+        { relativePath: pair.before.relativePath, label: "Before" },
+        { relativePath: pair.after.relativePath, label: "After" },
+      ],
+    });
+    createdItems.push(result.item);
+    capturedCount += result.capturedCount;
+    existingComparePairs.add(pairKey);
+    existingSourcePaths.add(pair.before.relativePath);
+    existingSourcePaths.add(pair.after.relativePath);
+  }
+
+  // Remaining workspace files (unpaired) + session embedded images go into gallery items.
+  const galleryCandidates: VerifiedGalleryCandidate[] = [];
+  for (const file of verifiedWorkspace) {
+    if (pairedPaths.has(file.relativePath)) continue;
+    galleryCandidates.push({
+      sourcePath: file.relativePath,
+      sizeBytes: file.sizeBytes,
+      captureSource: { relativePath: file.relativePath },
+    });
+  }
+  galleryCandidates.push(...sessionImages);
+
+  const pendingGallery: VerifiedGalleryCandidate[] = [];
+  for (const candidate of galleryCandidates) {
+    const key = normalizeRelativePath(candidate.sourcePath);
+    if (existingSourcePaths.has(key)) {
+      skippedCount += 1;
+      continue;
+    }
+    existingSourcePaths.add(key);
+    pendingGallery.push(candidate);
+  }
+
+  if (pendingGallery.length > 0) {
+    const existingGallery = existingTicketReviews.find(item => item.kind === "gallery");
+    let offset = 0;
+
+    if (existingGallery) {
+      let remainingFrames = UI_REVIEW_MAX_GALLERY_FRAMES - existingGallery.frames.length;
+      let remainingBytes =
+        UI_REVIEW_MAX_GALLERY_BYTES - existingGallery.frames.reduce((sum, f) => sum + f.sizeBytes, 0);
+      const appendBatch: UiReviewCaptureSource[] = [];
+      while (offset < pendingGallery.length && remainingFrames > 0) {
+        const next = pendingGallery[offset];
+        if (next.sizeBytes > remainingBytes) break;
+        appendBatch.push(next.captureSource);
+        remainingFrames -= 1;
+        remainingBytes -= next.sizeBytes;
+        offset += 1;
+      }
+      if (appendBatch.length > 0) {
+        const result = await captureUiReviewArtifacts(store, {
+          type: "uiReview.capture",
+          projectId,
+          worktreeId: wt.id,
+          ticketId,
+          itemId: existingGallery.id,
+          sources: appendBatch,
+        });
+        updatedItems.push(result.item);
+        capturedCount += result.capturedCount;
+      }
+    }
+
+    let galleryBatchIndex = 0;
+    while (offset < pendingGallery.length) {
+      const batch: UiReviewCaptureSource[] = [];
+      let batchBytes = 0;
+      while (offset < pendingGallery.length && batch.length < UI_REVIEW_MAX_GALLERY_FRAMES) {
+        const next = pendingGallery[offset];
+        if (batch.length > 0 && batchBytes + next.sizeBytes > UI_REVIEW_MAX_GALLERY_BYTES) break;
+        batch.push(next.captureSource);
+        batchBytes += next.sizeBytes;
+        offset += 1;
+      }
+      galleryBatchIndex += 1;
+      const suffix = galleryBatchIndex > 1 ? ` (${galleryBatchIndex})` : "";
+      const galleryTitle = `${ticket.title} · 视觉验收${suffix}`.slice(0, 200);
+      const result = await captureUiReviewArtifacts(store, {
+        type: "uiReview.capture",
+        projectId,
+        worktreeId: wt.id,
+        ticketId,
+        kind: "gallery",
+        title: galleryTitle,
+        sources: batch,
+      });
+      createdItems.push(result.item);
+      capturedCount += result.capturedCount;
+    }
+  }
+
+  return {
+    worktreeId: wt.id,
+    createdItems,
+    updatedItems,
+    capturedCount,
+    skippedCount,
+  };
 }

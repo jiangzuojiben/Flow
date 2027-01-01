@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -23,8 +23,10 @@ import { GitWorktreeManager } from "../git/worktreeManager.js";
 import { createFlowServer } from "../server.js";
 import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions/agentSessionService.js";
 import {
+  buildVisualReviewPromptBlock,
   EpicAutoRunner,
   formatVerifyFailureLog,
+  isVisualReviewTicket,
   isWindowsCodexSandboxed,
   summarizeVerifyFailure,
 } from "./epicAutoRunner.js";
@@ -766,4 +768,433 @@ describe("semantic branch and workspace naming", () => {
       rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
   }, 45_000);
+});
+
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a+QAAAAASUVORK5CYII=",
+  "base64",
+);
+const TINY_WEBP = Buffer.from(
+  "UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA",
+  "base64",
+);
+
+describe("visual review prompt injection, git exclusion, and auto-mounting", () => {
+  it("recognizes visual/UI tickets across uiVerify, file extensions, and titles while skipping pure backend tickets", () => {
+    expect(
+      isVisualReviewTicket({
+        title: "重构接口",
+        uiVerify: { mode: "diff_panel", baselineNote: "对比结果" },
+      }),
+    ).toBe(true);
+
+    for (const extPath of [
+      "apps/web/src/App.tsx",
+      "apps/web/src/styles/panel.css",
+      "public/index.html",
+      "src/views/Board.vue",
+      "src/components/Card.svelte",
+      "scenes/main.tscn",
+      "scripts/player.gd",
+      "shaders/water.shader",
+    ]) {
+      expect(isVisualReviewTicket({ title: "常规任务", targetPaths: [extPath] })).toBe(true);
+      expect(isVisualReviewTicket({ title: "常规任务" }, [extPath])).toBe(true);
+    }
+
+    for (const title of [
+      "优化 UI 布局",
+      "修复登录界面错位",
+      "调整主题样式",
+      "改进场景渲染效果",
+      "新增数据表格列宽拖拽",
+      "修复设置弹窗裁切",
+    ]) {
+      expect(isVisualReviewTicket({ title })).toBe(true);
+    }
+
+    expect(
+      isVisualReviewTicket({
+        title: "重构服务端鉴权与数据库索引",
+        targetPaths: ["apps/server/src/auth/token.ts", "apps/server/src/db/sqliteStore.ts"],
+      }),
+    ).toBe(false);
+
+    const block = buildVisualReviewPromptBlock("E-25-T1");
+    expect(block).toContain(".flow/visual-review/E-25-T1/");
+    expect(block).toContain("自行看图核对");
+    expect(block).toContain("无重叠");
+    expect(block).toContain("无裁切");
+  });
+
+  it("injects visual prompt only for visual tickets, excludes .flow/visual-review/ from Git commits, and auto-mounts compare and gallery items", async () => {
+    const root = mkdtempSync(join(tmpdir(), "flow-visual-autorun-"));
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    gitExec(repoDir, "init", "-b", "main");
+    writeFileSync(join(repoDir, "README.md"), "# demo\n");
+    gitExec(repoDir, "add", "-A");
+    gitExec(
+      repoDir,
+      "-c", "user.name=Flow Test",
+      "-c", "user.email=test@flow.local",
+      "-c", "commit.gpgSign=false",
+      "-c", "core.hooksPath=" + join(root, "no-hooks"),
+      "commit", "-m", "initial",
+    );
+    gitExec(repoDir, "config", "user.name", "Flow Test");
+    gitExec(repoDir, "config", "user.email", "test@flow.local");
+    gitExec(repoDir, "config", "commit.gpgSign", "false");
+    const head = gitExec(repoDir, "rev-parse", "HEAD");
+
+    const store = new FlowSqliteStore(":memory:");
+    const worktrees = new GitWorktreeManager(join(root, "trees"));
+    const now = new Date().toISOString();
+    const projectId = "proj-visual-auto";
+    const project: ProjectRecord = {
+      id: projectId,
+      name: "VisualAutoDemo",
+      repoPath: repoDir,
+      defaultBranch: "main",
+      isGitRepo: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const mainWt: WorktreeRecord = {
+      id: "wt-main",
+      projectId,
+      name: "main",
+      branch: "main",
+      path: repoDir,
+      baseRef: "main",
+      baseCommit: head,
+      isMainCheckout: true,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.upsertProjectWithMainWorktree(project, mainWt);
+    store.teamHub = {
+      paired: false,
+      connected: false,
+      self: { id: "local", name: "local", handle: "local", online: true, lastSeenAt: now },
+      members: [],
+    };
+
+    let memData: TicketData = { epics: [], tickets: [] };
+    const memRepo: TicketRepository = {
+      load: async () => structuredClone(memData),
+      save: async (_project, _before, after) => {
+        memData = structuredClone(after);
+      },
+      sync: async () => ({ data: structuredClone(memData), remoteSynced: false, note: "mem" }),
+    };
+
+    const promptsByTicket = new Map<string, string>();
+    let sessionSeq = 0;
+    const sessions = {
+      createSession: async (input: { worktreeId: string; title: string }) => {
+        const id = `sess-${++sessionSeq}`;
+        const ts = new Date().toISOString();
+        store.insertAgentSession({
+          id,
+          projectId,
+          worktreeId: input.worktreeId,
+          title: input.title,
+          providerId: "mock",
+          surface: "chat",
+          policy: "worktree_write",
+          status: "idle",
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        return { session: store.getAgentSession(id)! };
+      },
+      sendMessage: async (sessionId: string, prompt: string) => {
+        const sess = store.getAgentSession(sessionId)!;
+        const wt = store.getWorktree(sess.worktreeId)!;
+        const match = /^\[(E-\d+-T\d+)/.exec(prompt);
+        const ticketId = match?.[1] ?? "unknown";
+        promptsByTicket.set(ticketId, prompt);
+        const ts = new Date().toISOString();
+        store.insertSessionMessage({
+          id: `user-${sessionId}`,
+          sessionId,
+          role: "user",
+          source: "chat",
+          content: prompt,
+          toolEvents: [],
+          status: "completed",
+          createdAt: ts,
+        });
+        if (ticketId === "E-01-T1") {
+          mkdirSync(join(wt.path, "src"), { recursive: true });
+          writeFileSync(join(wt.path, "src", "Modal.tsx"), "export const Modal = () => <div/>;\n");
+          const visualDir = join(wt.path, ".flow", "visual-review", ticketId);
+          mkdirSync(visualDir, { recursive: true });
+          writeFileSync(join(visualDir, "dialog-before.png"), TINY_PNG);
+          writeFileSync(join(visualDir, "dialog-after.webp"), TINY_WEBP);
+          writeFileSync(join(visualDir, "mobile-view.png"), TINY_PNG);
+        } else if (ticketId === "E-01-T2") {
+          mkdirSync(join(wt.path, "src"), { recursive: true });
+          writeFileSync(join(wt.path, "src", "auth.ts"), "export const checkAuth = () => true;\n");
+        }
+        store.insertSessionMessage({
+          id: `assistant-${sessionId}`,
+          sessionId,
+          role: "assistant",
+          source: "chat",
+          content: `已完成 ${ticketId}`,
+          toolEvents: [],
+          status: "completed",
+          createdAt: ts,
+        });
+      },
+      waitForTurnIdle: async (sessionId: string) => store.getAgentSession(sessionId),
+      listMessages: (sessionId: string) => store.listSessionMessages(sessionId),
+      abortTurn: () => false,
+      isTurnRunning: () => false,
+    } as unknown as AgentSessionService;
+    const adapters = {
+      settings: { settings: DEFAULT_AGENTS, agents: [] },
+    } as unknown as AgentAdapterRegistry;
+    const tickets = new TicketService(store, memRepo, worktrees, sessions, adapters);
+    const runner = new EpicAutoRunner(
+      store,
+      tickets,
+      worktrees,
+      sessions,
+      adapters,
+      { onStateChanged: () => {} },
+      {
+        maxVerifyRetries: 0,
+        delivery: {
+          getPolicy: () => ({ autoLand: false, mode: "squash", cleanupWorktree: false }),
+          finishAutoRun: async ({ run, policy }) => ({
+            projectId: run.projectId,
+            epicId: run.epicId,
+            policy,
+            status: "ready",
+            conflictFiles: [],
+          }),
+        },
+      },
+    );
+
+    try {
+      const published = await tickets.publishSplit({
+        type: "ticket.split.publish",
+        projectId,
+        epicTitle: "视觉闭环自动连跑",
+        epicSummary: "验证视觉单留图、排除提交与自动挂载",
+        tickets: [
+          {
+            tempKey: "T1",
+            title: "优化弹窗布局样式",
+            priority: "P0",
+            useCase: "修复弹窗小屏裁切",
+            targetPaths: ["src/Modal.tsx"],
+            uiVerify: { mode: "diff_panel", baselineNote: "检查按钮与文字无重叠" },
+            dependsOn: [],
+            acceptance: ["无重叠无裁切"],
+          },
+          {
+            tempKey: "T2",
+            title: "补充后端鉴权逻辑",
+            priority: "P1",
+            useCase: "校验 token 有效期",
+            targetPaths: ["src/auth.ts"],
+            dependsOn: ["T1"],
+            acceptance: ["单测通过"],
+          },
+        ],
+      });
+
+      runner.start({ projectId, epicId: published.epic.id });
+      await vi.waitFor(
+        () => {
+          const current = runner.list().find(r => r.epicId === published.epic.id);
+          expect(current?.status).not.toBe("running");
+        },
+        { timeout: 30_000, interval: 20 },
+      );
+
+      const finalRun = runner.list().find(r => r.epicId === published.epic.id);
+      expect(finalRun?.status).toBe("completed");
+      expect(finalRun?.completedTicketIds).toEqual(["E-01-T1", "E-01-T2"]);
+
+      // Prompt injection: visual ticket gets instructions, pure backend ticket does not
+      const t1Prompt = promptsByTicket.get("E-01-T1") ?? "";
+      const t2Prompt = promptsByTicket.get("E-01-T2") ?? "";
+      expect(t1Prompt).toContain(".flow/visual-review/E-01-T1/");
+      expect(t1Prompt).toContain("自行看图核对");
+      expect(t1Prompt).toContain("无重叠");
+      expect(t1Prompt).toContain("无裁切");
+      expect(t2Prompt).not.toContain(".flow/visual-review/");
+
+      // Git isolation: business files committed, .flow/visual-review/ excluded, tree clean
+      const epicWt = store.getWorktree(finalRun!.worktreeId!)!;
+      const committedFiles = gitExec(epicWt.path, "ls-tree", "-r", "--name-only", "HEAD").split(/\r?\n/);
+      expect(committedFiles).toContain("src/Modal.tsx");
+      expect(committedFiles).toContain("src/auth.ts");
+      expect(committedFiles.some(f => f.includes(".flow/visual-review"))).toBe(false);
+      expect(gitExec(epicWt.path, "status", "--porcelain")).toBe("");
+      expect(existsSync(join(epicWt.path, ".flow", "visual-review", "E-01-T1", "dialog-before.png"))).toBe(true);
+
+      // Auto-mounted UI reviews for E-01-T1 (1 compare + 1 gallery) and none for E-01-T2
+      const snap = store.getSnapshot();
+      const t1Reviews = snap.uiReviewItems.filter(item => item.ticketId === "E-01-T1");
+      const compareItem = t1Reviews.find(item => item.kind === "compare");
+      const galleryItem = t1Reviews.find(item => item.kind === "gallery");
+      expect(t1Reviews).toHaveLength(2);
+      expect(compareItem?.before?.name).toBe("dialog-before.png");
+      expect(compareItem?.after?.name).toBe("dialog-after.webp");
+      expect(compareItem?.frames.map(f => f.sourcePath)).toEqual([
+        ".flow/visual-review/E-01-T1/dialog-before.png",
+        ".flow/visual-review/E-01-T1/dialog-after.webp",
+      ]);
+      expect(galleryItem?.frames).toHaveLength(1);
+      expect(galleryItem?.frames[0]).toMatchObject({
+        name: "mobile-view.png",
+        sourcePath: ".flow/visual-review/E-01-T1/mobile-view.png",
+      });
+      expect(snap.uiReviewItems.filter(item => item.ticketId === "E-01-T2")).toEqual([]);
+    } finally {
+      await runner.close();
+      store.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 45_000);
+
+  it("commitAutoTicket excludes .flow/visual-review/ (including force-staged files) without breaking business commits or dirty checks", async () => {
+    const root = mkdtempSync(join(tmpdir(), "flow-commit-exclude-"));
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    gitExec(repoDir, "init", "-b", "main");
+    writeFileSync(join(repoDir, "README.md"), "# demo\n");
+    gitExec(repoDir, "add", "-A");
+    gitExec(
+      repoDir,
+      "-c", "user.name=Flow Test",
+      "-c", "user.email=test@flow.local",
+      "-c", "commit.gpgSign=false",
+      "-c", "core.hooksPath=" + join(root, "no-hooks"),
+      "commit", "-m", "initial",
+    );
+    gitExec(repoDir, "config", "user.name", "Flow Test");
+    gitExec(repoDir, "config", "user.email", "test@flow.local");
+    gitExec(repoDir, "config", "commit.gpgSign", "false");
+    const mainHead = gitExec(repoDir, "rev-parse", "HEAD");
+
+    const store = new FlowSqliteStore(":memory:");
+    const worktrees = new GitWorktreeManager(join(root, "trees"));
+    const now = new Date().toISOString();
+    const projectId = "proj-commit-exclude";
+    const project: ProjectRecord = {
+      id: projectId,
+      name: "CommitExcludeDemo",
+      repoPath: repoDir,
+      defaultBranch: "main",
+      isGitRepo: true,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const mainWt: WorktreeRecord = {
+      id: "wt-main",
+      projectId,
+      name: "main",
+      branch: "main",
+      path: repoDir,
+      baseRef: "main",
+      baseCommit: mainHead,
+      isMainCheckout: true,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.upsertProjectWithMainWorktree(project, mainWt);
+
+    const isoWt = await worktrees.createIsolatedWorktree({
+      project,
+      name: "feature/E-25",
+      branchSlug: "feature-e-25",
+      parentWorktreeId: mainWt.id,
+      baseRef: "main",
+    });
+    store.insertWorktree(isoWt);
+
+    const ticket = {
+      id: "E-25-T1",
+      epicId: "E-25",
+      projectId,
+      title: "隔离视觉截图提交",
+      priority: "P0" as const,
+      status: "in_progress" as const,
+      useCase: "提交业务代码同时排除截图目录",
+      dependsOn: [],
+      acceptance: [{ id: "a1", text: "排除临时目录", checked: false }],
+      worktreeId: isoWt.id,
+      branch: isoWt.branch,
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.replaceTickets(
+      projectId,
+      [{ id: "E-25", projectId, title: "视觉验收", summary: "test", createdBy: "local", createdAt: now, updatedAt: now }],
+      [ticket],
+      "test.setup",
+    );
+
+    const memRepo: TicketRepository = {
+      load: async () => ({ epics: [], tickets: [] }),
+      save: async () => {},
+      sync: async () => ({ data: { epics: [], tickets: [] }, remoteSynced: false, note: "mem" }),
+    };
+    const tickets = new TicketService(
+      store,
+      memRepo,
+      worktrees,
+      {} as unknown as AgentSessionService,
+      { settings: { settings: DEFAULT_AGENTS, agents: [] } } as unknown as AgentAdapterRegistry,
+    );
+
+    try {
+      const visualDir = join(isoWt.path, ".flow", "visual-review", ticket.id);
+      mkdirSync(visualDir, { recursive: true });
+      writeFileSync(join(visualDir, "only-shot.png"), TINY_PNG);
+
+      // 1. Only screenshots exist -> returns original head without committing or failing
+      const unchangedHead = await tickets.commitAutoTicket(
+        isoWt,
+        ticket,
+        isoWt.baseCommit,
+        new AbortController().signal,
+      );
+      expect(unchangedHead).toBe(isoWt.baseCommit);
+      expect(gitExec(isoWt.path, "rev-parse", "HEAD")).toBe(isoWt.baseCommit);
+      expect((await worktrees.deliveryCheckout(isoWt)).dirty).toBe(false);
+
+      // 2. Business file + force-staged screenshot -> commits business file only, unstages/excludes screenshot
+      mkdirSync(join(isoWt.path, "src"), { recursive: true });
+      writeFileSync(join(isoWt.path, "src", "feature.ts"), "export const ok = true;\n");
+      writeFileSync(join(visualDir, "forced-shot.png"), TINY_WEBP);
+      gitExec(isoWt.path, "add", "-f", ".flow/visual-review/E-25-T1/forced-shot.png");
+
+      const nextHead = await tickets.commitAutoTicket(
+        isoWt,
+        ticket,
+        isoWt.baseCommit,
+        new AbortController().signal,
+      );
+      expect(nextHead).not.toBe(isoWt.baseCommit);
+      const treeFiles = gitExec(isoWt.path, "ls-tree", "-r", "--name-only", nextHead).split(/\r?\n/);
+      expect(treeFiles).toContain("src/feature.ts");
+      expect(treeFiles.some(f => f.includes(".flow/visual-review"))).toBe(false);
+      expect((await worktrees.deliveryCheckout(isoWt)).dirty).toBe(false);
+      expect(existsSync(join(visualDir, "forced-shot.png"))).toBe(true);
+    } finally {
+      store.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 30_000);
 });
