@@ -14,6 +14,7 @@ export interface WorktreeSetup {
 export interface ProjectConfig {
   memoryRules?: string[];
   defaultVerifyCommand?: string;
+  visualVerifyCommand?: string;
   worktreeSetup?: WorktreeSetup;
 }
 
@@ -21,6 +22,7 @@ export interface ProjectConfig {
 export interface ProjectConfigPatch {
   memoryRules?: string[];
   defaultVerifyCommand?: string | null;
+  visualVerifyCommand?: string | null;
   worktreeSetup?: WorktreeSetup | null;
   configSync?: ProjectConfigSyncState;
   gitDeliveryPolicy?: ProjectGitDeliveryPolicy | null;

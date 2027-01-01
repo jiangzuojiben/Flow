@@ -1,0 +1,3 @@
+{
+  "visualVerifyCommand": "node scripts/visual-capture.mjs"
+}

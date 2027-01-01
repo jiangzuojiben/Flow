@@ -196,5 +196,6 @@ export const methodSummary: Record<Method, string> = {
   "uiReview.artifacts.scan": "扫描工作区与会话中的候选评审截图",
   "uiReview.artifact.read": "读取工作区或会话中的候选截图内容",
   "uiReview.capture": "将工作区或会话截图采集为视觉评审项",
+  "uiReview.visualVerify.run": "执行项目视觉采集命令并将输出截图自动入库到单子视觉评审",
   "uiReview.seedDemo": "写入界面评审示例",
 };

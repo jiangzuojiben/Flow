@@ -70,12 +70,17 @@ describe("project space files", () => {
 
   it("round-trips only portable fields, including nested DAG config", () => {
     const record = { memoryRules: ["Use cents"], repoPath: "C:\\Users\\local", configSync: "synced",
+      visualVerifyCommand: "node scripts/visual-capture.mjs",
       worktreeSetup: { commands: ["npm ci"], trusted: true } };
     writeFlowFile(repo, project, { kind: "project", config: record });
     writeFlowFile(repo, botPath, { kind: "bot", bot });
     writeFlowFile(repo, dagPath, dag("shell_verify", { command: "npm test", trusted: true, arbitrary: "local" }));
     const fromDisk = (path: string) => JSON.parse(readFileSync(join(repo, path), "utf8"));
-    expect(fromDisk(project)).toEqual({ memoryRules: ["Use cents"], worktreeSetup: { commands: ["npm ci"] } });
+    expect(fromDisk(project)).toEqual({
+      memoryRules: ["Use cents"],
+      visualVerifyCommand: "node scripts/visual-capture.mjs",
+      worktreeSetup: { commands: ["npm ci"] },
+    });
     expect(fromDisk(botPath)).toEqual({
       name: "Review", role: "reviewer", providerId: "mock", model: "test",
       policy: "plan_readonly", systemPrompt: "Review totals", memoryRules: ["Use cents"],
@@ -192,7 +197,8 @@ describe("static .flow scan", () => {
     vi.stubEnv("FLOW_SCAN_TEST", "untouched");
     const command = "node -e \"require('fs').writeFileSync('executed','yes')\"";
     writeFlowFile(repo, project, { kind: "project", config: {
-      defaultVerifyCommand: command, worktreeSetup: { commands: [" ", "npm ci"] },
+      defaultVerifyCommand: command, visualVerifyCommand: "node scripts/visual-capture.mjs",
+      worktreeSetup: { commands: [" ", "npm ci"] },
     } });
     writeFlowFile(repo, botPath, { kind: "bot", bot });
     writeFlowFile(repo, tsPath, ts("process.env.FLOW_SCAN_TEST = 'ran'; throw Error('factory ran')"));
@@ -202,7 +208,7 @@ describe("static .flow scan", () => {
     const result = scanFlowFiles(repo);
     expect(result.skipped).toEqual([]);
     expect(result.files.find(file => file.kind === "project")?.executionReasons)
-      .toEqual(["defaultVerifyCommand", "worktreeSetup"]);
+      .toEqual(["defaultVerifyCommand", "visualVerifyCommand", "worktreeSetup"]);
     expect(result.files.filter(file => !file.executable).map(file => file.relativePath))
       .toEqual([botPath, ".flow/workflows/decision_gate.dag.json"]);
     expect(result.files.filter(file => file.executable)).toHaveLength(6);
@@ -212,7 +218,7 @@ describe("static .flow scan", () => {
 
   it("isolates invalid, binary and sensitive input and ignores blank commands", () => {
     writeFlowFile(repo, project, { kind: "project", config: {
-      defaultVerifyCommand: "  ", worktreeSetup: { commands: [""] },
+      defaultVerifyCommand: "  ", visualVerifyCommand: "  ", worktreeSetup: { commands: [""] },
     } });
     mkdirSync(join(repo, ".flow", "workflows"));
     mkdirSync(join(repo, ".flow", "bots"));

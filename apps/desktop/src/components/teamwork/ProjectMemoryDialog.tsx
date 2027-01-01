@@ -45,6 +45,7 @@ function ProjectMemoryEditor({ currentProject, projects, setProjectId }: {
   const [bulkMode, setBulkMode] = useState(false);
   const [bulkText, setBulkText] = useState(() => rules.join("\n"));
   const [verify, setVerify] = useState(currentProject.defaultVerifyCommand ?? "");
+  const [visualVerify, setVisualVerify] = useState(currentProject.visualVerifyCommand ?? "");
   const [commands, setCommands] = useState(currentProject.worktreeSetup?.commands ?? [""]);
   const [uploadMode, setUploadMode] = useState<GitUploadMode | "">(currentProject.gitDeliveryPolicy?.uploadMode ?? "");
   const [remoteName, setRemoteName] = useState(currentProject.gitDeliveryPolicy?.remoteName ?? "");
@@ -119,6 +120,7 @@ function ProjectMemoryEditor({ currentProject, projects, setProjectId }: {
         projectId: currentProject.id,
         memoryRules: finalRules,
         defaultVerifyCommand: verify.trim() || null,
+        visualVerifyCommand: visualVerify.trim() || null,
         worktreeSetup: setup.length ? { commands: setup } : null,
         ...(gitDeliveryPolicy !== undefined ? { gitDeliveryPolicy } : {}),
         shareConfig: share,
@@ -266,6 +268,10 @@ function ProjectMemoryEditor({ currentProject, projects, setProjectId }: {
         <label>默认验收命令
           <textarea aria-label="默认验收命令" rows={1} spellCheck={false} disabled={busy}
             placeholder="例如 npm test" value={verify} onChange={e => setVerify(e.target.value)}/>
+        </label>
+        <label>视觉采集命令（可选）
+          <textarea aria-label="视觉采集命令" rows={1} spellCheck={false} disabled={busy}
+            placeholder="例如 node scripts/visual-capture.mjs" value={visualVerify} onChange={e => setVisualVerify(e.target.value)}/>
         </label>
         <div className="project-space-row">
           <span>Worktree 初始化命令</span>

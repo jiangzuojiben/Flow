@@ -93,7 +93,7 @@ import type { FlowConfigFile, ProjectConfig, WorktreeSetup } from "./projectSpac
 
 export type FlowPreviewFile = Pick<FlowConfigFile, "relativePath" | "contentHash"> & {
   executable: boolean;
-  executionReasons: ("defaultVerifyCommand" | "worktreeSetup" | "dag" | "ts")[];
+  executionReasons: ("defaultVerifyCommand" | "visualVerifyCommand" | "worktreeSetup" | "dag" | "ts")[];
   status: "new" | "changed" | "unchanged";
   trusted: boolean;
   writeBackAllowed: boolean;
@@ -267,6 +267,7 @@ export type FlowCommand =
       name?: string;
       memoryRules?: string[];
       defaultVerifyCommand?: string | null;
+      visualVerifyCommand?: string | null;
       worktreeSetup?: WorktreeSetup | null;
       shareConfig?: boolean;
       confirmDeleteMirror?: boolean;
@@ -765,6 +766,18 @@ export type FlowCommand =
       description?: string;
       sources: UiReviewCaptureSource[];
     }
+  | {
+      type: "uiReview.visualVerify.run";
+      projectId: string;
+      ticketId: string;
+      worktreeId?: string;
+      /** Optional explicit command override; defaults to project.visualVerifyCommand. */
+      command?: string;
+      /** Optional page routes/paths injected via FLOW_VISUAL_ROUTES (comma-separated). */
+      routes?: string[];
+      /** Optional timeout in milliseconds (default 180000). */
+      timeoutMs?: number;
+    }
   /** Replace only the built-in examples in this project. */
   | { type: "uiReview.seedDemo"; projectId: string }
   | {
@@ -1147,6 +1160,25 @@ export type MainPreviewStopResult =
   | { status: "stopped"; projectId: string; restoredBranch?: string; restoredHead: string }
   | { status: "dirty"; dirtyFiles: string[]; message: string; preview: MainPreviewRecord };
 
+export interface VisualVerifyRunResult {
+  projectId: string;
+  ticketId: string;
+  worktreeId: string;
+  command: string;
+  visualDir: string;
+  ok: boolean;
+  exitCode: number;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  timedOut?: boolean;
+  truncated?: boolean;
+  createdItems: UiReviewItemRecord[];
+  updatedItems: UiReviewItemRecord[];
+  capturedCount: number;
+  skippedCount: number;
+}
+
 export type FlowCommandResultMap = IntegrationResults & DeliveryResults & PluginResults & GraphResults & {
   "desktop.request": DesktopResult;
   "team.tasks.start": { run: TaskDispatch };
@@ -1291,6 +1323,7 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & Plugin
   "uiReview.artifacts.scan": { worktreeId: string; artifacts: UiReviewArtifactCandidate[]; truncated: boolean };
   "uiReview.artifact.read": { image: ChatImage; sourcePath: string };
   "uiReview.capture": { item: UiReviewItemRecord; capturedCount: number };
+  "uiReview.visualVerify.run": VisualVerifyRunResult;
   "uiReview.seedDemo": { items: UiReviewItemRecord[] };
   "ticket.temp.create": { tempTicket: LocalTempTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.temp.update": { tempTicket: LocalTempTicketRecord };

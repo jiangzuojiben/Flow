@@ -22,6 +22,7 @@ import { FlowSqliteStore } from "../db/sqliteStore.js";
 import { GitWorktreeManager } from "../git/worktreeManager.js";
 import { createFlowServer } from "../server.js";
 import { resolveIsolatedAutoPolicy, type AgentSessionService } from "../sessions/agentSessionService.js";
+import { runCommand } from "../workflow/runCommand.js";
 import {
   buildVisualReviewPromptBlock,
   EpicAutoRunner,
@@ -1197,4 +1198,255 @@ describe("visual review prompt injection, git exclusion, and auto-mounting", () 
       rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
     }
   }, 30_000);
+
+  it("runs project visualVerifyCommand with FLOW_TICKET_ID/FLOW_VISUAL_DIR only for visual tickets and auto-mounts outputs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "flow-visual-cmd-autorun-"));
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    gitExec(repoDir, "init", "-b", "main");
+    writeFileSync(join(repoDir, "README.md"), "# demo\n");
+    writeFileSync(
+      join(repoDir, "visual-shot.mjs"),
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        `const png = Buffer.from(${JSON.stringify(TINY_PNG.toString("base64"))}, "base64");`,
+        'const dir = process.env.FLOW_VISUAL_DIR;',
+        'const ticketId = process.env.FLOW_TICKET_ID;',
+        'mkdirSync(dir, { recursive: true });',
+        'writeFileSync(join(dir, `${ticketId}-before.png`), png);',
+        'writeFileSync(join(dir, `${ticketId}-after.png`), png);',
+        'writeFileSync(join(dir, "gallery.png"), png);',
+      ].join("\n"),
+      "utf8",
+    );
+    gitExec(repoDir, "add", "-A");
+    gitExec(
+      repoDir,
+      "-c", "user.name=Flow Test",
+      "-c", "user.email=test@flow.local",
+      "-c", "commit.gpgSign=false",
+      "-c", "core.hooksPath=" + join(root, "no-hooks"),
+      "commit", "-m", "initial",
+    );
+    gitExec(repoDir, "config", "user.name", "Flow Test");
+    gitExec(repoDir, "config", "user.email", "test@flow.local");
+    gitExec(repoDir, "config", "commit.gpgSign", "false");
+    const head = gitExec(repoDir, "rev-parse", "HEAD");
+
+    const store = new FlowSqliteStore(":memory:");
+    const worktrees = new GitWorktreeManager(join(root, "trees"));
+    const now = new Date().toISOString();
+    const projectId = "proj-visual-cmd";
+    const project: ProjectRecord = {
+      id: projectId,
+      name: "VisualCmdDemo",
+      repoPath: repoDir,
+      defaultBranch: "main",
+      isGitRepo: true,
+      visualVerifyCommand: "node visual-shot.mjs",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const mainWt: WorktreeRecord = {
+      id: "wt-main",
+      projectId,
+      name: "main",
+      branch: "main",
+      path: repoDir,
+      baseRef: "main",
+      baseCommit: head,
+      isMainCheckout: true,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.upsertProjectWithMainWorktree(project, mainWt);
+    store.teamHub = {
+      paired: false,
+      connected: false,
+      self: { id: "local", name: "local", handle: "local", online: true, lastSeenAt: now },
+      members: [],
+    };
+
+    let memData: TicketData = { epics: [], tickets: [] };
+    const memRepo: TicketRepository = {
+      load: async () => structuredClone(memData),
+      save: async (_project, _before, after) => {
+        memData = structuredClone(after);
+      },
+      sync: async () => ({ data: structuredClone(memData), remoteSynced: false, note: "mem" }),
+    };
+
+    const promptsByTicket = new Map<string, string>();
+    const visualCmdInvocations: Array<{ ticketId?: string; visualDir?: string; command: string }> = [];
+    let sessionSeq = 0;
+    const sessions = {
+      createSession: async (input: { worktreeId: string; title: string }) => {
+        const id = `sess-${++sessionSeq}`;
+        const ts = new Date().toISOString();
+        store.insertAgentSession({
+          id,
+          projectId,
+          worktreeId: input.worktreeId,
+          title: input.title,
+          providerId: "mock",
+          surface: "chat",
+          policy: "worktree_write",
+          status: "idle",
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        return { session: store.getAgentSession(id)! };
+      },
+      sendMessage: async (sessionId: string, prompt: string) => {
+        const sess = store.getAgentSession(sessionId)!;
+        const wt = store.getWorktree(sess.worktreeId)!;
+        const match = /^\[(E-\d+-T\d+)/.exec(prompt);
+        const ticketId = match?.[1] ?? "unknown";
+        promptsByTicket.set(ticketId, prompt);
+        const ts = new Date().toISOString();
+        store.insertSessionMessage({
+          id: `user-${sessionId}`,
+          sessionId,
+          role: "user",
+          source: "chat",
+          content: prompt,
+          toolEvents: [],
+          status: "completed",
+          createdAt: ts,
+        });
+        mkdirSync(join(wt.path, "src"), { recursive: true });
+        if (ticketId === "E-01-T1") {
+          writeFileSync(join(wt.path, "src", "Banner.tsx"), "export const Banner = () => <header/>;\n");
+        } else {
+          writeFileSync(join(wt.path, "src", "worker.ts"), "export const runWorker = () => 1;\n");
+        }
+        store.insertSessionMessage({
+          id: `assistant-${sessionId}`,
+          sessionId,
+          role: "assistant",
+          source: "chat",
+          content: `已完成 ${ticketId}`,
+          toolEvents: [],
+          status: "completed",
+          createdAt: ts,
+        });
+      },
+      waitForTurnIdle: async (sessionId: string) => store.getAgentSession(sessionId),
+      listMessages: (sessionId: string) => store.listSessionMessages(sessionId),
+      abortTurn: () => false,
+      isTurnRunning: () => false,
+    } as unknown as AgentSessionService;
+
+    const adapters = {
+      settings: { settings: DEFAULT_AGENTS, agents: [] },
+    } as unknown as AgentAdapterRegistry;
+    const tickets = new TicketService(store, memRepo, worktrees, sessions, adapters);
+    const runner = new EpicAutoRunner(
+      store,
+      tickets,
+      worktrees,
+      sessions,
+      adapters,
+      { onStateChanged: () => {} },
+      {
+        maxVerifyRetries: 0,
+        runVerifyCommand: async (cwd, command, signal, timeoutMs, options) => {
+          visualCmdInvocations.push({
+            ticketId: options?.env?.FLOW_TICKET_ID,
+            visualDir: options?.env?.FLOW_VISUAL_DIR,
+            command,
+          });
+          return await runCommand(cwd, command, signal, timeoutMs, options);
+        },
+        delivery: {
+          getPolicy: () => ({ autoLand: false, mode: "squash", cleanupWorktree: false }),
+          finishAutoRun: async ({ run, policy }) => ({
+            projectId: run.projectId,
+            epicId: run.epicId,
+            policy,
+            status: "ready",
+            conflictFiles: [],
+          }),
+        },
+      },
+    );
+
+    try {
+      const published = await tickets.publishSplit({
+        type: "ticket.split.publish",
+        projectId,
+        epicTitle: "项目级视觉采集命令连跑",
+        epicSummary: "自动执行 visualVerifyCommand 并入库",
+        tickets: [
+          {
+            tempKey: "T1",
+            title: "调整顶部导航栏布局",
+            priority: "P0",
+            useCase: "对齐顶部操作区",
+            targetPaths: ["src/Banner.tsx"],
+            dependsOn: [],
+            acceptance: ["界面居中对齐"],
+          },
+          {
+            tempKey: "T2",
+            title: "重构队列调度算法",
+            priority: "P1",
+            useCase: "优化任务调度",
+            targetPaths: ["src/worker.ts"],
+            dependsOn: ["T1"],
+            acceptance: ["单测通过"],
+          },
+        ],
+      });
+
+      runner.start({ projectId, epicId: published.epic.id });
+      await vi.waitFor(
+        () => {
+          const current = runner.list().find(r => r.epicId === published.epic.id);
+          expect(current?.status).not.toBe("running");
+        },
+        { timeout: 30_000, interval: 20 },
+      );
+
+      const finalRun = runner.list().find(r => r.epicId === published.epic.id);
+      expect(finalRun?.status).toBe("completed");
+      expect(finalRun?.completedTicketIds).toEqual(["E-01-T1", "E-01-T2"]);
+
+      // Prompt mentions configured visualVerifyCommand for visual ticket only
+      expect(promptsByTicket.get("E-01-T1")).toContain("node visual-shot.mjs");
+      expect(promptsByTicket.get("E-01-T2")).not.toContain("node visual-shot.mjs");
+
+      // Only the visual ticket invoked visualVerifyCommand
+      expect(visualCmdInvocations).toHaveLength(1);
+      expect(visualCmdInvocations[0].ticketId).toBe("E-01-T1");
+      expect(visualCmdInvocations[0].command).toBe("node visual-shot.mjs");
+      expect(visualCmdInvocations[0].visualDir?.replaceAll("\\", "/")).toMatch(/\/\.flow\/visual-review\/E-01-T1$/);
+
+      // Generated screenshots are mounted into UI Review and excluded from Git commits
+      const snap = store.getSnapshot();
+      const t1Reviews = snap.uiReviewItems.filter(item => item.ticketId === "E-01-T1");
+      expect(t1Reviews).toHaveLength(2);
+      expect(t1Reviews.find(r => r.kind === "compare")?.frames.map(f => f.sourcePath)).toEqual([
+        ".flow/visual-review/E-01-T1/E-01-T1-before.png",
+        ".flow/visual-review/E-01-T1/E-01-T1-after.png",
+      ]);
+      expect(t1Reviews.find(r => r.kind === "gallery")?.frames.map(f => f.sourcePath)).toEqual([
+        ".flow/visual-review/E-01-T1/gallery.png",
+      ]);
+      expect(snap.uiReviewItems.filter(item => item.ticketId === "E-01-T2")).toEqual([]);
+
+      const epicWt = store.getWorktree(finalRun!.worktreeId!)!;
+      const committedFiles = gitExec(epicWt.path, "ls-tree", "-r", "--name-only", "HEAD").split(/\r?\n/);
+      expect(committedFiles).toContain("src/Banner.tsx");
+      expect(committedFiles).toContain("src/worker.ts");
+      expect(committedFiles.some(f => f.includes(".flow/visual-review"))).toBe(false);
+      expect(gitExec(epicWt.path, "status", "--porcelain")).toBe("");
+    } finally {
+      await runner.close();
+      store.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 45_000);
 });

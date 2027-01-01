@@ -68,6 +68,7 @@ import { EpicDeliveryService } from "./tickets/epicDeliveryService.js";
 import { TicketVerifyService } from "./tickets/ticketVerifyService.js";
 import { HubClient } from "./hub/hubClient.js";
 import { captureUiReviewArtifacts, readUiReviewArtifact, scanUiReviewArtifacts } from "./uiReview/artifacts.js";
+import { runProjectVisualVerify } from "./uiReview/visualVerify.js";
 
 export interface FlowServerOptions {
   dataDir: string;
@@ -451,6 +452,8 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       const id = cmd.type === "session.fork" || cmd.type === "session.rewind.preview" ? store.getAgentSession(cmd.sessionId)?.worktreeId :
         cmd.type === "ticket.verify.run"
           ? (cmd.action === "cancel" ? undefined : cmd.worktreeId ?? store.getTeamTicket(cmd.projectId, cmd.ticketId)?.worktreeId) :
+        cmd.type === "uiReview.visualVerify.run"
+          ? (cmd.worktreeId ?? store.getTeamTicket(cmd.projectId, cmd.ticketId)?.worktreeId) :
         "worktreeId" in cmd ? cmd.worktreeId :
         cmd.type === "worktree.preview.refresh" || cmd.type === "worktree.preview.stop"
           ? store.listWorktreesForProject(cmd.projectId).find((w) => w.isMainCheckout)?.id :
@@ -1314,6 +1317,11 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await readUiReviewArtifact(store, cmd) as FlowCommandResultMap[C["type"]];
       case "uiReview.capture":
         return await captureUiReviewArtifacts(store, cmd) as FlowCommandResultMap[C["type"]];
+      case "uiReview.visualVerify.run":
+        return await runProjectVisualVerify(store, cmd, {
+          signal,
+          onWorktreeChanged: refreshWorktree,
+        }) as FlowCommandResultMap[C["type"]];
       case "uiReview.seedDemo":
         return { items: store.seedUiReviewDemo(cmd.projectId) } as FlowCommandResultMap[C["type"]];
       case "ticket.temp.create":

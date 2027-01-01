@@ -626,6 +626,7 @@ export class FlowSqliteStore {
       ["workflow_definitions", "graph_json", "TEXT"],
       ["projects", "memory_rules_json", "TEXT NOT NULL DEFAULT '[]'"],
       ["projects", "default_verify_command", "TEXT"],
+      ["projects", "visual_verify_command", "TEXT"],
       ["projects", "worktree_setup_json", "TEXT"],
       ["projects", "config_sync", "TEXT NOT NULL DEFAULT 'private'"],
       ["projects", "git_delivery_policy_json", "TEXT"],
@@ -927,15 +928,16 @@ export class FlowSqliteStore {
           .prepare(
             `INSERT INTO projects (
                id, name, repo_path, default_branch, is_git_repo, memory_rules_json,
-               default_verify_command, worktree_setup_json, config_sync, git_delivery_policy_json,
+               default_verify_command, visual_verify_command, worktree_setup_json, config_sync, git_delivery_policy_json,
                created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, COALESCE($rules, '[]'), ?, ?, COALESCE($sync, 'private'), $policy, ?, ?)
+             ) VALUES (?, ?, ?, ?, ?, COALESCE($rules, '[]'), ?, ?, ?, COALESCE($sync, 'private'), $policy, ?, ?)
              ON CONFLICT(repo_path) DO UPDATE SET
                name = excluded.name,
                is_git_repo = excluded.is_git_repo,
                default_branch = excluded.default_branch,
                memory_rules_json = COALESCE($rules, projects.memory_rules_json),
                default_verify_command = COALESCE(excluded.default_verify_command, projects.default_verify_command),
+               visual_verify_command = COALESCE(excluded.visual_verify_command, projects.visual_verify_command),
                worktree_setup_json = COALESCE(excluded.worktree_setup_json, projects.worktree_setup_json),
                config_sync = COALESCE($sync, projects.config_sync),
                git_delivery_policy_json = CASE WHEN $hasPolicy = 1 THEN excluded.git_delivery_policy_json ELSE projects.git_delivery_policy_json END,
@@ -954,6 +956,7 @@ export class FlowSqliteStore {
             project.defaultBranch,
             project.isGitRepo ? 1 : 0,
             project.defaultVerifyCommand?.trim() ?? null,
+            project.visualVerifyCommand?.trim() ?? null,
             project.worktreeSetup ? JSON.stringify(project.worktreeSetup) : null,
             project.createdAt,
             project.updatedAt
@@ -998,6 +1001,7 @@ export class FlowSqliteStore {
       ? [...new Set(patch.memoryRules.map(r => (typeof r === "string" ? r.trim() : "")).filter(Boolean))]
       : (current.memoryRules ?? []);
     const verify = patch.defaultVerifyCommand === undefined ? current.defaultVerifyCommand : patch.defaultVerifyCommand;
+    const visualVerify = patch.visualVerifyCommand === undefined ? current.visualVerifyCommand : patch.visualVerifyCommand;
     const setup = patch.worktreeSetup === undefined ? current.worktreeSetup : patch.worktreeSetup;
     const nextPolicy = patch.gitDeliveryPolicy === undefined
       ? current.gitDeliveryPolicy
@@ -1015,12 +1019,13 @@ export class FlowSqliteStore {
         this.db
           .prepare(
             `UPDATE projects SET name = ?, memory_rules_json = ?, default_verify_command = ?,
-             worktree_setup_json = ?, config_sync = ?, git_delivery_policy_json = ?, updated_at = ? WHERE id = ?`
+             visual_verify_command = ?, worktree_setup_json = ?, config_sync = ?, git_delivery_policy_json = ?, updated_at = ? WHERE id = ?`
           )
           .run(
             nextName,
             JSON.stringify(nextRules),
             verify?.trim() || null,
+            visualVerify?.trim() || null,
             setup ? JSON.stringify(setup) : null,
             patch.configSync ?? current.configSync ?? "private",
             nextPolicy ? JSON.stringify(nextPolicy) : null,
@@ -3627,6 +3632,7 @@ export class FlowSqliteStore {
       isGitRepo: Boolean(r.is_git_repo),
       ...(rules.length ? { memoryRules: rules } : {}),
       defaultVerifyCommand: r.default_verify_command ? String(r.default_verify_command) : undefined,
+      visualVerifyCommand: r.visual_verify_command ? String(r.visual_verify_command) : undefined,
       worktreeSetup: r.worktree_setup_json ? JSON.parse(String(r.worktree_setup_json)) : undefined,
       configSync: r.config_sync as ProjectRecord["configSync"],
       ...(gitDeliveryPolicy ? { gitDeliveryPolicy } : {}),
