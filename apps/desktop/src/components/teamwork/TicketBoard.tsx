@@ -1139,7 +1139,8 @@ export function isCompletedEpicPendingDelivery(
     if (
       liveDelivery.status === "landed" ||
       liveDelivery.status === "no_changes" ||
-      liveDelivery.status === "unavailable"
+      liveDelivery.status === "unavailable" ||
+      liveDelivery.pullRequest?.state === "MERGED"
     ) {
       return false;
     }
@@ -1164,7 +1165,8 @@ export function isCompletedEpicPendingDelivery(
     if (
       delivery.status === "landed" ||
       delivery.status === "no_changes" ||
-      delivery.status === "unavailable"
+      delivery.status === "unavailable" ||
+      delivery.pullRequest?.state === "MERGED"
     ) {
       return false;
     }

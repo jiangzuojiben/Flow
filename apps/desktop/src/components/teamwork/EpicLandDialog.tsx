@@ -467,7 +467,7 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing, onDeliv
         <span>AI 解冲突</span>
       </label>
     )}
-    {allDone && !liveTrain && (ready || canAutoResolveConflict) && !(pr && activePr) && (
+    {allDone && !liveTrain && (ready || canAutoResolveConflict) && !(pr && activePr) && activePr?.state !== "MERGED" && (
       <button type="button" className="epic-autorun-btn is-start" disabled={busy || running} onClick={showDialog}>
         {pr ? <GitPullRequest size={12}/> : canAutoResolveConflict ? <Sparkles size={12}/> : <GitMerge size={12}/>}
         {canAutoResolveConflict ? "AI 解冲突并合入" : action}
@@ -1150,7 +1150,7 @@ export function EpicLandDialog({
             <div className="epic-land-force-archive" role="region" aria-label="确认远端 PR 已合入并强制归档清理">
               <p className="epic-land-warning">
                 确认强制归档清理：仅移除 Flow 托管隔离工作树及本地分支 <code>{delivery.branch}</code>，<strong>不会改动主干代码或工作区</strong>。
-                请确认该母单改动已通过远端 PR 合入主干（例如 Squash 合并后主干后续提交改到同文件导致本地预检冲突）。
+                请确认该母单改动已通过远端 PR 合入主干（例如 Squash 合并后主干后续提交改到同文件导致本地预检冲突，或原基准分支已删除、本地工作树目录已失效）。
               </p>
               <div className="epic-land-inline-actions">
                 <button

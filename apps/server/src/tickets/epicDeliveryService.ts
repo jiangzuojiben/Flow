@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { agentPolicy, buildEpicPrDraft, canLaunch, chooseAgent, isManagedEpicBranch } from "@flow/shared";
 import type {
@@ -687,9 +687,14 @@ export class EpicDeliveryService {
     }
     const source = candidates[0];
     if (!source) {
-      if (previous?.worktreeId && ids.has(previous.worktreeId) && previous.landedCommit && previous.baseBranch &&
-          await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
-        return this.withDeliveryReceipts({ ...previous, policy, cleanedUp: true, cleanupError: undefined }, pushed, pullRequest);
+      if (previous?.worktreeId && ids.has(previous.worktreeId)) {
+        if (previous.status === "landed" && previous.landedSource === "remote_pr_confirmed") {
+          return this.withDeliveryReceipts({ ...previous, policy, cleanedUp: true, cleanupError: undefined }, pushed, pullRequest);
+        }
+        if (previous.landedCommit && previous.baseBranch &&
+            await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
+          return this.withDeliveryReceipts({ ...previous, policy, cleanedUp: true, cleanupError: undefined }, pushed, pullRequest);
+        }
       }
       throw new Error("找不到母单关联的可清理隔离工作树。");
     }
@@ -705,7 +710,14 @@ export class EpicDeliveryService {
       throw new Error("该工作树仍有子工作树依赖，请先清理子工作树。");
     }
     if (typeof this.worktrees.assertManagedPath === "function") {
-      this.worktrees.assertManagedPath(source);
+      try {
+        this.worktrees.assertManagedPath(source);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (!(forceRemoteMerged && !existsSync(source.path) && (code === "ENOENT" || code === "ENOTDIR"))) {
+          throw error;
+        }
+      }
     }
     if (this.operations.has(source.id) || this.getTrainEntry({ projectId, epicId }) || run?.status === "running" ||
         (!this.hooks.ensureIdle && this.store.hasRunningTasks(source.id))) {
@@ -715,8 +727,64 @@ export class EpicDeliveryService {
 
     this.operations.add(source.id);
     try {
-      const baseBranch = source.baseRef?.trim();
+      const rawBaseBranch = source.baseRef?.trim();
       const base = checkouts.find(w => source.parentWorktreeId ? w.id === source.parentWorktreeId : w.isMainCheckout);
+      const mainCheckout = checkouts.find(w => w.isMainCheckout);
+      const isValidBranchName = (name?: string): name is string =>
+        Boolean(name && !name.startsWith("-") && source.branch !== name && name !== "flow-tickets");
+      const resolveTargetRef = async (branchName: string, checkoutFallback?: WorktreeRecord) => {
+        if (typeof this.worktrees.deliveryRef === "function") {
+          return this.worktrees.deliveryRef(project.repoPath, branchName);
+        }
+        if (checkoutFallback) {
+          return this.worktrees.deliveryCheckout(checkoutFallback);
+        }
+        throw new Error(`找不到目标分支引用 refs/heads/${branchName}。`);
+      };
+
+      let resolvedBaseBranch = rawBaseBranch;
+      let target: Pick<Checkout, "head" | "tree" | "commonDir"> | undefined;
+      let baseRefFellBack = false;
+
+      if (!forceRemoteMerged) {
+        if (!isValidBranchName(rawBaseBranch)) {
+          throw new Error(`无效的目标基准分支：${rawBaseBranch || "(空)"}。`);
+        }
+        target = await resolveTargetRef(rawBaseBranch, base);
+      } else {
+        if (isValidBranchName(rawBaseBranch)) {
+          try {
+            target = await resolveTargetRef(rawBaseBranch, base);
+          } catch {
+            // Missing or deleted baseRef on forceRemoteMerged: fall back to default branch below.
+          }
+        }
+        if (!target) {
+          baseRefFellBack = true;
+          const fallbackCandidates = [
+            project.defaultBranch?.trim(),
+            mainCheckout?.branch?.trim(),
+          ].filter((b, i, arr): b is string => isValidBranchName(b) && arr.indexOf(b) === i && b !== rawBaseBranch);
+          for (const candidate of fallbackCandidates) {
+            try {
+              target = await resolveTargetRef(
+                candidate,
+                mainCheckout?.branch === candidate ? mainCheckout : undefined,
+              );
+              resolvedBaseBranch = candidate;
+              break;
+            } catch {
+              // Try next fallback candidate or skip strict baseRef verification if none exist.
+            }
+          }
+          if (!target && !isValidBranchName(resolvedBaseBranch)) {
+            resolvedBaseBranch = fallbackCandidates[0] ?? (project.defaultBranch?.trim() || undefined);
+          }
+        }
+      }
+
+      const resolvedBaseWorktreeId =
+        base?.id ?? (resolvedBaseBranch && mainCheckout?.branch === resolvedBaseBranch ? mainCheckout.id : undefined);
       const state: EpicDeliveryState = {
         projectId,
         epicId,
@@ -724,34 +792,41 @@ export class EpicDeliveryService {
         status: "unavailable",
         worktreeId: source.id,
         branch: source.branch,
-        baseBranch,
-        ...(base ? { baseWorktreeId: base.id } : {}),
+        ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
+        ...(resolvedBaseWorktreeId ? { baseWorktreeId: resolvedBaseWorktreeId } : {}),
+        ...(target ? { baseCommit: target.head } : {}),
         conflictFiles: [],
       };
-      if (!baseBranch || baseBranch.startsWith("-") || source.branch === baseBranch || baseBranch === "flow-tickets") {
-        throw new Error(`无效的目标基准分支：${baseBranch || "(空)"}。`);
-      }
-      const target = typeof this.worktrees.deliveryRef === "function"
-        ? await this.worktrees.deliveryRef(project.repoPath, baseBranch)
-        : base
-          ? await this.worktrees.deliveryCheckout(base)
-          : (() => { throw new Error(`找不到目标分支引用 refs/heads/${baseBranch}。`); })();
-      state.baseCommit = target.head;
 
-      const from = await this.worktrees.deliveryCheckout(source);
-      state.headCommit = from.head;
-      state.hasUncommittedChanges = from.dirty;
-      if (from.dirty) {
-        throw new Error("隔离工作树存在未提交的本地改动，已拒绝清理。");
+      let from: Checkout | undefined;
+      let missingOrInvalidWorktree = false;
+      try {
+        from = await this.worktrees.deliveryCheckout(source);
+      } catch (error) {
+        if (forceRemoteMerged && await this.isMissingOrInvalidGitWorktree(source)) {
+          missingOrInvalidWorktree = true;
+        } else {
+          throw error;
+        }
+      }
+      if (from) {
+        state.headCommit = from.head;
+        state.hasUncommittedChanges = from.dirty;
+        if (from.dirty) {
+          throw new Error("隔离工作树存在未提交的本地改动，已拒绝清理。");
+        }
       }
 
       let landed: EpicDeliveryState | undefined;
       if (!forceRemoteMerged) {
+        if (!target || !from) {
+          throw new Error("无法校验隔离工作树或目标基准分支状态，已拒绝清理。");
+        }
         landed = await this.detectAlreadyLanded(project, source, base, target, from, state, policy, previous);
         if (!landed) {
           throw new Error("母单尚未确认合入目标分支或存在未合入本地改动，已拒绝清理。");
         }
-      } else {
+      } else if (target && from && !baseRefFellBack) {
         try {
           landed = await this.detectAlreadyLanded(project, source, base, target, from, state, policy, previous);
         } catch {
@@ -760,26 +835,43 @@ export class EpicDeliveryService {
         }
       }
 
-      await this.cleanup(project, source, from.head, { requireEpicPrefix: true });
+      const resolvedBaseCommit = landed?.baseCommit ?? target?.head;
+      const resolvedLandedCommit = landed?.landedCommit ?? target?.head;
+      const resolvedHeadCommit = from?.head ?? (source.baseCommit && source.baseCommit !== "UNBORN" && source.baseCommit !== "NONE" ? source.baseCommit : undefined);
       const delivery: EpicDeliveryState = this.withDeliveryReceipts({
         ...(landed ?? state),
         policy,
         status: "landed",
         worktreeId: source.id,
         branch: source.branch,
-        baseBranch,
-        ...(base ? { baseWorktreeId: base.id } : {}),
-        baseCommit: landed?.baseCommit ?? target.head,
-        headCommit: from.head,
+        ...(resolvedBaseBranch ? { baseBranch: resolvedBaseBranch } : {}),
+        ...(resolvedBaseWorktreeId ? { baseWorktreeId: resolvedBaseWorktreeId } : {}),
+        ...(resolvedBaseCommit ? { baseCommit: resolvedBaseCommit } : {}),
+        ...(resolvedHeadCommit ? { headCommit: resolvedHeadCommit } : {}),
         hasUncommittedChanges: false,
-        landedCommit: landed?.landedCommit ?? target.head,
+        ...(resolvedLandedCommit ? { landedCommit: resolvedLandedCommit } : {}),
         landedAt: landed?.landedAt ?? new Date().toISOString(),
         landedSource: landed?.landedSource ?? "remote_pr_confirmed",
         cleanedUp: true,
         cleanupError: undefined,
-        reason: landed?.reason ?? "已确认通过远端 PR 合入，隔离工作树与托管分支已强制归档清理（未改动主干代码）。",
+        reason: landed?.reason ?? (
+          missingOrInvalidWorktree
+            ? "已确认通过远端 PR 合入，悬空工作树记录与托管分支已强制归档清理（未改动主干代码）。"
+            : "已确认通过远端 PR 合入，隔离工作树与托管分支已强制归档清理（未改动主干代码）。"
+        ),
       }, pushed, pullRequest);
-      this.store.appendEvent("ticket.epic.landed", key, { projectId, epicId, delivery });
+      let persistedLanded = false;
+      const persistLanded = () => {
+        if (persistedLanded) return;
+        persistedLanded = true;
+        this.store.appendEvent("ticket.epic.landed", key, { projectId, epicId, delivery });
+      };
+      await this.cleanup(project, source, from?.head, {
+        requireEpicPrefix: true,
+        allowMissingWorktree: forceRemoteMerged,
+        onBeforeDeleteWorktree: persistLanded,
+      });
+      persistLanded();
       return delivery;
     } finally {
       this.operations.delete(source.id);
@@ -897,15 +989,20 @@ export class EpicDeliveryService {
     }
     const source = candidates[0];
     if (!source) {
-      if (previous?.worktreeId && ids.has(previous.worktreeId) && previous.landedCommit && previous.baseBranch) {
-        try {
-          if (await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
-            return this.withDeliveryReceipts({ ...previous, policy }, pushed, pullRequest);
-          }
-        } catch (error) {
-          return { ...state, reason: message(error) };
+      if (previous?.worktreeId && ids.has(previous.worktreeId)) {
+        if (previous.status === "landed" && previous.landedSource === "remote_pr_confirmed") {
+          return this.withDeliveryReceipts({ ...previous, policy }, pushed, pullRequest);
         }
-        return { ...state, reason: "基准分支已不再包含上次的合入提交。" };
+        if (previous.landedCommit && previous.baseBranch) {
+          try {
+            if (await this.contains(project.repoPath, previous.landedCommit, "refs/heads/" + previous.baseBranch)) {
+              return this.withDeliveryReceipts({ ...previous, policy }, pushed, pullRequest);
+            }
+          } catch (error) {
+            return { ...state, reason: message(error) };
+          }
+          return { ...state, reason: "基准分支已不再包含上次的合入提交。" };
+        }
       }
       return { ...state, reason: "找不到母单关联的本地隔离工作树。" };
     }
@@ -2002,11 +2099,60 @@ export class EpicDeliveryService {
     }
   }
 
+  private async isMissingOrInvalidGitWorktree(source: WorktreeRecord): Promise<boolean> {
+    if (!existsSync(source.path)) return true;
+    try {
+      if (!statSync(source.path).isDirectory()) return true;
+    } catch {
+      return true;
+    }
+    if (!existsSync(join(source.path, ".git"))) return true;
+    try {
+      const { stdout } = await runGit(source.path, [
+        "--no-optional-locks",
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+      ]);
+      const top = stdout.trim();
+      if (!top) return true;
+      return realpathSync.native(top) !== realpathSync.native(source.path);
+    } catch {
+      return true;
+    }
+  }
+
+  private async deleteDanglingManagedBranch(project: ProjectRecord, source: WorktreeRecord): Promise<void> {
+    if (source.isMainCheckout || !isManagedEpicBranch(source.branch)) return;
+    const ref = `refs/heads/${source.branch}`;
+    let branchHead = "";
+    try {
+      const verified = await runGit(project.repoPath, ["--no-optional-locks", "show-ref", "--verify", "--", ref]);
+      branchHead = verified.stdout.trim().split(/\s+/)[0] ?? "";
+    } catch {
+      return;
+    }
+    if (!branchHead) return;
+    try {
+      if (typeof this.worktrees.deleteLandedBranch === "function") {
+        await this.worktrees.deleteLandedBranch(project, source, branchHead);
+      } else {
+        await runGit(project.repoPath, ["update-ref", "--no-deref", "-d", ref, branchHead]);
+      }
+    } catch {
+      // Best-effort branch cleanup for dangling worktree records.
+    }
+  }
+
   private async cleanup(
     project: ProjectRecord,
     source: WorktreeRecord,
-    head: string,
-    options?: { requireEpicPrefix?: boolean },
+    head?: string,
+    options?: {
+      requireEpicPrefix?: boolean;
+      allowMissingWorktree?: boolean;
+      onBeforeDeleteWorktree?: () => void;
+    },
   ) {
     const branchAllowed = options?.requireEpicPrefix
       ? isManagedEpicBranch(source.branch)
@@ -2018,11 +2164,39 @@ export class EpicDeliveryService {
         : "工作树不是临时工作树或仍有子工作树。");
     }
     await this.hooks.beforeCleanup?.(source.id);
-    const latest = await this.worktrees.deliveryCheckout(source);
-    if (latest.dirty || latest.head !== head) throw new Error("隔离工作树已有新改动，已保留。");
-    await this.worktrees.removeIsolatedWorktree(project, source);
-    this.store.deleteWorktree(source.id);
-    await this.worktrees.deleteLandedBranch(project, source, head);
+
+    let dangling = false;
+    if (head) {
+      let latest: Checkout | undefined;
+      try {
+        latest = await this.worktrees.deliveryCheckout(source);
+      } catch (error) {
+        if (options?.allowMissingWorktree && await this.isMissingOrInvalidGitWorktree(source)) {
+          dangling = true;
+        } else {
+          throw error;
+        }
+      }
+      if (latest) {
+        if (latest.dirty || latest.head !== head) throw new Error("隔离工作树已有新改动，已保留。");
+        await this.worktrees.removeIsolatedWorktree(project, source);
+        options?.onBeforeDeleteWorktree?.();
+        this.store.deleteWorktree(source.id);
+        await this.worktrees.deleteLandedBranch(project, source, head);
+        return;
+      }
+    } else if (options?.allowMissingWorktree) {
+      dangling = true;
+    } else {
+      throw new Error("隔离工作树提交信息缺失，已保留。");
+    }
+
+    if (dangling) {
+      await runGit(project.repoPath, ["worktree", "prune"]).catch(() => {});
+      options?.onBeforeDeleteWorktree?.();
+      this.store.deleteWorktree(source.id);
+      await this.deleteDanglingManagedBranch(project, source);
+    }
   }
 
   async inspectGitPush(options: InspectEpicGitOptions): Promise<EpicGitStatusSnapshot> {
