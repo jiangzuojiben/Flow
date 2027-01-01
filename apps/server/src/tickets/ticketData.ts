@@ -305,6 +305,16 @@ export function validateTicket(ticket: TeamTicketRecord) {
   if (originKey && originKey.length > 64) throw new Error("Demo 单指纹过长");
   if (ref && !/^(?:DEMO|TMP)-\d+$/.test(ref.tempId)) throw new Error("无效的来源 Demo 单");
   const demoBranch = ref ? optionalLinkedText(ref.branch, "关联 Demo 分支", 256, false) : undefined;
+  const demoPushedRemote = ref ? optionalLinkedText(ref.pushedRemote, "关联 Demo 远端", 128, false) : undefined;
+  const demoPushedBranch = ref ? optionalLinkedText(ref.pushedBranch, "关联 Demo 远端分支", 256, false) : undefined;
+  const demoPushedCommit = ref ? optionalLinkedText(ref.pushedCommit, "关联 Demo 提交哈希", 64, false) : undefined;
+  if (demoPushedCommit && !/^[0-9a-f]{7,64}$/i.test(demoPushedCommit)) {
+    throw new Error("无效的关联 Demo 提交哈希");
+  }
+  const demoPushedAt = ref ? optionalLinkedText(ref.pushedAt, "关联 Demo 推送时间", 64, false) : undefined;
+  if (demoPushedAt && !Number.isFinite(Date.parse(demoPushedAt))) {
+    throw new Error("无效的关联 Demo 推送时间");
+  }
   const demoTitle = ref ? optionalLinkedText(ref.title, "关联 Demo 标题", 200, false) : undefined;
   const demoSummary = ref ? optionalLinkedText(ref.summary, "关联 Demo 说明", descriptionLimit, true) : undefined;
   const gitDelivery = cleanGitDelivery(ticket.gitDelivery);
@@ -320,6 +330,10 @@ export function validateTicket(ticket: TeamTicketRecord) {
       reporter: required(ref.reporter, "发起人"),
       ...(originKey ? { originKey } : {}),
       ...(demoBranch ? { branch: demoBranch } : {}),
+      ...(demoPushedRemote ? { pushedRemote: demoPushedRemote } : {}),
+      ...(demoPushedBranch ? { pushedBranch: demoPushedBranch } : {}),
+      ...(demoPushedCommit ? { pushedCommit: demoPushedCommit } : {}),
+      ...(demoPushedAt ? { pushedAt: demoPushedAt } : {}),
       ...(demoTitle ? { title: demoTitle } : {}),
       ...(demoSummary ? { summary: demoSummary } : {}),
     },

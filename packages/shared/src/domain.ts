@@ -659,6 +659,11 @@ export interface LocalTempTicketRecord {
   worktreeId?: string;
   branch?: string;
   sessionId?: string;
+  pushedRemote?: string;
+  pushedBranch?: string;
+  pushedCommit?: string;
+  pushedAt?: string;
+  cleanedUpAt?: string;
   attachments?: TicketAttachmentMeta[];
   linkedFormalTicketId?: string;
   /** Short IDs can coincide in the local Git pool and on different Hubs. */
@@ -1030,6 +1035,10 @@ export interface TicketLinkedTempRef {
   reporter: string;
   originKey?: string;
   branch?: string;
+  pushedRemote?: string;
+  pushedBranch?: string;
+  pushedCommit?: string;
+  pushedAt?: string;
   title?: string;
   summary?: string;
 }

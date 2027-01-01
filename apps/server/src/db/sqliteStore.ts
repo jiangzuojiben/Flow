@@ -1365,6 +1365,15 @@ export class FlowSqliteStore {
     return row ? this.mapSession(row) : undefined;
   }
 
+  listAgentSessionsForWorktree(worktreeId: string): AgentSessionRecord[] {
+    const rows = this.db
+      .prepare(`SELECT s.*, f.source_session_id, f.source_message_id, f.inherited_message_id, f.history_only
+        FROM agent_sessions s LEFT JOIN session_forks f ON f.session_id = s.id
+        WHERE s.worktree_id = ? ORDER BY s.updated_at DESC`)
+      .all(worktreeId) as Array<Record<string, unknown>>;
+    return rows.map(row => this.mapSession(row));
+  }
+
   deleteAgentSession(sessionId: string): void {
     this.appendEvent("session.deleted", sessionId, { sessionId }, () => {
       const row = this.db.prepare(`SELECT worktree_id, provider_id, provider_session_id, surface, status, created_at, updated_at, last_error,
@@ -2637,6 +2646,46 @@ export class FlowSqliteStore {
         if (!validIds.has(aid)) removeAttachment.run(ticket.projectId, ticket.id, aid);
       }
     });
+  }
+
+  recordTempBranchPush(ticket: LocalTempTicketRecord) {
+    this.appendEvent(
+      "ticket.temp.branch_pushed",
+      ticket.id,
+      {
+        projectId: ticket.projectId,
+        pushedRemote: ticket.pushedRemote,
+        pushedBranch: ticket.pushedBranch,
+        pushedCommit: ticket.pushedCommit,
+        pushedAt: ticket.pushedAt,
+      },
+      () => {
+        this.writeTemp(ticket);
+      }
+    );
+  }
+
+  recordTempCleanup(
+    ticket: LocalTempTicketRecord,
+    details: { closedSessionIds: string[]; removedWorktreeId?: string; force: boolean }
+  ) {
+    this.appendEvent(
+      "ticket.temp.cleaned_up",
+      ticket.id,
+      {
+        projectId: ticket.projectId,
+        closedSessionIds: details.closedSessionIds,
+        removedWorktreeId: details.removedWorktreeId,
+        branch: ticket.branch,
+        pushedRemote: ticket.pushedRemote,
+        pushedBranch: ticket.pushedBranch,
+        pushedCommit: ticket.pushedCommit,
+        force: details.force,
+      },
+      () => {
+        this.writeTemp(ticket);
+      }
+    );
   }
 
   deleteTemp(projectId: string, id: string) {
