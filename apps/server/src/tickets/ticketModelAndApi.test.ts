@@ -1,10 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { TicketAttachmentInput } from "@flow/shared";
+import { EXPECTED_HUB_SCHEMA_VERSION, type TicketAttachmentInput } from "@flow/shared";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createFlowHubServer } from "../hub/hubServer.js";
+import { WebSocketServer } from "ws";
+import { createFlowHubServer, HUB_SCHEMA_VERSION } from "../hub/hubServer.js";
 import { HubStore } from "../hub/hubStore.js";
 import { createFlowServer, type FlowServerHandle } from "../server.js";
 import { GitTicketRepository } from "./ticketRepository.js";
@@ -1009,6 +1011,178 @@ describe("ticket domain validation, AI split protocol, comments and attachments"
       if (projAId) await server.executeCommand({ type: "project.remove", projectId: projAId }).catch(() => {});
       await peerServer.close();
       await hub.close();
+    }
+  });
+
+  it("detects legacy unversioned Hub, outdated schema Hub, matching Hub, and clears warning after Hub upgrade", async () => {
+    const startMockLegacyHub = async (opts: {
+      healthPayload?: Record<string, unknown>;
+      rosterPayload?: Record<string, unknown>;
+      wsExtra?: Record<string, unknown>;
+    } = {}) => {
+      const member = {
+        id: "legacy-alice",
+        name: "Alice",
+        handle: "alice-legacy",
+        avatarIndex: 0,
+        online: true,
+        lastSeenAt: new Date().toISOString(),
+      };
+      const sockets = new Set<import("ws").WebSocket>();
+      const httpServer = createServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        const send = (status: number, data: unknown) => {
+          res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify(data));
+        };
+        if (req.method === "GET" && url.pathname === "/api/hub/health") {
+          return send(200, { ok: true, hubName: "Legacy Hub", ...opts.healthPayload });
+        }
+        if (req.method === "POST" && url.pathname === "/api/hub/pair") {
+          return send(200, {
+            ok: true,
+            token: "legacy-token",
+            hubName: "Legacy Hub",
+            self: member,
+            members: [member],
+          });
+        }
+        if (req.method === "GET" && url.pathname === "/api/hub/roster") {
+          return send(200, {
+            hubName: "Legacy Hub",
+            self: member,
+            members: [member],
+            ...opts.rosterPayload,
+          });
+        }
+        if (req.method === "GET" && /^\/api\/hub\/projects\/.+\/tickets$/.test(url.pathname)) {
+          return send(200, { epics: [], tickets: [], revision: "0" });
+        }
+        send(404, { ok: false, error: "not found" });
+      });
+      const wss = new WebSocketServer({ noServer: true });
+      httpServer.on("upgrade", (req, socket, head) => {
+        wss.handleUpgrade(req, socket, head, ws => {
+          sockets.add(ws);
+          ws.on("close", () => sockets.delete(ws));
+          ws.send(JSON.stringify({ kind: "hub.roster", members: [member], ...opts.wsExtra }));
+        });
+      });
+      await new Promise<void>(resolve => httpServer.listen(0, "127.0.0.1", resolve));
+      const address = httpServer.address();
+      const port = address && typeof address !== "string" ? address.port : 0;
+      return {
+        url: `http://127.0.0.1:${port}`,
+        close: async () => {
+          for (const ws of sockets) ws.terminate();
+          await new Promise<void>(resolve => wss.close(() => resolve()));
+          await new Promise<void>(resolve => httpServer.close(() => resolve()));
+        },
+      };
+    };
+
+    const clientDataDir = join(root, "hub-version-client");
+    const clientServer = await createFlowServer({ dataDir: clientDataDir, port: 0 });
+    const legacyHub = await startMockLegacyHub();
+    const healthProbeHub = await startMockLegacyHub({
+      healthPayload: { version: "0.1.6", schemaVersion: 1 },
+    });
+    const upgradeHubDir = join(root, "hub-version-upgrade");
+    let activeRealHub: Awaited<ReturnType<typeof createFlowHubServer>> | undefined;
+
+    try {
+      // 1. Legacy unversioned Hub (no version / schemaVersion anywhere)
+      const legacyPair = await clientServer.executeCommand({
+        type: "team.hub.pair",
+        pairInput: legacyHub.url,
+        serverUrl: legacyHub.url,
+        code: "LEGACY",
+        memberName: "Alice",
+      });
+      expect(legacyPair.hub.connected).toBe(true);
+      expect(legacyPair.hub.hubVersion).toBeUndefined();
+      expect(legacyPair.hub.hubSchemaVersion).toBeUndefined();
+      expect(legacyPair.hub.expectedSchemaVersion).toBe(EXPECTED_HUB_SCHEMA_VERSION);
+      expect(legacyPair.hub.versionWarning).toContain("未知版本（旧版 Hub）");
+      expect(legacyPair.hub.versionWarning).toContain("缺陷类别");
+
+      // 1b. Hub whose WS hub.roster omits version/schemaVersion, probed via /api/hub/health
+      const probedPair = await clientServer.executeCommand({
+        type: "team.hub.pair",
+        pairInput: healthProbeHub.url,
+        serverUrl: healthProbeHub.url,
+        code: "LEGACY",
+        memberName: "Alice",
+      });
+      expect(probedPair.hub.connected).toBe(true);
+      expect(probedPair.hub.hubVersion).toBe("0.1.6");
+      expect(probedPair.hub.hubSchemaVersion).toBe(1);
+      expect(probedPair.hub.expectedSchemaVersion).toBe(EXPECTED_HUB_SCHEMA_VERSION);
+      expect(probedPair.hub.versionWarning).toContain("v0.1.6");
+      expect(probedPair.hub.versionWarning).toContain("schema v1");
+
+      // 2. Outdated real Hub (schemaVersion = 1 < EXPECTED_HUB_SCHEMA_VERSION)
+      activeRealHub = await createFlowHubServer({
+        dataDir: upgradeHubDir,
+        port: 0,
+        host: "127.0.0.1",
+        hubName: "Upgradeable Hub",
+        pairCode: "UPGRADE-27",
+        version: "0.1.7",
+        schemaVersion: 1,
+      });
+      const pinnedPort = activeRealHub.port;
+      const pinnedUrl = `http://127.0.0.1:${pinnedPort}`;
+
+      const outdatedPair = await clientServer.executeCommand({
+        type: "team.hub.pair",
+        pairInput: pinnedUrl,
+        serverUrl: pinnedUrl,
+        code: "UPGRADE-27",
+        memberName: "Alice",
+      });
+      expect(outdatedPair.hub.connected).toBe(true);
+      expect(outdatedPair.hub.hubVersion).toBe("0.1.7");
+      expect(outdatedPair.hub.hubSchemaVersion).toBe(1);
+      expect(outdatedPair.hub.expectedSchemaVersion).toBe(EXPECTED_HUB_SCHEMA_VERSION);
+      expect(outdatedPair.hub.versionWarning).toContain("v0.1.7");
+      expect(outdatedPair.hub.versionWarning).toContain("schema v1");
+      expect(outdatedPair.hub.versionWarning).toContain(`schema v${EXPECTED_HUB_SCHEMA_VERSION}`);
+
+      // 3. Upgrade and restart Hub on the same port & dataDir to matching schemaVersion
+      await activeRealHub.close();
+      activeRealHub = undefined;
+      activeRealHub = await createFlowHubServer({
+        dataDir: upgradeHubDir,
+        port: pinnedPort,
+        host: "127.0.0.1",
+        hubName: "Upgradeable Hub",
+        pairCode: "UPGRADE-27",
+        version: "0.1.9",
+        schemaVersion: HUB_SCHEMA_VERSION,
+      });
+
+      await vi.waitFor(() => {
+        const current = clientServer.store.getSnapshot().teamHub;
+        expect(current.connected).toBe(true);
+        expect(current.hubVersion).toBe("0.1.9");
+        expect(current.hubSchemaVersion).toBe(HUB_SCHEMA_VERSION);
+        expect(current.expectedSchemaVersion).toBe(EXPECTED_HUB_SCHEMA_VERSION);
+        expect(current.versionWarning).toBeUndefined();
+      }, { timeout: 10_000 });
+
+      // Disconnect clears version metadata cleanly
+      const disconnected = await clientServer.executeCommand({ type: "team.hub.disconnect" });
+      expect(disconnected.hub.paired).toBe(false);
+      expect(disconnected.hub.hubVersion).toBeUndefined();
+      expect(disconnected.hub.hubSchemaVersion).toBeUndefined();
+      expect(disconnected.hub.versionWarning).toBeUndefined();
+    } finally {
+      await clientServer.executeCommand({ type: "team.hub.disconnect" }).catch(() => {});
+      await clientServer.close();
+      await activeRealHub?.close();
+      await healthProbeHub.close();
+      await legacyHub.close();
     }
   });
 });
