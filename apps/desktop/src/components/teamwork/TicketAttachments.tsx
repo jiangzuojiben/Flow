@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { FileText, Image as ImageIcon, LoaderCircle, Paperclip, Trash2, Upload, X, ZoomIn } from "lucide-react";
+import {
+  ChevronLeft, ChevronRight, Copy, FileText, Image as ImageIcon, LoaderCircle, Maximize2, Minimize2, Paperclip, Trash2, Upload, X, ZoomIn,
+} from "lucide-react";
 import type {
   TeamTicketRecord, TicketAttachmentInput, TicketAttachmentMeta, TicketAttachmentPayload,
 } from "@flow/shared";
@@ -532,7 +534,9 @@ export function DemoAttachmentStrip({
       <div className="form-body ticket-preview ticket-lightbox">
         {preview.kind === "image" ? (
           <>
-            <img src={`data:${preview.mime};base64,${preview.base64}`} alt={preview.name}/>
+            <div className="ticket-lightbox-stage">
+              <img src={`data:${preview.mime};base64,${preview.base64}`} alt={preview.name}/>
+            </div>
             <footer className="ticket-lightbox-meta">
               <span>{preview.mime} · {formatSize(preview.sizeBytes)}</span>
               <span className="spacer"/>
@@ -656,7 +660,9 @@ export function TicketFiles({
   const uploadInputRef = useRef<HTMLInputElement>(null);
 
   const [preview, setPreview] = useState<TicketAttachmentPayload>();
+  const [lightboxActualSize, setLightboxActualSize] = useState(false);
   const [loadingId, setLoadingId] = useState("");
+  const [copyingId, setCopyingId] = useState("");
   const [deletingId, setDeletingId] = useState("");
   const [dragging, setDragging] = useState(false);
   const [thumbs, setThumbs] = useState<Record<string, TicketAttachmentPayload>>({});
@@ -669,6 +675,7 @@ export function TicketFiles({
 
   useEffect(() => {
     setPreview(undefined);
+    setLightboxActualSize(false);
     setThumbFailed({});
   }, [ticket.projectId, ticket.id]);
 
@@ -714,7 +721,8 @@ export function TicketFiles({
     return () => { cancelled = true; };
   }, [ticket.projectId, ticket.id, imageKeySig]);
 
-  const view = async (file: TicketAttachmentMeta) => {
+  const view = useCallback(async (file: TicketAttachmentMeta) => {
+    setLightboxActualSize(false);
     const cached = thumbs[file.id] ?? payloadCache.get(cacheKey(ticket.projectId, ticket.id, file.id));
     if (cached) {
       setPreview(cached);
@@ -736,7 +744,51 @@ export function TicketFiles({
     } finally {
       setLoadingId("");
     }
-  };
+  }, [thumbs, ticket]);
+
+  const copyTextAttachment = useCallback(async (file: TicketAttachmentMeta) => {
+    const cached = payloadCache.get(cacheKey(ticket.projectId, ticket.id, file.id));
+    if (cached && cached.kind === "text") {
+      copyText(cached.text ?? "");
+      return;
+    }
+    setCopyingId(file.id);
+    try {
+      const payload = await read(ticket, file);
+      if (payload.kind === "text") {
+        copyText(payload.text ?? "");
+      }
+    } finally {
+      setCopyingId("");
+    }
+  }, [ticket]);
+
+  const previewImageIndex = preview?.kind === "image"
+    ? imageFiles.findIndex(f => f.id === preview.id)
+    : -1;
+  const hasPrevImage = previewImageIndex > 0;
+  const hasNextImage = previewImageIndex >= 0 && previewImageIndex < imageFiles.length - 1;
+
+  const stepPreviewImage = useCallback((delta: -1 | 1) => {
+    if (previewImageIndex < 0) return;
+    const target = imageFiles[previewImageIndex + delta];
+    if (target) report(view(target));
+  }, [imageFiles, previewImageIndex, view]);
+
+  useEffect(() => {
+    if (!preview || preview.kind !== "image" || imageFiles.length <= 1) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "ArrowLeft" && hasPrevImage) {
+        e.preventDefault();
+        stepPreviewImage(-1);
+      } else if (e.key === "ArrowRight" && hasNextImage) {
+        e.preventDefault();
+        stepPreviewImage(1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [preview, imageFiles.length, hasPrevImage, hasNextImage, stepPreviewImage]);
 
   const removeFile = async (file: TicketAttachmentMeta) => {
     if (disabled || deletingId) return;
@@ -830,13 +882,23 @@ export function TicketFiles({
             <button
               type="button"
               className="ticket-file"
-              title={file.name}
+              title={`点击查看 ${file.name} (${formatSize(file.sizeBytes)})`}
               disabled={loadingId === file.id || deletingId === file.id}
               onClick={() => report(view(file))}
             >
               <FileText size={13}/>
               <span className="truncate">{loadingId === file.id ? "读取中…" : file.name}</span>
               <small>{formatSize(file.sizeBytes)}</small>
+            </button>
+            <button
+              type="button"
+              className="ticket-file-copy"
+              aria-label={`复制文本附件 ${file.name}`}
+              title={`一键复制 ${file.name} 内容`}
+              disabled={copyingId === file.id || deletingId === file.id}
+              onClick={() => report(copyTextAttachment(file))}
+            >
+              {copyingId === file.id ? <LoaderCircle size={12} className="animate-spin"/> : <Copy size={12}/>}
             </button>
             {editable && (
               <button
@@ -922,14 +984,56 @@ export function TicketFiles({
       </div>
     )}
 
-    {preview && <Modal title={preview.name} width={920} close={() => setPreview(undefined)}>
-      <div className="form-body ticket-preview ticket-lightbox">
+    {preview && <Modal title={preview.name} width={960} close={() => setPreview(undefined)}>
+      <div className={"form-body ticket-preview ticket-lightbox" + (lightboxActualSize ? " is-actual-size" : "")}>
         {preview.kind === "image" ? (
           <>
-            <img src={`data:${preview.mime};base64,${preview.base64}`} alt={preview.name}/>
+            <div className="ticket-lightbox-stage">
+              <img
+                src={`data:${preview.mime};base64,${preview.base64}`}
+                alt={preview.name}
+                onClick={() => setLightboxActualSize(v => !v)}
+                title={lightboxActualSize ? "点击适应窗口大小" : "点击查看原图尺寸"}
+              />
+            </div>
             <footer className="ticket-lightbox-meta">
               <span>{preview.mime} · {formatSize(preview.sizeBytes)}</span>
+              {imageFiles.length > 1 && previewImageIndex >= 0 && (
+                <span className="ticket-lightbox-counter" aria-label="当前图片序号">
+                  {previewImageIndex + 1} / {imageFiles.length}
+                </span>
+              )}
               <span className="spacer"/>
+              {imageFiles.length > 1 && (
+                <div className="ticket-lightbox-nav">
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-label="上一张图片"
+                    disabled={!hasPrevImage || Boolean(loadingId)}
+                    onClick={() => stepPreviewImage(-1)}
+                  >
+                    <ChevronLeft size={13}/>上一张
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary"
+                    aria-label="下一张图片"
+                    disabled={!hasNextImage || Boolean(loadingId)}
+                    onClick={() => stepPreviewImage(1)}
+                  >
+                    下一张<ChevronRight size={13}/>
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                className="secondary"
+                aria-pressed={lightboxActualSize}
+                onClick={() => setLightboxActualSize(v => !v)}
+              >
+                {lightboxActualSize ? <><Minimize2 size={12}/>适应窗口</> : <><Maximize2 size={12}/>原图尺寸</>}
+              </button>
               <button type="button" className="secondary" onClick={() => setPreview(undefined)}>关闭</button>
             </footer>
           </>

@@ -11,8 +11,10 @@ import type { EpicAutoRunRecord, EpicDeliveryState, TeamMemberRecord, WorktreeRe
 import { createFlowServer, type FlowServerHandle } from "../../../../server/src/server";
 import { useFlowStore, useTicketScope } from "../../store/useFlowStore";
 import { Chat } from "../../workbench/Chat";
+import { useBuffers } from "../../workbench/desk";
 import { COLUMN_PREFS_KEY, DEFAULT_COLUMN_PREFS, isCompletedEpicPendingDelivery, TicketBoard } from "./TicketBoard";
 import { DEFAULT_REJECT_REASON, TicketReview, useTicketReview } from "./TicketReview";
+import { ticketBrief } from "./ticketShared";
 
 const PNG_BASE64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/a+QAAAAASUVORK5CYII=";
 
@@ -33,7 +35,9 @@ afterEach(async () => {
   useTicketReview.setState({}, true);
   useTicketScope.setState({ scope: "project" });
   await server?.close();
-  rmSync(root, { recursive: true, force: true, maxRetries: 4 });
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 120 });
+  } catch { /* Windows temp handle cleanup best-effort */ }
 });
 
 async function createProject() {
@@ -2363,6 +2367,186 @@ describe("TicketBoard & Chat E-29-T2 Demo ticket UI, attachments, branch retenti
       expect(cleaned.worktreeId).toBeUndefined();
       expect(cleaned.sessionId).toBeUndefined();
       expect(cleaned.pushedBranch).toBeTruthy();
+    } finally {
+      unsub();
+    }
+  });
+});
+
+describe("TicketBoard, TicketDrawer, TicketAttachments & ticketBrief E-29-T3 formal ticket Demo linkage & media preview", () => {
+  it("displays Linked Demo section (surviving local cleanup & missing local Demo), multi-image lightbox + text copy, table/kanban Demo badges, and Demo-enriched claim ticketBrief", async () => {
+    const { repoPath } = createGitProjectWithRemote();
+    const { mainWorktree: wt, project } = await server.executeCommand({
+      type: "project.import",
+      repoPath,
+    });
+    const selfName = server.tickets.currentMemberName;
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      value: { writeText },
+      configurable: true,
+    });
+
+    // 1. Create a Demo ticket on an isolated branch with 2 screenshots + 1 text log
+    const { tempTicket, worktree: demoWt } = await server.executeCommand({
+      type: "ticket.temp.create",
+      projectId: project.id,
+      baseWorktreeId: wt.id,
+      title: "拖拽排序交互 Demo",
+      summary: "已验证拖拽排序动画曲线和边界回弹，供正式版对照重写",
+      kind: "feature",
+      priority: "P1",
+      startLocalFix: true,
+      attachments: [
+        { name: "demo-before.png", mime: "image/png", base64: PNG_BASE64 },
+        { name: "demo-after.png", mime: "image/png", base64: PNG_BASE64 },
+        { name: "demo-notes.log", mime: "text/plain", text: "drag threshold = 6px" },
+      ],
+    });
+    writeFileSync(join(demoWt!.path, "demo-proto.ts"), "export const demoProto = true;\n");
+
+    // Push Demo branch to remote and clean up local worktree + session
+    const pushRes = await server.executeCommand({
+      type: "ticket.temp.pushBranch",
+      projectId: project.id,
+      tempTicketId: tempTicket.id,
+      autoCommit: true,
+    });
+    await server.executeCommand({
+      type: "ticket.temp.cleanup",
+      projectId: project.id,
+      tempTicketId: tempTicket.id,
+      force: false,
+    });
+    await server.executeCommand({
+      type: "ticket.temp.update",
+      projectId: project.id,
+      tempTicketId: tempTicket.id,
+      status: "pending_handoff",
+    });
+
+    // Publish formal ticket from cleaned Demo ticket (inheriting all 3 attachments + remote branch)
+    const { formalTicket } = await server.executeCommand({
+      type: "ticket.temp.spawnFormal",
+      projectId: project.id,
+      tempTicketId: tempTicket.id,
+      title: "正式实现列表拖拽排序",
+      kind: "feature",
+      priority: "P1",
+      useCase: "参照 Demo 分支正式实现列表拖拽排序",
+      assignee: selfName,
+      acceptance: ["支持键盘与鼠标拖拽排序", "补齐单测"],
+    });
+    const expectedRemoteRef = `${pushRes.remote}/${pushRes.branch}`;
+
+    // Verify ticketBrief directly includes Demo ID, remote branch, and Demo summary
+    const brief = ticketBrief(formalTicket);
+    expect(brief).toContain(`关联 Demo 单：${tempTicket.id} · 拖拽排序交互 Demo（发起人：${selfName}）`);
+    expect(brief).toContain(`关联 Demo 分支：${expectedRemoteRef}`);
+    expect(brief).toContain("请对照该 Demo 分支实现正式版替换");
+    expect(brief).toContain("关联 Demo 说明：已验证拖拽排序动画曲线和边界回弹，供正式版对照重写");
+
+    const { unsub } = mountBoard(wt.id);
+    try {
+      // 2. Table view displays linked Demo badge with hover tooltip containing Demo branch
+      const tableRow = document.getElementById(`formal-${project.id}-${formalTicket.id}`)!;
+      expect(tableRow).toBeTruthy();
+      const tableDemoBadge = tableRow.querySelector(`[data-demo-id="${tempTicket.id}"]`) as HTMLElement;
+      expect(tableDemoBadge).toBeTruthy();
+      expect(tableDemoBadge.textContent).toContain(tempTicket.id);
+      expect(tableDemoBadge.getAttribute("title")).toContain(expectedRemoteRef);
+      expect(tableDemoBadge.getAttribute("title")).toContain(`发起人：${selfName}`);
+
+      // 3. Switch to Kanban view and verify Kanban card displays Demo badge & branch hover tooltip
+      fireEvent.click(screen.getByRole("button", { name: /看板/ }));
+      const kanbanCard = document.getElementById(`formal-${project.id}-${formalTicket.id}`)!;
+      expect(kanbanCard).toBeTruthy();
+      const kanbanDemoRow = kanbanCard.querySelector(`[data-demo-id="${tempTicket.id}"]`) as HTMLElement;
+      expect(kanbanDemoRow).toBeTruthy();
+      expect(kanbanDemoRow.textContent).toContain(`Demo · ${tempTicket.id}`);
+      expect(kanbanDemoRow.textContent).toContain(expectedRemoteRef);
+      expect(kanbanDemoRow.getAttribute("title")).toContain(expectedRemoteRef);
+
+      // 4. Open TicketDrawer -> inspect 「关联 Demo 单」 section
+      fireEvent.click(kanbanCard);
+      const drawer = within(await screen.findByLabelText(`单子详情 ${formalTicket.id}`));
+      const demoSection = within(drawer.getByLabelText("关联 Demo 单"));
+      expect(demoSection.getByText(tempTicket.id)).toBeTruthy();
+      expect(demoSection.getByText("拖拽排序交互 Demo")).toBeTruthy();
+      expect(demoSection.getByText(`发起人：${selfName}`)).toBeTruthy();
+      expect(demoSection.getByText("已留存远端 · 本地已清理")).toBeTruthy();
+      expect(demoSection.getByText(expectedRemoteRef)).toBeTruthy();
+      expect(demoSection.getByText("已验证拖拽排序动画曲线和边界回弹，供正式版对照重写")).toBeTruthy();
+      expect(drawer.queryByText(/本地临时单/)).toBeNull();
+
+      // Copy Demo branch name (pure branch name)
+      fireEvent.click(demoSection.getByRole("button", { name: "复制关联 Demo 分支" }));
+      expect(writeText).toHaveBeenCalledWith(pushRes.branch);
+
+      // 5. Formal attachments section: eager image thumbnail grid + multi-image lightbox navigation + text view & inline copy
+      expect(drawer.getByText("含 Demo 图文资料")).toBeTruthy();
+      await waitFor(() => {
+        expect(drawer.getByRole("img", { name: "demo-before.png" })).toBeTruthy();
+        expect(drawer.getByRole("img", { name: "demo-after.png" })).toBeTruthy();
+      });
+
+      // Click first thumbnail to open lightbox -> navigate to second image -> toggle actual size -> close
+      fireEvent.click(drawer.getByRole("img", { name: "demo-before.png" }));
+      const lightbox1 = within(await screen.findByRole("dialog", { name: "demo-before.png" }));
+      expect(lightbox1.getByLabelText("当前图片序号").textContent).toBe("1 / 2");
+      fireEvent.click(lightbox1.getByRole("button", { name: "下一张图片" }));
+      const lightbox2 = within(await screen.findByRole("dialog", { name: "demo-after.png" }));
+      expect(lightbox2.getByLabelText("当前图片序号").textContent).toBe("2 / 2");
+      fireEvent.click(lightbox2.getByRole("button", { name: /原图尺寸/ }));
+      expect(lightbox2.getByRole("button", { name: /适应窗口/ })).toBeTruthy();
+      fireEvent.click(lightbox2.getAllByRole("button", { name: "关闭" })[0]);
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "demo-after.png" })).toBeNull());
+
+      // Text attachment: inline one-click copy + modal view & copy
+      fireEvent.click(drawer.getByRole("button", { name: "复制文本附件 demo-notes.log" }));
+      await waitFor(() => expect(writeText).toHaveBeenCalledWith("drag threshold = 6px"));
+      fireEvent.click(drawer.getByRole("button", { name: /^demo-notes\.log/ }));
+      const textModal = within(await screen.findByRole("dialog", { name: "demo-notes.log" }));
+      expect(textModal.getByText("drag threshold = 6px")).toBeTruthy();
+      fireEvent.click(textModal.getAllByRole("button", { name: "关闭" })[0]);
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "demo-notes.log" })).toBeNull());
+
+      // 6. Claim formal ticket from drawer -> generated prompt buffer contains Demo ID, Demo branch, Demo summary & text log
+      useBuffers.setState({ prompts: {} });
+      fireEvent.click(drawer.getByRole("button", { name: "认领并开工" }));
+      await waitFor(() => {
+        const claimed = server.store.getSnapshot().teamTickets.find(t => t.id === formalTicket.id)!;
+        expect(claimed.status).toBe("in_progress");
+        expect(claimed.sessionId).toBeTruthy();
+        const promptText = useBuffers.getState().prompts[claimed.sessionId!]?.text ?? "";
+        expect(promptText).toContain(`关联 Demo 单：${tempTicket.id}`);
+        expect(promptText).toContain(`关联 Demo 分支：${expectedRemoteRef}`);
+        expect(promptText).toContain("关联 Demo 说明：已验证拖拽排序动画曲线和边界回弹，供正式版对照重写");
+        expect(promptText).toContain("drag threshold = 6px");
+      });
+
+      // 7. Click 「查看 Demo 单」 in drawer -> jumps to Demo tab and displays the local Demo card
+      fireEvent.click(demoSection.getByRole("button", { name: /查看 Demo 单/ }));
+      await waitFor(() => {
+        expect(screen.getByRole("tab", { name: /Demo 单/ }).getAttribute("aria-selected")).toBe("true");
+        expect(document.getElementById(`demo-${project.id}-${tempTicket.id}`)).toBeTruthy();
+      });
+
+      // 8. Delete local Demo ticket (simulating another machine without local Demo) -> formal drawer still shows remote branch & summary without jump button
+      await server.executeCommand({
+        type: "ticket.temp.delete",
+        projectId: project.id,
+        tempTicketId: tempTicket.id,
+      });
+      fireEvent.click(screen.getByRole("tab", { name: /全部单子/ }));
+      fireEvent.click(document.getElementById(`formal-${project.id}-${formalTicket.id}`)!);
+      const drawerAfterDelete = within(await screen.findByLabelText(`单子详情 ${formalTicket.id}`));
+      const demoSectionRemoteOnly = within(drawerAfterDelete.getByLabelText("关联 Demo 单"));
+      expect(demoSectionRemoteOnly.getByText(tempTicket.id)).toBeTruthy();
+      expect(demoSectionRemoteOnly.getByText(expectedRemoteRef)).toBeTruthy();
+      expect(demoSectionRemoteOnly.getByText("已验证拖拽排序动画曲线和边界回弹，供正式版对照重写")).toBeTruthy();
+      expect(demoSectionRemoteOnly.queryByRole("button", { name: /查看 Demo 单/ })).toBeNull();
+      expect(demoSectionRemoteOnly.getByRole("button", { name: "复制关联 Demo 分支" })).toBeTruthy();
     } finally {
       unsub();
     }

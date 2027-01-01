@@ -4,8 +4,8 @@ import {
   ANTIGRAVITY_EFFORTS, botsForProject, canLaunch, DEFAULT_FORMAL_TICKET_KIND, isBotVisibleInProject, isTicketKind, supportsEffort, TICKET_KINDS,
 } from "@flow/shared";
 import type {
-  AgentCliHealth, AgentProviderId, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec, TicketEpicRecord,
-  TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
+  AgentCliHealth, AgentProviderId, LocalTempTicketRecord, TeamMemberRecord, TeamTicketRecord, TicketAgentSpec,
+  TicketEpicRecord, TicketKind, TicketPriority, TicketStatus, WorktreeRecord,
 } from "@flow/shared";
 import { useFlowStore } from "../../store/useFlowStore";
 import { desk, flow, notice, openChat, report, show } from "../../workbench/actions";
@@ -165,11 +165,111 @@ export function worktreeForProject(projectId: string, preferred?: WorktreeRecord
   return wts.find(w => w.isMainCheckout) ?? wts[0];
 }
 
-export function ticketBrief(ticket: TeamTicketRecord) {
+export interface ResolvedLinkedDemoInfo {
+  tempId: string;
+  reporter: string;
+  title?: string;
+  summary?: string;
+  remoteBranchRef?: string;
+  displayBranch?: string;
+  copyBranchName?: string;
+  pushedRemote?: string;
+  pushedBranch?: string;
+  pushedCommit?: string;
+  pushedAt?: string;
+  localBranch?: string;
+  isRemoteRetained: boolean;
+  isLocalCleaned: boolean;
+  localDemo?: LocalTempTicketRecord;
+}
+
+export function findLocalDemoForTicket(
+  ticket: Pick<TeamTicketRecord, "projectId" | "id" | "createdAt" | "linkedTempRef">,
+  localTempTickets: readonly LocalTempTicketRecord[],
+): LocalTempTicketRecord | undefined {
+  const tempId = ticket.linkedTempRef?.tempId;
+  if (!tempId) return undefined;
+  return localTempTickets.find(
+    t =>
+      t.projectId === ticket.projectId &&
+      t.id === tempId &&
+      (!t.linkedFormalTicketId || t.linkedFormalTicketId === ticket.id) &&
+      (!t.linkedFormalCreatedAt || t.linkedFormalCreatedAt === ticket.createdAt),
+  );
+}
+
+export function resolveLinkedDemoInfo(
+  ticket: Pick<TeamTicketRecord, "linkedTempRef">,
+  localDemo?: LocalTempTicketRecord,
+): ResolvedLinkedDemoInfo | undefined {
+  const ref = ticket.linkedTempRef;
+  if (!ref) return undefined;
+  const pushedRemote = ref.pushedRemote?.trim() || localDemo?.pushedRemote?.trim() || undefined;
+  const pushedBranch = ref.pushedBranch?.trim() || localDemo?.pushedBranch?.trim() || undefined;
+  const pushedCommit = ref.pushedCommit?.trim() || localDemo?.pushedCommit?.trim() || undefined;
+  const pushedAt = ref.pushedAt?.trim() || localDemo?.pushedAt?.trim() || undefined;
+  const localBranch = ref.branch?.trim() || localDemo?.branch?.trim() || undefined;
+  const remoteBranchRef = pushedBranch
+    ? (pushedRemote ? `${pushedRemote}/${pushedBranch}` : pushedBranch)
+    : undefined;
+  const displayBranch = remoteBranchRef || localBranch;
+  const copyBranchName = pushedBranch || localBranch;
+  const title = ref.title?.trim() || localDemo?.title?.trim() || undefined;
+  const summary = ref.summary?.trim() || localDemo?.summary?.trim() || undefined;
+  return {
+    tempId: ref.tempId,
+    reporter: ref.reporter?.trim() || "",
+    title,
+    summary,
+    remoteBranchRef,
+    displayBranch,
+    copyBranchName,
+    pushedRemote,
+    pushedBranch,
+    pushedCommit,
+    pushedAt,
+    localBranch,
+    isRemoteRetained: Boolean(pushedBranch),
+    isLocalCleaned: Boolean(localDemo?.cleanedUpAt),
+    localDemo,
+  };
+}
+
+export function formatLinkedDemoTooltip(demo: ResolvedLinkedDemoInfo): string {
+  const summarySnippet = demo.summary
+    ? (Array.from(demo.summary).length > 120 ? Array.from(demo.summary).slice(0, 120).join("") + "…" : demo.summary)
+    : "";
+  return [
+    `关联 Demo 单：${demo.tempId}${demo.title ? ` · ${demo.title}` : ""}`,
+    demo.reporter ? `发起人：${demo.reporter}` : "",
+    demo.displayBranch
+      ? `Demo 分支：${demo.displayBranch}${demo.isRemoteRetained ? "（已留存远端）" : ""}`
+      : "Demo 分支：未关联分支",
+    summarySnippet ? `说明：${summarySnippet}` : "",
+  ].filter(Boolean).join("\n");
+}
+
+export function ticketBrief(ticket: TeamTicketRecord, localDemo?: LocalTempTicketRecord) {
   const kindLabel = TICKET_KIND_LABELS[resolveTicketKind(ticket.kind)];
+  const demo = resolveLinkedDemoInfo(ticket, localDemo);
+  const demoBranchDetail = demo?.remoteBranchRef
+    ? demo.localBranch && demo.localBranch !== demo.pushedBranch
+      ? `${demo.remoteBranchRef}（原本地分支：${demo.localBranch}）`
+      : demo.remoteBranchRef
+    : demo?.localBranch;
+  const demoLines = demo
+    ? [
+        `关联 Demo 单：${demo.tempId}${demo.title ? ` · ${demo.title}` : ""}${demo.reporter ? `（发起人：${demo.reporter}）` : ""}`,
+        demoBranchDetail
+          ? `关联 Demo 分支：${demoBranchDetail}${demo.pushedCommit ? ` @ ${demo.pushedCommit.slice(0, 7)}` : ""}（请对照该 Demo 分支实现正式版替换）`
+          : undefined,
+        demo.summary ? `关联 Demo 说明：${demo.summary}` : undefined,
+      ]
+    : [];
   return [
     `[${ticket.id} · ${kindLabel} · ${ticket.priority}] ${ticket.title}`,
     ticket.useCase,
+    ...demoLines,
     ticket.targetPaths?.length && "涉及文件：" + ticket.targetPaths.join("、"),
     ...ticket.acceptance.map(i => `- [${i.checked ? "x" : " "}] ${i.text}`),
     ticket.verifyCommand && "验收命令：" + ticket.verifyCommand,
@@ -230,7 +330,8 @@ export async function startTicket(ticket: TeamTicketRecord, fallbackWt?: Worktre
         }),
   });
   if (!session || !worktree) throw new Error("未能打开单子会话");
-  const text = ticketBrief(claimed) + await textLogs(claimed);
+  const localDemo = findLocalDemoForTicket(claimed, flow().snapshot.localTempTickets);
+  const text = ticketBrief(claimed, localDemo) + await textLogs(claimed);
   openChat(worktree.id, session.id);
   const requested = claimed.agentSpec?.providerId;
   if (warning) notice(warning);
@@ -301,7 +402,8 @@ export async function batchClaimTickets(
     if (!buffers.prompts[item.session.id]) {
       let logs = "";
       try { logs = await textLogs(item.ticket); } catch { /* ignore attachment read failure */ }
-      const text = ticketBrief(item.ticket) + logs;
+      const localDemo = findLocalDemoForTicket(item.ticket, flow().snapshot.localTempTickets);
+      const text = ticketBrief(item.ticket, localDemo) + logs;
       if (!useBuffers.getState().prompts[item.session.id]) {
         useBuffers.getState().setPrompt(item.session.id, { text, attachments: [] });
       }

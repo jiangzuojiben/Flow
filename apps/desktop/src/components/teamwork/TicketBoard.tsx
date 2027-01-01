@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, BookOpen, Check, CheckCircle2, CheckSquare, ChevronDown,
-  ChevronLeft, ChevronRight, Columns3, Copy, CopyPlus, FolderOpen, GitBranch, GitCommitHorizontal, LoaderCircle,
+  ChevronLeft, ChevronRight, Columns3, Copy, CopyPlus, FolderOpen, GitBranch, GitCommitHorizontal, Link2, LoaderCircle,
   Paperclip, Pause, PencilLine, Play, Plus, RefreshCw, Search, SlidersHorizontal, Table2, Tag, Tickets, Trash2, Upload, X,
 } from "lucide-react";
 import { DEFAULT_FORMAL_TICKET_KIND, DEFAULT_TEMP_TICKET_KIND } from "@flow/shared";
@@ -24,10 +24,11 @@ import { TicketDrawer } from "./TicketDrawer";
 import { TicketGitDeliveryBadge, TicketGitUploadDialog } from "./TicketGitUploadDialog";
 import { setTicketStatus } from "./TicketReview";
 import {
-  batchClaimTickets, enterTicket, getTicketClaimState, InlineAssigneeCell, InlineReviewerCell, isMineTicket,
-  parseTagsInput, PRIORITIES, ProjectBadge, resolveTicketKind, resolveTicketReporter, resolveTicketReviewer,
-  startTicket, STATUS_KEYS, STATUS_LABELS, TICKET_KIND_KEYS, TICKET_KIND_KEYWORDS, TICKET_KIND_LABELS,
-  TicketAgentBadge, TicketKindBadge, ticketKey, useProjectVerifyCommand, worktreeForProject,
+  batchClaimTickets, enterTicket, findLocalDemoForTicket, formatLinkedDemoTooltip, getTicketClaimState,
+  InlineAssigneeCell, InlineReviewerCell, isMineTicket, parseTagsInput, PRIORITIES, ProjectBadge,
+  resolveLinkedDemoInfo, resolveTicketKind, resolveTicketReporter, resolveTicketReviewer, startTicket, STATUS_KEYS,
+  STATUS_LABELS, TICKET_KIND_KEYS, TICKET_KIND_KEYWORDS, TICKET_KIND_LABELS, TicketAgentBadge, TicketKindBadge,
+  ticketKey, useProjectVerifyCommand, worktreeForProject,
 } from "./ticketShared";
 
 function TriCheckbox({
@@ -1321,6 +1322,7 @@ export function TicketBoard({
   const [onlyMyReview, setOnlyMyReview] = useState(false);
 
   const [creatingTemp, setCreatingTemp] = useState(false);
+  const [highlightedDemoKey, setHighlightedDemoKey] = useState<string | null>(null);
   const [quickDialogSeed, setQuickDialogSeed] = useState<QuickTicketSeed | null>(null);
   const [uploadTarget, setUploadTarget] = useState<{ projectId: string; ticketId: string } | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -1748,6 +1750,9 @@ export function TicketBoard({
           (t.agentSpec?.model ?? "").toLowerCase().includes(needle) ||
           t.useCase.toLowerCase().includes(needle) ||
           (t.description ?? "").toLowerCase().includes(needle) ||
+          (t.linkedTempRef?.tempId ?? "").toLowerCase().includes(needle) ||
+          (t.linkedTempRef?.branch ?? "").toLowerCase().includes(needle) ||
+          (t.linkedTempRef?.pushedBranch ?? "").toLowerCase().includes(needle) ||
           projName.includes(needle);
         if (!hit) return false;
       }
@@ -2572,6 +2577,28 @@ export function TicketBoard({
     }
   };
 
+  useEffect(() => {
+    if (!highlightedDemoKey) return;
+    const timer = setTimeout(() => setHighlightedDemoKey(null), 2400);
+    return () => clearTimeout(timer);
+  }, [highlightedDemoKey]);
+
+  const revealDemoTicket = (projectId: string, tempId: string) => {
+    const target = temps.find(t => t.projectId === projectId && t.id === tempId);
+    if (!target) {
+      notice(`本机未找到 Demo 单 ${tempId}`);
+      return;
+    }
+    setPreset("temp");
+    setOnlyMyReview(false);
+    resetFilters();
+    setSelectedRef(null);
+    setHighlightedDemoKey(ticketKey(target));
+    requestAnimationFrame(() => {
+      document.getElementById(`demo-${projectId}-${tempId}`)?.scrollIntoView({ block: "nearest" });
+    });
+  };
+
   const revealFormalTicket = (formal?: TeamTicketRecord) => {
     if (!formal) return;
     setPreset("all");
@@ -2603,8 +2630,8 @@ export function TicketBoard({
     [showProjectCol, columnPrefs]
   );
   const tableColSpan = 4 + visibleOptionalCols.length;
-  // Core columns (select 34 + id 94 + actions 184 = 312) + guaranteed minimum 220px for title + visible optional columns
-  const tableMinWidth = 312 + 220 + visibleOptionalCols.reduce((sum, col) => sum + col.width, 0);
+  // Core columns (select 34 + id 94 + actions 184 = 312) + guaranteed minimum 260px for title + badges + visible optional columns
+  const tableMinWidth = 312 + 260 + visibleOptionalCols.reduce((sum, col) => sum + col.width, 0);
 
   const splitTargetWt = worktreeForProject(wt.projectId, wt) ?? wt;
   const currentProject = snap.projects.find(p => p.id === wt.projectId);
@@ -2923,6 +2950,7 @@ export function TicketBoard({
     const extraTagCount = Math.max(0, (ticket.tags?.length ?? 0) - visibleTags.length);
     const linkedWt = ticket.worktreeId ? worktreesById.get(ticket.worktreeId) : undefined;
     const semanticWtLabel = linkedWt && !linkedWt.isMainCheckout ? worktreeName(linkedWt) : undefined;
+    const linkedDemo = resolveLinkedDemoInfo(ticket, findLocalDemoForTicket(ticket, temps));
 
     return <tr
       key={tKey}
@@ -3076,10 +3104,15 @@ export function TicketBoard({
               <Paperclip size={11}/>{ticket.attachments.length}
             </span>
           )}
-          {ticket.linkedTempRef && (
-            <span className="bitable-meta-tag is-temp"
-              title={`源自 ${ticket.linkedTempRef.reporter} Demo 单 ${ticket.linkedTempRef.tempId}`}>
-              {ticket.linkedTempRef.tempId}
+          {linkedDemo && (
+            <span
+              className={"bitable-meta-tag is-temp" + (linkedDemo.isRemoteRetained ? " is-retained" : "")}
+              title={formatLinkedDemoTooltip(linkedDemo)}
+              data-demo-id={linkedDemo.tempId}
+              data-demo-branch={linkedDemo.displayBranch ?? ""}
+            >
+              <Link2 size={10}/>
+              <span>{linkedDemo.tempId}</span>
             </span>
           )}
           {(semanticWtLabel || ticket.branch) && (
@@ -3806,16 +3839,22 @@ export function TicketBoard({
                     (!temp.linkedFormalCreatedAt || temp.linkedFormalCreatedAt === t.createdAt)
                   );
                   const tempWt = worktreeForProject(temp.projectId, wt) ?? wt;
-                  return <TempCard
-                    key={ticketKey(temp)}
-                    temp={temp}
-                    wt={tempWt}
-                    epics={epics}
-                    formal={formal}
-                    formalStatus={formal && STATUS_LABELS[formal.status]}
-                    showProject={scope === "all"}
-                    reveal={() => revealFormalTicket(formal)}
-                  />;
+                  const dKey = ticketKey(temp);
+                  return <div
+                    key={dKey}
+                    id={`demo-${temp.projectId}-${temp.id}`}
+                    className={"demo-card-target" + (highlightedDemoKey === dKey ? " is-highlighted" : "")}
+                  >
+                    <TempCard
+                      temp={temp}
+                      wt={tempWt}
+                      epics={epics}
+                      formal={formal}
+                      formalStatus={formal && STATUS_LABELS[formal.status]}
+                      showProject={scope === "all"}
+                      reveal={() => revealFormalTicket(formal)}
+                    />
+                  </div>;
                 })}
               </div>
             ) : (
@@ -4312,6 +4351,7 @@ export function TicketBoard({
                         const extraTagCount = Math.max(0, (ticket.tags?.length ?? 0) - visibleTags.length);
                         const linkedWt = ticket.worktreeId ? worktreesById.get(ticket.worktreeId) : undefined;
                         const semanticWtLabel = linkedWt && !linkedWt.isMainCheckout ? worktreeName(linkedWt) : undefined;
+                        const linkedDemo = resolveLinkedDemoInfo(ticket, findLocalDemoForTicket(ticket, temps));
 
                         return <article
                           key={tKey}
@@ -4413,6 +4453,23 @@ export function TicketBoard({
                             </div>
                           )}
 
+                          {linkedDemo && (
+                            <div
+                              className={"kanban-card-demo" + (linkedDemo.isRemoteRetained ? " is-retained" : "")}
+                              title={formatLinkedDemoTooltip(linkedDemo)}
+                              data-demo-id={linkedDemo.tempId}
+                              data-demo-branch={linkedDemo.displayBranch ?? ""}
+                            >
+                              <span className="kanban-demo-badge">
+                                <Link2 size={10}/>
+                                <span>Demo · {linkedDemo.tempId}</span>
+                              </span>
+                              {linkedDemo.displayBranch && (
+                                <code className="kanban-demo-branch truncate">{linkedDemo.displayBranch}</code>
+                              )}
+                            </div>
+                          )}
+
                           {(semanticWtLabel || ticket.branch) && (
                             <div
                               className="kanban-card-workspace"
@@ -4494,6 +4551,7 @@ export function TicketBoard({
           siblings={activeSiblings}
           wt={wt}
           onUploadGit={t => setUploadTarget({ projectId: t.projectId, ticketId: t.id })}
+          onRevealDemo={revealDemoTicket}
           onClose={() => setSelectedRef(null)}
         />
       )}
