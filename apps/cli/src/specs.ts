@@ -195,7 +195,7 @@ export const lists = {
   "team hub status": "teamHub",
 } as const;
 const sections: Record<keyof typeof lists, string> = {
-  "ticket list": "正式单", "ticket epic list": "母单", "ticket temp list": "临时单", "plan list": "计划",
+  "ticket list": "正式单", "ticket epic list": "母单", "ticket temp list": "Demo 单", "plan list": "计划",
   "workflow list": "工作流", "workflow run list": "工作流执行记录", "bot list": "角色 Bot", "room list": "讨论室",
   "pipeline list": "协作流水线", "gate list": "决策请求", "ui-review list": "界面评审",
   "orchestration list": "任务分派", "team hub status": "协作中心连接状态",

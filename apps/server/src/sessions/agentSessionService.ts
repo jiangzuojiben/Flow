@@ -85,7 +85,7 @@ export function buildSessionSystemPrompt(params: {
         "[Flow 当前状态提示]",
         `当前正式单：${linkedTicket.id}（${linkedTicket.priority} · ${linkedTicket.status}）${linkedTicket.title}`,
         demoHint,
-        `验收进度：${checked}/${linkedTicket.acceptance.length} 项${linkedTicket.verifyCommand ? ` · 验收命令：${linkedTicket.verifyCommand}` : ""}。请围绕本单范围实现与自检；发现单外问题或需先行验证时，可提示新建本地 Demo 单；完成后提醒用户提交验收。`,
+        `验收进度：${checked}/${linkedTicket.acceptance.length} 项${linkedTicket.verifyCommand ? ` · 验收命令：${linkedTicket.verifyCommand}` : ""}。请围绕本单范围实现与自检；本单改动引起的问题请直接在本单内修复，单外 Bug 或独立维护项请提醒用户另开正式单入池，仅在需先做本地原型实验（不合主干）时才建议新建本地 Demo 单；完成后提醒用户提交验收。`,
       ].filter(Boolean).join("\n");
     }
     if (linkedTemp) {
@@ -151,7 +151,7 @@ export function buildSessionSystemPrompt(params: {
       ...linkedTicket.acceptance.map(i => `- [${i.checked ? "x" : " "}] ${i.text}`),
       linkedTicket.verifyCommand ? `验收命令：${linkedTicket.verifyCommand}` : "",
       linkedTicket.uiVerify?.baselineNote ? `面板对比重点：${linkedTicket.uiVerify.baselineNote}` : "",
-      "工作要求：请严格围绕本单范围实现与自检；若发现单外问题或需先验证方案，请提示用户新建「本地 Demo 单」完成验证与图文沉淀后再顺序发布正式单；完成后提醒用户点击「提交验收 / 面板对比验收」。",
+      "工作要求：请严格围绕本单范围实现与自检；本单改动引起的问题请直接在本单内修复；若发现与本单无关的单外 Bug 或独立维护项，请提示用户另开正式单入池；仅在需要先做本地原型/方案实验（不合入主干）时才建议新建「本地 Demo 单」；完成后提醒用户点击「提交验收 / 面板对比验收」。",
     ].filter(Boolean).join("\n"));
   } else if (linkedTemp) {
     sections.push([
