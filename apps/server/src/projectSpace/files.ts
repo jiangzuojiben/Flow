@@ -90,6 +90,7 @@ function projectConfig(value: unknown): ProjectConfig {
   return {
     memoryRules: p.memoryRules === undefined ? undefined : strings(p.memoryRules),
     defaultVerifyCommand: p.defaultVerifyCommand === undefined ? undefined : text(p.defaultVerifyCommand),
+    visualVerifyCommand: p.visualVerifyCommand === undefined ? undefined : text(p.visualVerifyCommand),
     worktreeSetup: p.worktreeSetup === undefined ? undefined : { commands: strings(object(p.worktreeSetup).commands) },
   };
 }

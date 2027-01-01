@@ -173,6 +173,10 @@ function ProjectReview({ pending, failures, project, preview, selectProject }:
             <p className="project-space-note">默认验收命令</p>
             <pre>{settings.config.defaultVerifyCommand}</pre>
           </>}
+          {!!settings.config.visualVerifyCommand?.trim() && <>
+            <p className="project-space-note">视觉采集命令 · 自动注入 FLOW_TICKET_ID 与 FLOW_VISUAL_DIR</p>
+            <pre>{settings.config.visualVerifyCommand}</pre>
+          </>}
           {!!settings.config.worktreeSetup?.commands.length && <>
             <p className="project-space-note">Worktree 初始化命令 · 新建正式单隔离工作区时按顺序执行</p>
             <pre>{settings.config.worktreeSetup.commands.map((command, i) => `${i + 1}. ${command}`).join("\n")}</pre>

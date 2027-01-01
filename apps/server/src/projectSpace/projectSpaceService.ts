@@ -118,10 +118,11 @@ export class ProjectSpaceService {
         this.store.setFlowConfigFilePermissions(prior, { trusted });
         return;
       }
-      const { memoryRules, defaultVerifyCommand, worktreeSetup } = file.config;
+      const { memoryRules, defaultVerifyCommand, visualVerifyCommand, worktreeSetup } = file.config;
       this.store.updateProject(projectId, {
         memoryRules, configSync: "private",
         defaultVerifyCommand: trusted ? defaultVerifyCommand : undefined,
+        visualVerifyCommand: trusted ? visualVerifyCommand : undefined,
         worktreeSetup: trusted ? worktreeSetup : undefined,
       });
       entityId = projectId;
@@ -152,11 +153,13 @@ export class ProjectSpaceService {
   }
 
   updateProject(cmd: Command<"project.update">): FlowCommandResultMap["project.update"] {
-    const { projectId, memoryRules, defaultVerifyCommand, worktreeSetup, shareConfig } = cmd;
+    const { projectId, memoryRules, defaultVerifyCommand, visualVerifyCommand, worktreeSetup, shareConfig } = cmd;
     if (memoryRules !== undefined && (!Array.isArray(memoryRules) || memoryRules.some(r => typeof r !== "string")))
       throw new Error("项目记忆规则必须是文本数组");
     if (defaultVerifyCommand != null && typeof defaultVerifyCommand !== "string")
       throw new Error("校验命令必须是文本");
+    if (visualVerifyCommand != null && typeof visualVerifyCommand !== "string")
+      throw new Error("视觉采集命令必须是文本");
     if (worktreeSetup != null && (!Array.isArray(worktreeSetup.commands) ||
         worktreeSetup.commands.some(c => typeof c !== "string")))
       throw new Error("工作区初始化命令必须是文本数组");
@@ -170,10 +173,11 @@ export class ProjectSpaceService {
 
     return this.store.runInTx(() => {
       const prior = this.store.getFlowConfigFile(projectId, projectPath);
-      const changed = memoryRules !== undefined || defaultVerifyCommand !== undefined || worktreeSetup !== undefined;
+      const changed = memoryRules !== undefined || defaultVerifyCommand !== undefined ||
+        visualVerifyCommand !== undefined || worktreeSetup !== undefined;
       const write = shareConfig ?? (changed && prior?.writeBackAllowed === true);
       let project = this.store.updateProject(projectId, {
-        name: cmd.name, memoryRules, defaultVerifyCommand,
+        name: cmd.name, memoryRules, defaultVerifyCommand, visualVerifyCommand,
         worktreeSetup: worktreeSetup ? { commands: worktreeSetup.commands } : worktreeSetup,
         gitDeliveryPolicy,
         configSync: write ? "synced" : shareConfig === false ? "private" : undefined,

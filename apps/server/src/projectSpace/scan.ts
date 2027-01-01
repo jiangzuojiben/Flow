@@ -1,6 +1,6 @@
 import { listFlowFiles, readFlowFile, type FlowFile } from "./files.js";
 
-export type ExecutionReason = "defaultVerifyCommand" | "worktreeSetup" | "dag" | "ts";
+export type ExecutionReason = "defaultVerifyCommand" | "visualVerifyCommand" | "worktreeSetup" | "dag" | "ts";
 export type ScannedFlowFile = FlowFile & { executable: boolean; executionReasons: ExecutionReason[] };
 
 function executionReasons(file: FlowFile): ExecutionReason[] {
@@ -8,6 +8,7 @@ function executionReasons(file: FlowFile): ExecutionReason[] {
   if (file.kind === "project") {
     const reasons: ExecutionReason[] = [];
     if (file.config.defaultVerifyCommand?.trim()) reasons.push("defaultVerifyCommand");
+    if (file.config.visualVerifyCommand?.trim()) reasons.push("visualVerifyCommand");
     if (file.config.worktreeSetup?.commands.some(command => command.trim())) reasons.push("worktreeSetup");
     return reasons;
   }

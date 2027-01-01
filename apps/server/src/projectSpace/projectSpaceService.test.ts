@@ -426,3 +426,182 @@ describe("explicit project and Bot sharing", () => {
     expect(readFileSync(join(other, botPath), "utf8")).toBe("external");
   });
 });
+
+describe("visualVerifyCommand config, trust guardrails, env injection and auto-capture", () => {
+  const TINY_PNG_B64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  it("enforces two-phase trust on visualVerifyCommand, injects FLOW_TICKET_ID/FLOW_VISUAL_DIR, and auto-mounts outputs", async () => {
+    const scriptPath = join(repo, "capture-fixture.mjs");
+    writeFileSync(
+      scriptPath,
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        `const png = Buffer.from(${JSON.stringify(TINY_PNG_B64)}, "base64");`,
+        'const outDir = process.env.FLOW_VISUAL_DIR;',
+        'if (!outDir) throw new Error("missing FLOW_VISUAL_DIR");',
+        'mkdirSync(outDir, { recursive: true });',
+        'writeFileSync(join(outDir, "env.json"), JSON.stringify({',
+        '  FLOW_PROJECT_ID: process.env.FLOW_PROJECT_ID,',
+        '  FLOW_TICKET_ID: process.env.FLOW_TICKET_ID,',
+        '  FLOW_EPIC_ID: process.env.FLOW_EPIC_ID,',
+        '  FLOW_WORKTREE_ID: process.env.FLOW_WORKTREE_ID,',
+        '  FLOW_WORKTREE_PATH: process.env.FLOW_WORKTREE_PATH,',
+        '  FLOW_VISUAL_DIR: process.env.FLOW_VISUAL_DIR,',
+        '  FLOW_VISUAL_REL_DIR: process.env.FLOW_VISUAL_REL_DIR,',
+        '  FLOW_VISUAL_ROUTES: process.env.FLOW_VISUAL_ROUTES,',
+        '}, null, 2));',
+        'writeFileSync(join(outDir, "panel-before.png"), png);',
+        'writeFileSync(join(outDir, "panel-after.png"), png);',
+        'writeFileSync(join(outDir, "overview.png"), png);',
+        'console.log("captured:" + process.env.FLOW_TICKET_ID);',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const visualCmd = "node capture-fixture.mjs";
+    writeFlowFile(repo, projectPath, {
+      kind: "project",
+      config: { memoryRules: ["Keep contrast"], visualVerifyCommand: visualCmd },
+    });
+
+    // 1. Scan classifies visualVerifyCommand as executable and never auto-trusts it.
+    const { project, mainWorktree, preview } = await run({ type: "project.import", repoPath: repo });
+    const projectFile = preview.files.find(f => f.relativePath === projectPath);
+    expect(projectFile).toMatchObject({
+      kind: "project",
+      executable: true,
+      executionReasons: ["visualVerifyCommand"],
+      trusted: false,
+    });
+    expect(project.visualVerifyCommand).toBeUndefined();
+
+    const { ticket } = await run({
+      type: "ticket.create",
+      projectId: project.id,
+      title: "验证视觉采集命令",
+      priority: "P1",
+      useCase: "执行项目视觉采集并自动挂载到视觉验收",
+      acceptance: ["生成前后对比图与画廊图"],
+    });
+
+    // 2. Passive import (allowExecution: false) imports memoryRules only and blocks visualVerifyCommand.
+    const passive = await run(apply(preview, false));
+    expect(passive.skippedExecution).toEqual([projectPath]);
+    expect(passive.project.memoryRules).toEqual(["Keep contrast"]);
+    expect(passive.project.visualVerifyCommand).toBeUndefined();
+
+    await expect(
+      run({ type: "uiReview.visualVerify.run", projectId: project.id, ticketId: ticket.id }),
+    ).rejects.toThrow(/visualVerifyCommand/);
+
+    // 3. Explicit authorization (allowExecution: true) stores visualVerifyCommand.
+    const approved = await run(apply(preview, true));
+    expect(approved.project.visualVerifyCommand).toBe(visualCmd);
+    expect(server.store.getFlowConfigFile(project.id, projectPath)?.trustedHash).toBe(projectFile?.contentHash);
+
+    // 4. External unapproved edit on disk must NEVER be executed without re-approval.
+    writeFileSync(
+      join(repo, projectPath),
+      JSON.stringify({ memoryRules: ["Keep contrast"], visualVerifyCommand: "node -e \"process.exit(9)\"" }),
+    );
+
+    // 5. Execute uiReview.visualVerify.run: runs approved command, passes env vars, and auto-mounts artifacts.
+    const first = await run({
+      type: "uiReview.visualVerify.run",
+      projectId: project.id,
+      ticketId: ticket.id,
+      worktreeId: mainWorktree.id,
+      routes: ["/", "/review"],
+    });
+    expect(first.ok).toBe(true);
+    expect(first.exitCode).toBe(0);
+    expect(first.command).toBe(visualCmd);
+    expect(first.visualDir).toBe(`.flow/visual-review/${ticket.id}`);
+    expect(first.stdout).toContain(`captured:${ticket.id}`);
+    expect(first.capturedCount).toBe(3);
+    expect(first.skippedCount).toBe(0);
+    expect(first.createdItems).toHaveLength(2);
+
+    const envDumpPath = join(repo, ".flow", "visual-review", ticket.id, "env.json");
+    const envDump = JSON.parse(readFileSync(envDumpPath, "utf8")) as Record<string, string>;
+    expect(envDump).toMatchObject({
+      FLOW_PROJECT_ID: project.id,
+      FLOW_TICKET_ID: ticket.id,
+      FLOW_EPIC_ID: ticket.epicId,
+      FLOW_WORKTREE_ID: mainWorktree.id,
+      FLOW_VISUAL_REL_DIR: `.flow/visual-review/${ticket.id}`,
+      FLOW_VISUAL_ROUTES: "/,/review",
+    });
+    expect(envDump.FLOW_VISUAL_DIR.replaceAll("\\", "/")).toMatch(
+      new RegExp(`/\\.flow/visual-review/${ticket.id}$`),
+    );
+
+    const reviews = server.store.getSnapshot().uiReviewItems.filter(item => item.ticketId === ticket.id);
+    expect(reviews).toHaveLength(2);
+    const compare = reviews.find(item => item.kind === "compare");
+    const gallery = reviews.find(item => item.kind === "gallery");
+    expect(compare?.frames.map(f => f.sourcePath)).toEqual([
+      `.flow/visual-review/${ticket.id}/panel-before.png`,
+      `.flow/visual-review/${ticket.id}/panel-after.png`,
+    ]);
+    expect(gallery?.frames.map(f => f.sourcePath)).toEqual([
+      `.flow/visual-review/${ticket.id}/overview.png`,
+    ]);
+
+    // 6. Re-running is idempotent: no duplicate compare or gallery frames created.
+    const second = await run({
+      type: "uiReview.visualVerify.run",
+      projectId: project.id,
+      ticketId: ticket.id,
+    });
+    expect(second.ok).toBe(true);
+    expect(second.capturedCount).toBe(0);
+    expect(second.skippedCount).toBe(3);
+    expect(server.store.getSnapshot().uiReviewItems.filter(item => item.ticketId === ticket.id)).toHaveLength(2);
+
+    // 7. Non-zero exit returns structured failure without throwing RPC error.
+    const failed = await run({
+      type: "uiReview.visualVerify.run",
+      projectId: project.id,
+      ticketId: ticket.id,
+      command: "node -e \"console.error('capture-boom'); process.exit(2)\"",
+    });
+    expect(failed.ok).toBe(false);
+    expect(failed.exitCode).toBe(2);
+    expect(failed.stderr).toContain("capture-boom");
+  });
+
+  it("shares and clears visualVerifyCommand via project.update while blocking sensitive values", async () => {
+    const { project } = await run({ type: "project.import", repoPath: repo });
+    const shared = await run({
+      type: "project.update",
+      projectId: project.id,
+      visualVerifyCommand: "node scripts/visual-capture.mjs",
+      shareConfig: true,
+    });
+    expect(shared.project.visualVerifyCommand).toBe("node scripts/visual-capture.mjs");
+    expect(shared.project.configSync).toBe("synced");
+    expect(JSON.parse(readFileSync(join(repo, projectPath), "utf8"))).toEqual({
+      visualVerifyCommand: "node scripts/visual-capture.mjs",
+    });
+
+    const cleared = await run({
+      type: "project.update",
+      projectId: project.id,
+      visualVerifyCommand: null,
+    });
+    expect(cleared.project.visualVerifyCommand).toBeUndefined();
+    expect(JSON.parse(readFileSync(join(repo, projectPath), "utf8"))).toEqual({});
+
+    const sensitive = await run({
+      type: "project.update",
+      projectId: project.id,
+      visualVerifyCommand: "API_KEY=secret node scripts/visual-capture.mjs",
+      shareConfig: true,
+    });
+    expect(sensitive.project.configSync).toBe("error");
+    expect(sensitive.warning).toBeTruthy();
+  });
+});

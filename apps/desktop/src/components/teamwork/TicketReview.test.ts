@@ -1,7 +1,7 @@
 /// <reference lib="dom.asynciterable" />
 // @vitest-environment happy-dom
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createElement } from "react";
@@ -13,7 +13,7 @@ import { useFlowStore } from "../../store/useFlowStore";
 import { useBuffers, useDesk } from "../../workbench/desk";
 import { usePreviews } from "../../workbench/previews";
 import { emptyLayout } from "../../workbench/tabs";
-import { TicketReview, useTicketReview } from "./TicketReview";
+import { resolveDefaultTicketReviewStage, TicketReview, useTicketReview } from "./TicketReview";
 import { enterTicket } from "./ticketShared";
 
 const pngBase64 =
@@ -538,5 +538,239 @@ describe("TicketReview three-stage effect-first workbench", () => {
     // Left chat session tab is opened/active in desk layout
     const activeTabs = (useDesk.getState().layouts[wt.id]?.groups ?? []).flatMap(g => g.tabs);
     expect(activeTabs.some(t => t.kind === "session" && t.id === session.id)).toBe(true);
+  });
+
+  it("smartly defaults pure backend tickets with verifyCommand to Unit Acceptance while keeping Visual first, and defaults visual-configured tickets to Visual Acceptance", async () => {
+    // Pure helper truth table
+    expect(resolveDefaultTicketReviewStage({
+      ticket: { verifyCommand: "npm test" },
+      linkedReviewCount: 0,
+    })).toBe("tests");
+    expect(resolveDefaultTicketReviewStage({
+      ticket: { verifyCommand: "npm test", uiVerify: { mode: "none" } },
+      linkedReviewCount: 0,
+    })).toBe("tests");
+    expect(resolveDefaultTicketReviewStage({
+      ticket: { verifyCommand: "npm test" },
+      linkedReviewCount: 1,
+    })).toBe("visual");
+    expect(resolveDefaultTicketReviewStage({
+      ticket: { verifyCommand: "npm test" },
+      linkedReviewCount: 0,
+      projectVisualVerifyCommand: "node scripts/visual-capture.mjs",
+    })).toBe("visual");
+    expect(resolveDefaultTicketReviewStage({
+      ticket: { verifyCommand: "npm test", uiVerify: { mode: "split_preview" } },
+      linkedReviewCount: 0,
+    })).toBe("visual");
+    expect(resolveDefaultTicketReviewStage({
+      ticket: {},
+      linkedReviewCount: 0,
+    })).toBe("visual");
+
+    // 1. Pure backend ticket (no visual items, no visualVerifyCommand, no split_preview, has verifyCommand)
+    const backend = await seedProjectTicket({
+      title: "后端队列调度优化",
+      verifyCommand: `node -e "console.log('ok')"`,
+    });
+    connectStore(backend.wt.id);
+    enterTicket(backend.getTicket(), backend.wt, true);
+
+    expect(useTicketReview.getState().target).toEqual({
+      wtId: backend.wt.id,
+      ticketId: backend.ticketId,
+      stage: "tests",
+    });
+
+    const { unmount } = render(createElement(TicketReview, { wt: backend.wt }));
+    const tablist = screen.getByRole("tablist", { name: "对比验收阶段" });
+    const tabs = within(tablist).getAllByRole("tab");
+    expect(tabs.map(t => t.textContent)).toEqual([
+      expect.stringContaining("① 视觉验收"),
+      expect.stringContaining("② 单元用例验收"),
+      expect.stringContaining("③ 代码验收"),
+    ]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("false");
+    expect(tabs[1].getAttribute("aria-selected")).toBe("true");
+
+    // Visual tab stays #1 and remains manually switchable at any time
+    fireEvent.click(tabs[0]);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[1].getAttribute("aria-selected")).toBe("false");
+    unmount();
+
+    // Even when target omits explicit stage, TicketReview resolves smart default -> tests
+    useTicketReview.setState({ target: { wtId: backend.wt.id, ticketId: backend.ticketId } });
+    const secondMount = render(createElement(TicketReview, { wt: backend.wt }));
+    expect(screen.getByRole("tab", { name: /② 单元用例验收/ }).getAttribute("aria-selected")).toBe("true");
+    secondMount.unmount();
+
+    // 2. Adding a linked visual review item switches default back to Visual Acceptance
+    await server.executeCommand({
+      type: "uiReview.create",
+      projectId: backend.projectId,
+      ticketId: backend.ticketId,
+      kind: "gallery",
+      title: "补录视觉快照",
+      frames: [{ image: { mime: "image/png", name: "snap.png", base64: pngBase64 }, label: "首页" }],
+    });
+    enterTicket(backend.getTicket(), backend.wt, true);
+    expect(useTicketReview.getState().target?.stage).toBe("visual");
+    const withVisualMount = render(createElement(TicketReview, { wt: backend.wt }));
+    expect(screen.getByRole("tab", { name: /① 视觉验收/ }).getAttribute("aria-selected")).toBe("true");
+    withVisualMount.unmount();
+
+    // 3. Project with visualVerifyCommand configured defaults to Visual Acceptance even with verifyCommand and 0 reviews
+    const configured = await seedProjectTicket({
+      title: "配置视觉采集的项目单",
+      verifyCommand: `node -e "console.log('ok')"`,
+    });
+    await server.executeCommand({
+      type: "project.update",
+      projectId: configured.projectId,
+      visualVerifyCommand: "node scripts/visual-capture.mjs",
+    });
+    connectStore(configured.wt.id);
+    enterTicket(configured.getTicket(), configured.wt, true);
+    expect(useTicketReview.getState().target?.stage).toBe("visual");
+    render(createElement(TicketReview, { wt: configured.wt }));
+    expect(screen.getByRole("tab", { name: /① 视觉验收/ }).getAttribute("aria-selected")).toBe("true");
+  });
+
+  it("exposes one-click visual capture in toolbar & empty state when visualVerifyCommand is configured, shows running/error states, and auto-selects newly generated items", async () => {
+    const { wt, projectId, ticketId } = await seedProjectTicket({
+      title: "视觉采集闭环验证",
+      verifyCommand: `node -e "console.log('ok')"`,
+    });
+
+    // Without visualVerifyCommand, button is hidden
+    connectStore(wt.id);
+    useTicketReview.setState({ target: { wtId: wt.id, ticketId, stage: "visual" } });
+    const initialRender = render(createElement(TicketReview, { wt }));
+    expect(screen.queryByRole("button", { name: "运行视觉采集" })).toBeNull();
+    initialRender.unmount();
+
+    // Configure visualVerifyCommand that writes a before/after compare pair into FLOW_VISUAL_DIR
+    const captureScript = [
+      `const fs = require('node:fs');`,
+      `const path = require('node:path');`,
+      `const buf = Buffer.from('${pngBase64}', 'base64');`,
+      `fs.writeFileSync(path.join(process.env.FLOW_VISUAL_DIR, 'panel-before.png'), buf);`,
+      `fs.writeFileSync(path.join(process.env.FLOW_VISUAL_DIR, 'panel-after.png'), buf);`,
+    ].join(" ");
+    await server.executeCommand({
+      type: "project.update",
+      projectId,
+      visualVerifyCommand: `node -e "${captureScript}"`,
+    });
+
+    // Wrap dispatchCommand so we can assert running state before resolving
+    let releaseRun!: () => void;
+    const gate = new Promise<void>(resolve => { releaseRun = resolve; });
+    const realExec = server.executeCommand;
+    const dispatchSpy = vi.fn(async (cmd: Parameters<typeof realExec>[0]) => {
+      if (cmd.type === "uiReview.visualVerify.run") {
+        await gate;
+      }
+      return realExec(cmd);
+    });
+    connectStore(wt.id);
+    useFlowStore.setState({ dispatchCommand: dispatchSpy as typeof server.executeCommand });
+    useTicketReview.setState({ target: { wtId: wt.id, ticketId } });
+
+    render(createElement(TicketReview, { wt }));
+
+    // Defaults to Visual tab and shows one-click capture button in BOTH toolbar and empty state
+    expect(screen.getByRole("tab", { name: /① 视觉验收/ }).getAttribute("aria-selected")).toBe("true");
+    const toolbar = screen.getByRole("toolbar", { name: "视觉验收工具栏" });
+    const toolbarBtn = within(toolbar).getByRole("button", { name: "运行视觉采集" });
+    const allCaptureBtns = screen.getAllByRole("button", { name: "运行视觉采集" });
+    expect(allCaptureBtns).toHaveLength(2);
+
+    // Click empty-state button -> enters running state
+    fireEvent.click(allCaptureBtns[1]);
+    await waitFor(() => {
+      expect(toolbarBtn.getAttribute("aria-busy")).toBe("true");
+      expect(toolbarBtn.hasAttribute("disabled")).toBe(true);
+      expect(screen.getByRole("status").textContent).toContain("正在运行视觉采集命令");
+    });
+
+    // Release capture -> server executes command, auto-captures before/after pair, and UI selects it
+    releaseRun();
+    await waitFor(() => {
+      expect(screen.getByText("Before/After 对比")).toBeTruthy();
+    });
+    expect(dispatchSpy).toHaveBeenCalledWith(expect.objectContaining({
+      type: "uiReview.visualVerify.run",
+      projectId,
+      ticketId,
+      worktreeId: wt.id,
+    }));
+    expect(useFlowStore.getState().snapshot.uiReviewItems.some(
+      item => item.projectId === projectId && item.ticketId === ticketId && item.kind === "compare"
+    )).toBe(true);
+
+    // Failing visualVerifyCommand shows an inline error alert and re-enables retry
+    await server.executeCommand({
+      type: "project.update",
+      projectId,
+      visualVerifyCommand: `node -e "console.error('capture script boom'); process.exit(2)"`,
+    });
+    useFlowStore.setState({ dispatchCommand: vi.fn(realExec) as typeof server.executeCommand });
+    const retryBtn = within(screen.getByRole("toolbar", { name: "视觉验收工具栏" }))
+      .getByRole("button", { name: "运行视觉采集" });
+    fireEvent.click(retryBtn);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("退出码 2");
+    expect(alert.textContent).toContain("capture script boom");
+    expect(retryBtn.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("keeps ticket ID and status badge single-line (nowrap, flex: none) while ellipsizing long titles in narrow header", async () => {
+    const { wt, ticketId } = await seedProjectTicket({
+      title: "超长单子标题在窄对比验收顶栏中应当自动省略而不是把单号和状态标签挤成多行",
+    });
+    connectStore(wt.id);
+    useTicketReview.setState({ target: { wtId: wt.id, ticketId, stage: "visual" } });
+
+    const css = readFileSync(join(process.cwd(), "apps/desktop/src/components/teamwork/tickets.css"), "utf8");
+    const styleEl = document.createElement("style");
+    styleEl.textContent = css;
+    document.head.appendChild(styleEl);
+
+    try {
+      const { container } = render(createElement(TicketReview, { wt }));
+      const headerTitle = container.querySelector(".tr-header-title") as HTMLElement;
+      const idEl = container.querySelector(".tr-header-title > code") as HTMLElement;
+      const titleEl = container.querySelector(".tr-header-title > strong") as HTMLElement;
+      const statusEl = container.querySelector(".tr-header-title > .ticket-status") as HTMLElement;
+
+      expect(headerTitle).toBeTruthy();
+      expect(idEl.textContent).toBe(ticketId);
+      expect(idEl.classList.contains("tr-ticket-id")).toBe(true);
+      expect(titleEl.classList.contains("tr-ticket-title")).toBe(true);
+      expect(titleEl.classList.contains("truncate")).toBe(true);
+      expect(statusEl.textContent).toBe("待验收");
+
+      const idStyle = getComputedStyle(idEl);
+      const statusStyle = getComputedStyle(statusEl);
+      const titleStyle = getComputedStyle(titleEl);
+      const headerTitleStyle = getComputedStyle(headerTitle);
+
+      expect(headerTitleStyle.minWidth).toMatch(/^0(?:px)?$/);
+      expect(idStyle.whiteSpace).toBe("nowrap");
+      expect(idStyle.flexGrow).toBe("0");
+      expect(idStyle.flexShrink).toBe("0");
+      expect(statusStyle.whiteSpace).toBe("nowrap");
+      expect(statusStyle.flexGrow).toBe("0");
+      expect(statusStyle.flexShrink).toBe("0");
+      expect(titleStyle.minWidth).toMatch(/^0(?:px)?$/);
+      expect(titleStyle.overflow).toBe("hidden");
+      expect(titleStyle.textOverflow).toBe("ellipsis");
+      expect(titleStyle.whiteSpace).toBe("nowrap");
+    } finally {
+      styleEl.remove();
+    }
   });
 });
