@@ -22,6 +22,19 @@ export { TicketChecks };
 
 export type TicketReviewStage = "visual" | "tests" | "code";
 
+export function resolveDefaultTicketReviewStage(params: {
+  ticket: Pick<TeamTicketRecord, "uiVerify" | "verifyCommand">;
+  linkedReviewCount: number;
+  projectVisualVerifyCommand?: string;
+}): TicketReviewStage {
+  const { ticket, linkedReviewCount, projectVisualVerifyCommand } = params;
+  if (linkedReviewCount > 0) return "visual";
+  if (projectVisualVerifyCommand?.trim()) return "visual";
+  if (ticket.uiVerify?.mode === "split_preview") return "visual";
+  if (ticket.verifyCommand?.trim()) return "tests";
+  return "visual";
+}
+
 export const DEFAULT_REJECT_REASON = "验收打回修改";
 export const REJECT_COMMENT_LIMIT = 4000;
 const QUICK_REJECT_REASONS = [
@@ -260,7 +273,22 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
   const missingWt = Boolean(activeDiff && activeDiff.headCommit === "MISSING");
   const wrongBranch = Boolean(ticket?.branch && ticket.branch !== wt.branch && ticket.uiVerify?.mode !== "split_preview");
 
-  const [stage, setStage] = useState<TicketReviewStage>(target?.stage ?? "visual");
+  const linkedReviews = useMemo(
+    () => ticket
+      ? (snap.uiReviewItems ?? []).filter(item => item.projectId === ticket.projectId && item.ticketId === ticket.id)
+      : [],
+    [snap.uiReviewItems, ticket]
+  );
+  const project = snap.projects.find(p => p.id === wt.projectId);
+  const defaultStage: TicketReviewStage = ticket
+    ? resolveDefaultTicketReviewStage({
+        ticket,
+        linkedReviewCount: linkedReviews.length,
+        projectVisualVerifyCommand: project?.visualVerifyCommand,
+      })
+    : "visual";
+
+  const [stage, setStage] = useState<TicketReviewStage>(() => target?.stage ?? defaultStage);
   const [selectedReviewId, setSelectedReviewId] = useState<string>();
   const [feedback, setFeedback] = useState("");
   const [busy, setBusy] = useState(false);
@@ -272,19 +300,13 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
     setUploadOpen(false);
   }, [ticket?.projectId, ticket?.id, target?.wtId, target?.ticketId]);
 
-  // Reset to effect-first Visual Acceptance whenever switching target ticket/worktree.
+  // Reset to smart default stage whenever switching target ticket/worktree.
   useEffect(() => {
-    setStage(target?.stage ?? "visual");
+    setStage(target?.stage ?? defaultStage);
     setSelectedReviewId(undefined);
     setFeedback("");
-  }, [target]);
-
-  const linkedReviews = useMemo(
-    () => ticket
-      ? (snap.uiReviewItems ?? []).filter(item => item.projectId === ticket.projectId && item.ticketId === ticket.id)
-      : [],
-    [snap.uiReviewItems, ticket]
-  );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [target, ticket?.projectId, ticket?.id]);
 
   const activeReview = useMemo(
     () => linkedReviews.find(item => item.id === selectedReviewId) ?? linkedReviews[0],
@@ -295,7 +317,6 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
 
   if (!ticket) return null;
 
-  const project = snap.projects.find(p => p.id === wt.projectId);
   const canUploadGit = ticket.status === "done" && Boolean(project?.isGitRepo);
   const epic = snap.ticketEpics.find(e => e.projectId === ticket.projectId && e.id === ticket.epicId);
   const reviewer = resolveTicketReviewer(ticket, epic);
@@ -382,8 +403,8 @@ export function TicketReview({ wt }: { wt: WorktreeRecord }) {
       <div className="tr-header-title">
         <TicketKindBadge kind={ticket.kind} compact/>
         <span className="ticket-priority" data-priority={ticket.priority}>{ticket.priority}</span>
-        <code>{ticket.id}</code>
-        <strong className="truncate" title={ticket.title}>{ticket.title}</strong>
+        <code className="tr-ticket-id">{ticket.id}</code>
+        <strong className="tr-ticket-title truncate" title={ticket.title}>{ticket.title}</strong>
         <span className="ticket-status" data-status={ticket.status}>{TICKET_STATUS_LABELS[ticket.status]}</span>
         {ticket.gitDelivery && (
           <TicketGitDeliveryBadge

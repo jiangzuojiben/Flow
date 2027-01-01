@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Check, Circle, CircleCheck, CircleX, Copy, ExternalLink, FileCode, FileDiff,
+  Camera, Check, Circle, CircleCheck, CircleX, Copy, ExternalLink, FileCode, FileDiff,
   FolderSearch, GalleryHorizontal, GitBranch, Globe, ImageOff, Images, LoaderCircle,
   MessageSquareText, Play, Plus, RefreshCw, RotateCcw, Square, Terminal,
 } from "lucide-react";
@@ -55,6 +55,26 @@ function formatDurationMs(ms?: number): string {
 function formatSizeKb(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function formatVisualVerifyFailure(result: {
+  exitCode: number;
+  timedOut?: boolean;
+  stderr: string;
+  stdout: string;
+}): string {
+  const headline = result.timedOut
+    ? "视觉采集命令执行超时"
+    : `视觉采集命令执行失败（退出码 ${result.exitCode}）`;
+  const rawDetail = (result.stderr || result.stdout || "").trim();
+  if (!rawDetail) return headline;
+  const firstLine = rawDetail
+    .split(/\r?\n/)
+    .map(line => line.trim())
+    .find(Boolean);
+  if (!firstLine) return headline;
+  const clipped = firstLine.length > 180 ? `${firstLine.slice(0, 180)}…` : firstLine;
+  return `${headline}：${clipped}`;
 }
 
 function defaultFrameLabel(name: string): string {
@@ -157,11 +177,17 @@ export function VisualAcceptanceStage({
   const isPreviewingOther = Boolean(previewWt && activePreview && activePreview.sourceWorktreeId !== previewWt.id);
   const otherSource = isPreviewingOther && activePreview ? previewSourceInfo(snap, activePreview) : undefined;
   const targetUrl = ticket.uiVerify?.targetUrl?.trim();
+  const visualVerifyCommand = project?.visualVerifyCommand?.trim() || "";
+  const hasVisualVerify = Boolean(visualVerifyCommand);
   const showHubButton = linkedReviews.length > 0 || Boolean(ticket.uiVerify && ticket.uiVerify.mode !== "none");
 
   const [previewBusy, setPreviewBusy] = useState(false);
   const [deciding, setDeciding] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [visualCapturing, setVisualCapturing] = useState(false);
+  const [visualCaptureError, setVisualCaptureError] = useState("");
+  const activeContextRef = useRef(`${ticket.projectId}:${ticket.id}:${wt.id}`);
+  activeContextRef.current = `${ticket.projectId}:${ticket.id}:${wt.id}`;
 
   // Workspace screenshot candidate scan & one-click import state
   const [candidatesOpen, setCandidatesOpen] = useState(false);
@@ -176,13 +202,14 @@ export function VisualAcceptanceStage({
   const { frames, before, after, loading: mediaLoading, failed, retry } = useReviewFrames(activeReview);
   const mediaReady = Boolean(frames?.length);
 
-  // Reset candidate tray when switching ticket/worktree
+  // Reset candidate tray and capture error when switching ticket/worktree
   useEffect(() => {
     setCandidatesOpen(false);
     setBrowseAllWorkspace(false);
     setCandidates([]);
     setSelectedIds(new Set());
     setScanError("");
+    setVisualCaptureError("");
   }, [ticket.projectId, ticket.id, wt.id]);
 
   const projectTickets = useMemo(
@@ -304,6 +331,60 @@ export function VisualAcceptanceStage({
     }
   }
 
+  async function runVisualCapture() {
+    if (!hasVisualVerify || visualCapturing || busy || !connected || missingWt) return;
+    const contextKey = activeContextRef.current;
+    setVisualCapturing(true);
+    setVisualCaptureError("");
+    try {
+      const result = await dispatch({
+        type: "uiReview.visualVerify.run",
+        projectId: ticket.projectId,
+        ticketId: ticket.id,
+        worktreeId: wt.id,
+      });
+      if (activeContextRef.current !== contextKey) return;
+
+      const generatedItem = result.createdItems[0] ?? result.updatedItems[0];
+      if (generatedItem) {
+        onSelectReview(generatedItem.id);
+        if (generatedItem.id === activeReview?.id) {
+          retry();
+        }
+        setCandidatesOpen(false);
+      }
+
+      if (!result.ok) {
+        setVisualCaptureError(formatVisualVerifyFailure(result));
+        return;
+      }
+
+      if (result.capturedCount > 0 && generatedItem) {
+        const kindLabel = generatedItem.kind === "compare" ? "对比项" : "画廊";
+        const durationLabel = result.durationMs ? ` · ${formatDurationMs(result.durationMs)}` : "";
+        notice(`视觉采集完成：已更新${kindLabel}（${result.capturedCount} 张截图${durationLabel}）`);
+      } else if (result.skippedCount > 0) {
+        const fallbackItem = generatedItem ?? linkedReviews[0];
+        if (fallbackItem) {
+          onSelectReview(fallbackItem.id);
+          if (fallbackItem.id === activeReview?.id) retry();
+        }
+        notice("视觉采集完成，现有截图内容未变化");
+      } else {
+        setVisualCaptureError(
+          `视觉采集命令已执行，但未在 ${result.visualDir} 中发现新截图，请检查采集脚本输出目录。`,
+        );
+      }
+    } catch (err) {
+      if (activeContextRef.current !== contextKey) return;
+      setVisualCaptureError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (activeContextRef.current === contextKey) {
+        setVisualCapturing(false);
+      }
+    }
+  }
+
   const validSelectedCount = candidates.filter(c => selectedIds.has(c.id) && !c.tooLarge).length;
 
   return <div className="tr-stage tr-visual-stage" data-stage="visual">
@@ -357,10 +438,24 @@ export function VisualAcceptanceStage({
         </button>
       )}
 
+      {hasVisualVerify && (
+        <button
+          type="button"
+          className={activeReview ? "secondary tr-visual-capture-btn" : "primary tr-visual-capture-btn"}
+          disabled={busy || visualCapturing || !connected || missingWt}
+          aria-busy={visualCapturing}
+          title={`运行项目视觉采集命令：${visualVerifyCommand}`}
+          onClick={() => void runVisualCapture()}
+        >
+          {visualCapturing ? <LoaderCircle size={13} className="animate-spin"/> : <Camera size={13}/>}
+          {visualCapturing ? "视觉采集中…" : "运行视觉采集"}
+        </button>
+      )}
+
       <button
         type="button"
         className="secondary"
-        disabled={busy || !connected || missingWt}
+        disabled={busy || visualCapturing || !connected || missingWt}
         aria-expanded={candidatesOpen}
         onClick={() => candidatesOpen ? setCandidatesOpen(false) : openCandidateTray()}
       >
@@ -370,7 +465,7 @@ export function VisualAcceptanceStage({
       <button
         type="button"
         className="secondary"
-        disabled={busy || !connected}
+        disabled={busy || visualCapturing || !connected}
         onClick={() => setCreateOpen(true)}
       >
         <Plus size={13}/>上传 / 新建画廊
@@ -393,6 +488,21 @@ export function VisualAcceptanceStage({
       <div className="tr-baseline-note" role="note">
         <strong>对比重点</strong>
         <span>{ticket.uiVerify.baselineNote}</span>
+      </div>
+    )}
+
+    {visualCapturing && (
+      <div className="tr-visual-capture-banner is-running" role="status" aria-live="polite">
+        <LoaderCircle size={13} className="animate-spin"/>
+        <span>正在运行视觉采集命令</span>
+        <code className="truncate" title={visualVerifyCommand}>{visualVerifyCommand}</code>
+      </div>
+    )}
+
+    {!visualCapturing && visualCaptureError && (
+      <div className="tr-visual-capture-banner is-error" role="alert">
+        <CircleX size={13}/>
+        <span>{visualCaptureError}</span>
       </div>
     )}
 
@@ -601,12 +711,42 @@ export function VisualAcceptanceStage({
       <div className="tr-visual-empty">
         <GalleryHorizontal size={28}/>
         <h3>暂无关联视觉截图</h3>
-        <p>直接从当前工作区一键导入渲染截图，或上传多图画廊 / Before-After 对比图进行视觉验收。</p>
+        <p>
+          {hasVisualVerify
+            ? "当前项目已配置视觉采集命令，点击「运行视觉采集」即可自动截屏并挂载到本单视觉验收。"
+            : "直接从当前工作区一键导入渲染截图，或上传多图画廊 / Before-After 对比图进行视觉验收。"}
+        </p>
+        {hasVisualVerify && (
+          <code className="tr-visual-empty-cmd" title={visualVerifyCommand}>{visualVerifyCommand}</code>
+        )}
         <div className="tr-visual-empty-actions">
-          <button type="button" className="primary" disabled={busy || !connected || missingWt} onClick={openCandidateTray}>
+          {hasVisualVerify && (
+            <button
+              type="button"
+              className="primary tr-visual-capture-btn"
+              disabled={busy || visualCapturing || !connected || missingWt}
+              aria-busy={visualCapturing}
+              title={`运行项目视觉采集命令：${visualVerifyCommand}`}
+              onClick={() => void runVisualCapture()}
+            >
+              {visualCapturing ? <LoaderCircle size={14} className="animate-spin"/> : <Camera size={14}/>}
+              {visualCapturing ? "视觉采集中…" : "运行视觉采集"}
+            </button>
+          )}
+          <button
+            type="button"
+            className={hasVisualVerify ? "secondary" : "primary"}
+            disabled={busy || visualCapturing || !connected || missingWt}
+            onClick={openCandidateTray}
+          >
             <FolderSearch size={14}/>扫描并一键导入工作区截图
           </button>
-          <button type="button" className="secondary" disabled={busy || !connected} onClick={() => setCreateOpen(true)}>
+          <button
+            type="button"
+            className="secondary"
+            disabled={busy || visualCapturing || !connected}
+            onClick={() => setCreateOpen(true)}
+          >
             <Plus size={14}/>上传截图 / 新建画廊
           </button>
           {targetUrl && (

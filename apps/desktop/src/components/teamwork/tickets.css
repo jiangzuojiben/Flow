@@ -20,6 +20,7 @@
 .ticket-draft .ticket-deps { font-size: 12px; color: var(--muted); flex-wrap: wrap; gap: 5px; }
 .ticket-deps button, .ticket-status, .ticket-block, .ticket-priority {
   background: #ffffff0f; color: #bbb; border-radius: 5px; padding: 2px 7px; font-size: 11px; line-height: 1.5;
+  white-space: nowrap; flex: none;
 }
 .ticket-deps button:hover { color: white; background: #3c3c3c; }
 .ticket-deps button[aria-pressed=true], .ticket-status[data-status=in_progress] { color: #b2d4ff; background: #233c5a; }
@@ -1754,6 +1755,7 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 }
 .ticket-review-reviewer {
   display: inline-flex; align-items: center; gap: 4px; height: 21px; padding: 0 8px;
+  max-width: 160px; overflow: hidden;
   border-radius: 99px; font-size: 11px; font-weight: 560; flex: none; white-space: nowrap;
   color: light-dark(#475569, #d2d9e6); background: light-dark(#e2e8f0, #2f3542);
   box-shadow: inset 0 0 0 1px light-dark(#cbd5e1, #ffffff1a);
@@ -1763,6 +1765,12 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   box-shadow: inset 0 0 0 1px light-dark(#c084fc, #c596ff66);
 }
 .ticket-review-reviewer svg { flex: none; }
+.ticket-review-reviewer > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .ticket-review .ticket-checks:empty { display: none; }
 .ticket-review :is(.primary,.secondary) {
   display: inline-flex;
@@ -1800,15 +1808,23 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   align-items: center;
   gap: 7px;
   min-width: 0;
-  flex: 1 1 200px;
+  max-width: 100%;
+  flex: 1 1 320px;
 }
+.tr-header-title > :not(strong),
 .tr-header-title > code,
+.tr-header-title > .tr-ticket-id,
 .tr-header-title > .ticket-status {
   white-space: nowrap;
   flex: none;
 }
-.tr-header-title > strong {
+.tr-header-title > strong,
+.tr-header-title > .tr-ticket-title {
+  flex: 0 1 auto;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tr-header-actions {
   display: flex;
@@ -1816,6 +1832,7 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   flex-wrap: wrap;
   gap: 6px;
   flex: none;
+  max-width: 100%;
 }
 .tr-alert {
   margin: 0;
@@ -1932,6 +1949,49 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
   color: #b7d7ff;
   background: #233349;
   box-shadow: inset 0 0 0 1px #7ab1ff3d;
+}
+.tr-visual-capture-btn.secondary {
+  color: #c8f3d8;
+  background: #1d3629;
+  box-shadow: inset 0 0 0 1px #5bd18e40;
+}
+.tr-visual-capture-banner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  flex: none;
+  min-width: 0;
+}
+.tr-visual-capture-banner svg { flex: none; }
+.tr-visual-capture-banner.is-running {
+  background: #1d2a3d;
+  border: 1px solid #6fa8ff42;
+  color: #cde3ff;
+}
+.tr-visual-capture-banner.is-running code {
+  color: #9cc4ff;
+  min-width: 0;
+}
+.tr-visual-capture-banner.is-error {
+  background: #3d1d22;
+  border: 1px solid #f07b8b42;
+  color: #ffb8c1;
+}
+.tr-visual-empty-cmd {
+  max-width: 100%;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: #ffffff0c;
+  border: 1px solid #ffffff14;
+  font-size: 11px;
+  color: #b8c6d8;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .tr-baseline-note {
   display: flex;
@@ -3199,6 +3259,19 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 :root[data-theme=light] .ticket-review { background: #f8fafc; color: #334155; }
 :root[data-theme=light] .ticket-review strong { color: #0f172a; }
 :root[data-theme=light] .ticket-review code { color: #475569; }
+:root[data-theme=light] .tr-visual-capture-btn.secondary {
+  color: #166534; background: #dcfce7; box-shadow: inset 0 0 0 1px #86efac;
+}
+:root[data-theme=light] .tr-visual-capture-banner.is-running {
+  background: #eff6ff; border-color: #93c5fd; color: #1e40af;
+}
+:root[data-theme=light] .tr-visual-capture-banner.is-running code { color: #1d4ed8; }
+:root[data-theme=light] .tr-visual-capture-banner.is-error {
+  background: #fef2f2; border-color: #fca5a5; color: #991b1b;
+}
+:root[data-theme=light] .tr-visual-empty-cmd {
+  background: #f1f5f9; border-color: #cbd5e1; color: #334155;
+}
 :root[data-theme=light] .drawer-reject-summary-pill {
   color: #b91c1c; background: #fee2e2; box-shadow: inset 0 0 0 1px #fca5a5;
 }

@@ -15,7 +15,7 @@ import { effortNames, providerNames } from "../../workbench/tabs";
 import { AgentIcon, Avatar, IconButton } from "../../workbench/ui";
 import { isAssignedTo } from "./TeamHubDialog";
 import { textLogs } from "./TicketAttachments";
-import { useTicketReview } from "./TicketReview";
+import { resolveDefaultTicketReviewStage, useTicketReview } from "./TicketReview";
 import { openTicketSplitPreview } from "./TicketReviewStages";
 import { useAgentModels } from "../../workbench/useAgentModels";
 
@@ -320,9 +320,10 @@ export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecor
     ?? worktrees.find(w => Boolean(ticket.branch) && w.branch === ticket.branch);
   const project = snapshot.projects.find(p => p.id === ticket.projectId);
   const folderFallback = project?.isGitRepo === false && !ticket.branch;
-  const hasVisualReviews = Boolean(
-    snapshot.uiReviewItems?.some(item => item.projectId === ticket.projectId && item.ticketId === ticket.id)
-  );
+  const linkedReviewCount = snapshot.uiReviewItems?.filter(
+    item => item.projectId === ticket.projectId && item.ticketId === ticket.id
+  ).length ?? 0;
+  const hasVisualReviews = linkedReviewCount > 0;
   if (!matched && !folderFallback) {
     if (!review) {
       return notice(ticket.branch
@@ -342,10 +343,16 @@ export function enterTicket(ticket: TeamTicketRecord, fallbackWt?: WorktreeRecor
   else flow().selectWorktree(wt.id);
   if (!review) return;
 
-  // Effect-first three-stage acceptance workbench: default to Visual Acceptance.
+  // Smart default acceptance stage: visual first when visual artifacts/config exist,
+  // otherwise focus Unit Acceptance for backend/logic tickets with verifyCommand.
   // Never force-open code diff inspector/tab, and never open a blank browser when targetUrl is missing.
+  const defaultStage = resolveDefaultTicketReviewStage({
+    ticket,
+    linkedReviewCount,
+    projectVisualVerifyCommand: project?.visualVerifyCommand,
+  });
   desk().configure({ rightOpen: false });
-  useTicketReview.setState({ target: { wtId: wt.id, ticketId: ticket.id, stage: "visual" } });
+  useTicketReview.setState({ target: { wtId: wt.id, ticketId: ticket.id, stage: defaultStage } });
   if (ticket.uiVerify?.mode === "split_preview" && ticket.uiVerify.targetUrl?.trim()) {
     openTicketSplitPreview(wt.id, ticket);
   }
