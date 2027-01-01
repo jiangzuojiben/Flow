@@ -2505,8 +2505,11 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .hub-form .ticket-stack .ticket-row { flex-wrap: wrap; }
 .hub-self { background: #1f1f1f; padding: 12px; border-radius: 8px; }
 .ticket-draft .ticket-assignee, .ticket-draft select[aria-label="负责人"] { flex: 0 1 155px; min-width: 104px; }
-.ticket-person, .temp-link { color: #c4d9fb; background: #2b3546; padding: 3px 7px; border-radius: 5px; font-size: 12px; }
-.temp-link:hover { text-decoration: underline; }
+.ticket-person, .temp-link {
+  display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;
+  color: #c4d9fb; background: #2b3546; padding: 4px 9px; border-radius: 5px; font-size: 12px;
+}
+.temp-link:hover:not(:disabled) { text-decoration: none; background: #36455d; color: #fff; }
 
 .ticket-card { display: grid; gap: 6px; scroll-margin-top: 100px; }
 .ticket-card:focus { outline: 1px solid #9dbbde; }
@@ -2514,10 +2517,127 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 .ticket-card code, .ticket-review code { color: #bbb; user-select: text; }
 .ticket-card p, .temp-card p { color: #ccc; margin: 0; white-space: pre-wrap; }
 .ticket-status[data-status=pending_handoff] { background: #583913; color: #ffbf64; font-weight: 700; }
-.ticket-status[data-status=local_fixing] { background: #283950; color: #aecdff; }
+.ticket-status[data-status=local_fixing] { background: #223855; color: #9ec8ff; font-weight: 600; }
 .temp-card { border-left: 3px solid #785c37; }
-.temp-card[data-cleanup=true] { background: #222d26; border-color: #52755e; }
-.temp-card .temp-alert { color: #a5e3bb; }
+.demo-card[data-status=local_fixing] { border-left-color: #4f8de3; }
+.demo-card[data-status=pending_handoff] { border-left-color: #d99432; }
+.demo-card[data-status=done] { border-left-color: #3f9c67; }
+.demo-branch-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 6px 9px; border-radius: 7px; font-size: 11.5px;
+  background: #1a1f28; border: 1px solid #2b3444;
+}
+.demo-branch-pill {
+  display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 0 7px;
+  border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; flex: none;
+}
+.demo-branch-pill.is-retained { background: #1e3b2e; color: #8fe3b6; box-shadow: inset 0 0 0 1px #3b7d5d; }
+.demo-branch-pill.is-local { background: #253349; color: #a8cbff; box-shadow: inset 0 0 0 1px #3e5b87; }
+.demo-branch-pill.is-none { background: #2a2c32; color: #a8b0bc; }
+.demo-branch-code {
+  font: 600 11.5px var(--font-mono); color: #dce8fb;
+  background: #232a36; padding: 2px 6px; border-radius: 4px;
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.demo-commit-sha {
+  font: 500 11px var(--font-mono); color: #9ab0cc;
+  background: #212630; padding: 2px 5px; border-radius: 4px;
+}
+.demo-copy-btn {
+  display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 7px;
+  border-radius: 5px; font-size: 11px; font-weight: 520;
+  color: #c7d9f5; background: #252f3f; border: 1px solid #35465f; flex: none;
+}
+.demo-copy-btn:hover { background: #2f3e55; color: #fff; border-color: #5475a6; }
+.demo-cleaned-badge {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
+  border-radius: 99px; font-size: 11px; color: #b9c3d4; background: #272b33;
+  box-shadow: inset 0 0 0 1px #3c4350;
+}
+.demo-published-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 7px;
+  padding: 6px 9px; border-radius: 7px; font-size: 12px;
+  color: #b7ebd0; background: #1a2d23; border: 1px solid #2d5942;
+}
+.demo-published-row code { color: #dcfce7; font-weight: 600; }
+.demo-actions-row { flex-wrap: wrap; gap: 6px; padding-top: 2px; }
+.demo-action-btn { display: inline-flex; align-items: center; gap: 5px; }
+.demo-attach-strip {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+}
+.demo-attach-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 240px;
+  padding: 3px 8px 3px 4px; border-radius: 6px; font-size: 11.5px;
+  color: #dbe4f2; background: #232730; border: 1px solid #333a47; cursor: zoom-in;
+}
+.demo-attach-chip:hover { background: #2b3240; border-color: #4f6485; color: #fff; }
+.demo-attach-chip img { width: 24px; height: 24px; object-fit: cover; border-radius: 4px; flex: none; }
+.demo-attach-chip small { color: #9aa4b5; font-size: 10.5px; flex: none; }
+.demo-attachments-field { display: flex; flex-direction: column; gap: 6px; }
+.demo-field-label { font-size: 12px; color: var(--muted); font-weight: 520; }
+.demo-existing-attachments {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 10px; border-radius: 7px; background: #1c2028; border: 1px solid #2d3442;
+}
+.demo-existing-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  font-size: 11.5px; font-weight: 560; color: #c9d5e8;
+}
+.demo-excluded-row {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+  padding-top: 2px; border-top: 1px dashed #313847; font-size: 11px; color: #9aa4b5;
+}
+.demo-restore-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 200px;
+  padding: 2px 7px; border-radius: 5px; font-size: 11px;
+  color: #b5c7e3; background: #252b36; border: 1px solid #364154;
+}
+.demo-restore-chip:hover { background: #303a4b; color: #fff; }
+.demo-publish-origin {
+  display: flex; flex-direction: column; gap: 4px;
+  padding: 8px 10px; border-radius: 8px; background: #1c222d; border: 1px solid #2f3c52;
+}
+.demo-branch-input-row { display: flex; align-items: center; gap: 6px; }
+.demo-branch-input-row input { flex: 1; min-width: 0; }
+.demo-readonly-mono { font-family: var(--font-mono); font-size: 12px; color: #cfe0fb; }
+.demo-cleanup-warning {
+  display: flex; align-items: flex-start; gap: 8px;
+  padding: 9px 11px; border-radius: 8px; font-size: 12px; line-height: 1.55;
+  color: #ffd79e; background: #3a2812; border: 1px solid #754d1b;
+}
+.demo-cleanup-warning > svg { flex: none; margin-top: 2px; color: #f5b65b; }
+.ticket-drop.is-dragging { border-color: #6ca6ff; background: #223045; }
+
+/* Chat Demo status bar extensions */
+.chat-ticket-bar.is-demo {
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  padding: 5px 9px;
+  background: #1b1f27;
+  border-color: #354154;
+}
+.chat-demo-meta {
+  display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 260px;
+}
+.chat-demo-actions {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-left: auto;
+}
+.chat-demo-branch {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 280px;
+  height: 20px; padding: 0 3px 0 6px; border-radius: 5px; font-size: 11px;
+  background: #1b3428; border: 1px solid #2f654b; color: #9ce6be; flex: none;
+}
+.chat-demo-branch code { color: #d8fbe8; max-width: 148px; }
+.chat-demo-branch-tag {
+  font-size: 10px; font-weight: 600; padding: 0 4px; border-radius: 3px;
+  background: #274f3b; color: #b5f4d2; flex: none;
+}
+.chat-demo-copy-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border-radius: 4px; color: #b8f0d1; flex: none;
+}
+.chat-demo-copy-btn:hover { background: #2c5b44; color: #fff; }
+.chat-ticket-btn:disabled { opacity: 0.48; cursor: not-allowed; }
 .form-body .ticket-check { flex-direction: row; align-items: center; }
 .form-triple { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .handoff-form .handoff-title { grid-template-columns: minmax(0, 1fr) 110px; }
@@ -3396,3 +3516,54 @@ button.epic-autorun-pill.is-paused:hover, button.epic-autorun-pill.is-failed:hov
 :root[data-theme=light] .drawer-autosave-status.is-pending { color: #b45309; background: #fef3c7; border-color: #fcd34d; }
 :root[data-theme=light] .drawer-autosave-status.is-error { color: #991b1b; background: #fee2e2; border-color: #fca5a5; }
 :root[data-theme=light] .drawer-save-bar.is-error { background: #fef2f2; border-color: #fca5a5; }
+:root[data-theme=light] .ticket-status[data-status=local_fixing] { background: #dbeafe; color: #1d4ed8; }
+:root[data-theme=light] .ticket-status[data-status=pending_handoff] { background: #fef3c7; color: #b45309; }
+:root[data-theme=light] .demo-card .ticket-status[data-status=done] { background: #dcfce7; color: #166534; }
+:root[data-theme=light] .demo-card .demo-action-btn.secondary {
+  color: #1e293b; background: #f1f5f9; border: 1px solid #cbd5e1;
+}
+:root[data-theme=light] .demo-card .demo-action-btn.secondary:hover:not(:disabled) {
+  color: #0f172a; background: #e2e8f0; border-color: #94a3b8;
+}
+:root[data-theme=light] .demo-card .demo-action-btn.secondary:disabled {
+  color: #94a3b8; background: #f8fafc; border-color: #e2e8f0; opacity: 0.85;
+}
+:root[data-theme=light] .demo-card .temp-link {
+  color: #1d4ed8; background: #e0edff; border: 1px solid #bfdbfe;
+}
+:root[data-theme=light] .demo-card .temp-link:hover:not(:disabled) {
+  color: #1e3a8a; background: #dbeafe; border-color: #93c5fd;
+}
+:root[data-theme=light] .demo-branch-bar { background: #f8fafc; border-color: #dce3ed; }
+:root[data-theme=light] .demo-branch-pill.is-retained { background: #dcfce7; color: #166534; box-shadow: inset 0 0 0 1px #86efac; }
+:root[data-theme=light] .demo-branch-pill.is-local { background: #e0edff; color: #1d4ed8; box-shadow: inset 0 0 0 1px #93c5fd; }
+:root[data-theme=light] .demo-branch-pill.is-none { background: #e2e8f0; color: #475569; }
+:root[data-theme=light] .demo-branch-code { color: #0f172a; background: #eef2f7; }
+:root[data-theme=light] .demo-commit-sha { color: #475569; background: #e2e8f0; }
+:root[data-theme=light] .demo-copy-btn { color: #1e3a8a; background: #eef4ff; border-color: #bfdbfe; }
+:root[data-theme=light] .demo-copy-btn:hover { background: #dbeafe; color: #1d4ed8; border-color: #60a5fa; }
+:root[data-theme=light] .demo-cleaned-badge { color: #475569; background: #f1f5f9; box-shadow: inset 0 0 0 1px #cbd5e1; }
+:root[data-theme=light] .demo-published-row { color: #166534; background: #f0fdf4; border-color: #86efac; }
+:root[data-theme=light] .demo-published-row code { color: #14532d; }
+:root[data-theme=light] .demo-attach-chip { color: #1e293b; background: #f8fafc; border-color: #cbd5e1; }
+:root[data-theme=light] .demo-attach-chip:hover { background: #eff6ff; border-color: #93c5fd; color: #0f172a; }
+:root[data-theme=light] .demo-attach-chip small { color: #64748b; }
+:root[data-theme=light] .demo-existing-attachments { background: #f8fafc; border-color: #dce3ed; }
+:root[data-theme=light] .demo-existing-head { color: #1e293b; }
+:root[data-theme=light] .demo-excluded-row { border-top-color: #cbd5e1; color: #64748b; }
+:root[data-theme=light] .demo-restore-chip { color: #1e40af; background: #eef4ff; border-color: #bfdbfe; }
+:root[data-theme=light] .demo-publish-origin { background: #f8fafc; border-color: #cbd5e1; }
+:root[data-theme=light] .demo-readonly-mono { color: #0f172a; }
+:root[data-theme=light] .demo-cleanup-warning { color: #92400e; background: #fffbeb; border-color: #fcd34d; }
+:root[data-theme=light] .demo-cleanup-warning > svg { color: #d97706; }
+:root[data-theme=light] .chat-ticket-bar.is-demo { background: #f8fafc; border-color: #cbd5e1; color: #334155; }
+:root[data-theme=light] .chat-ticket-bar.is-demo .chat-ticket-title { color: #0f172a; }
+:root[data-theme=light] .chat-ticket-bar.is-demo code { color: #1e293b; }
+:root[data-theme=light] .chat-ticket-bar.is-demo .chat-ticket-btn { background: #e2e8f0; color: #1e293b; }
+:root[data-theme=light] .chat-ticket-bar.is-demo .chat-ticket-btn:hover:not(:disabled) { background: #cbd5e1; color: #0f172a; }
+:root[data-theme=light] .chat-ticket-bar.is-demo .chat-ticket-btn.is-accent { background: #2563eb; color: #ffffff; }
+:root[data-theme=light] .chat-demo-branch { background: #dcfce7; border-color: #86efac; color: #166534; }
+:root[data-theme=light] .chat-demo-branch code { color: #14532d; }
+:root[data-theme=light] .chat-demo-branch-tag { background: #bbf7d0; color: #14532d; }
+:root[data-theme=light] .chat-demo-copy-btn { color: #166534; }
+:root[data-theme=light] .chat-demo-copy-btn:hover { background: #bbf7d0; color: #14532d; }

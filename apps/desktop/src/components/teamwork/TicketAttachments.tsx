@@ -39,6 +39,25 @@ function evictCachedPayload(projectId: string, ticketId: string, attachmentId: s
   payloadCache.delete(cacheKey(projectId, ticketId, attachmentId));
 }
 
+export function evictTicketAttachmentPayloads(projectId: string, ticketId: string, attachmentIds: string[]) {
+  for (const attachmentId of attachmentIds) {
+    evictCachedPayload(projectId, ticketId, attachmentId);
+  }
+}
+
+export async function readTicketAttachmentPayload(projectId: string, ticketId: string, attachmentId: string) {
+  const cached = payloadCache.get(cacheKey(projectId, ticketId, attachmentId));
+  if (cached) return cached;
+  const { attachment } = await flow().dispatchCommand({
+    type: "ticket.attachment.read",
+    projectId,
+    ticketId,
+    attachmentId,
+  });
+  setCachedPayload(projectId, ticketId, attachment);
+  return attachment;
+}
+
 function formatSize(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -116,24 +135,153 @@ function checkCombinedTicketLimits(existing: TicketAttachmentMeta[], added: Tick
   }
 }
 
-export function useTicketFiles() {
+export interface UseTicketFilesOptions {
+  /** Existing saved attachments (e.g. when editing a Demo ticket or inheriting into a formal ticket). */
+  existing?: TicketAttachmentMeta[];
+  /** Project ID required to load previews for `existing` attachments. */
+  projectId?: string;
+  /** Ticket or Demo ID required to load previews for `existing` attachments. */
+  ticketId?: string;
+  /** "edit" removes from Demo on save; "inherit" selects which Demo attachments are inherited by the formal ticket. */
+  existingMode?: "edit" | "inherit";
+  /** Hide the Hub sync hint when attachments are intentionally local-first (e.g. Demo draft). */
+  localOnly?: boolean;
+  /** Optional custom dropzone prompt text. */
+  dropLabel?: string;
+}
+
+export function useTicketFiles(options: UseTicketFilesOptions = {}) {
+  const {
+    existing = [],
+    projectId,
+    ticketId,
+    existingMode = "edit",
+    localOnly = false,
+    dropLabel,
+  } = options;
   const upload = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<Attachment[]>([]);
+  const [excludedIds, setExcludedIds] = useState<string[]>([]);
   const [viewing, setViewing] = useState<number>();
+  const [previewExisting, setPreviewExisting] = useState<TicketAttachmentPayload>();
+  const [loadingExistingId, setLoadingExistingId] = useState("");
+  const [thumbs, setThumbs] = useState<Record<string, TicketAttachmentPayload>>({});
+  const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const [reading, setReading] = useState(false);
   const paired = useFlowStore(s => s.snapshot.teamHub.paired);
+
+  const existingIdsSig = existing.map(a => a.id).join(",");
+  const existingImageSig = existing.filter(a => a.kind === "image").map(a => a.id).join(",");
+
+  useEffect(() => {
+    setExcludedIds(prev => prev.filter(id => existing.some(a => a.id === id)));
+  }, [projectId, ticketId, existingIdsSig]);
+
+  useEffect(() => {
+    if (!projectId || !ticketId || !existingImageSig) return;
+    let cancelled = false;
+    const cached: Record<string, TicketAttachmentPayload> = {};
+    const missing: TicketAttachmentMeta[] = [];
+    for (const file of existing) {
+      if (file.kind !== "image") continue;
+      const hit = payloadCache.get(cacheKey(projectId, ticketId, file.id));
+      if (hit && hit.kind === "image" && hit.base64) {
+        cached[file.id] = hit;
+      } else {
+        missing.push(file);
+      }
+    }
+    if (Object.keys(cached).length) {
+      setThumbs(prev => ({ ...prev, ...cached }));
+    }
+    if (!missing.length) return () => { cancelled = true; };
+    void Promise.allSettled(missing.map(async file => {
+      try {
+        const payload = await readTicketAttachmentPayload(projectId, ticketId, file.id);
+        if (cancelled) return;
+        setThumbs(prev => ({ ...prev, [file.id]: payload }));
+      } catch {
+        if (!cancelled) flow().clearError();
+      }
+    }));
+    return () => { cancelled = true; };
+  }, [projectId, ticketId, existingImageSig]);
+
+  const excludedSet = useMemo(() => new Set(excludedIds), [excludedIds]);
+  const keptExisting = useMemo(
+    () => existing.filter(a => !excludedSet.has(a.id)),
+    [existing, excludedSet],
+  );
+  const excludedExisting = useMemo(
+    () => existing.filter(a => excludedSet.has(a.id)),
+    [existing, excludedSet],
+  );
+
   const add = async (list: File[]) => {
     if (reading || !list.length) return;
     setReading(true);
     setError("");
     try {
       const next = [...files, ...await readAttachments(list, true)];
-      checkLimits(next);
+      if (keptExisting.length > 0) {
+        checkCombinedTicketLimits(keptExisting, next.map(toAttachmentInput));
+      } else {
+        checkLimits(next);
+      }
       setFiles(next);
     } catch (err) { setError((err as Error).message); }
     finally { setReading(false); }
   };
+
+  const viewExisting = async (file: TicketAttachmentMeta) => {
+    if (!projectId || !ticketId) return;
+    const hit = thumbs[file.id] ?? payloadCache.get(cacheKey(projectId, ticketId, file.id));
+    if (hit) {
+      setPreviewExisting(hit);
+      return;
+    }
+    setLoadingExistingId(file.id);
+    setError("");
+    try {
+      const payload = await readTicketAttachmentPayload(projectId, ticketId, file.id);
+      if (payload.kind === "image") {
+        setThumbs(prev => ({ ...prev, [file.id]: payload }));
+      }
+      setPreviewExisting(payload);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      flow().clearError();
+    } finally {
+      setLoadingExistingId("");
+    }
+  };
+
+  const excludeExisting = (file: TicketAttachmentMeta) => {
+    setError("");
+    setExcludedIds(prev => (prev.includes(file.id) ? prev : [...prev, file.id]));
+  };
+
+  const restoreExisting = (file: TicketAttachmentMeta) => {
+    setError("");
+    try {
+      checkCombinedTicketLimits([...keptExisting, file], files.map(toAttachmentInput));
+      setExcludedIds(prev => prev.filter(id => id !== file.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const restoreAllExisting = () => {
+    setError("");
+    try {
+      checkCombinedTicketLimits(existing, files.map(toAttachmentInput));
+      setExcludedIds([]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const paste = (e: React.ClipboardEvent) => {
     const pasted = extractClipboardFiles(e.clipboardData);
     if (!pasted.length) return;
@@ -142,13 +290,96 @@ export function useTicketFiles() {
   };
   const drop = (e: React.DragEvent) => {
     e.preventDefault();
+    setDragging(false);
     void add(Array.from(e.dataTransfer.files));
   };
+
   const picker = <div className="ticket-stack">
+    {existing.length > 0 && (
+      <div className="demo-existing-attachments" aria-label={existingMode === "inherit" ? "继承 Demo 图文列表" : "已有附件列表"}>
+        <div className="demo-existing-head">
+          <span>
+            {existingMode === "inherit"
+              ? `继承 Demo 图文附件（${keptExisting.length}/${existing.length}）`
+              : `已有附件（${keptExisting.length}/${existing.length}）`}
+          </span>
+          {excludedExisting.length > 0 && (
+            <button type="button" className="feishu-link-btn" onClick={restoreAllExisting}>
+              {existingMode === "inherit" ? "恢复全部继承" : "撤销全部移除"}
+            </button>
+          )}
+        </div>
+        {keptExisting.length > 0 ? (
+          <div className="ticket-row">
+            {keptExisting.map(file => {
+              const loaded = thumbs[file.id];
+              return <div key={file.id} className="ticket-file demo-existing-file">
+                <button
+                  type="button"
+                  title={"预览 " + file.name}
+                  disabled={loadingExistingId === file.id}
+                  onClick={() => void viewExisting(file)}
+                >
+                  {file.kind === "image"
+                    ? (loaded?.base64
+                        ? <img src={`data:${loaded.mime};base64,${loaded.base64}`} alt={file.name}/>
+                        : <ImageIcon size={12}/>)
+                    : <FileText size={12}/>}
+                  <span className="truncate">{loadingExistingId === file.id ? "读取中…" : file.name}</span>
+                  <small>{formatSize(file.sizeBytes)}</small>
+                </button>
+                <button
+                  type="button"
+                  aria-label={(existingMode === "inherit" ? "取消继承 " : "移除已有附件 ") + file.name}
+                  title={(existingMode === "inherit" ? "取消继承 " : "移除 ") + file.name}
+                  disabled={reading}
+                  onClick={() => excludeExisting(file)}
+                >
+                  <X size={12}/>
+                </button>
+              </div>;
+            })}
+          </div>
+        ) : (
+          <small className="modal-sub">
+            {existingMode === "inherit" ? "已取消继承全部 Demo 附件" : "已有附件将在保存时全部移除"}
+          </small>
+        )}
+        {excludedExisting.length > 0 && (
+          <div className="demo-excluded-row">
+            <small>{existingMode === "inherit" ? "不继承：" : "待移除："}</small>
+            {excludedExisting.map(file => (
+              <button
+                key={file.id}
+                type="button"
+                className="demo-restore-chip"
+                title={`点击恢复 ${file.name}`}
+                onClick={() => restoreExisting(file)}
+              >
+                <span className="truncate">{file.name}</span>
+                <span>恢复</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    )}
     <input hidden multiple type="file" ref={upload} aria-label="选择单子附件"
       accept={ACCEPT_ATTR}
       onChange={e => { void add(Array.from(e.target.files ?? [])); e.target.value = ""; }}/>
-    <button type="button" className="ticket-drop" disabled={reading} onClick={() => upload.current?.click()}
+    <button
+      type="button"
+      className={"ticket-drop" + (dragging ? " is-dragging" : "")}
+      disabled={reading}
+      onClick={() => upload.current?.click()}
+      onDragOver={e => {
+        e.preventDefault();
+        if (!dragging) setDragging(true);
+      }}
+      onDragLeave={e => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragging(false);
+      }}
+      onDrop={drop}
       onPaste={e => {
         const pasted = extractClipboardFiles(e.clipboardData);
         if (pasted.length) {
@@ -161,30 +392,166 @@ export function useTicketFiles() {
           e.preventDefault();
           void add([new File([text], "粘贴文本.txt", { type: "text/plain" })]);
         }
-      }}>
-      <Paperclip size={16}/>{reading ? "读取中…" : "点击上传、拖放或粘贴截图与日志"}
+      }}
+    >
+      <Paperclip size={16}/>{reading ? "读取中…" : (dropLabel ?? "点击上传、拖放或粘贴截图与日志")}
       <small>PNG / JPEG / WebP 合计 6 MB · 文本合计 256 KB</small>
     </button>
-    {!paired && <small className="modal-sub">Git 模式只在本机保存附件正文。跨机器交接请先配对 Hub。</small>}
+    {!localOnly && !paired && <small className="modal-sub">Git 模式只在本机保存附件正文。跨机器交接请先配对 Hub。</small>}
     {!!files.length && <div className="ticket-row">
       {files.map((file, i) => <div key={i} className="ticket-file">
         <button type="button" title={"预览 " + file.name} onClick={() => setViewing(i)}>
-          {file.image ? <img src={imageSource(file.image)} alt=""/> : <Paperclip size={12}/>}
+          {file.image ? <img src={imageSource(file.image)} alt={file.name}/> : <Paperclip size={12}/>}
           <span className="truncate">{file.name}</span>
         </button>
-        <button type="button" title={"移除 " + file.name} disabled={reading}
+        <button type="button" title={"移除 " + file.name} aria-label={"移除 " + file.name} disabled={reading}
           onClick={() => setFiles(files.filter((_, n) => n !== i))}><X size={12}/></button>
       </div>)}
       {viewing !== undefined && <MediaViewer initial={viewing} close={() => setViewing(undefined)}
         items={files.map(file => file.image ? { name: file.name, kind: "image", src: imageSource(file.image) }
           : { name: file.name, kind: "text", text: file.text })}/>}
     </div>}
+    {previewExisting && <Modal title={previewExisting.name} width={920} close={() => setPreviewExisting(undefined)}>
+      <div className="form-body ticket-preview ticket-lightbox">
+        {previewExisting.kind === "image" ? (
+          <>
+            <img src={`data:${previewExisting.mime};base64,${previewExisting.base64}`} alt={previewExisting.name}/>
+            <footer className="ticket-lightbox-meta">
+              <span>{previewExisting.mime} · {formatSize(previewExisting.sizeBytes)}</span>
+              <span className="spacer"/>
+              <button type="button" className="secondary" onClick={() => setPreviewExisting(undefined)}>关闭</button>
+            </footer>
+          </>
+        ) : (
+          <>
+            <pre>{previewExisting.text}</pre>
+            <footer>
+              <button type="button" className="secondary" onClick={() => copyText(previewExisting.text ?? "")}>复制文本</button>
+              <span className="spacer"/>
+              <button type="button" className="secondary" onClick={() => setPreviewExisting(undefined)}>关闭</button>
+            </footer>
+          </>
+        )}
+      </div>
+    </Modal>}
     {error && <span role="alert" className="error-text">{error}</span>}
   </div>;
+
   return {
-    picker, paste, drop, reading,
+    picker,
+    paste,
+    drop,
+    reading,
     attachments: files.map(toAttachmentInput),
+    keptExistingIds: keptExisting.map(a => a.id),
+    removedAttachmentIds: excludedExisting.map(a => a.id),
   };
+}
+
+export function DemoAttachmentStrip({
+  projectId,
+  ticketId,
+  attachments,
+}: {
+  projectId: string;
+  ticketId: string;
+  attachments?: TicketAttachmentMeta[];
+}) {
+  const list = attachments ?? [];
+  const [thumbs, setThumbs] = useState<Record<string, TicketAttachmentPayload>>({});
+  const [preview, setPreview] = useState<TicketAttachmentPayload>();
+  const [loadingId, setLoadingId] = useState("");
+  const imageKeySig = list.filter(a => a.kind === "image").map(a => a.id).join(",");
+
+  useEffect(() => {
+    if (!imageKeySig) return;
+    let cancelled = false;
+    const cached: Record<string, TicketAttachmentPayload> = {};
+    const missing: TicketAttachmentMeta[] = [];
+    for (const file of list) {
+      if (file.kind !== "image") continue;
+      const hit = payloadCache.get(cacheKey(projectId, ticketId, file.id));
+      if (hit && hit.kind === "image" && hit.base64) {
+        cached[file.id] = hit;
+      } else {
+        missing.push(file);
+      }
+    }
+    if (Object.keys(cached).length) setThumbs(prev => ({ ...prev, ...cached }));
+    if (!missing.length) return () => { cancelled = true; };
+    void Promise.allSettled(missing.map(async file => {
+      try {
+        const payload = await readTicketAttachmentPayload(projectId, ticketId, file.id);
+        if (!cancelled) setThumbs(prev => ({ ...prev, [file.id]: payload }));
+      } catch {
+        if (!cancelled) flow().clearError();
+      }
+    }));
+    return () => { cancelled = true; };
+  }, [projectId, ticketId, imageKeySig]);
+
+  if (!list.length) return null;
+
+  const openPreview = async (file: TicketAttachmentMeta) => {
+    const cached = thumbs[file.id] ?? payloadCache.get(cacheKey(projectId, ticketId, file.id));
+    if (cached) {
+      setPreview(cached);
+      return;
+    }
+    setLoadingId(file.id);
+    try {
+      const payload = await readTicketAttachmentPayload(projectId, ticketId, file.id);
+      if (payload.kind === "image") setThumbs(prev => ({ ...prev, [file.id]: payload }));
+      setPreview(payload);
+    } finally {
+      setLoadingId("");
+    }
+  };
+
+  return <div className="demo-attach-strip" aria-label="Demo 图文附件">
+    {list.map(file => {
+      const loaded = thumbs[file.id];
+      return <button
+        key={file.id}
+        type="button"
+        className="demo-attach-chip"
+        title={`点击预览 ${file.name} (${formatSize(file.sizeBytes)})`}
+        disabled={loadingId === file.id}
+        onClick={() => report(openPreview(file))}
+      >
+        {file.kind === "image"
+          ? (loaded?.base64
+              ? <img src={`data:${loaded.mime};base64,${loaded.base64}`} alt={file.name}/>
+              : <ImageIcon size={12}/>)
+          : <FileText size={12}/>}
+        <span className="truncate">{loadingId === file.id ? "读取中…" : file.name}</span>
+        <small>{formatSize(file.sizeBytes)}</small>
+      </button>;
+    })}
+    {preview && <Modal title={preview.name} width={920} close={() => setPreview(undefined)}>
+      <div className="form-body ticket-preview ticket-lightbox">
+        {preview.kind === "image" ? (
+          <>
+            <img src={`data:${preview.mime};base64,${preview.base64}`} alt={preview.name}/>
+            <footer className="ticket-lightbox-meta">
+              <span>{preview.mime} · {formatSize(preview.sizeBytes)}</span>
+              <span className="spacer"/>
+              <button type="button" className="secondary" onClick={() => setPreview(undefined)}>关闭</button>
+            </footer>
+          </>
+        ) : (
+          <>
+            <pre>{preview.text}</pre>
+            <footer>
+              <button type="button" className="secondary" onClick={() => copyText(preview.text ?? "")}>复制文本</button>
+              <span className="spacer"/>
+              <button type="button" className="secondary" onClick={() => setPreview(undefined)}>关闭</button>
+            </footer>
+          </>
+        )}
+      </div>
+    </Modal>}
+  </div>;
 }
 
 async function read(ticket: TeamTicketRecord, file: TicketAttachmentMeta) {

@@ -17,7 +17,7 @@ import {
 import { worktreeName } from "../../workbench/tabs";
 import { Action, Modal, Popup, relativeTime } from "../../workbench/ui";
 import { AssigneeField, HubBadge, isAssignedTo } from "./TeamHubDialog";
-import { TempCard, TempTicketDialog } from "./TempTickets";
+import { DEMO_STATUS_LABELS, TempCard, TempTicketDialog } from "./TempTickets";
 import { QuickTicketDialog, type QuickTicketSeed } from "./QuickTicketDialog";
 import { EpicDeliveryControls } from "./EpicLandDialog";
 import { TicketDrawer } from "./TicketDrawer";
@@ -1692,9 +1692,9 @@ export function TicketBoard({
   );
   const tempStatusSelectOptions = useMemo<MultiSelectOption[]>(
     () => [
-      { value: "pending_handoff", label: "待流转" },
-      { value: "local_fixing", label: "本地修复中" },
-      { value: "temp_done", label: "已处理" },
+      { value: "local_fixing", label: DEMO_STATUS_LABELS.local_fixing },
+      { value: "pending_handoff", label: DEMO_STATUS_LABELS.pending_handoff },
+      { value: "temp_done", label: DEMO_STATUS_LABELS.done },
     ],
     []
   );
@@ -1784,6 +1784,11 @@ export function TicketBoard({
         return [];
       }
     }
+    const statusOrder: Record<LocalTempTicketRecord["status"], number> = {
+      local_fixing: 0,
+      pending_handoff: 1,
+      done: 2,
+    };
     return temps.filter(t => {
       const kind = resolveTicketKind(t.kind, DEFAULT_TEMP_TICKET_KIND);
       if (kindFilter.length > 0 && !kindFilter.includes(kind)) return false;
@@ -1791,7 +1796,7 @@ export function TicketBoard({
       if (selectedTempStatuses.size > 0) {
         const mapped = t.status === "done" ? "temp_done" : t.status;
         if (!selectedTempStatuses.has(mapped) && !(needle && t.status === "done")) return false;
-      } else if (t.status === "done" && !needle) {
+      } else if (preset !== "temp" && t.status === "done" && !needle) {
         return false;
       }
       if (needle) {
@@ -1802,10 +1807,16 @@ export function TicketBoard({
           t.id.toLowerCase().includes(needle) ||
           t.title.toLowerCase().includes(needle) ||
           t.summary.toLowerCase().includes(needle) ||
+          (t.branch ?? "").toLowerCase().includes(needle) ||
+          (t.pushedBranch ?? "").toLowerCase().includes(needle) ||
           projName.includes(needle);
         if (!hit) return false;
       }
       return true;
+    }).toSorted((a, b) => {
+      const orderDiff = statusOrder[a.status] - statusOrder[b.status];
+      if (orderDiff !== 0) return orderDiff;
+      return b.updatedAt.localeCompare(a.updatedAt);
     });
   }, [temps, preset, kindFilter, priorityFilter, statusFilter.length, isDefaultActiveStatus, selectedTempStatuses, needle, projectNames]);
 
@@ -3067,7 +3078,7 @@ export function TicketBoard({
           )}
           {ticket.linkedTempRef && (
             <span className="bitable-meta-tag is-temp"
-              title={`源自 ${ticket.linkedTempRef.reporter} 临时单 ${ticket.linkedTempRef.tempId}`}>
+              title={`源自 ${ticket.linkedTempRef.reporter} Demo 单 ${ticket.linkedTempRef.tempId}`}>
               {ticket.linkedTempRef.tempId}
             </span>
           )}
@@ -3519,9 +3530,9 @@ export function TicketBoard({
         </button>
         <button type="button" role="tab" aria-selected={preset === "temp"}
           className="feishu-preset-tab" onClick={() => { setPreset("temp"); setOnlyMyReview(false); }}>
-          <span>本地临时单</span>
+          <span>Demo 单</span>
           {pendingHandoffCount > 0 ? (
-            <span className="preset-handoff-badge">待流转 · {pendingHandoffCount}</span>
+            <span className="preset-handoff-badge">待发正式单 · {pendingHandoffCount}</span>
           ) : (
             <span className="preset-count">{activeTempsCount}</span>
           )}
@@ -3544,7 +3555,7 @@ export function TicketBoard({
           <Plus size={14}/>新建单子
         </button>
         <button type="button" className="secondary" onClick={() => setCreatingTemp(true)}>
-          <Plus size={13}/>临时单
+          <Plus size={13}/>Demo 单
         </button>
         <button type="button" className="secondary" onClick={() => show({ type: "ticketSplit", wt: splitTargetWt })}>
           <Tickets size={13}/>AI 拆单
@@ -3613,13 +3624,13 @@ export function TicketBoard({
             selected={[...selectedTempStatuses]}
             quickPresets={[
               {
-                label: "仅未关闭",
-                values: ["pending_handoff", "local_fixing"],
-                title: "仅显示待流转与本地修复中的临时单",
+                label: "仅未发布",
+                values: ["local_fixing", "pending_handoff"],
+                title: "仅显示 Demo 开发中与 Demo 已完成 · 待发正式单的 Demo 单",
               },
             ]}
             compactLabel={sel =>
-              isSameStringSet(sel, ["pending_handoff", "local_fixing"]) ? "仅未关闭" : null
+              isSameStringSet(sel, ["local_fixing", "pending_handoff"]) ? "仅未发布" : null
             }
             onChange={next => {
               const keptFormal = statusFilter.filter(s => (STATUS_KEYS as string[]).includes(s));
@@ -3741,7 +3752,7 @@ export function TicketBoard({
       <span className="spacer"/>
       <span className="feishu-summary-count">
         {preset === "temp"
-          ? `共 ${filteredTemps.length} 张临时单`
+          ? `共 ${filteredTemps.length} 张 Demo 单`
           : `显示 ${filteredTickets.length} / ${allScopeCount} 张活跃单${hiddenDoneCount > 0 ? ` · 已隐藏 ${hiddenDoneCount} 张已完成` : ""}${scope === "all" ? ` · 跨 ${snap.projects.length} 个项目` : ""}`}
       </span>
     </div>
@@ -3810,19 +3821,19 @@ export function TicketBoard({
             ) : (
               <div className="chat-empty">
                 <div className="empty-icon"><Tickets/></div>
-                <h2>{temps.length ? "没有符合筛选的本地临时单" : "暂无本地临时单"}</h2>
-                <p>在开发过程中随手记录问题或拉出本地隔离修复会话，稍后再一键关联派发正式单。</p>
+                <h2>{temps.length ? "没有符合筛选的 Demo 单" : "暂无 Demo 单"}</h2>
+                <p>先在本地隔离分支完成 Demo 验证并补充图文截图，推送分支留存远端、按需清理本地工作区，完成后顺序发布正式单。</p>
                 <div className="ticket-row">
                   <button type="button" className="primary" onClick={() => setCreatingTemp(true)}>
-                    <Plus size={14}/>新建临时单
+                    <Plus size={14}/>新建 Demo 单
                   </button>
-                  {temps.some(t => t.status === "done") && !selectedTempStatuses.has("temp_done") && (
+                  {temps.some(t => t.status === "done") && selectedTempStatuses.size > 0 && !selectedTempStatuses.has("temp_done") && (
                     <button
                       type="button"
                       className="secondary"
                       onClick={() => setStatusFilter(prev => uniqueStrings([...prev, "temp_done"]))}
                     >
-                      查看已处理的临时单
+                      查看已发布正式单的 Demo 单
                     </button>
                   )}
                 </div>
@@ -3837,12 +3848,12 @@ export function TicketBoard({
                   <button type="button" className="temp-banner-toggle" aria-expanded={!tempCollapsed}
                     onClick={() => setTempCollapsed(v => !v)}>
                     {tempCollapsed ? <ChevronRight size={14}/> : <ChevronDown size={14}/>}
-                    <strong>本地临时单（平行开发 · 待流转）</strong>
-                    <span className="preset-handoff-badge">{filteredTemps.length} 张未关闭</span>
+                    <strong>Demo 单（隔离分支验证 · 顺序发正式单）</strong>
+                    <span className="preset-handoff-badge">{filteredTemps.length} 张未发布</span>
                   </button>
                   <span className="spacer"/>
                   <button type="button" className="feishu-link-btn" onClick={() => setPreset("temp")}>
-                    进入临时单视图
+                    进入 Demo 单视图
                   </button>
                 </div>
                 {!tempCollapsed && (
