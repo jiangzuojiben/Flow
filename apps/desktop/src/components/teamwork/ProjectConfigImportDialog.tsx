@@ -8,7 +8,7 @@ import "./projectSpace.css";
 
 type ImportProps = Extract<Overlay, { type: "projectConfigImport" }>;
 const statusLabels = { new: "新增", changed: "文件已变化", unchanged: "未变化" };
-const nodeLabels = { agent_task: "智能体", shell_verify: "命令验证", decision_gate: "人工决策", team_round: "团队协作", code_step: "代码步骤" };
+const nodeLabels = { registered: "注册节点", agent_task: "智能体", shell_verify: "命令验证", decision_gate: "人工决策", team_round: "团队协作", code_step: "代码步骤" };
 
 function FileOption({ file, title, checked, disabled, onChange, children }: {
   file: FlowPreviewFile; title: string; checked: boolean; disabled: boolean;
@@ -27,6 +27,10 @@ function FileOption({ file, title, checked, disabled, onChange, children }: {
 
 function WorkflowPreview({ workflow }: Extract<FlowPreviewFile, { kind: "workflow" }>) {
   if (workflow.kind === "ts_code") return <pre>{workflow.tsSource}</pre>;
+  if (workflow.kind === "graph_v2") return <>
+    <p className="project-space-note">节点图 · 导入后须手动运行。请核对 Agent 指令和输入内容。</p>
+    <pre>{JSON.stringify(workflow.graph, null, 2)}</pre>
+  </>;
   return <>
     {workflow.description && <p className="project-space-note">{workflow.description}</p>}
     <pre>{workflow.nodes.map(({ title, kind, config }, i) => {

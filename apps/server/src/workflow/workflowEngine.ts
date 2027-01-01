@@ -1,6 +1,10 @@
 import { runCommand } from "./runCommand.js";
 import { randomUUID } from "node:crypto";
 import { mirrorWorkflow } from "./workflowFile.js";
+import { compileWorkflowGraph, workflowIssueText, type WorkflowGraph, type WorkflowPlanRequest } from "@flow/shared";
+import { WorkflowGraphPlanner } from "./graph/planner.js";
+import { createGraphRegistry } from "./graph/registry.js";
+import { graphSkipReason, WorkflowGraphRuntime } from "./graph/runtime.js";
 import type {
   AgentProviderId,
   DecisionGateRecord,
@@ -192,6 +196,9 @@ function createDefaultDagTemplateNodes(): WorkflowNodeDef[] {
 }
 
 export class WorkflowEngine {
+  readonly registry = createGraphRegistry();
+  readonly planner: WorkflowGraphPlanner;
+  private readonly graphRuntime: WorkflowGraphRuntime;
   private readonly activeRuns = new Map<string, { controller: AbortController; done: Promise<void>; wake?: boolean }>();
   private closing = false;
 
@@ -199,7 +206,10 @@ export class WorkflowEngine {
     private readonly store: FlowSqliteStore,
     private readonly worktrees: GitWorktreeManager,
     private readonly adapters: AgentAdapterRegistry
-  ) {}
+  ) {
+    this.planner = new WorkflowGraphPlanner(store, this.registry);
+    this.graphRuntime = new WorkflowGraphRuntime(store, adapters, this.registry);
+  }
 
   saveWorkflow(params: {
     id?: string;
@@ -208,6 +218,7 @@ export class WorkflowEngine {
     name: string;
     description?: string;
     kind: WorkflowKind;
+    graph?: WorkflowGraph;
     nodes?: WorkflowNodeDef[];
     tsSource?: string;
     sourcePlanId?: string;
@@ -222,8 +233,16 @@ export class WorkflowEngine {
       throw new Error("未找到对应项目的工作流。");
     if (params.expectedVersion !== undefined && params.expectedVersion !== existing?.version)
       throw new Error("工作流已在其他窗口更新。请先检查最新版本，当前草稿会保留。");
+    if (!["json_dag", "ts_code", "graph_v2"].includes(params.kind)) throw new Error("不支持此工作流类型。");
+    if (params.kind === "graph_v2" && (!params.graph || params.nodes || params.tsSource !== undefined ||
+        !params.name.trim() || params.name.length > 120 || (existing && origin === "local" && params.expectedVersion === undefined)))
+      throw new Error("请提供有效的节点图、名称与当前修订号。");
+    if (params.kind !== "graph_v2" && (params.graph || params.nodes?.some(n => n.kind === "registered")))
+      throw new Error("注册节点只能在新版节点图中使用。");
     let validationError: string | undefined;
-    const nodes = params.kind === "json_dag" ? params.nodes ?? [] : [];
+    const graph = params.kind === "graph_v2" ? params.graph : undefined;
+    const compiled = graph && compileWorkflowGraph(graph, this.registry.catalog());
+    const nodes = compiled?.nodes ?? (params.kind === "json_dag" ? params.nodes ?? [] : []);
     const tsSource = params.kind === "ts_code" ? params.tsSource ?? DEFAULT_TS_WORKFLOW_TEMPLATE : undefined;
 
     // A first scan can discover a workflow already saved by this checkout.
@@ -231,9 +250,11 @@ export class WorkflowEngine {
     if (origin === "repository" && existing && (params.kind === "ts_code"
       ? existing.tsSource === tsSource
       : existing.name === params.name && existing.description === params.description &&
-        JSON.stringify(existing.nodes) === JSON.stringify(nodes))) return existing;
+        (graph ? JSON.stringify(existing.graph) === JSON.stringify(graph) : JSON.stringify(existing.nodes) === JSON.stringify(nodes)))) return existing;
 
-    if (params.kind === "json_dag") {
+    if (compiled) {
+      if (compiled.issues.length) validationError = workflowIssueText(compiled.issues[0]);
+    } else if (params.kind === "json_dag") {
       validationError = validateDagNodes(nodes);
     } else if (origin === "local") {
       // Validation invokes the TS factory. Repository imports only store source.
@@ -252,6 +273,7 @@ export class WorkflowEngine {
       kind: params.kind,
       version: existing ? existing.version + 1 : 1,
       nodes,
+      graph,
       tsSource,
       sourcePlanId: params.sourcePlanId ?? existing?.sourcePlanId,
       validationError,
@@ -362,14 +384,16 @@ export class WorkflowEngine {
     expectedVersion?: number;
     worktreeId: string;
     input?: Record<string, unknown>;
+    plan?: WorkflowPlanRequest;
+    digest?: string;
   }): Promise<WorkflowRunRecord> {
-    const def = this.store.getWorkflowDef(params.workflowId);
+    let def = this.store.getWorkflowDef(params.workflowId);
     if (!def) {
       throw new Error(`Workflow definition not found: ${params.workflowId}`);
     }
     if (params.expectedVersion !== undefined && def.version !== params.expectedVersion)
       throw new Error("工作流已更新，请核对最新版本后再运行。");
-    if (def.validationError) {
+    if (def.validationError && def.kind !== "graph_v2") {
       throw new Error(`Cannot start invalid workflow: ${def.validationError}`);
     }
     const wt = this.store.getWorktree(params.worktreeId);
@@ -378,8 +402,23 @@ export class WorkflowEngine {
     }
 
     const now = new Date().toISOString();
-    const initialNodes: WorkflowNodeRunState[] =
-      def.kind === "json_dag"
+    let initialNodes: WorkflowNodeRunState[] = [];
+    let review: ReturnType<WorkflowGraphPlanner["verify"]> | undefined;
+    if (def.kind === "graph_v2") {
+      if (!params.plan || params.plan.fork || params.expectedVersion === undefined) throw new Error("请先预演节点图，确认后再运行。");
+      const prepared = this.planner.prepare({ ...params, expectedVersion: params.expectedVersion, plan: params.plan });
+      review = this.planner.verify(prepared.executionPlan, params.digest);
+      if (review.resultId) {
+        const existing = this.store.getWorkflowRun(review.resultId);
+        if (!existing) throw new Error("本预演已经提交，请重新预演。");
+        return existing;
+      }
+      if (!prepared.executionPlan.execute.length) throw new Error("所有节点已有可复用结果，请选择重跑范围。");
+      def = prepared.definition;
+      initialNodes = prepared.initialNodes;
+    } else {
+      if (params.plan || params.digest) throw new Error("此运行范围仅适用于节点图。");
+      initialNodes = def.kind === "json_dag"
         ? def.nodes.map((n) => ({
             nodeId: n.id,
             title: n.title,
@@ -389,6 +428,7 @@ export class WorkflowEngine {
             status: n.dependsOn.length === 0 ? "ready" : "pending",
           }))
         : [];
+    }
 
     const run: WorkflowRunRecord = {
       id: randomUUID(),
@@ -406,7 +446,10 @@ export class WorkflowEngine {
       updatedAt: now,
     };
 
-    this.store.insertWorkflowRun(run, def);
+    this.store.runInTx(() => {
+      this.store.insertWorkflowRun(run, def);
+      if (review) review.resultId = run.id;
+    });
     this.driveRun(run.id);
     return this.store.getWorkflowRun(run.id) ?? run;
   }
@@ -444,7 +487,7 @@ export class WorkflowEngine {
       active.controller.abort();
       await active.done;
     }
-    return this.store.cancelWorkflowRun(run);
+    return this.store.cancelWorkflowRun(this.store.getWorkflowRun(runId) ?? run);
   }
 
   /**
@@ -461,6 +504,17 @@ export class WorkflowEngine {
 
     const waitingNode = run.nodes.find((n) => n.gateId === gate.id && n.status === "waiting_gate");
     if (!waitingNode) throw new Error("这条待决事项已不属于当前工作流。");
+
+    if (run.workflowKind === "graph_v2") {
+      this.store.runInTx(() => {
+        const state = this.graphRuntime.resolve(run, waitingNode, gate);
+        this.store.updateWorkflowRun(run.id, {
+          status: run.status === "paused" ? "paused" : "running",
+          nodes: run.nodes.map(n => n === waitingNode ? { ...n, ...state } : n),
+        }, "workflow.gate.resumed");
+      });
+      return;
+    }
 
     // Persist human choice in durable SQLite Step Journal
     this.store.upsertJournalEntry(run.id, waitingNode.nodeId, "completed", gate.resolution);
@@ -512,7 +566,7 @@ export class WorkflowEngine {
     const { signal } = controller;
     const done = Promise.resolve().then(async () => {
       if (signal.aborted) return;
-      if (def.kind === "json_dag") {
+      if (def.kind === "json_dag" || def.kind === "graph_v2") {
         await this.executeJsonDagRun(runId, def, signal);
       } else {
         await this.executeTsCodeRun(runId, def, signal);
@@ -579,6 +633,10 @@ export class WorkflowEngine {
       if (signal.aborted) return;
       const curRun = this.store.getWorkflowRun(runId)!;
       const nodeDef = defMap.get(nodeId)!;
+      if (def.kind === "graph_v2") {
+        await this.graphRuntime.execute(curRun, def, nodeId, patchNode, signal);
+        return;
+      }
 
       // Durable Checkpoint Hit: never re-run already-settled node!
       const cached = this.store.getJournalEntry(runId, nodeId);
@@ -715,7 +773,8 @@ export class WorkflowEngine {
           return;
         }
 
-        // Default code_step passthrough
+        // Preserve the legacy placeholder behavior only for known v1 placeholders.
+        if (nodeDef.kind !== "code_step" && nodeDef.kind !== "team_round") throw new Error("未知的工作流节点类型。");
         const output = { note: `Completed ${nodeDef.title}` };
         this.store.upsertJournalEntry(runId, nodeId, "completed", output);
         patchNode(nodeId, {
@@ -739,6 +798,20 @@ export class WorkflowEngine {
       const cur = this.store.getWorkflowRun(runId);
       if (!cur || cur.status === "canceled") return;
 
+      if (def.graph) {
+        let skipped = false;
+        const nodes = cur.nodes.map(n => {
+          if (n.status !== "pending" && n.status !== "ready") return n;
+          const reason = graphSkipReason(def.graph!, cur, n.nodeId);
+          if (!reason) return n;
+          skipped = true;
+          return { ...n, status: "skipped" as const, outputPreview: reason };
+        });
+        if (skipped) {
+          this.store.updateWorkflowRun(runId, { nodes });
+          continue;
+        }
+      }
       const completedIds = new Set(
         cur.nodes.filter((n) => n.status === "completed").map((n) => n.nodeId)
       );
@@ -751,7 +824,7 @@ export class WorkflowEngine {
       if (runnable.length === 0) {
         const hasFailed = cur.nodes.some((n) => n.status === "failed");
         const hasWaitingGate = cur.nodes.some((n) => n.status === "waiting_gate");
-        const allCompleted = cur.nodes.every((n) => n.status === "completed");
+        const allCompleted = cur.nodes.every((n) => n.status === "completed" || (def.graph && n.status === "skipped"));
 
         if (hasFailed) {
           const failedNode = cur.nodes.find((n) => n.status === "failed");
@@ -770,6 +843,8 @@ export class WorkflowEngine {
             { status: "completed", result: resultSummary },
             "workflow.run.completed"
           );
+        } else if (def.graph) {
+          this.store.updateWorkflowRun(runId, { status: "paused", error: "存在无法满足的节点依赖。" }, "workflow.run.paused");
         }
         return;
       }

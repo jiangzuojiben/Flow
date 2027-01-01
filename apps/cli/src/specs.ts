@@ -48,6 +48,12 @@ const positions: Partial<Record<Method, string[]>> = {
   "bot.delete": ["bot-id"], "plan.delete": ["plan-id"], "workflow.delete": ["workflow-id"],
   "team.room.send": ["room-id", "message"], "team.room.stop": ["room-id"], "team.room.delete": ["room-id"],
   "gate.resolve": ["gate-id", "option-id"], "workflow.run.start": ["workflow-id"],
+  "workflow.graph.get": ["workflow-id"], "workflow.run.plan": ["workflow-id"],
+  "workflow.graph.access": ["workflow-id"],
+  "workflow.attempt.get": ["workflow-id", "attempt-id"],
+  "workflow.history.list": ["workflow-id", "node-id"], "workflow.artifact.read": ["workflow-id", "artifact-id"],
+  "workflow.graph.propose": ["workflow-id"], "workflow.graph.assist": ["workflow-id"],
+  "workflow.graph.decide": ["workflow-id", "proposal-id"], "workflow.branch.create": ["workflow-id"],
   "workflow.run.cancel": ["run-id"], "team.tasks.get": ["run-id"],
 };
 

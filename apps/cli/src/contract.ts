@@ -37,6 +37,7 @@ const confirmed = new Set<Method>([
   "plugin.uninstall", "plugin.disconnect", "plugin.catalog.remove",
   "project.remove", "project.flow.apply", "worktree.remove", "session.delete", "session.rewind", "terminal.close",
   "plan.delete", "workflow.delete", "bot.delete", "team.room.delete", "team.hub.disconnect",
+  "workflow.graph.decide", "workflow.graph.assist", "workflow.graph.access",
   "ticket.split.publish", "ticket.create",
   "ticket.temp.delete", "ticket.attachment.delete", "ticket.delete", "ticket.git.push",
   "ticket.epic.land", "ticket.epic.cleanup", "ticket.epic.git.push",

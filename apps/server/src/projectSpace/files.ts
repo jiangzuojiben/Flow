@@ -7,7 +7,7 @@ import {
 import { basename, dirname, join, resolve } from "node:path";
 import {
   isAgentId, type FlowConfigFile, type ProjectConfig, type RoleBotRecord,
-  type WorkflowDefinitionRecord, type WorkflowNodeDef,
+  assertWorkflowGraph, type WorkflowGraph, type WorkflowDefinitionRecord, type WorkflowNodeDef,
 } from "@flow/shared";
 
 export const MAX_FLOW_FILE_BYTES = 256 * 1024;
@@ -16,10 +16,12 @@ const MAX_DIRECTORY_ENTRIES = 1024;
 
 type BotMirror = Pick<RoleBotRecord, "name" | "role" | "providerId" | "model" | "effort" | "policy" | "systemPrompt" | "memoryRules">;
 type DagMirror = Pick<WorkflowDefinitionRecord, "name" | "description" | "version" | "nodes">;
+type GraphMirror = Omit<DagMirror, "nodes"> & { graph: WorkflowGraph };
 export type FlowDocument =
   | { kind: "project"; config: ProjectConfig }
   | { kind: "bot"; bot: BotMirror }
-  | { kind: "workflow"; workflow: ({ kind: "json_dag" } & DagMirror) | { kind: "ts_code"; tsSource: string } };
+  | { kind: "workflow"; workflow: ({ kind: "json_dag" } & DagMirror) | ({ kind: "graph_v2" } & GraphMirror)
+      | { kind: "ts_code"; tsSource: string } };
 export type FlowFile = FlowDocument & Pick<FlowConfigFile, "relativePath" | "contentHash">;
 
 export class FlowFileConflict extends Error {
@@ -147,8 +149,26 @@ function dagMirror(value: unknown): DagMirror {
   return { name: text(d.name), description: text(d.description ?? ""), version: d.version, nodes: d.nodes.map(nodeMirror) };
 }
 
+function graphMirror(value: unknown): GraphMirror {
+  const d = object(value);
+  check(typeof d.version === "number" && Number.isSafeInteger(d.version) && d.version > 0);
+  assertWorkflowGraph(d.graph);
+  // Apply the same secret and local-path restrictions to all extension parameters and labels.
+  function inspect(v: unknown) {
+    if (typeof v === "string") text(v);
+    else if (Array.isArray(v)) v.forEach(inspect);
+    else if (v && typeof v === "object") Object.values(object(v)).forEach(inspect);
+  }
+  inspect(d.graph);
+  return { name: text(d.name), description: text(d.description ?? ""), version: d.version, graph: d.graph };
+}
+
 function serialize(document: FlowDocument) {
   if (document.kind === "workflow" && document.workflow.kind === "ts_code") return text(document.workflow.tsSource);
+  if (document.kind === "workflow" && document.workflow.kind === "graph_v2") {
+    const { graph, ...metadata } = graphMirror(document.workflow);
+    return JSON.stringify({ ...metadata, ...graph }, null, 2);
+  }
   const data = document.kind === "project" ? projectConfig(document.config)
     : document.kind === "bot" ? botMirror(document.bot) : dagMirror(document.workflow);
   return JSON.stringify(data, null, 2);
@@ -166,10 +186,11 @@ export function flowDocumentHash(document: FlowDocument) {
 function formatOf(path: string) {
   if (path === ".flow/project.json") return "project";
   if (path !== path.toLowerCase() || path !== path.normalize("NFC")) return;
-  const match = /^\.flow\/(bots|workflows)\/([\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_.-]*?)(\.dag\.json|\.json|\.ts)$/u.exec(path);
+  const match = /^\.flow\/(bots|workflows)\/([\p{L}\p{M}\p{N}_][\p{L}\p{M}\p{N}_.-]*?)(\.dag\.json|\.flowgraph|\.json|\.ts)$/u.exec(path);
   if (!match || match[2].endsWith(".") || token.test(match[2])) return;
   if (reservedName(match[2])) return;
-  if (match[1] === "bots") return match[3] === ".ts" ? undefined : "bot";
+  if (match[1] === "bots") return match[3].endsWith(".json") ? "bot" : undefined;
+  if (match[3] === ".flowgraph") return "graph_v2";
   if (match[3] === ".ts") return "ts_code";
   if (match[3] === ".dag.json") return "json_dag";
 }
@@ -266,6 +287,10 @@ export function readFlowFile(root: string, relativePath: string): FlowFile {
   catch { throw new Error("无效的配置 JSON"); }
   if (format === "project") return { ...meta, kind: format, config: projectConfig(data) };
   if (format === "bot") return { ...meta, kind: format, bot: botMirror(data) };
+  if (format === "graph_v2") {
+    const { name, description, version, ...graph } = object(data);
+    return { ...meta, kind: "workflow", workflow: { kind: format, ...graphMirror({ name, description, version, graph }) } };
+  }
   return { ...meta, kind: "workflow", workflow: { kind: format, ...dagMirror(data) } };
 }
 

@@ -177,7 +177,7 @@ function extractImagePathsFromText(text: string | undefined, out: Set<string>): 
   }
 }
 
-async function readSafeWorkspaceImage(root: string, rawPath: string): Promise<{
+export async function readSafeWorkspaceImage(root: string, rawPath: string): Promise<{
   image: ChatImage;
   normalizedPath: string;
 }> {

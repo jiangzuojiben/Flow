@@ -1,0 +1,30 @@
+{
+  "name": "Agent 整理与人工放行",
+  "description": "让只读 Agent 整理两份文本，复核通过后才提取最终条目。默认使用离线 Mock。",
+  "version": 1,
+  "schemaVersion": 2,
+  "nodes": [
+    { "id": "notes", "type": { "id": "flow.text", "major": 1 }, "params": { "text": "已完成\n- 节点历史\n- 报告预览" } },
+    { "id": "openItems", "type": { "id": "flow.text", "major": 1 }, "params": { "text": "待确认\n- 跨平台截图的基准尺寸" } },
+    { "id": "join", "type": { "id": "flow.join", "major": 1 }, "params": { "separator": "\n\n" } },
+    { "id": "summary", "type": { "id": "flow.agent", "major": 1 }, "params": { "provider": "mock", "prompt": "请整理成简洁的中文发布说明，每项一行，保留待确认状态。" } },
+    { "id": "review", "type": { "id": "flow.review", "major": 1 }, "params": { "question": "发布说明是否准确区分已完成和待确认事项？" } },
+    { "id": "approved", "type": { "id": "flow.lines", "major": 1 }, "params": {} }
+  ],
+  "edges": [
+    { "kind": "data", "from": { "node": "notes", "port": "text" }, "to": { "node": "join", "port": "text" }, "order": 0 },
+    { "kind": "data", "from": { "node": "openItems", "port": "text" }, "to": { "node": "join", "port": "text" }, "order": 1 },
+    { "kind": "data", "from": { "node": "join", "port": "text" }, "to": { "node": "summary", "port": "text" } },
+    { "kind": "data", "from": { "node": "summary", "port": "text" }, "to": { "node": "review", "port": "text" } },
+    { "kind": "data", "from": { "node": "summary", "port": "text" }, "to": { "node": "approved", "port": "text" } },
+    { "kind": "control", "from": "review", "to": "approved", "when": "accepted" }
+  ],
+  "presentation": {
+    "notes": { "x": 0, "y": 0, "label": "完成事项" },
+    "openItems": { "x": 0, "y": 150, "label": "待确认事项" },
+    "join": { "x": 226, "y": 75, "label": "合并资料" },
+    "summary": { "x": 452, "y": 75, "label": "生成发布说明" },
+    "review": { "x": 678, "y": -30, "label": "复核说明" },
+    "approved": { "x": 933, "y": 130, "label": "已接受条目" }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "OpenCV 工作区截图验收",
+  "description": "读取工作区下的 screenshots/baseline.png 和 screenshots/candidate.png，完成像素测量、判定与报告。请先核对相对路径。",
+  "version": 1,
+  "schemaVersion": 2,
+  "nodes": [
+    {"id":"baseline","type":{"id":"flow.workspace-image","major":1},"params":{"path":"screenshots/baseline.png"}},
+    {"id":"candidate","type":{"id":"flow.workspace-image","major":1},"params":{"path":"screenshots/candidate.png"}},
+    {"id":"measure","type":{"id":"flow.opencv-measure","major":1},"params":{"tolerance":12}},
+    {"id":"check","type":{"id":"flow.visual-check","major":1},"params":{"maxChangedPercent":0.1}},
+    {"id":"report","type":{"id":"flow.report","major":1},"params":{"heading":"OpenCV 视觉验收"}}
+  ],
+  "edges": [
+    {"kind":"data","from":{"node":"baseline","port":"image"},"to":{"node":"measure","port":"baseline"}},
+    {"kind":"data","from":{"node":"candidate","port":"image"},"to":{"node":"measure","port":"candidate"}},
+    {"kind":"data","from":{"node":"measure","port":"metrics"},"to":{"node":"check","port":"metrics"}},
+    {"kind":"data","from":{"node":"check","port":"report"},"to":{"node":"report","port":"report"}}
+  ],
+  "presentation": {
+    "baseline": {"x":0,"y":0,"label":"基准截图"},
+    "candidate": {"x":0,"y":154,"label":"候选截图"},
+    "measure": {"x":234,"y":77,"label":"OpenCV 测量"},
+    "check": {"x":468,"y":77,"label":"视觉判定"},
+    "report": {"x":702,"y":77,"label":"验收报告"}
+  }
+}

@@ -290,8 +290,13 @@ try {
   // Check the command's effect, not the input echoed by the shell.
   const marker = join(repo, "flow-first-command.txt");
   const markerDeadline = Date.now() + 8000;
-  while (!existsSync(marker) && Date.now() < markerDeadline) await pause(100);
-  assert.match(readFileSync(marker, "utf8").replaceAll("\0", ""), /Ready/);
+  // Redirection may create an empty file before the shell writes its first line.
+  let written = "";
+  while (!written.includes("Ready") && Date.now() < markerDeadline) {
+    if (existsSync(marker)) written = readFileSync(marker, "utf8").replaceAll("\0", "");
+    if (!written.includes("Ready")) await pause(100);
+  }
+  assert.match(written, /Ready/);
   const sent = await flow("terminal", "send", id, "--text", "flow --version", "--enter");
   assert.equal(sent.accepted, true);
   const result = await flow("terminal", "wait", id, "--for", "output", "--text", context.version, "--cursor", String(sent.cursor), "--timeout-ms", "9000");
@@ -352,6 +357,49 @@ try {
     await flow("terminal", "close", session.handle, "--yes");
   }
   console.log("Native launch passes prompt as one argument and injects the active instance, worktree, session and terminal");
+  const catalog = await flow("rpc", "workflow.catalog.list");
+  assert.ok(catalog.nodes.find(n => n.type.id === "flow.check"));
+  const visual = catalog.templates.find(t => t.id === "opencv-acceptance");
+  assert.equal(visual.graph.nodes.find(n => n.id === "check").params.maxChangedPercent, 0.1);
+  assert.equal(catalog.nodes.find(n => n.type.id === "flow.opencv-measure").previewPort, "diff");
+  const { workflow } = await flow("rpc", "workflow.save", "--input-json", JSON.stringify({
+    projectId: project.id, name: "CLI graph", kind: "graph_v2", graph: catalog.example,
+  }));
+  const graphArgs = { workflowId: workflow.id, expectedVersion: workflow.version, worktreeId: tree.id,
+    plan: { range: { scope: "through", nodeId: "check" } } };
+  const { plan: preview } = await flow("rpc", "workflow.run.plan", "--input-json", JSON.stringify(graphArgs));
+  assert.ok(preview.excluded.includes("review"));
+  const { run: execution } = await flow("rpc", "workflow.run.start", "--input-json",
+    JSON.stringify({ ...graphArgs, digest: preview.digest }));
+  const { attempts } = await flow("rpc", "workflow.history.list", workflow.id, "check");
+  assert.equal(attempts[0].runId, execution.id);
+  const frozen = await flow("rpc", "workflow.attempt.get", workflow.id, attempts[0].id);
+  assert.equal(frozen.node.params.ignoreCase, true);
+  const { value } = await flow("rpc", "workflow.artifact.read", workflow.id, attempts[0].outputs[0].id);
+  assert.equal(value.title, "已覆盖 3 / 3 项");
+  console.log("Node graph discovery, scoped plan, run, history and immutable artifact read passed");
+  if (process.env.FLOW_OPENCV_TEST === "1") {
+    const { workflow: cv } = await flow("rpc", "workflow.save", "--input-json", JSON.stringify({
+      projectId: project.id, name: visual.title, kind: "graph_v2", graph: visual.graph,
+    }));
+    const input = { workflowId: cv.id, expectedVersion: cv.version, worktreeId: tree.id, plan: { range: { scope: "all" } } };
+    const { plan } = await flow("rpc", "workflow.run.plan", "--input-json", JSON.stringify(input));
+    assert.deepEqual(plan.blocked, []);
+    assert.match(plan.environments.measure, /^OpenCV /);
+    const { run } = await flow("rpc", "workflow.run.start", "--input-json", JSON.stringify({ ...input, digest: plan.digest }));
+    const end = Date.now() + 15000;
+    let record;
+    do {
+      await pause(150);
+      record = (await flow("rpc", "workflow.graph.get", cv.id, "--run-id", run.id)).run;
+    } while (record.status === "running" && Date.now() < end);
+    assert.equal(record.status, "completed");
+    assert.equal(record.nodes.find(n => n.nodeId === "check").verdict, "fail");
+    const artifact = record.nodes.find(n => n.nodeId === "measure").artifacts.find(a => a.port === "metrics");
+    const { value: metrics } = await flow("rpc", "workflow.artifact.read", cv.id, artifact.id);
+    assert.equal(metrics.changedPixels, 7170);
+    console.log("CLI OpenCV example: completed run, independent failed verdict and 7,170 changed pixels");
+  }
   await server.close();
   server = undefined;
   assert.equal(existsSync(join(dataDir, "cli-runtime.json")), false);

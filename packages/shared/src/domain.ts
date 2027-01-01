@@ -360,9 +360,10 @@ export interface PlanDecisionsExport {
   }>;
 }
 
-export type WorkflowKind = "json_dag" | "ts_code";
+export type WorkflowKind = "json_dag" | "ts_code" | "graph_v2";
 
 export type WorkflowNodeKind =
+  | "registered"
   | "agent_task"
   | "shell_verify"
   | "decision_gate"
@@ -398,6 +399,10 @@ export interface WorkflowDefinitionRecord {
   version: number;
   filePath?: string;
   nodes: WorkflowNodeDef[];
+  graph?: import("./workflow/types.js").WorkflowGraph;
+  /** Host metadata, frozen only in the per-run definition. */
+  revisions?: Record<string, string>;
+  executionPlan?: import("./workflow/types.js").WorkflowRunPlan;
   tsSource?: string;
   sourcePlanId?: string;
   validationError?: string;
@@ -425,6 +430,12 @@ export interface WorkflowNodeRunState {
   gateId?: string;
   output?: unknown;
   outputPreview?: string;
+  attemptId?: string;
+  sourceAttemptId?: string;
+  artifacts?: import("./workflow/types.js").WorkflowArtifactRef[];
+  verdict?: "pass" | "fail";
+  decision?: "accepted" | "rejected";
+  excluded?: boolean;
   error?: string;
   startedAt?: string;
   completedAt?: string;

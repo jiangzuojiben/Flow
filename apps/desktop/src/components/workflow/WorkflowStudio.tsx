@@ -26,6 +26,7 @@ import {
   Terminal,
   Bot,
   ShieldQuestion,
+  ScanSearch,
   CheckCircle2,
   XCircle,
   Loader2,
@@ -39,6 +40,7 @@ import type {
   AgentProviderId,
   DecisionGateRecord,
   WorkflowDefinitionRecord,
+  WorkflowGraph,
   WorkflowNodeDef,
   WorkflowNodeKind,
   WorkflowNodeRunState,
@@ -51,6 +53,9 @@ import { shortcutBlocked } from "../../workbench/shortcuts";
 import { useDesk } from "../../workbench/desk";
 import { matchShortcut, shortcutLabel } from "../../workbench/keybindings";
 import { clearWorkflow, editWorkflow, useWorkflowDrafts } from "../../workbench/workflowDrafts";
+import { createReviewGraph } from "@flow/shared";
+import { GraphStudio } from "./graph/GraphStudio";
+import { OpenCvTemplate } from "./graph/OpenCvTemplate";
 
 interface DagNodeCardData extends Record<string, unknown> {
   label: string;
@@ -296,6 +301,20 @@ export function WorkflowStudio({
     editWorkflow(activeWorkflow, { nodes: change(current) });
   };
   const [saving, setSaving] = useState(false);
+  const [libraryOpen, setLibraryOpen] = useState(false);
+  const [openCv, setOpenCv] = useState(false);
+  const visual = activeWorkflow?.kind === "graph_v2" && Boolean(activeWorkflow.graph) &&
+    (!activeRun || activeRun.workflowId === activeWorkflow.id);
+  const createGraph = async (graph: WorkflowGraph, name: string) => {
+    const { workflow } = await dispatchCommand({
+      type: "workflow.save", projectId: worktree.projectId, kind: "graph_v2", name, graph,
+    });
+    setSelectedWorkflowId(workflow.id);
+    setSelectedRunId(null);
+    setLibraryOpen(false);
+  };
+  const blankGraph = () => report(createGraph({ schemaVersion: 2, nodes: [], edges: [] }, "节点工作流 " + (projectWorkflows.length + 1)));
+  const reviewExample = () => report(createGraph(createReviewGraph(), "变更验收"));
 
   // Build React Flow graph either from live activeRun OR from activeWorkflow definition
   const graphData = useMemo(() => {
@@ -405,9 +424,11 @@ export function WorkflowStudio({
         description: activeWorkflow.description,
         kind: activeWorkflow.kind,
         nodes: activeWorkflow.kind === "json_dag" ? draftNodes : undefined,
+        graph: activeWorkflow.kind === "graph_v2" ? edited.graph : undefined,
         tsSource: activeWorkflow.kind === "ts_code" ? draftTs : undefined,
       });
       clearWorkflow(workflow.id, { draft: edited, version: workflow.version });
+      if (workflow.kind === "graph_v2") setSelectedRunId(null);
       notice(workflow.validationError ? "已保存，请修正校验错误后再运行" :
         !workflow.filePath ? "已保存在 Flow 中，未能写入项目目录" :
         activeWorkflow.filePath && activeWorkflow.filePath !== workflow.filePath ?
@@ -422,7 +443,7 @@ export function WorkflowStudio({
       if (matchShortcut(e, "editor", desk().prefs.shortcuts) !== "save" ||
         shortcutBlocked(e) || document.querySelector(".floating-terminal:focus-within")) return;
       e.preventDefault();
-      if (!e.repeat && !activeRun) report(handleSaveActive());
+      if (!e.repeat && (!activeRun || visual && activeRun.workflowVersion === activeWorkflow?.version)) report(handleSaveActive());
     };
     window.addEventListener("keydown", save);
     return () => window.removeEventListener("keydown", save);
@@ -490,9 +511,11 @@ export function WorkflowStudio({
       : null;
 
   return (
-    <div className="flex flex-1 overflow-hidden bg-[var(--canvas)]">
+    <div className={visual ? "fg-host" : "flex flex-1 overflow-hidden bg-[var(--canvas)]"}>
+      {openCv && <OpenCvTemplate key={worktree.id} worktreeId={worktree.id} close={() => setOpenCv(false)} create={createGraph}/>}
       {/* Left Rail: Definitions + Runs */}
-      <aside className="flex w-56 shrink-0 flex-col border-r border-slate-800/80 bg-slate-950/80">
+      {visual && libraryOpen && <button className="fg-dismiss" aria-label="关闭工作流列表" onClick={() => setLibraryOpen(false)}/>}
+      {(!visual || libraryOpen) && <aside className="flex w-56 shrink-0 flex-col border-r border-slate-800/80 bg-slate-950/80">
         <div className="border-b border-slate-800/80 p-3">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-semibold tracking-wider text-slate-400 uppercase">
@@ -518,6 +541,11 @@ export function WorkflowStudio({
             </div>
           </div>
 
+          <div className="fg-new">
+            <button onClick={blankGraph}><Plus size={13}/>新建节点图</button>
+            <button onClick={reviewExample}>验收示例</button>
+            <button className="fg-new-cv" onClick={() => setOpenCv(true)}><ScanSearch size={14}/>OpenCV 自动验收</button>
+          </div>
         </div>
 
         {/* Definitions List */}
@@ -529,6 +557,7 @@ export function WorkflowStudio({
                 key={wf.id}
                 onClick={() => {
                   setSelectedWorkflowId(wf.id);
+                  setLibraryOpen(false);
                   setSelectedRunId(null);
                   setSelectedNodeId(null);
                   setViewMode(wf.kind === "ts_code" ? "editor" : "canvas");
@@ -548,7 +577,7 @@ export function WorkflowStudio({
                           : "bg-cyan-500/20 text-cyan-300"
                       }`}
                     >
-                      {wf.kind === "ts_code" ? ".TS" : "DAG"}
+                      {wf.kind === "ts_code" ? ".TS" : wf.kind === "graph_v2" ? "节点图" : "DAG"}
                     </span>
                     <span className="truncate font-semibold">{drafts[wf.id]?.name || wf.name}</span>
                   </div>
@@ -556,7 +585,7 @@ export function WorkflowStudio({
                     <span>v{wf.version}</span>
                     {drafts[wf.id] && <span>未保存</span>}
                     {wf.validationError && (
-                      <span className="text-rose-400">语法错误</span>
+                      <span className="text-rose-400">{wf.kind === "graph_v2" ? "待配置" : "语法错误"}</span>
                     )}
                   </div>
                 </div>
@@ -597,6 +626,7 @@ export function WorkflowStudio({
                     onClick={() => {
                       setSelectedRunId(run.id);
                       setSelectedWorkflowId(run.workflowId);
+                      setLibraryOpen(false);
                       setSelectedNodeId(null);
                       setViewMode("canvas");
                     }}
@@ -623,7 +653,7 @@ export function WorkflowStudio({
                       </span>
                     </div>
                     <div className="mt-1 flex items-center justify-between text-[10px] text-slate-500">
-                      <span>{run.workflowKind === "ts_code" ? ".ts DSL" : "JSON DAG"}{run.workflowVersion && ` · v${run.workflowVersion}`}</span>
+                      <span>{run.workflowKind === "ts_code" ? ".ts DSL" : run.workflowKind === "graph_v2" ? "节点图" : "JSON DAG"}{run.workflowVersion && ` · v${run.workflowVersion}`}</span>
                       <span>{new Date(run.createdAt).toLocaleTimeString()}</span>
                     </div>
                   </div>
@@ -632,10 +662,13 @@ export function WorkflowStudio({
             )}
           </div>
         </div>
-      </aside>
+      </aside>}
 
       {/* Center Stage: Header + Inline Gate Banner + Canvas/Editor */}
-      <div className="flex flex-1 flex-col overflow-hidden">
+      {visual && activeWorkflow ? <GraphStudio key={activeWorkflow.id + ":" + worktree.id} workflow={activeWorkflow} worktree={worktree}
+        runs={projectRuns.filter(r => r.workflowId === activeWorkflow.id && r.worktreeId === worktree.id)} run={activeRun}
+        selectRun={setSelectedRunId} gates={decisionGates} openLibrary={() => setLibraryOpen(true)}
+        save={handleSaveActive} saving={saving}/> : <div className="flex flex-1 flex-col overflow-hidden">
         {activeWorkflow ? (
           <>
             {/* Studio Header */}
@@ -1150,8 +1183,13 @@ export function WorkflowStudio({
               创建第一个工作流
             </h3>
             <p className="mt-2 max-w-md text-xs leading-relaxed text-slate-400">
-              从左上角新建 DAG 或 TypeScript 工作流。你也可以先加载示例，查看如何安排代码检查、运行命令和人工确认。
+              从节点图开始，连接输入、检查、报告与人工复核。验收示例可在本机运行，无需配置模型。
             </p>
+            <div className="fg-new">
+              <button onClick={reviewExample}><Workflow size={14}/>打开变更验收示例</button>
+              <button onClick={() => setOpenCv(true)}><ScanSearch size={14}/>使用 OpenCV 自动验收模板</button>
+              <button onClick={blankGraph}>空白节点图</button>
+            </div>
             <button
               type="button"
               onClick={() => report(handleSeedTemplates())}
@@ -1162,7 +1200,7 @@ export function WorkflowStudio({
             </button>
           </div>
         )}
-      </div>
+      </div>}
     </div>
   );
 }

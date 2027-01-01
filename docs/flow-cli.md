@@ -106,6 +106,8 @@ flow browser wait --timeout 10
 
 `flow ticket list`、`flow plan list`、`flow workflow list`、`flow bot list`、`flow room list`、`flow pipeline list` 和 `flow gate list` 可查看工作台中的记录。使用 `flow <命令组> --help` 查看创建、更新和执行选项。
 
+`flow rpc workflow.catalog.list --json` 可以查看可视化节点和图模板。`opencv-workspace` 读取项目截图，`opencv-acceptance` 使用内置样图。参见 [OpenCV 自动验收的 CLI 示例](opencv-acceptance.md#cli-与-agent)，其中演示了预演、执行、读取本次判定和归档报告。
+
 在已经有提交的 Git 测试仓库中，将以下内容保存为 `tasks.json`。`requestId` 用于避免重复分派，开始另一批任务时换一个新值。
 
 ```json

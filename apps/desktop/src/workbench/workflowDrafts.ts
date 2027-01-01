@@ -1,21 +1,21 @@
 import { create } from "zustand";
-import type { WorkflowDefinitionRecord, WorkflowNodeDef } from "@flow/shared";
+import type { WorkflowDefinitionRecord, WorkflowGraph, WorkflowNodeDef } from "@flow/shared";
 
-type Draft = { projectId: string; version: number; name: string; source: string; nodes: WorkflowNodeDef[] };
+type Draft = { projectId: string; version: number; name: string; source: string; nodes: WorkflowNodeDef[]; graph?: WorkflowGraph };
 
 // Unsaved workflow code lives only in this window. Keep the version from
 // the first edit so a background snapshot can't silently replace a draft.
 export const useWorkflowDrafts = create<{ drafts: Record<string, Draft> }>(() => ({ drafts: {} }));
 
-export function editWorkflow(wf: WorkflowDefinitionRecord, changes: Partial<Pick<Draft, "name" | "nodes" | "source">>) {
+export function editWorkflow(wf: WorkflowDefinitionRecord, changes: Partial<Pick<Draft, "name" | "nodes" | "source" | "graph">>) {
   useWorkflowDrafts.setState(({ drafts }) => {
     const current = drafts[wf.id] ?? {
-      version: wf.version, projectId: wf.projectId, name: wf.name, source: wf.tsSource ?? "", nodes: wf.nodes ?? [],
+      version: wf.version, projectId: wf.projectId, name: wf.name, source: wf.tsSource ?? "", nodes: wf.nodes ?? [], graph: wf.graph,
     };
     const draft = { ...current, ...changes };
     const next = { ...drafts, [wf.id]: draft };
     if (draft.version === wf.version && draft.name === wf.name && draft.source === (wf.tsSource ?? "") &&
-      JSON.stringify(draft.nodes) === JSON.stringify(wf.nodes ?? [])) delete next[wf.id];
+      JSON.stringify(draft.nodes) === JSON.stringify(wf.nodes ?? []) && JSON.stringify(draft.graph) === JSON.stringify(wf.graph)) delete next[wf.id];
     return { drafts: next };
   });
 }
