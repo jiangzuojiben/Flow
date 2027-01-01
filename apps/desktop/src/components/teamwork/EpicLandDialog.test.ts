@@ -1290,4 +1290,53 @@ it("offers confirmed remote-PR force archive cleanup for conflicted managed epic
     onResult: vi.fn(),
   }));
   expect(screen.queryByRole("button", { name: /已通过远端 PR 合入 · 强制归档清理工作树/ })).toBeNull();
+
+  // Blocked dangling/missing-baseRef worktree with MERGED PR still allows force archive and hides "合入主分支" button
+  cleanup();
+  const blockedMergedDelivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "ready",
+    conflictFiles: [],
+    hasUncommittedChanges: false,
+    policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+    worktreeId: managedWt.id,
+    branch: managedWt.branch,
+    baseBranch: "main",
+    pullRequest: {
+      number: 99,
+      url: "https://github.com/acme/flow/pull/99",
+      state: "MERGED",
+      title: "fix(tickets): 已合并 PR",
+      headBranch: managedWt.branch,
+      baseBranch: "main",
+    },
+  };
+  const mergedDispatch = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.delivery.inspect") return { delivery: blockedMergedDelivery };
+    return {};
+  });
+  vi.spyOn(globalThis, "fetch").mockResolvedValue({
+    json: async () => ({
+      ok: true,
+      diff: {
+        worktreeId: managedWt.id,
+        branch: managedWt.branch,
+        baseCommit: "base1111",
+        headCommit: "head2222",
+        changedFiles: [{ path: "src/a.ts", status: "M", additions: 1, deletions: 0 }],
+      },
+    }),
+  } as Response);
+  useFlowStore.setState({
+    dispatchCommand: mergedDispatch,
+    snapshot: { ...useFlowStore.getState().snapshot, worktrees: [managedWt] },
+  });
+  render(createElement(EpicDeliveryControls, {
+    epic,
+    siblings: [makeTicket({ id: "E-26-T1", epicId: "E-26", worktreeId: managedWt.id, branch: managedWt.branch })],
+    syncing: false,
+  }));
+  expect(await screen.findByRole("button", { name: /PR #99 · 已合并/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^合入主分支$/ })).toBeNull();
 });

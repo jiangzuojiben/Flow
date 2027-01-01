@@ -1653,4 +1653,215 @@ describe("semantic epic branch guard (E-20-T1)", () => {
       cleanedUp: true,
     });
   });
+
+  it("force-archives a managed worktree when source.baseRef was deleted locally by falling back to defaultBranch or skipping baseRef check (E-23)", async () => {
+    const { main, source, wt, service, project } = await prepare(true);
+    const run = server!.executeCommand;
+
+    // Create a temporary base branch, point source.baseRef to it, commit epic work, then delete the base branch locally
+    git(main, "branch", "flow/deleted-base-e-22");
+    store.db.prepare("UPDATE worktrees SET base_ref = ? WHERE id = ?").run("flow/deleted-base-e-22", wt.id);
+    commitFile(source, "e23-feature.txt", "remote pr merged content\n");
+    git(main, "branch", "-D", "flow/deleted-base-e-22");
+
+    const mainHead = git(main, "rev-parse", "HEAD");
+    const mainBefore = snapshot(main);
+
+    // Normal cleanup (without forceRemoteMerged) MUST fail due to missing baseRef
+    await expect(run({ type: "ticket.epic.cleanup", ...target })).rejects.toThrow(/找不到目标分支引用/);
+    expect(existsSync(source)).toBe(true);
+    expect(store.getWorktree(wt.id)).toBeDefined();
+
+    // Force remote-PR archive falls back to project.defaultBranch ("main"), removes worktree & managed branch
+    const { delivery: archived } = await run({
+      type: "ticket.epic.cleanup",
+      ...target,
+      forceRemoteMerged: true,
+    });
+    expect(archived).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      baseBranch: "main",
+      baseCommit: mainHead,
+      landedCommit: mainHead,
+      cleanedUp: true,
+      branch: wt.branch,
+    });
+    expect(existsSync(source)).toBe(false);
+    expect(store.getWorktree(wt.id)).toBeUndefined();
+    expect(git(main, "branch", "--list", wt.branch)).toBe("");
+    expect(snapshot(main)).toMatchObject({
+      index: mainBefore.index,
+      status: mainBefore.status,
+      content: mainBefore.content,
+    });
+    expect(await service.inspect(target)).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      cleanedUp: true,
+    });
+
+    // Edge case: even when defaultBranch ref is also absent locally, forceRemoteMerged skips strict baseRef check
+    const wt2 = await server!.worktrees.createIsolatedWorktree({ project, name: "epic-e-24", parentWorktreeId: "base" });
+    store.insertWorktree(wt2);
+    store.db.prepare("UPDATE worktrees SET base_ref = ? WHERE id = ?").run("deleted-base-ref", wt2.id);
+    store.db.prepare("UPDATE projects SET default_branch = ? WHERE id = ?").run("missing-default-branch", project.id);
+    const prevSnap = store.getSnapshot();
+    const now = new Date().toISOString();
+    store.replaceTickets(
+      project.id,
+      [
+        ...prevSnap.ticketEpics,
+        { id: "E-24", projectId: project.id, title: "母单 24", summary: "无主干引用兜底", createdBy: "me", createdAt: now, updatedAt: now },
+      ],
+      [
+        ...prevSnap.teamTickets,
+        {
+          id: "E-24-T1",
+          epicId: "E-24",
+          projectId: project.id,
+          title: "子单 24",
+          priority: "P1",
+          status: "done",
+          useCase: "跳过缺失 baseRef 校验",
+          dependsOn: [],
+          acceptance: [],
+          worktreeId: wt2.id,
+          branch: wt2.branch,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      "test.setup",
+    );
+    commitFile(wt2.path, "e24.txt", "e24\n");
+    // Detach main so mainCheckout.branch fallback doesn't exist as refs/heads/(detached) either
+    git(main, "checkout", "--detach", mainHead);
+    store.setCheckoutBranch("base", "missing-default-branch", mainHead);
+
+    const { delivery: archived2 } = await run({
+      type: "ticket.epic.cleanup",
+      projectId: project.id,
+      epicId: "E-24",
+      forceRemoteMerged: true,
+    });
+    expect(archived2).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      cleanedUp: true,
+      branch: wt2.branch,
+    });
+    expect(existsSync(wt2.path)).toBe(false);
+    expect(store.getWorktree(wt2.id)).toBeUndefined();
+    expect(git(main, "branch", "--list", wt2.branch)).toBe("");
+    expect(await service.inspect({ projectId: project.id, epicId: "E-24" })).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      cleanedUp: true,
+    });
+  });
+
+  it("force-archives dangling worktrees when directory was deleted or is no longer a valid git repository (E-17)", async () => {
+    const { main, source, wt, service, project } = await prepare(true);
+    const run = server!.executeCommand;
+
+    commitFile(source, "e17-work.txt", "already merged remotely\n");
+    const mainHead = git(main, "rev-parse", "HEAD");
+    const mainBefore = snapshot(main);
+
+    // Case 1: Worktree directory was manually deleted from disk, leaving a dangling store record & local branch
+    rmSync(source, { recursive: true, force: true });
+    expect(existsSync(source)).toBe(false);
+    expect(store.getWorktree(wt.id)).toBeDefined();
+    expect(git(main, "branch", "--list", wt.branch)).toContain(wt.branch);
+
+    // Normal cleanup (without forceRemoteMerged) MUST refuse
+    await expect(run({ type: "ticket.epic.cleanup", ...target })).rejects.toThrow();
+    expect(store.getWorktree(wt.id)).toBeDefined();
+
+    // Force remote-PR archive skips deliveryCheckout, deletes store record, prunes & cleans local branch
+    const { delivery: archivedMissing } = await run({
+      type: "ticket.epic.cleanup",
+      ...target,
+      forceRemoteMerged: true,
+    });
+    expect(archivedMissing).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      landedCommit: mainHead,
+      cleanedUp: true,
+      branch: wt.branch,
+    });
+    expect(store.getWorktree(wt.id)).toBeUndefined();
+    expect(git(main, "branch", "--list", wt.branch)).toBe("");
+    expect(snapshot(main)).toMatchObject({
+      index: mainBefore.index,
+      status: mainBefore.status,
+      content: mainBefore.content,
+    });
+    expect(await service.inspect(target)).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      cleanedUp: true,
+    });
+
+    // Case 2: Worktree directory still exists under managed root, but is no longer a valid git repo (broken/removed .git)
+    const wtInvalid = await server!.worktrees.createIsolatedWorktree({
+      project,
+      name: "epic-e-18",
+      parentWorktreeId: "base",
+    });
+    store.insertWorktree(wtInvalid);
+    const prevSnap = store.getSnapshot();
+    const now = new Date().toISOString();
+    store.replaceTickets(
+      project.id,
+      [
+        ...prevSnap.ticketEpics,
+        { id: "E-18", projectId: project.id, title: "母单 18", summary: "损坏工作树目录", createdBy: "me", createdAt: now, updatedAt: now },
+      ],
+      [
+        ...prevSnap.teamTickets,
+        {
+          id: "E-18-T1",
+          epicId: "E-18",
+          projectId: project.id,
+          title: "子单 18",
+          priority: "P1",
+          status: "done",
+          useCase: "非有效 git 仓库目录容错归档",
+          dependsOn: [],
+          acceptance: [],
+          worktreeId: wtInvalid.id,
+          branch: wtInvalid.branch,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      "test.setup",
+    );
+    rmSync(join(wtInvalid.path, ".git"), { recursive: true, force: true });
+    expect(existsSync(wtInvalid.path)).toBe(true);
+    expect(existsSync(join(wtInvalid.path, ".git"))).toBe(false);
+
+    const { delivery: archivedInvalid } = await run({
+      type: "ticket.epic.cleanup",
+      projectId: project.id,
+      epicId: "E-18",
+      forceRemoteMerged: true,
+    });
+    expect(archivedInvalid).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      cleanedUp: true,
+      branch: wtInvalid.branch,
+    });
+    expect(store.getWorktree(wtInvalid.id)).toBeUndefined();
+    expect(git(main, "branch", "--list", wtInvalid.branch)).toBe("");
+    expect(await service.inspect({ projectId: project.id, epicId: "E-18" })).toMatchObject({
+      status: "landed",
+      landedSource: "remote_pr_confirmed",
+      cleanedUp: true,
+    });
+  });
 });

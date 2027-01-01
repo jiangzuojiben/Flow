@@ -1827,6 +1827,45 @@ describe("TicketBoard E-26-T1 completed epic pending delivery & real-time inspec
     expect(
       isCompletedEpicPendingDelivery(epic, [doneSibling], staleFailedAutoRun, [mainWt, activeWt], undefined, liveReady)
     ).toBe(true);
+
+    // 4. Live delivery with PR state === "MERGED" is NEVER pending even if local status is ready/conflict/blocked
+    const mergedPr = {
+      number: 84,
+      url: "https://github.com/acme/flow/pull/84",
+      state: "MERGED" as const,
+      title: "fix(tickets): already merged PR",
+      headBranch: activeWt.branch,
+      baseBranch: "main",
+    };
+    for (const status of ["ready", "conflict", "blocked", "base_dirty"] as const) {
+      expect(
+        isCompletedEpicPendingDelivery(epic, [doneSibling], stalePausedAutoRun, [mainWt, activeWt], undefined, {
+          ...liveReady,
+          status,
+          pullRequest: mergedPr,
+        })
+      ).toBe(false);
+    }
+    // Open PR still counts as pending when local worktree is not yet landed
+    expect(
+      isCompletedEpicPendingDelivery(epic, [doneSibling], stalePausedAutoRun, [mainWt, activeWt], undefined, {
+        ...liveReady,
+        pullRequest: { ...mergedPr, state: "OPEN" },
+      })
+    ).toBe(true);
+    // Persisted autoRun delivery with MERGED PR also resolves to not pending before live inspect returns
+    expect(
+      isCompletedEpicPendingDelivery(
+        epic,
+        [doneSibling],
+        {
+          ...stalePausedAutoRun,
+          delivery: { ...stalePausedAutoRun.delivery!, pullRequest: mergedPr },
+        },
+        [mainWt, activeWt],
+        undefined,
+      )
+    ).toBe(false);
   });
 
   it("folds historical completed epics without active worktrees immediately and auto-folds epics once live inspect returns unavailable or landed", async () => {
@@ -2064,5 +2103,119 @@ describe("TicketBoard E-26-T1 completed epic pending delivery & real-time inspec
     expect(screen.queryByText(/E-12 · 实时预检已合入母单/)).toBeNull();
     expect(screen.getByText(/E-13 · 真正待合入母单/)).toBeTruthy();
     expect(screen.getAllByText("未合入主分支")).toHaveLength(1);
+  });
+
+  it("folds completed epic and omits 「未合入主分支」 badge when live delivery reports PR state MERGED", async () => {
+    const { wt, projectId } = await createProject();
+    const selfName = server.tickets.currentMemberName;
+    const now = "2026-03-02T00:00:00.000Z";
+
+    const epicMergedPr = {
+      id: "E-23",
+      projectId,
+      title: "远端 PR 已合并母单",
+      summary: "PR #84 已合并，不应再同时显示未合入主分支",
+      createdBy: selfName,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const wt23: WorktreeRecord = {
+      id: "wt-e-23",
+      projectId,
+      name: "bug/E-23 · 远端 PR 已合并",
+      path: join(root, "wt-e-23"),
+      branch: "flow/bug-e-23-pr-merged-aaa111",
+      baseRef: "main",
+      baseCommit: "aaa",
+      isMainCheckout: false,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    server.store.replaceTickets(
+      projectId,
+      [epicMergedPr],
+      [
+        {
+          id: "E-23-T1",
+          epicId: "E-23",
+          projectId,
+          title: "已通过远端 PR 合并子单",
+          priority: "P1" as const,
+          status: "done" as const,
+          assignee: selfName,
+          reporter: selfName,
+          useCase: "验证 PR MERGED 不标未合入主分支",
+          dependsOn: [],
+          acceptance: [{ id: "acc-23", text: "ok", checked: true }],
+          worktreeId: wt23.id,
+          branch: wt23.branch,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+      "ticket.loaded",
+    );
+
+    const mergedDelivery: EpicDeliveryState = {
+      projectId,
+      epicId: "E-23",
+      worktreeId: wt23.id,
+      branch: wt23.branch,
+      baseBranch: "main",
+      status: "conflict",
+      reason: "远端已 Squash 合并，本地预检冲突",
+      policy: { autoLand: false, mode: "squash", cleanupWorktree: false },
+      conflictFiles: ["apps/server/src/tickets/epicDeliveryService.ts"],
+      pullRequest: {
+        number: 84,
+        url: "https://github.com/acme/flow/pull/84",
+        state: "MERGED",
+        title: "fix(tickets): 远端 PR 已合并 (E-23)",
+        headBranch: wt23.branch,
+        baseBranch: "main",
+      },
+    };
+
+    const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string; epicId?: string }) => {
+      if (cmd.type === "ticket.epic.delivery.inspect" && cmd.epicId === "E-23") {
+        return { delivery: mergedDelivery };
+      }
+      return server.executeCommand(cmd as Parameters<typeof server.executeCommand>[0]);
+    });
+
+    const baseSnap = server.store.getSnapshot();
+    useFlowStore.setState({
+      snapshot: { ...baseSnap, worktrees: [...baseSnap.worktrees, wt23] },
+      connected: true,
+      selectedWorktreeId: wt.id,
+      activeNav: "teamwork",
+      refreshDiff: vi.fn(),
+      dispatchCommand,
+    });
+
+    function BoardSurface() {
+      const snap = useFlowStore(s => s.snapshot);
+      const curWt = snap.worktrees.find(w => w.id === wt.id)!;
+      return createElement(TicketBoard, {
+        wt: curWt,
+        scope: "project",
+        epics: snap.ticketEpics.filter(e => e.projectId === projectId),
+        tickets: snap.teamTickets.filter(t => t.projectId === projectId),
+        temps: [],
+      });
+    }
+
+    render(createElement(BoardSurface));
+
+    // Once live inspect resolves with PR state === "MERGED", epic folds into 「已完成母单 (1)」 and never shows 「未合入主分支」
+    const collapsedToggle = await screen.findByRole("button", { name: /已完成母单 \(1\)/ });
+    expect(screen.queryByText("未合入主分支")).toBeNull();
+
+    // Expand 「已完成母单 (1)」: shows 「PR #84 · 已合并」 cleanly without 「未合入主分支」
+    fireEvent.click(collapsedToggle);
+    expect(await screen.findByRole("button", { name: /PR #84 · 已合并/ })).toBeTruthy();
+    expect(screen.queryByText("未合入主分支")).toBeNull();
   });
 });
