@@ -19,8 +19,18 @@ import type {
 import type { AgentAdapterRegistry } from "../adapters/cliAdapters.js";
 import { modelRoster } from "../adapters/cliHealth.js";
 import type { FlowSqliteStore } from "../db/sqliteStore.js";
+import { assertWorktreeGitRoot } from "../git/indexActions.js";
 import { operationAt } from "../git/integrationStatus.js";
 import { runGit } from "../git/runGit.js";
+import {
+  isAncestor,
+  pushRefNonForce,
+  refExists,
+  resolveProjectGitPolicy,
+  sanitizeGitText,
+  selectProjectRemote,
+  validateTargetBranch,
+} from "../git/ticketPush.js";
 import type { GitWorktreeManager } from "../git/worktreeManager.js";
 import { requireProjectBot, resolveBotRuntime } from "../projectSpace/botRuntime.js";
 import { createTicketWorktree, discardTicketWorktree } from "../projectSpace/worktreeSetup.js";
@@ -45,6 +55,10 @@ export interface TicketServiceEpicHooks {
   isTicketVerifyRunning?: (projectId: string, ticketId: string) => boolean;
   inspectEpicDelivery?: (target: { projectId: string; epicId: string }) => Promise<EpicDeliveryState>;
   onEpicDeleted?: (projectId: string, epicId: string) => void;
+  ensureWorktreeIdle?: (worktreeId: string) => void;
+  beforeWorktreeCleanup?: (worktreeId: string) => Promise<void>;
+  refreshWorktree?: (worktreeId: string) => void;
+  acquireWorktreeGitLock?: (worktreeId: string) => () => void;
 }
 
 function nextEpicId(data: TicketData) {
@@ -543,6 +557,345 @@ export class TicketService {
     });
   }
 
+  pushTempBranch(cmd: Command<"ticket.temp.pushBranch">) {
+    return this.serial(cmd.projectId, async project => {
+      if (!project.isGitRepo) {
+        throw new Error("普通文件夹项目不支持推送 Demo 分支");
+      }
+      const current = this.store.getTempTicket(project.id, cmd.tempTicketId);
+      if (!current.worktreeId) {
+        throw new Error("该 Demo 单没有关联的本地隔离工作树，无法推送分支");
+      }
+      const wt = this.store.getWorktree(current.worktreeId);
+      if (!wt || wt.projectId !== project.id || wt.status === "archived" || !existsSync(wt.path)) {
+        throw new Error("找不到该 Demo 单关联的本地隔离工作树，可能已被清理或删除");
+      }
+      if (wt.isMainCheckout) {
+        throw new Error("禁止对主工作区执行 Demo 分支推送，仅支持 Demo 隔离工作树");
+      }
+
+      this.epicHooks.ensureWorktreeIdle?.(wt.id);
+      if (this.store.hasRunningTasks(wt.id)) {
+        throw new Error("该 Demo 工作树仍有正在进行的任务，请先等待完成或停止后再推送");
+      }
+
+      const releaseLock = this.epicHooks.acquireWorktreeGitLock?.(wt.id);
+      try {
+        const { gitDir } = await assertWorktreeGitRoot(wt);
+        assertNoGitOperation(wt, gitDir);
+
+        let liveBranch = "";
+        try {
+          liveBranch = (await runGit(wt.path, ["symbolic-ref", "--short", "HEAD"])).stdout.trim();
+        } catch {
+          liveBranch = "";
+        }
+        if (!liveBranch) {
+          throw new Error("Demo 工作树处于游离 HEAD 状态，请先切换到 Demo 分支后再推送");
+        }
+
+        const defaultBranch = project.defaultBranch?.trim() || "main";
+        const targetBranch = cmd.targetBranch?.trim()
+          ? await validateTargetBranch(wt.path, cmd.targetBranch)
+          : liveBranch;
+
+        if (liveBranch === "flow-tickets" || targetBranch === "flow-tickets") {
+          throw new Error("禁止将 Demo 分支推送到单子元数据保留分支 flow-tickets");
+        }
+        if (
+          liveBranch === defaultBranch ||
+          liveBranch === "main" ||
+          targetBranch === defaultBranch ||
+          targetBranch === "main"
+        ) {
+          throw new Error(`Demo 分支仅用于远端留存，严禁推送或合入主分支（${targetBranch}）`);
+        }
+
+        const policy = resolveProjectGitPolicy(project);
+        const { selectedRemoteInfo, blockReason } = await selectProjectRemote(wt.path, policy, cmd.remote);
+        if (blockReason || !selectedRemoteInfo) {
+          throw new Error(blockReason || "当前仓库尚未配置 Git 远端（remote），无法推送 Demo 分支");
+        }
+        const remoteName = selectedRemoteInfo.name;
+
+        const hasVisualReviewDir = existsSync(join(wt.path, VISUAL_REVIEW_ROOT_DIR));
+        if (hasVisualReviewDir) {
+          ensureVisualReviewGitExclude(wt.path, gitDir);
+        }
+        const dirtyFiles = await this.worktrees.listDirtyFiles(wt.path);
+        let committed = false;
+        if (dirtyFiles.length > 0) {
+          if (cmd.autoCommit !== true) {
+            const preview =
+              dirtyFiles.slice(0, 3).join("、") +
+              (dirtyFiles.length > 3 ? ` 等 ${dirtyFiles.length} 个文件` : "");
+            throw new Error(
+              `Demo 工作树存在未提交改动（${preview}），请先提交改动，或启用自动提交选项（autoCommit）后再推送远端分支`
+            );
+          }
+          const rawMessage =
+            cmd.commitMessage !== undefined
+              ? cmd.commitMessage
+              : `demo(${current.id}): ${current.title.replace(/\s+/g, " ").trim()}`;
+          if (
+            typeof rawMessage !== "string" ||
+            !rawMessage.trim() ||
+            rawMessage.length > 4000 ||
+            rawMessage.includes("\0")
+          ) {
+            throw new Error("请输入 1 到 4,000 个字符的 Demo 提交说明");
+          }
+          await runGit(wt.path, ["add", "-A", "--"]);
+          if (hasVisualReviewDir) {
+            await runGit(wt.path, ["reset", "-q", "HEAD", "--", VISUAL_REVIEW_ROOT_DIR]).catch(() => {});
+          }
+          const staged = (await runGit(wt.path, ["diff", "--cached", "--name-only"])).stdout.trim();
+          if (staged) {
+            try {
+              await runGit(wt.path, ["commit", "-m", rawMessage.trim()]);
+            } catch (error) {
+              const result = error as { stderr?: string; stdout?: string; message?: string };
+              const details = sanitizeGitText(
+                (result.stderr || result.stdout || result.message || "").trim()
+              ).slice(-1400);
+              throw new Error(
+                "Demo 自动提交失败，请检查 Git 身份配置或仓库钩子。" + (details ? "\n" + details : "")
+              );
+            }
+            committed = true;
+          }
+        }
+
+        let headCommit = "";
+        try {
+          headCommit = (await runGit(wt.path, ["rev-parse", "--verify", "HEAD"])).stdout.trim();
+        } catch {
+          headCommit = "";
+        }
+        if (!headCommit) {
+          throw new Error("Demo 分支尚无任何提交记录，无法推送到远端");
+        }
+
+        // Only push the isolated Demo branch to remote for retention; never merge into main or create a PR.
+        const refspec =
+          targetBranch === liveBranch
+            ? `refs/heads/${liveBranch}:refs/heads/${targetBranch}`
+            : `HEAD:refs/heads/${targetBranch}`;
+        await pushRefNonForce(wt.path, remoteName, refspec, {
+          setUpstream: targetBranch === liveBranch,
+        });
+
+        const pushedAt = new Date().toISOString();
+        const tempTicket: LocalTempTicketRecord = {
+          ...current,
+          branch: liveBranch,
+          pushedRemote: remoteName,
+          pushedBranch: targetBranch,
+          pushedCommit: headCommit,
+          pushedAt,
+          updatedAt: pushedAt,
+        };
+        this.store.recordTempBranchPush(tempTicket);
+        return {
+          tempTicket,
+          remote: remoteName,
+          branch: targetBranch,
+          commitSha: headCommit,
+          pushedAt,
+          committed,
+        };
+      } finally {
+        releaseLock?.();
+        this.epicHooks.refreshWorktree?.(wt.id);
+      }
+    });
+  }
+
+  cleanupTemp(cmd: Command<"ticket.temp.cleanup">) {
+    return this.serial(cmd.projectId, async project => {
+      const current = this.store.getTempTicket(project.id, cmd.tempTicketId);
+      const force = cmd.force === true;
+      const wt = current.worktreeId ? this.store.getWorktree(current.worktreeId) : undefined;
+
+      if (wt) {
+        if (wt.projectId !== project.id) {
+          throw new Error("Demo 单关联的工作树不属于当前项目，已拒绝清理");
+        }
+        if (wt.isMainCheckout) {
+          throw new Error("禁止清理项目主工作区");
+        }
+        const snapshot = this.store.getSnapshot();
+        if (snapshot.teamTickets.some(t => t.projectId === project.id && t.worktreeId === wt.id)) {
+          throw new Error("该隔离工作树已关联正式单，已拒绝由 Demo 单清理");
+        }
+        if (
+          snapshot.localTempTickets.some(
+            t => t.projectId === project.id && t.id !== current.id && t.worktreeId === wt.id
+          )
+        ) {
+          throw new Error("该隔离工作树同时关联其他 Demo 单，已拒绝清理");
+        }
+        if (this.store.listWorktreesForProject(project.id).some(w => w.parentWorktreeId === wt.id)) {
+          throw new Error("该 Demo 工作树仍有子工作树依赖，请先清理子工作树");
+        }
+        if (this.store.getMainPreview(project.id)?.sourceWorktreeId === wt.id) {
+          throw new Error("该 Demo 工作树正用于主工程临时试玩，请先停止试玩后再清理");
+        }
+        if (existsSync(wt.path) && typeof this.worktrees.assertManagedPath === "function") {
+          this.worktrees.assertManagedPath(wt);
+        }
+      }
+
+      const sessionsById = new Map<string, AgentSessionRecord>();
+      if (wt) {
+        for (const s of this.store.listAgentSessionsForWorktree(wt.id)) {
+          sessionsById.set(s.id, s);
+        }
+      }
+      if (current.sessionId && !sessionsById.has(current.sessionId)) {
+        const direct = this.store.getAgentSession(current.sessionId);
+        if (direct && direct.projectId === project.id) {
+          const directWt = this.store.getWorktree(direct.worktreeId);
+          if (!directWt || !directWt.isMainCheckout) {
+            sessionsById.set(direct.id, direct);
+          }
+        }
+      }
+
+      if (!wt && sessionsById.size === 0) {
+        const preservedBranch = current.branch?.trim() || current.pushedBranch?.trim();
+        if (current.worktreeId || current.sessionId) {
+          const now = new Date().toISOString();
+          const { worktreeId: _oldWt, sessionId: _oldSession, ...rest } = current;
+          const tempTicket: LocalTempTicketRecord = {
+            ...rest,
+            ...(preservedBranch ? { branch: preservedBranch } : {}),
+            cleanedUpAt: current.cleanedUpAt ?? now,
+            updatedAt: now,
+          };
+          this.store.recordTempCleanup(tempTicket, { closedSessionIds: [], force });
+          return {
+            tempTicket,
+            closedSessionIds: [],
+            ...(preservedBranch ? { branch: preservedBranch } : {}),
+          };
+        }
+        return {
+          tempTicket: current,
+          closedSessionIds: [],
+          ...(preservedBranch ? { branch: preservedBranch } : {}),
+        };
+      }
+
+      if (wt) {
+        this.epicHooks.ensureWorktreeIdle?.(wt.id);
+        if (this.store.hasRunningTasks(wt.id)) {
+          throw new Error("该 Demo 工作树仍有正在进行的任务，请先等待完成或停止后再清理");
+        }
+      }
+
+      const releaseLock = wt ? this.epicHooks.acquireWorktreeGitLock?.(wt.id) : undefined;
+      try {
+        let liveBranch = current.branch?.trim() || wt?.branch?.trim() || current.pushedBranch?.trim();
+        if (wt && project.isGitRepo && existsSync(wt.path)) {
+          const gitDir = resolveWorktreeGitDir(wt.path);
+          try {
+            const sym = (await runGit(wt.path, ["symbolic-ref", "--short", "HEAD"])).stdout.trim();
+            if (sym) liveBranch = sym;
+          } catch {
+            // Detached HEAD; preserve recorded branch label
+          }
+
+          if (!force) {
+            const activeOp = gitDir ? operationAt(gitDir) : undefined;
+            if (activeOp || (gitDir && existsSync(join(gitDir, "index.lock")))) {
+              throw new Error(
+                "Demo 工作树存在未完成的 Git 操作，请先处理，或传入 force 显式确认放弃未推送改动后再清理"
+              );
+            }
+            if (existsSync(join(wt.path, VISUAL_REVIEW_ROOT_DIR))) {
+              ensureVisualReviewGitExclude(wt.path, gitDir);
+            }
+            const dirtyFiles = await this.worktrees.listDirtyFiles(wt.path);
+            if (dirtyFiles.length > 0) {
+              throw new Error(
+                "Demo 工作树存在未提交改动，已拦截清理。请先推送 Demo 分支（可开启自动提交），或传入 force 显式确认放弃未推送改动后再清理"
+              );
+            }
+            let headCommit = "";
+            try {
+              headCommit = (await runGit(wt.path, ["rev-parse", "--verify", "HEAD"])).stdout.trim();
+            } catch {
+              headCommit = "";
+            }
+            if (!current.pushedRemote || !current.pushedBranch || !current.pushedCommit) {
+              throw new Error(
+                "Demo 分支尚未推送到远端留存，已拦截清理。请先推送 Demo 分支到远端，或传入 force 显式确认放弃未推送改动后再清理"
+              );
+            }
+            const pushedCoversHead = Boolean(
+              headCommit &&
+                (headCommit === current.pushedCommit ||
+                  ((await refExists(wt.path, current.pushedCommit)) &&
+                    (await isAncestor(wt.path, headCommit, current.pushedCommit))))
+            );
+            if (!pushedCoversHead) {
+              throw new Error(
+                "Demo 分支存在尚未推送到远端的新提交，已拦截清理。请先重新推送 Demo 分支，或传入 force 显式确认放弃未推送改动后再清理"
+              );
+            }
+          }
+        }
+
+        const closedSessionIds: string[] = [];
+        for (const session of sessionsById.values()) {
+          this.sessions.deleteSession(session.id);
+          closedSessionIds.push(session.id);
+        }
+
+        if (wt) {
+          await this.epicHooks.beforeWorktreeCleanup?.(wt.id);
+        }
+
+        let removedWorktreeId: string | undefined;
+        if (wt) {
+          if (project.isGitRepo) {
+            if (existsSync(wt.path)) {
+              await this.worktrees.removeIsolatedWorktree(project, wt, force);
+            } else {
+              await runGit(project.repoPath, ["worktree", "prune"]).catch(() => {});
+            }
+          }
+          this.store.deleteWorktree(wt.id);
+          removedWorktreeId = wt.id;
+        }
+
+        const now = new Date().toISOString();
+        const { worktreeId: _oldWt, sessionId: _oldSession, ...rest } = current;
+        const tempTicket: LocalTempTicketRecord = {
+          ...rest,
+          ...(liveBranch ? { branch: liveBranch } : {}),
+          cleanedUpAt: now,
+          updatedAt: now,
+        };
+        this.store.recordTempCleanup(tempTicket, {
+          closedSessionIds,
+          removedWorktreeId,
+          force,
+        });
+
+        return {
+          tempTicket,
+          closedSessionIds,
+          ...(removedWorktreeId ? { removedWorktreeId } : {}),
+          ...(liveBranch ? { branch: liveBranch } : {}),
+        };
+      } finally {
+        releaseLock?.();
+      }
+    });
+  }
+
   spawnFormal(cmd: Command<"ticket.temp.spawnFormal">) {
     return this.serial(cmd.projectId, async project => {
       const { projectId, tempTicketId } = cmd;
@@ -588,7 +941,7 @@ export class TicketService {
             : "仅待发布正式单状态的 Demo 单可顺序发布正式单",
         );
       }
-      const demoBranch = await this.resolveLiveDemoBranch(project, temp);
+      const demoBranch = (await this.resolveLiveDemoBranch(project, temp)) || temp.pushedBranch?.trim() || undefined;
       const existingAttachments = temp.attachments ?? [];
       const inheritedMetas = (() => {
         if (!existingAttachments.length) return [];
@@ -637,6 +990,10 @@ export class TicketService {
           reporter: creator,
           originKey,
           ...(demoBranch ? { branch: demoBranch } : {}),
+          ...(temp.pushedRemote ? { pushedRemote: temp.pushedRemote } : {}),
+          ...(temp.pushedBranch ? { pushedBranch: temp.pushedBranch } : {}),
+          ...(temp.pushedCommit ? { pushedCommit: temp.pushedCommit } : {}),
+          ...(temp.pushedAt ? { pushedAt: temp.pushedAt } : {}),
           ...(safeDemoTitle ? { title: safeDemoTitle } : {}),
           ...(safeDemoSummary ? { summary: safeDemoSummary } : {}),
         },

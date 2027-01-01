@@ -807,6 +807,21 @@ export type FlowCommand =
     }
   | { type: "ticket.temp.delete"; projectId: string; tempTicketId: string }
   | {
+      type: "ticket.temp.pushBranch";
+      projectId: string;
+      tempTicketId: string;
+      remote?: string;
+      targetBranch?: string;
+      autoCommit?: boolean;
+      commitMessage?: string;
+    }
+  | {
+      type: "ticket.temp.cleanup";
+      projectId: string;
+      tempTicketId: string;
+      force?: boolean;
+    }
+  | {
       type: "ticket.temp.spawnFormal";
       projectId: string;
       tempTicketId: string;
@@ -1328,6 +1343,20 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & Plugin
   "ticket.temp.create": { tempTicket: LocalTempTicketRecord; worktree?: WorktreeRecord; session?: AgentSessionRecord };
   "ticket.temp.update": { tempTicket: LocalTempTicketRecord };
   "ticket.temp.delete": { deletedId: string };
+  "ticket.temp.pushBranch": {
+    tempTicket: LocalTempTicketRecord;
+    remote: string;
+    branch: string;
+    commitSha: string;
+    pushedAt: string;
+    committed: boolean;
+  };
+  "ticket.temp.cleanup": {
+    tempTicket: LocalTempTicketRecord;
+    closedSessionIds: string[];
+    removedWorktreeId?: string;
+    branch?: string;
+  };
   "ticket.temp.spawnFormal": { tempTicket: LocalTempTicketRecord; epic: TicketEpicRecord; formalTicket: TeamTicketRecord };
   "ticket.attachment.read": { attachment: TicketAttachmentPayload };
   "ticket.attachment.add": { ticket: TeamTicketRecord; added: TicketAttachmentMeta[] };

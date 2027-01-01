@@ -422,6 +422,18 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
     onEpicDeleted: () => {
       epicRunner.reloadFromStore();
     },
+    ensureWorktreeIdle: id => ensureIdle(id),
+    beforeWorktreeCleanup: async id => {
+      await pendingDiffs.get(id);
+      ptys.closeForWorktree(id);
+    },
+    refreshWorktree,
+    acquireWorktreeGitLock: id => {
+      gitOperations.add(id);
+      return () => {
+        gitOperations.delete(id);
+      };
+    },
   });
 
   function assertMainNotInPreview(wt: WorktreeRecord, actionLabel: string) {
@@ -1330,6 +1342,10 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return await tickets.updateTemp(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.temp.delete":
         return await tickets.deleteTemp(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.pushBranch":
+        return await tickets.pushTempBranch(cmd) as FlowCommandResultMap[C["type"]];
+      case "ticket.temp.cleanup":
+        return await tickets.cleanupTemp(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.temp.spawnFormal":
         return await tickets.spawnFormal(cmd) as FlowCommandResultMap[C["type"]];
       case "ticket.attachment.read":

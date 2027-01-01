@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle, AtSign, Check, Columns2, Copy, Eye, GitBranch, Layers, Link2, LoaderCircle, MessageSquare, PencilLine,
+  AlertTriangle, AtSign, Check, Columns2, Copy, ExternalLink, Eye, GitBranch, Layers, Link2, LoaderCircle, MessageSquare, PencilLine,
   Plus, RotateCcw, Send, Trash2, Upload, UserCheck, X,
 } from "lucide-react";
 import Markdown from "react-markdown";
@@ -19,8 +19,8 @@ import {
 import { TicketGitDeliveryBadge, TicketGitDeliveryCard, TicketGitUploadDialog } from "./TicketGitUploadDialog";
 import { RejectTicketDialog, setTicketStatus, TicketChecks, TicketUiReviews } from "./TicketReview";
 import {
-  enterTicket, InlineAssigneeCell, InlineReviewerCell, parseTagsInput, PRIORITIES, ProjectBadge,
-  resolveTicketKind, resolveTicketReporter, resolveTicketReviewer, startTicket, STATUS_LABELS,
+  enterTicket, findLocalDemoForTicket, InlineAssigneeCell, InlineReviewerCell, parseTagsInput, PRIORITIES, ProjectBadge,
+  resolveLinkedDemoInfo, resolveTicketKind, resolveTicketReporter, resolveTicketReviewer, startTicket, STATUS_LABELS,
   TICKET_KIND_KEYS, TICKET_KIND_LABELS, TicketAgentField, TicketKindBadge,
 } from "./ticketShared";
 
@@ -629,6 +629,7 @@ export function TicketDrawer({
   siblings,
   wt,
   onUploadGit,
+  onRevealDemo,
   onClose,
   autoSaveDelayMs = DRAWER_AUTOSAVE_DEBOUNCE_MS,
 }: {
@@ -637,13 +638,34 @@ export function TicketDrawer({
   siblings: TeamTicketRecord[];
   wt: WorktreeRecord;
   onUploadGit?: (ticket: TeamTicketRecord) => void;
+  onRevealDemo?: (projectId: string, tempId: string) => void;
   onClose: () => void;
   autoSaveDelayMs?: number;
 }) {
   const hub = useFlowStore(s => s.snapshot.teamHub);
   const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === ticket.projectId));
-  const linkedWorktree = useFlowStore(s =>
-    s.snapshot.worktrees.find(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived")
+  const localTempTickets = useFlowStore(s => s.snapshot.localTempTickets);
+  const worktrees = useFlowStore(s => s.snapshot.worktrees);
+  const linkedWorktree = useMemo(
+    () => worktrees.find(w => w.projectId === ticket.projectId && w.id === ticket.worktreeId && w.status !== "archived"),
+    [worktrees, ticket.projectId, ticket.worktreeId],
+  );
+  const localDemo = useMemo(
+    () => findLocalDemoForTicket(ticket, localTempTickets),
+    [ticket, localTempTickets],
+  );
+  const linkedDemo = useMemo(
+    () => resolveLinkedDemoInfo(ticket, localDemo),
+    [ticket, localDemo],
+  );
+  const demoLiveWorktree = useMemo(
+    () => (localDemo?.worktreeId
+      ? worktrees.find(w => w.projectId === ticket.projectId && w.id === localDemo.worktreeId && w.status !== "archived")
+      : undefined),
+    [worktrees, ticket.projectId, localDemo?.worktreeId],
+  );
+  const demoLocalCleaned = Boolean(
+    linkedDemo && (linkedDemo.isLocalCleaned || (linkedDemo.localDemo && !demoLiveWorktree && Boolean(linkedDemo.displayBranch))),
   );
   const localCheckout = Boolean(linkedWorktree);
   const linkedWorkspaceLabel = linkedWorktree && !linkedWorktree.isMainCheckout ? worktreeName(linkedWorktree) : undefined;
@@ -1388,6 +1410,87 @@ export function TicketDrawer({
 
       <TicketUiReviews ticket={ticket} disabled={busy || dirty}/>
 
+      {linkedDemo && (
+        <section className="drawer-section drawer-linked-demo-section" aria-label="关联 Demo 单">
+          <div className="drawer-section-head">
+            <span className="drawer-linked-demo-heading">
+              <Link2 size={12}/>
+              关联 Demo 单
+            </span>
+            <div className="drawer-linked-demo-badges">
+              {linkedDemo.isRemoteRetained ? (
+                <span className="demo-branch-pill is-retained">
+                  {demoLocalCleaned ? "已留存远端 · 本地已清理" : "已留存远端分支"}
+                </span>
+              ) : linkedDemo.displayBranch ? (
+                <span className="demo-branch-pill is-local">
+                  {demoLocalCleaned ? "本地已清理" : "Demo 分支"}
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="drawer-linked-demo-card">
+            <div className="drawer-linked-demo-top">
+              <code className="drawer-demo-id">{linkedDemo.tempId}</code>
+              {linkedDemo.title && (
+                <strong className="drawer-demo-title truncate" title={linkedDemo.title}>
+                  {linkedDemo.title}
+                </strong>
+              )}
+              <span className="drawer-demo-reporter">
+                发起人：{linkedDemo.reporter || "未知"}
+              </span>
+              {linkedDemo.localDemo && onRevealDemo && (
+                <button
+                  type="button"
+                  className="drawer-demo-jump-btn"
+                  title={`跳回本机查看 Demo 单 ${linkedDemo.tempId}`}
+                  onClick={() => onRevealDemo(ticket.projectId, linkedDemo.tempId)}
+                >
+                  <ExternalLink size={11}/>查看 Demo 单
+                </button>
+              )}
+            </div>
+
+            {linkedDemo.displayBranch ? (
+              <div className="drawer-linked-demo-branch">
+                <GitBranch size={12}/>
+                <span className="drawer-demo-branch-label">Demo 分支</span>
+                <code className="demo-branch-code" title={linkedDemo.displayBranch}>
+                  {linkedDemo.displayBranch}
+                </code>
+                {linkedDemo.pushedCommit && (
+                  <code className="demo-commit-sha" title={`远端留存提交 ${linkedDemo.pushedCommit}`}>
+                    {linkedDemo.pushedCommit.slice(0, 7)}
+                  </code>
+                )}
+                {linkedDemo.copyBranchName && (
+                  <button
+                    type="button"
+                    className="demo-copy-btn"
+                    aria-label="复制关联 Demo 分支"
+                    title={`复制分支名 ${linkedDemo.copyBranchName}`}
+                    onClick={() => copyText(linkedDemo.copyBranchName!)}
+                  >
+                    <Copy size={11}/>复制分支
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="drawer-muted">该关联 Demo 单未绑定独立 Git 分支</p>
+            )}
+
+            {linkedDemo.summary && (
+              <div className="drawer-demo-summary">
+                <span className="drawer-demo-summary-label">Demo 说明</span>
+                <p className="drawer-demo-summary-text">{linkedDemo.summary}</p>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
       <section className="drawer-section">
         <div className="drawer-section-head">
           <span>正文描述</span>
@@ -1611,8 +1714,25 @@ export function TicketDrawer({
 
       <section className="drawer-section">
         <div className="drawer-section-head">
-          <span>附件 ({ticket.attachments?.length ?? 0})</span>
-          <small>支持点击、拖拽或 Ctrl+V 贴图</small>
+          <div className="drawer-attach-head-meta">
+            <span>附件 ({ticket.attachments?.length ?? 0})</span>
+            {(() => {
+              const all = ticket.attachments ?? [];
+              const imgCount = all.filter(a => a.kind === "image").length;
+              const txtCount = all.length - imgCount;
+              return all.length > 0 ? (
+                <span className="drawer-attach-counts">
+                  {[imgCount ? `${imgCount} 张图` : "", txtCount ? `${txtCount} 份文本` : ""].filter(Boolean).join(" · ")}
+                </span>
+              ) : null;
+            })()}
+            {linkedDemo && (ticket.attachments?.length ?? 0) > 0 && (
+              <span className="drawer-attach-demo-pill" title={`包含来自 ${linkedDemo.tempId} 的图文资料`}>
+                <Link2 size={10}/>含 Demo 图文资料
+              </span>
+            )}
+          </div>
+          <small>支持点击放大、拖拽或 Ctrl+V 贴图</small>
         </div>
         <TicketFiles ticket={ticket} editable disabled={busy} uploader={uploader}/>
       </section>
@@ -1627,7 +1747,7 @@ export function TicketDrawer({
         </section>
       )}
 
-      {(linkedWorkspaceLabel || ticket.branch || ticket.linkedTempRef || (ticket.uiVerify && ticket.uiVerify.mode !== "none") || !!ticket.targetPaths?.length) && (
+      {(linkedWorkspaceLabel || ticket.branch || (ticket.uiVerify && ticket.uiVerify.mode !== "none") || !!ticket.targetPaths?.length) && (
         <section className="drawer-section">
           <div className="drawer-section-head"><span>研发上下文</span></div>
           <div className="drawer-context-list">
@@ -1642,12 +1762,6 @@ export function TicketDrawer({
                 <GitBranch size={13}/>
                 <code className="truncate" title={ticket.branch}>{ticket.branch}</code>
                 <IconButton label="复制分支名" onClick={() => copyText(ticket.branch!)}><Copy size={12}/></IconButton>
-              </div>
-            )}
-            {ticket.linkedTempRef && (
-              <div className="drawer-context-row">
-                <Link2 size={13}/>
-                <span>源自 {ticket.linkedTempRef.reporter} 本地临时单 <code>{ticket.linkedTempRef.tempId}</code></span>
               </div>
             )}
             {ticket.uiVerify?.baselineNote && (

@@ -160,6 +160,8 @@ export const methodSummary: Record<Method, string> = {
   "ticket.temp.create": "新建临时单",
   "ticket.temp.update": "修改临时单",
   "ticket.temp.delete": "删除临时单",
+  "ticket.temp.pushBranch": "推送 Demo 单隔离分支到远端留存（不合入主分支）",
+  "ticket.temp.cleanup": "关闭 Demo 单本地会话并安全清理隔离工作树",
   "ticket.temp.spawnFormal": "将临时单转为正式单",
   "ticket.attachment.read": "读取单子附件",
   "ticket.attachment.add": "追加单子附件",
