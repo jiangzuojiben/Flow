@@ -365,6 +365,9 @@ jobs:
           WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: npm run dist:win
 
+      - name: Build standalone Team Hub bundle
+        run: npm run build:hub
+
       - name: Smoke-test packaged Flow.exe and Node diagnostic fallback
         timeout-minutes: 5
         env:
@@ -376,11 +379,15 @@ jobs:
         shell: pwsh
         run: |
           $files = Get-ChildItem -Path release -File | Where-Object {
-            $_.Name -match '(^Flow-Setup-.*\.exe$|^Flow-.*-win-x64\.zip$|^(latest|alpha|beta|rc)\.yml$)'
+            $_.Name -match '(^Flow-Setup-.*\.exe$|^Flow-.*-win-x64\.zip$|^(latest|alpha|beta|rc)\.yml$|^flow-hub-standalone\.mjs$)'
           } | Sort-Object Name
           $hasUpdaterYml = $files | Where-Object { $_.Name -match '^(latest|alpha|beta|rc)\.yml$' }
           if (-not $hasUpdaterYml) {
             throw "Expected electron-updater metadata file (latest.yml / rc.yml / beta.yml / alpha.yml) not found in release/."
+          }
+          $hasHubBundle = $files | Where-Object { $_.Name -eq 'flow-hub-standalone.mjs' }
+          if (-not $hasHubBundle) {
+            throw "Expected standalone Team Hub bundle (flow-hub-standalone.mjs) not found in release/."
           }
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -401,6 +408,7 @@ jobs:
             release/rc.yml
             release/beta.yml
             release/alpha.yml
+            release/flow-hub-standalone.mjs
             release/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -468,11 +476,11 @@ jobs:
           $isPre = $env:IS_PRERELEASE -eq 'true'
           $publishLive = $env:PUBLISH_LIVE -eq 'true'
           $assets = Get-ChildItem -Path release -File | Where-Object {
-            $_.Name -match '(^Flow-Setup-.*\.exe(\.blockmap)?$|^Flow-.*-win-x64\.zip$|^(latest|alpha|beta|rc)\.yml$|^SHA256SUMS\.txt$)'
+            $_.Name -match '(^Flow-Setup-.*\.exe(\.blockmap)?$|^Flow-.*-win-x64\.zip$|^(latest|alpha|beta|rc)\.yml$|^flow-hub-standalone\.mjs$|^SHA256SUMS\.txt$)'
           } | Sort-Object Name | ForEach-Object { $_.FullName }
 
-          if ($assets.Count -lt 5) {
-            throw "Expected at least 5 release assets, found $($assets.Count)."
+          if ($assets.Count -lt 6) {
+            throw "Expected at least 6 release assets (including flow-hub-standalone.mjs), found $($assets.Count)."
           }
 
           $existingJson = gh release list --limit 100 --json tagName,isDraft,url
