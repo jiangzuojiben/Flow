@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createReviewGraph, nodeSpec, type WorkflowGraph, type WorkflowPlanRequest, type WorkflowRunRecord } from "@flow/shared";
+import { createOpenCvGraph, createReviewGraph, nodeSpec, type WorkflowGraph, type WorkflowPlanRequest, type WorkflowRunRecord } from "@flow/shared";
 import * as health from "../../adapters/cliHealth.js";
 import { CodexCliAdapter } from "../../adapters/cliAdapters.js";
 import { createFlowServer, type FlowServerHandle } from "../../server.js";
@@ -37,6 +37,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await server.close();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true, maxRetries: 3 });
 });
 
@@ -446,5 +447,120 @@ describe("image artifacts", () => {
     const result = await wait((await start(def.id)).id, "paused");
     expect(node(result, "image").status).toBe("failed");
     expect(server.store.db.prepare("SELECT * FROM workflow_blobs").all()).toHaveLength(0);
+  });
+});
+
+describe("OpenCV acceptance template", () => {
+  const withCv = it.runIf(process.env.FLOW_OPENCV_TEST === "1");
+  const paths = { baseline: "before.png", candidate: "after.png" };
+  const sample = (frame: string) => readFileSync(new URL("../../../assets/ui-review/search-" + frame + ".png", import.meta.url));
+
+  it("exposes a portable template and blocks only work requiring the missing interpreter", async () => {
+    vi.stubEnv("FLOW_OPENCV_PYTHON", join(root, "absent.exe"));
+    const { templates, example } = await run({ type: "workflow.catalog.list" });
+    expect(example).toEqual(createReviewGraph());
+    expect(templates.find(t => t.id === "opencv-acceptance")?.graph).toEqual(createOpenCvGraph());
+    const def = await save(createOpenCvGraph());
+    const input = { workflowId: def.id, worktreeId, expectedVersion: 1, plan: fresh };
+    const { plan } = await run({ type: "workflow.run.plan", ...input });
+    expect(plan.blocked[0]).toContain("FLOW_OPENCV_PYTHON");
+    await expect(run({ type: "workflow.run.start", ...input, digest: plan.digest })).rejects.toThrow("重新预演");
+    const partial = await wait((await start(def.id, 1, { range: { scope: "only", nodeId: "baseline" } })).id);
+    expect(node(partial, "baseline").artifacts![0].binary).toBe(true);
+    expect(node(partial, "measure").status).toBe("skipped");
+  });
+
+  withCv("archives the real diff, reports a business failure, then changes only the rule offline", async () => {
+    const graph = createOpenCvGraph();
+    const def = await save(graph);
+    const first = await wait((await start(def.id)).id);
+    expect(server.store.getRunDefinition(first.id)?.executionPlan?.environments?.measure).toMatch(/^OpenCV /);
+    const measure = node(first, "measure");
+    expect(measure.artifacts!.map(ref => ref.port)).toEqual(["metrics", "diff", "mask"]);
+    const get = (index: number) => run({ type: "workflow.artifact.read", workflowId: def.id, artifactId: measure.artifacts![index].id });
+    expect((await get(0)).value).toMatchObject({
+      status: "compared", baseline: { width: 800, height: 560 }, changedPixels: 7170, ignoredPixels: 0,
+      sources: {
+        baseline: { name: "search-before.png", digest: node(first, "baseline").artifacts![0].digest },
+        candidate: { name: "search-after.png", digest: node(first, "candidate").artifacts![0].digest },
+      },
+      comparedPixels: 448000, maxDelta: 255, deltaSum: 1010881, bounds: [214, 234, 365, 93],
+    });
+    for (const i of [1, 2]) expect((await get(i)).value).toMatchObject({ mime: "image/png", base64: expect.stringMatching(/^iVBOR/) });
+    expect(node(first, "check")).toMatchObject({ status: "completed", verdict: "fail" });
+    expect(node(first, "report").outputPreview).toContain("未达标");
+    const report = await run({ type: "workflow.artifact.read", workflowId: def.id, artifactId: node(first, "report").artifacts![0].id });
+    expect(report.value).toContain(node(first, "candidate").artifacts![0].digest.slice(0, 12));
+    graph.nodes.find(n => n.id === "check")!.params.maxChangedPercent = 2;
+    await save(graph, def.id, 1);
+    vi.stubEnv("FLOW_OPENCV_PYTHON", join(root, "absent.exe"));
+    const second = await wait((await start(def.id, 2, { ...fresh, sourceRunId: first.id })).id);
+    expect(node(second, "measure").sourceAttemptId).toBe(measure.attemptId);
+    expect(node(second, "check").verdict).toBe("pass");
+    expect(node(second, "report").outputPreview).toContain("验收通过");
+    expect(node(server.store.getWorkflowRun(first.id)!, "check").verdict).toBe("fail");
+  });
+
+  withCv("pauses without a verdict if Python disappears after preview and resumes against the frozen evidence", async () => {
+    const def = await save(createOpenCvGraph());
+    const input = { workflowId: def.id, worktreeId, expectedVersion: 1, plan: fresh };
+    const { plan } = await run({ type: "workflow.run.plan", ...input });
+    expect(plan.environments?.measure).toMatch(/^OpenCV /);
+    vi.stubEnv("FLOW_OPENCV_PYTHON", join(root, "missing.exe"));
+    const { run: started } = await run({ type: "workflow.run.start", ...input, digest: plan.digest });
+    const paused = await wait(started.id, "paused");
+    expect(node(paused, "measure").error).toContain("Python");
+    expect(node(paused, "check").verdict).toBeUndefined();
+    expect(node(paused, "report").artifacts).toBeUndefined();
+    vi.unstubAllEnvs();
+    await run({ type: "workflow.run.resume", runId: started.id });
+    const resumed = await wait(started.id);
+    expect(node(resumed, "baseline").attemptId).toBe(node(paused, "baseline").attemptId);
+    expect(node(resumed, "measure").attemptId).not.toBe(node(paused, "measure").attemptId);
+    expect(node(resumed, "check").verdict).toBe("fail");
+  });
+
+  withCv("rereads overwritten files by default, allows explicit archived replay and forks with exact evidence", async () => {
+    writeFileSync(join(repo, paths.baseline), sample("before"));
+    writeFileSync(join(repo, paths.candidate), sample("after"));
+    const def = await save(createOpenCvGraph({ paths }));
+    const first = await wait((await start(def.id)).id);
+    expect(node(first, "check").verdict).toBe("fail");
+    writeFileSync(join(repo, paths.candidate), sample("before"));
+    const source = { ...fresh, sourceRunId: first.id };
+    const second = await wait((await start(def.id, 1, source)).id);
+    expect(node(second, "measure").outputPreview).toContain("变化 0%");
+    expect(node(second, "check").verdict).toBe("pass");
+    const base = { workflowId: def.id, worktreeId, expectedVersion: 1 };
+    const plan = { ...source, useArchivedInputs: true, range: { scope: "downstream", nodeId: "check" } } as const;
+    const { plan: preview } = await run({ type: "workflow.run.plan", ...base, plan });
+    expect(preview.execute).toEqual(["check", "report"]);
+    expect(preview.reuse.measure).toBe(node(first, "measure").attemptId);
+    await expect(run({ type: "workflow.run.start", ...base, plan: { ...plan, useArchivedInputs: false },
+      digest: preview.digest })).rejects.toThrow();
+    const replay = await wait((await start(def.id, 1, plan)).id);
+    expect(node(replay, "check").verdict).toBe("fail");
+    const fork = { ...fresh, fork: { mode: "after", attemptId: node(first, "measure").attemptId! } } as const;
+    const branchPlan = await run({ type: "workflow.run.plan", ...base, plan: fork });
+    expect(branchPlan.plan.reuse).toEqual(preview.reuse);
+    const { branch } = await run({ type: "workflow.branch.create", ...base, plan: fork, digest: branchPlan.plan.digest });
+    const branched = await wait((await start(def.id, 1, { ...fresh, branchId: branch.id })).id);
+    expect(node(branched, "check").verdict).toBe("fail");
+    await save(createOpenCvGraph({ paths: { ...paths, candidate: "changed.png" } }), def.id, 1);
+    const changed = await run({ type: "workflow.run.plan", ...base, expectedVersion: 2, plan: { ...source, useArchivedInputs: true } });
+    expect(changed.plan.blocked.join()).toContain("归档输入不完整");
+  });
+
+  withCv("keeps manual review separate and never treats a size mismatch as zero difference", async () => {
+    writeFileSync(join(repo, paths.baseline), sample("before"));
+    writeFileSync(join(repo, paths.candidate), readFileSync(new URL("../../../../desktop/public/flow.png", import.meta.url)));
+    const def = await save(createOpenCvGraph({ paths, maxChangedPercent: 100, manualReview: true }));
+    const first = await wait((await start(def.id)).id, "waiting_gate");
+    expect(node(first, "measure").artifacts!.map(ref => ref.port)).toEqual(["metrics"]);
+    expect(node(first, "check").verdict).toBe("fail");
+    expect(node(first, "report").outputPreview).toContain("尺寸不一致");
+    const accepted = await accept(first);
+    expect(node(accepted, "check").verdict).toBe("fail");
+    expect(node(accepted, "review").decision).toBe("accepted");
   });
 });

@@ -5,10 +5,11 @@ import {
   type WorkflowGraph, type WorkflowGraphNode, type WorkflowNodeRunState, type WorkflowNodeSpec,
 } from "@flow/shared";
 import { ArtifactBody } from "./Viewers";
+import { IgnoreRegions } from "./IgnoreRegions";
 import { HistoryList, type HistoryProps } from "./History";
 import { connectGraph } from "./GraphCanvas";
 import { conditionText, duration, effectLabel, nodeIcon, nodeTone, resultLabel, resultTone, shortId, statusLabel,
-  type InspectorTab, type Side } from "./presentation";
+  type InspectorTab, type Side, type ViewerBinding } from "./presentation";
 
 interface InspectorProps {
   workflowId: string;
@@ -24,6 +25,8 @@ interface InspectorProps {
   select: (nodeId: string) => void;
   input: (ref: WorkflowArtifactRef) => void;
   choosePort: (port: string) => void;
+  compareInputs: (inputs: WorkflowArtifactRef[]) => void;
+  inputSource: (port: string) => ViewerBinding | undefined;
   output?: WorkflowArtifactRef;
   history: HistoryProps;
   frozenNode?: WorkflowGraphNode;
@@ -38,8 +41,9 @@ interface InspectorProps {
 function Field({ field, value, set }: { field: WorkflowField; value: unknown; set: (value: unknown) => void }) {
   if (field.type === "boolean") return <label className="fg-checkbox">
     <input type="checkbox" checked={value === true} onChange={e => set(e.target.checked)}/>{field.title}</label>;
-  if (field.type === "integer") return <label>{field.title}<input type="number" min={field.minimum} max={field.maximum}
-    value={Number(value)} onChange={e => set(Number(e.target.value))}/></label>;
+  if (field.type !== "string") return <label>{field.title}<input type="number" min={field.minimum} max={field.maximum}
+    step={field.type === "integer" ? 1 : "any"} value={typeof value === "number" ? value : ""}
+    onChange={e => set(Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : "")}/></label>;
   if (field.enum) return <label>{field.title}<select value={String(value)} onChange={e => set(e.target.value)}>
     {field.enum.map(v => <option key={v}>{v}</option>)}</select></label>;
   const props = { value: String(value), maxLength: field.maxLength, onChange: (e: { target: { value: string } }) => set(e.target.value) };
@@ -127,7 +131,7 @@ function Connections({ graph, node, change, spec, select }: Pick<InspectorProps,
   </>;
 }
 
-function Settings({ graph, node, readOnly, change, select }: InspectorProps & { node: WorkflowGraphNode }) {
+function Settings({ graph, node, readOnly, change, select, workflowId, inputSource }: InspectorProps & { node: WorkflowGraphNode }) {
   const spec = nodeSpec(node.type);
   const params = { ...spec && workflowDefaults(spec), ...node.params };
   const layout = graph.presentation?.[node.id] ?? { x: graph.nodes.indexOf(node) * 225, y: 0 };
@@ -138,7 +142,11 @@ function Settings({ graph, node, readOnly, change, select }: InspectorProps & { 
     <label>节点名称<input value={layout.label ?? ""} placeholder={spec?.title ?? node.id} maxLength={96}
       onChange={e => change({ ...graph, presentation: { ...graph.presentation, [node.id]: { ...layout, label: e.target.value } } })}/></label>
     {spec && Object.entries(spec.paramsSchema.properties).map(([key, field]) =>
-      <Field key={key} field={field} value={params[key]} set={value => patch(key, value)}/>)}
+      field.type === "string" && field.format === "flow.pixel-regions" ? <div className="fg-form" key={key}>
+        <Field field={field} value={params[key]} set={value => patch(key, value)}/>
+        <IgnoreRegions workflowId={workflowId} value={String(params[key])} source={inputSource("candidate")}
+          set={value => patch(key, value)}/>
+      </div> : <Field key={key} field={field} value={params[key]} set={value => patch(key, value)}/>)}
     {!spec && <pre>{JSON.stringify(node, null, 2)}</pre>}
     <h5>输入与依赖</h5>
     <Connections graph={graph} node={node} change={change} spec={spec} select={select}/>
@@ -153,6 +161,8 @@ function Output(props: InspectorProps & { node: WorkflowGraphNode }) {
   const attempt = history.inspected;
   const entry = attempt ?? state;
   const refs = attempt?.outputs ?? state?.artifacts ?? [];
+  const metrics = refs.find(ref => ref.type.id === "flow.visual-metrics");
+  const images = Object.values(attempt?.inputs ?? {}).flat().filter(ref => ref.type.id === "flow.image");
   const spec = nodeSpec(node.type);
   const frozen = props.frozenNode;
   const original = { ...spec && workflowDefaults(spec), ...node.params };
@@ -171,6 +181,17 @@ function Output(props: InspectorProps & { node: WorkflowGraphNode }) {
     </div>}
     {entry?.error && <pre className="danger">{entry.error}</pre>}
     {refs.length > 0 && output ? <>
+      {metrics && <section className="fg-evidence">
+        <b>{metrics.summary}</b>
+        <div className="fg-inline">
+          {images.length === 2 && <button onClick={() => props.compareInputs(images)}>对比原图</button>}
+          {refs.map(ref => <button key={ref.id} aria-pressed={output.id === ref.id} onClick={() => props.choosePort(ref.port)}>
+            {ref.port === "metrics" ? "数据" : ref.port === "diff" ? "差异图" : "掩码"}
+          </button>)}
+        </div>
+        {output.port === "diff" && <small><span className="fg-changed">红色</span> 变化　黄色 轮廓　蓝色 忽略</small>}
+        {output.port === "mask" && <small>白色 变化　黑色 未变　灰色 忽略</small>}
+      </section>}
       <div className="fg-inline fg-ports">
         <select value={output.port} onChange={e => props.choosePort(e.target.value)} aria-label="输出端口">
           {refs.map(ref => <option value={ref.port} key={ref.port}>

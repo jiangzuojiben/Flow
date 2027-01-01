@@ -19,6 +19,7 @@ interface Review {
   fingerprint: string;
   expires: number;
   resultId?: string;
+  environments?: Record<string, string>;
 }
 
 /** Planning is read-only. Only startRun may turn this plan into scheduled work. */
@@ -26,14 +27,38 @@ export class WorkflowGraphPlanner {
   private readonly reviews = new Map<string, Review>();
   constructor(private readonly store: FlowSqliteStore, private readonly registry: GraphRegistry) {}
 
-  preview(input: PlanInput): WorkflowRunPlan {
-    const { executionPlan } = this.prepare(input);
+  async preview(input: PlanInput, signal: AbortSignal): Promise<WorkflowRunPlan> {
+    const { definition, executionPlan } = this.prepare(input);
+    const environments: Record<string, string> = {};
+    if (!input.plan.fork && !executionPlan.blocked.length) {
+      const checked = new Map<string, string>();
+      for (const node of definition.graph.nodes) {
+        if (!executionPlan.execute.includes(node.id)) continue;
+        const { spec, probe } = this.registry.resolve(node.type, definition.revisions[node.id]);
+        if (!probe) continue;
+        const key = workflowTypeKey(node.type);
+        try {
+          const environment = checked.get(key) ?? await probe(signal);
+          checked.set(key, environment);
+          environments[node.id] = environment;
+        } catch (error) {
+          signal.throwIfAborted();
+          executionPlan.blocked.push(spec.title + " · " + (error instanceof Error ? error.message : "运行环境不可用。"));
+          break;
+        }
+      }
+    }
+    signal.throwIfAborted();
+    if (Object.keys(environments).length) executionPlan.environments = environments;
     const now = Date.now();
     for (const [key, review] of this.reviews) if (review.expires <= now) this.reviews.delete(key);
-    if (this.reviews.size >= 512) this.reviews.delete(this.reviews.keys().next().value!);
     const expires = now + 15 * 60_000;
     const digest = graphDigest(randomUUID() + executionPlan.digest);
-    this.reviews.set(digest, { fingerprint: executionPlan.digest, expires });
+    if (!executionPlan.blocked.length) {
+      if (this.reviews.size >= 512) this.reviews.delete(this.reviews.keys().next().value!);
+      this.reviews.set(digest, { fingerprint: executionPlan.digest, expires,
+        environments: executionPlan.environments && { ...executionPlan.environments } });
+    }
     return { ...executionPlan, digest, expiresAt: new Date(expires).toISOString() };
   }
 
@@ -65,6 +90,8 @@ export class WorkflowGraphPlanner {
     const target = range.scope === "all" ? undefined : range.nodeId;
     if (range.scope !== "all" && (!target || !order.includes(target))) throw new Error("请选择范围内的节点。");
     if ([plan.branchId, plan.fork, plan.sourceRunId].filter(Boolean).length > 1) throw new Error("一次只能选择一份执行来源。");
+    if (plan.useArchivedInputs !== undefined && (typeof plan.useArchivedInputs !== "boolean" || !plan.sourceRunId))
+      throw new Error("复用归档输入需要指定来源运行。");
 
     const branch = plan.branchId ? this.store.graphs.branch(workflowId, plan.branchId) : undefined;
     if (plan.branchId && (!branch || branch.worktreeId !== worktreeId)) throw new Error("找不到本工作区的分支。");
@@ -81,6 +108,9 @@ export class WorkflowGraphPlanner {
     const scope = range.scope === "downstream" ? graphReach(graph, [range.nodeId])
       : range.scope === "only" ? new Set([range.nodeId]) : required;
     const invalidate = target ? graphReach(graph, [target]) : new Set<string>();
+    // A fork explicitly pins its upstream evidence, never Agent calls or human decisions.
+    const ancestors = selected ? graphReach(graph, [selected.nodeId], true) : new Set<string>();
+    if (selected) ancestors.delete(selected.nodeId);
     if (selected && fork && !branch) {
       if (!order.includes(selected.nodeId)) blocked.push("当前图已移除所选节点，请先检查原始版本。");
       const children = graphReach(graph, [selected.nodeId]);
@@ -98,9 +128,11 @@ export class WorkflowGraphPlanner {
         const attemptId = prev?.sourceAttemptId ?? prev?.attemptId;
         const spec = specs.get(id)!;
         const explicit = fork?.mode === "after" && selected?.id === attemptId;
+        const snapshot = plan.useArchivedInputs || explicit || ancestors.has(id);
         if (!prev || prev.status !== "completed" || !attemptId || changed.has(id) || invalidate.has(id) ||
             (branch && branch.reuse[id] !== attemptId) || source.frozen.revisions?.[id] !== revisions[id] ||
             spec.reuse === "never" || (spec.reuse === "explicit" && !explicit) ||
+            (spec.reuse === "snapshot" && !snapshot) ||
             !parentIds.get(id)!.every(dep => reuse[dep])) continue;
         const attempt = this.store.graphs.attempt(def.id, attemptId);
         if (!attempt || attempt.nodeId !== id || attempt.status !== "completed" || attempt.revision !== revisions[id] ||
@@ -128,6 +160,8 @@ export class WorkflowGraphPlanner {
     }
 
     const execute = order.filter(id => scope.has(id) && !reuse[id]);
+    if (plan.useArchivedInputs && execute.some(id => specs.get(id)?.reuse === "snapshot"))
+      blocked.push("归档输入不完整、已变更或需要重跑。请取消复用并读取工作区最新文件。");
     const excluded = order.filter(id => !scope.has(id) && !reuse[id]);
     const missing = new Set<string>();
     for (const id of execute) for (const dep of parentIds.get(id)!) {
@@ -137,7 +171,7 @@ export class WorkflowGraphPlanner {
     const effects = [...new Set(execute.flatMap(id => specs.get(id)!.effects))];
     const result = { workflowVersion: def.version, sourceRunId, execute, reuse, excluded, effects, blocked };
     const digest = graphDigest(JSON.stringify([workflowId, worktreeId, plan.branchId, fork?.mode, fork?.attemptId,
-      range.scope, target, revisions, graph, result]));
+      range.scope, target, plan.useArchivedInputs === true, revisions, graph, result]));
     const executionPlan: WorkflowRunPlan = { ...result, digest };
     const definition = { ...def, nodes, graph, revisions, executionPlan };
     const initialNodes: WorkflowNodeRunState[] = nodes.map(n => {
@@ -176,6 +210,7 @@ export class WorkflowGraphPlanner {
     const review = digest && this.reviews.get(digest);
     if (!review || review.expires <= Date.now() || review.fingerprint !== plan.digest)
       throw new Error("执行计划已变化或过期，请重新预演并确认。");
+    if (review.environments) plan.environments = { ...review.environments };
     return review;
   }
 }

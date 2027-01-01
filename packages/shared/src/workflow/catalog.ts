@@ -1,4 +1,10 @@
 import type { WorkflowField, WorkflowGraph, WorkflowNodeSpec, WorkflowPort, WorkflowTypeRef } from "./types.js";
+import { createOpenCvGraph, DEFAULT_SCREENSHOT_PATHS, OPENCV_NODES, parseIgnoreRegions } from "./opencv.ts";
+
+/** Named parameter formats are resolved only from compiled-in catalog code. */
+export const workflowFormats: ReadonlyMap<string, (value: string) => unknown> = new Map([
+  ["flow.pixel-regions", parseIgnoreRegions],
+]);
 
 export function workflowTypeKey(type: WorkflowTypeRef) {
   return type.id + "@" + type.major;
@@ -34,7 +40,7 @@ export const WORKFLOW_CATALOG: WorkflowNodeSpec[] = [
   }),
   spec("flow.workspace-image", "输入", "读取图片", "读取并归档工作区内一张 PNG、JPEG 或 WebP 图片。单张最多 6 MiB。", [], [image], {
     path: { type: "string", title: "工作区相对路径", default: "", minLength: 1, maxLength: 480 },
-  }, { effects: ["workspace.read"], reuse: "explicit" }),
+  }, { effects: ["workspace.read"], reuse: "snapshot" }),
   spec("flow.image-info", "统计", "图片信息", "从已归档的图片读取文件名、格式与字节数。", [image], [report], {}),
   spec("flow.lines", "处理", "提取条目", "按行拆分，去除空行和首尾空格，保留条目顺序。", [text], [items], {
     bullets: { type: "boolean", title: "去除列表前缀", default: true },
@@ -62,6 +68,7 @@ export const WORKFLOW_CATALOG: WorkflowNodeSpec[] = [
     [port("decision", "复核意见", "flow.decision")], {
       question: { type: "string", title: "复核问题", default: "请核对报告，是否接受这份结果？", minLength: 1, maxLength: 512, multiline: true },
     }, { effects: ["human"], reuse: "never", produces: "decision" }),
+  ...OPENCV_NODES,
 ];
 
 export function createReviewGraph(): WorkflowGraph {
@@ -91,4 +98,14 @@ export function createReviewGraph(): WorkflowGraph {
   link("report", "text", "review");
   link("extract", "items", "stats");
   return { schemaVersion: 2, nodes, edges, presentation };
+}
+
+/** Keep the original example for older clients. Templates are fresh, editable copies. */
+export function workflowExamples() {
+  const example = createReviewGraph();
+  return { example, templates: [
+    { id: "change-review", title: "变更验收", graph: example },
+    { id: "opencv-acceptance", title: "OpenCV 自动验收 · 内置样图", graph: createOpenCvGraph() },
+    { id: "opencv-workspace", title: "OpenCV 自动验收 · 工作区截图", graph: createOpenCvGraph({ paths: DEFAULT_SCREENSHOT_PATHS }) },
+  ] };
 }

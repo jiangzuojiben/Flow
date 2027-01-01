@@ -72,8 +72,13 @@ flowchart LR
 | `flow.agent` | 文本 → 文本 | 默认 `mock`。可选 Codex 或 Claude，按 `plan_readonly` 策略执行。 |
 | `flow.workspace-image` | 工作区相对路径 → 图片 | 读取并归档 PNG、JPEG 或 WebP。 |
 | `flow.image-info` | 图片 → 报告 | 读取归档的文件名、格式和字节数。 |
+| `flow.sample-image` | 样图名称 → 图片 | 读取 Flow 随附的基准或候选截图。 |
+| `flow.opencv-measure` | 基准图、候选图 → 测量数据、差异图、掩码 | 按原始尺寸比较，可调整容差和忽略区域。尺寸不同时仅输出测量数据。 |
+| `flow.visual-check` | 测量数据 → 报告 | 应用变化占比和像素数上限，生成独立的 `pass` 或 `fail` 判定。 |
 
-**比较两张截图**　添加两个「读取图片」节点，分别填写当前工作区内的相对路径，如 `screenshots/before.png` 和 `screenshots/after.png`。保存、预演、确认，选中第一张后按 `1`，再选中第二张，点右屏「对比」。此时可人工查看差异。图片对比器中的 `1`、`2`、`3` 切换并排、滑动和翻转。当前版本不提供 OpenCV 自动判定。
+**自动验收截图**　在「工作流列表」中点击「OpenCV 自动验收」，选择内置样图或工作区截图。默认将两个输入连到「OpenCV 测量」「视觉判定」「验收报告」。选中测量节点可查看差异、掩码和数据，也可点「对比原图」。详细步骤、阈值含义和环境配置见 [OpenCV 自动验收指南](opencv-acceptance.md)。
+
+**人工比较截图**　添加两个「读取图片」节点，分别填写当前工作区内的相对路径，如 `screenshots/before.png` 和 `screenshots/after.png`。保存、预演、确认，选中第一张后按 `1`，再选中第二张，点右屏「对比」。图片对比器中的 `1`、`2`、`3` 切换并排、滑动和翻转。
 
 ## 可导入的示例
 
@@ -81,6 +86,8 @@ flowchart LR
 
 - [Agent 整理与人工放行](examples/agent-review.flowgraph) 演示两份文本按顺序合并，Agent 输出交给人工复核。选「要求修改」会跳过最后的条目提取。默认 Mock 回显输入，切换到真实模型才会生成摘要。
 - [截图对比与人工复核](examples/image-review.flowgraph) 使用本仓库 `apps/server/assets/ui-review/` 下的两张搜索界面截图。导入到其他项目时请调整两个图片节点的路径。文件信息汇总后进入复核，人可以固定两张图并滑动比较。
+- [OpenCV 内置样图验收](examples/opencv-acceptance.flowgraph) 默认应判为未达标。支持离线调整规则、复判和回退。
+- [OpenCV 工作区截图验收](examples/opencv-workspace.flowgraph) 默认读取 `screenshots/baseline.png` 和 `screenshots/candidate.png`。可在两个图片节点中修改路径。
 
 ## 三种 Agent 协作方式
 
@@ -192,11 +199,11 @@ spec("example.case", "处理", "统一大小写", "把输入文本统一为大�
 },
 ```
 
-3. 更新实现语义时递增 `revision`。不兼容的端口变更使用新主版本。纯计算节点可以自动复用。读取工作区、调用模型或需要人工处理的节点必须声明对应能力，选择 `explicit` 或 `never`。新执行器属于受信任的宿主代码，项目文件不能上传执行器。
+3. 更新实现语义时递增 `revision`。不兼容的端口变更使用新主版本。纯计算节点可以自动复用。读取工作区、调用模型或需要人工处理的节点必须声明对应能力，选择 `explicit` 或 `never`。仅仅读取工作区的无输入源节点可以声明 `snapshot`，默认重读，显式选择归档时复用。新执行器属于受信任的宿主代码，项目文件不能上传执行器。
 4. 为新产物注册校验器和摘要。已有文本、条目、报告、图片和人工决定可以直接复用。新 JSON 类型默认显示转义后的 JSON。新增独立工具进程时，需另外约束它的路径、资源、超时和取消方式。
 5. 在[共享测试](../packages/shared/src/workflow/graph.test.ts)和[宿主集成测试](../apps/server/src/workflow/graph/integration.test.ts)覆盖成功、无效输入、未声明输出、取消、复用和缺失实现。宿主测试包含额外节点注册的例子。
 
-将来接入 OpenCV 时，可以注册接收两份 `flow.image@1` 的检查节点，输出 `flow.report@1`、差异图片和独立判定。对比器、执行历史和人工复核可以复用。算法、阈值、运行环境和基线管理留在后续实现。
+[OpenCV 节点声明](../packages/shared/src/workflow/opencv.ts)和[宿主实现](../apps/server/src/workflow/graph/opencv.ts)提供了带本机依赖的扩展示例。`previewPort` 指定优先预览的产物。`probe` 在预演时只对实际要执行的类型运行一次，版本信息随运行冻结。执行器接收 `environment` 并核对实测版本。`flow.visual-metrics@1` 与 `flow.report@1` 分离，修改验收规则可以沿用测量证据。
 
 ### 回归检查
 

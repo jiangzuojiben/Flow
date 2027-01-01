@@ -4,7 +4,7 @@ import {
   AlertTriangle, Bot, GitBranch, PanelLeft, PanelRight, Play, RotateCcw, Save, Square, X,
 } from "lucide-react";
 import {
-  applyWorkflowPatches, compileWorkflowGraph, graphImpact, inputEdges, layoutWorkflowGraph, nodeLabel,
+  applyWorkflowPatches, compileWorkflowGraph, graphImpact, inputEdges, layoutWorkflowGraph, nodeLabel, nodeSpec,
   workflowEdgeKey, workflowIssueText, type DecisionGateRecord, type WorkflowArtifactRef, type WorkflowAttempt,
   type WorkflowDefinitionRecord, type WorkflowExecutionRange, type WorkflowGraph, type WorkflowNodeSpec,
   type WorkflowPlanRequest, type WorkflowProposal, type WorkflowRunRecord, type WorktreeRecord,
@@ -19,8 +19,9 @@ import { AttemptStrip, useAttempt, useNodeHistory } from "./History";
 import { Inspector } from "./Inspector";
 import { AgentPanel, Palette, ProposalReview, RunReview, type Preview } from "./Review";
 import { ViewerDock } from "./Viewers";
+import { sampleUrl } from "./OpenCvTemplate";
 import { useGraphDraft, useGraphRecords } from "./useGraph";
-import { attemptOf, shortId, statusLabel, when, type InspectorTab, type Side, type ViewerBinding } from "./presentation";
+import { attemptOf, resultLabel, resultTone, shortId, statusLabel, when, type InspectorTab, type Side, type ViewerBinding } from "./presentation";
 import "./graph.css";
 
 interface Props {
@@ -79,7 +80,7 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
   const archived = !!run && (run.workflowVersion !== workflow.version || run.worktreeId !== worktree.id);
   const graph = archived ? meta.frozen ?? workflow.graph! : editor.current;
   const dirty = !!editor.draft && !archived;
-  const [selected, setSelected] = useState<string>("check");
+  const [selected, setSelected] = useState(() => graph.nodes.find(n => nodeSpec(n.type)?.previewPort)?.id ?? "check");
   const [tab, setTab] = useState<InspectorTab>("output");
   const [selectedPort, setSelectedPort] = useState<string>();
   const [inspectedId, setInspectedId] = useState<string>();
@@ -88,11 +89,14 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
   const [assistant, setAssistant] = useState(false);
   const [proposal, setProposal] = useState<WorkflowProposal>();
   const [preview, setPreview] = useState<Preview>();
+  const [planning, setPlanning] = useState<WorkflowPlanRequest>();
+  const previewTask = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => previewTask.current?.abort(), []);
   const [working, setWorking] = useState(false);
   const [error, setError] = useState("");
   const [fitTick, setFitTick] = useState(0);
   const [inspectorOpen, setInspectorOpen] = useState(true);
-  const [compare, setCompare] = useState(false);
+  const [compare, setCompare] = useState<boolean | WorkflowArtifactRef[]>(false);
   const [manualSplit, setSplit] = useState<number>();
   const split = manualSplit ?? (compare ? 64 : 42);
   const stage = useRef<HTMLDivElement>(null);
@@ -121,7 +125,11 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
   const inspected = snapshot?.attempt ?? attempts.entries.find(a => a.id === focusId);
   const historical = !!inspectedId && inspectedId !== currentId;
   const artifacts = inspected?.outputs ?? (historical ? undefined : state?.artifacts);
-  const output = artifacts?.find(a => a.port === selectedPort) ?? artifacts?.[0];
+  const preferred = selectedPort ?? (node && nodeSpec(node.type)?.previewPort);
+  const output = artifacts?.find(a => a.port === preferred) ?? artifacts?.[0];
+  const verdicts = states.filter(n => n.verdict);
+  const snapshots = states.filter(n => n.sourceAttemptId && graph.nodes.some(item =>
+    item.id === n.nodeId && nodeSpec(item.type)?.reuse === "snapshot"));
   const awaiting = source?.nodes.find(s => s.status === "waiting_gate");
   const gate = gates.find(g => g.status === "needs_you" && g.id === state?.gateId);
   const pending = source && ["running", "waiting_gate", "paused"].includes(source.status);
@@ -139,12 +147,25 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
     if (!id) return;
     const n = graph.nodes.find(item => item.id === id);
     const origin = historical && id === node?.id ? undefined : states.find(s => s.nodeId === id);
-    const ref = pinnedRef ?? (id === node?.id ? output : origin?.artifacts?.[0]);
-    return { nodeId: id, label: n ? nodeLabel(graph, n) : id, ref, hint: origin?.error || origin?.outputPreview ||
-      (n ? "运行后查看「" + nodeLabel(graph, n) + "」的输出" : "该节点已从当前图移除"),
-      sample: !ref && n?.type.id === "flow.text" ? String(n.params.text ?? "") : undefined };
+    const spec = n && nodeSpec(n.type);
+    const ref = pinnedRef ?? (id === node?.id ? output :
+      origin?.artifacts?.find(a => a.port === spec?.previewPort) ?? origin?.artifacts?.[0]);
+    const port = spec && spec.outputs.length > 1 && spec.outputs.find(p => p.key === ref?.port);
+    const title = n ? nodeLabel(graph, n) : id;
+    return { nodeId: id, label: port ? title + " · " + port.label : title, ref, hint: origin?.error || origin?.outputPreview ||
+      (n?.type.id === "flow.workspace-image" && n.params.path ? "运行时读取 " + n.params.path :
+        n ? "运行后查看「" + title + "」的输出" : "该节点已从当前图移除"),
+      sample: !ref && n?.type.id === "flow.text" ? String(n.params.text ?? "") : undefined,
+      sampleImage: !ref && n?.type.id === "flow.sample-image" ? sampleUrl(n.params.frame) : undefined };
   };
   const firstInput = inspected && Object.values(inspected.inputs).flat()[0];
+  const inputSource = (port: string) => {
+    const edge = node && inputEdges(graph, node.id).find(e => e.kind === "data" && e.to.port === port);
+    if (!edge || edge.kind !== "data") return;
+    const source = states.find(s => s.nodeId === edge.from.node);
+    const artifact = source?.artifacts?.find(ref => ref.port === edge.from.port);
+    return automatic(edge.from.node, artifact);
+  };
   const firstWire = node && inputEdges(graph, node.id).find(e => e.kind === "data");
   const sourceId = firstInput?.nodeId ?? (historical ? undefined : firstWire?.from.node ?? graph.nodes.find(n => n.type.id === "flow.text")?.id);
   const upstream = firstInput ?? states.find(s => s.nodeId === sourceId)?.artifacts?.find(a => a.port === firstWire?.from.port);
@@ -155,13 +176,21 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
         const input = inputEdges(graph, e.from.node).find(x => x.kind === "data");
         return graph.nodes.find(n => n.id === input?.from.node && n.type.id === "flow.text");
       }) : [];
-  const viewers = [
+  const pair = !output && !historical && node?.type.id === "flow.opencv-measure"
+    ? inputEdges(graph, node.id).filter(e => e.kind === "data").map(e => e.from.node) : [];
+  const viewers = Array.isArray(compare) ? compare.map(ref => automatic(ref.nodeId, ref)) : [
     fixed[0] ?? automatic(sample[0]?.id ?? sourceId, upstream),
-    fixed[1] ?? automatic(sample[1]?.id ?? node?.id, output),
+    fixed[1] ?? automatic(pair[1] ?? sample[1]?.id ?? node?.id, output),
   ];
 
-  function clearReview() { setProposal(undefined); setPreview(undefined); setAssistant(false); }
+  function clearReview() {
+    previewTask.current?.abort();
+    setProposal(undefined);
+    setPreview(undefined);
+    setAssistant(false);
+  }
   function choose(id: string, page: InspectorTab = "output") {
+    if (Array.isArray(compare)) setCompare(false);
     setSelected(id);
     setSelectedPort(undefined);
     setInspectedId(undefined);
@@ -174,6 +203,7 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
     setFixed(prev => prev.map((old, i) => i === side ? value : old));
   }
   function inspect(entry?: WorkflowAttempt) {
+    if (Array.isArray(compare)) setCompare(false);
     setInspectedId(entry?.id);
     setTab("output");
     setSelectedPort(undefined);
@@ -233,13 +263,25 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setWorking(false); }
   }
-  function preflight(request: WorkflowPlanRequest) {
-    if (blocked) return;
+  function preflight(request: WorkflowPlanRequest, refresh = false) {
+    if (refresh ? !preview || working || dirty || saving || archived || editor.stale || issue || loadingSource : blocked) return;
     void task(async () => {
-      const result = await dispatch({ type: "workflow.run.plan", ...base, plan: request });
-      clearReview();
-      setPreview({ plan: result.plan, request });
-      setInspectorOpen(true);
+      const controller = new AbortController();
+      previewTask.current = controller;
+      setPlanning(request);
+      try {
+        const result = await dispatch({ type: "workflow.run.plan", ...base, plan: request }, controller.signal);
+        if (controller.signal.aborted) return;
+        setPreview({ plan: result.plan, request });
+        setInspectorOpen(true);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        setPreview(undefined);
+        throw error;
+      } finally {
+        previewTask.current = undefined;
+        setPlanning(undefined);
+      }
     });
   }
   function plan(range: WorkflowExecutionRange, fresh = false) {
@@ -265,6 +307,7 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
         setBranchId(undefined);
       }
       setPreview(undefined);
+      setCompare(false);
       setInspectedId(undefined);
       setSelectedPort(undefined);
     });
@@ -297,6 +340,7 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
     });
   }
   function pickSource(value: string) {
+    setCompare(false);
     clearReview();
     setInspectedId(undefined);
     setSelectedPort(undefined);
@@ -386,7 +430,7 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
         })}><Square/>取消</button>
       </>}
       <button className="fg-primary" disabled={blocked || (!branchId && source?.status === "running")} title={dirty ? "请先保存草稿" : "预演执行范围和权限"}
-        onClick={() => plan({ scope: "all" }, autoFresh)}><Play/>{title}</button>
+        onClick={() => plan({ scope: "all" }, autoFresh)}><Play/>{planning ? "预演中…" : title}</button>
       <button title="切换检查器" disabled={reviewOpen} onClick={() => setInspectorOpen(v => !v)}><PanelRight/></button>
     </header>
     {info && <div className="fg-banner"><AlertTriangle size={14}/><span>{info}</span>
@@ -402,7 +446,7 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
       <div className="fg-work">
         <div ref={stage} className="fg-stage" style={{ "--split": split + "%" } as CSSProperties}>
           <ViewerDock workflowId={workflowId} bindings={viewers} pinned={fixed.map(Boolean)}
-            compare={compare} setCompare={setCompare}
+            compare={!!compare} setCompare={setCompare}
             toggle={side => setFixed(prev => prev.map((v, i) => side === i ? v ? undefined : viewers[i] : v))}
             swap={swap} choose={id => graph.nodes.some(n => n.id === id) ? choose(id) : setError("此输出来自当前图已移除的节点。")}/>
           <div role="separator" aria-label="调整预览高度" className="fg-divider" tabIndex={0}
@@ -430,6 +474,7 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
       {proposal ? <ProposalReview workflow={workflow} proposal={proposal} close={clearReview} decide={decide}
           busy={working} invalid={overlay.error}/> :
         preview ? <RunReview graph={graph} preview={preview} close={clearReview} confirm={confirm} busy={working}
+          planning={planning} replan={request => preflight(request, true)}
           stale={workflow.version !== preview.plan.workflowVersion}/> :
         assistant ? <AgentPanel workflow={workflow} worktreeId={worktree.id} selected={node?.id}
           pending={meta.proposals} access={meta.access} refresh={meta.reload} close={clearReview}
@@ -437,7 +482,11 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
         inspectorOpen && <Inspector workflowId={workflowId} graph={graph} node={node} state={historical ? undefined : state}
           frozenNode={snapshot?.node} restore={restore} problem={problems.get(node?.id ?? "")}
           tab={tab} changeTab={setTab} readOnly={readOnly} blockRun={blocked} change={change} select={id => choose(id)}
-          input={goInput} choosePort={setSelectedPort} output={output} history={history} pin={pin} plan={plan}
+          inputSource={inputSource} input={goInput} choosePort={port => {
+            setSelectedPort(port);
+            setFixed(prev => [prev[0], undefined]);
+            setCompare(false);
+          }} output={output} history={history} pin={pin} plan={plan} compareInputs={setCompare}
           gate={!dirty && !working && !historical && (archived || source?.workflowVersion === workflow.version) ? gate : undefined}
           resolve={resolve} openPalette={openPalette}/>}
     </div>
@@ -445,8 +494,14 @@ function Studio({ workflow, worktree, runs, run, selectRun, gates, openLibrary, 
       <span className={issue ? "warn" : "ok"}>{issue ? "待配置" : "连接有效"}</span>
       <span>{graph.nodes.length} 个节点 · {graph.edges.length} 条连线</span>
       <span>{branch ? "分支 " + shortId(branch.id) : source && "运行 " + shortId(source.id) + " · " + statusLabel[source.status]}</span>
+      {!historical && !reviewOpen && verdicts.length === 1 && <button className={"fg-verdict " + resultTone(verdicts[0])}
+        title={verdicts[0].outputPreview} onClick={() => choose(verdicts[0].nodeId)}>{verdicts[0].title} · {resultLabel(verdicts[0])}</button>}
+      {!historical && !reviewOpen && snapshots.length > 0 &&
+        <span className="attention" title={snapshots.map(n => n.title + " · " + shortId(n.sourceAttemptId)).join("\n")}>
+          沿用归档截图 · {snapshots.length}
+        </span>}
       <span className="fg-space"/>
-      <span>1 / 2 送屏　 X 交换　 F 适应</span>
+      <span className="fg-shortcuts">1 / 2 送屏　 X 交换　 F 适应</span>
       <span title={workflow.filePath}>{dirty ? "草稿" : workflow.filePath ? ".flowgraph" : "仅本机"}</span>
     </footer>
     {palette && <Palette graph={graph} close={() => setPalette(false)} select={locate} add={add} readOnly={readOnly}/>}

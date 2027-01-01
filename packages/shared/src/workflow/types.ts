@@ -8,9 +8,9 @@ export interface WorkflowPort {
   many?: boolean;
 }
 export type WorkflowField =
-  | { type: "string"; title: string; default: string; maxLength: number; multiline?: boolean; enum?: string[]; minLength?: number }
+  | { type: "string"; title: string; default: string; maxLength: number; multiline?: boolean; enum?: string[]; minLength?: number; format?: string }
   | { type: "boolean"; title: string; default: boolean }
-  | { type: "integer"; title: string; default: number; minimum: number; maximum: number };
+  | { type: "integer" | "number"; title: string; default: number; minimum: number; maximum: number };
 
 export type WorkflowEffect = "model" | "workspace.read" | "billable" | "human";
 export interface WorkflowNodeSpec {
@@ -23,7 +23,9 @@ export interface WorkflowNodeSpec {
   inputs: WorkflowPort[];
   outputs: WorkflowPort[];
   effects: WorkflowEffect[];
-  reuse: "deterministic" | "explicit" | "never";
+  reuse: "deterministic" | "explicit" | "snapshot" | "never";
+  /** Prefer this artifact in the viewer when it exists. */
+  previewPort?: string;
   produces?: "verdict" | "decision";
 }
 export interface WorkflowGraphNode {
@@ -84,6 +86,8 @@ export interface WorkflowPlanRequest {
   range: WorkflowExecutionRange;
   /** Use one lineage at a time. Omit for a fresh run. */
   sourceRunId?: string;
+  /** Explicitly replay archived, read-only inputs from this run. Default to reading current files. */
+  useArchivedInputs?: boolean;
   branchId?: string;
   fork?: WorkflowForkRequest;
 }
@@ -98,6 +102,8 @@ export interface WorkflowRunPlan {
   excluded: string[];
   effects: WorkflowEffect[];
   blocked: string[];
+  /** Node ID to host dependency versions checked during preview. */
+  environments?: Record<string, string>;
 }
 export interface WorkflowBranch {
   id: string;

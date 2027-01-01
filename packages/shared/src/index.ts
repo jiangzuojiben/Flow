@@ -44,4 +44,5 @@ export * from "./ticketNaming.ts";
 export type * from "./workflow/types.js";
 export type { GraphAccess } from "./workflow/commands.js";
 export * from "./workflow/catalog.ts";
+export * from "./workflow/opencv.ts";
 export * from "./workflow/graph.ts";

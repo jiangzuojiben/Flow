@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ArrowLeftRight, Copy, FileText, Maximize2, Minimize2, Pin, PinOff, SquareSplitHorizontal, X } from "lucide-react";
-import { workflowTypeKey, type ChatImage, type WorkflowArtifactRef } from "@flow/shared";
+import { measurementRows, measurementSummary, workflowTypeKey, type ChatImage, type OpenCvMetrics, type WorkflowArtifactRef } from "@flow/shared";
 import { UiCompareCanvas } from "../../ui-review/UiCompareCanvas";
 import { ImageOutput, useArtifact } from "./ArtifactSession";
 import { notice, report } from "../../../workbench/actions";
@@ -26,9 +26,19 @@ function Items({ value }: { value: unknown }) {
   return lines.length ? <ol>{lines.map((line, i) => <li key={i}>{line}</li>)}</ol> : <small>空列表 · 0 项</small>;
 }
 
+function Metrics({ value }: { value: unknown }) {
+  const m = value as OpenCvMetrics;
+  return <>
+    {m.status === "size_mismatch" && <p className="warn">原始尺寸不同，无法逐像素比较。未生成差异图或掩码。</p>}
+    {m.status === "compared" && m.flatOverlay && <p>差异图已简化背景，像素掩码保持原始精度。</p>}
+    <Report value={{ title: measurementSummary(m), rows: measurementRows(m) }}/>
+  </>;
+}
+
 /** Type-specific renderers accept immutable data only. Unknown extensions fall back to escaped JSON. */
 const renderers: Partial<Record<string, (props: { value: unknown; digest: string }) => ReactNode>> = {
   "flow.report@1": Report,
+  "flow.visual-metrics@1": Metrics,
   "flow.items@1": Items,
   "flow.decision@1": Decision,
   "flow.image@1": ({ value, digest }) => <ImageOutput image={value as ChatImage} digest={digest}/>,
@@ -97,7 +107,7 @@ export function ViewerDock({ workflowId, bindings, pinned, toggle, swap, choose,
           <kbd>{side + 1}</kbd>
           <button className="fg-view-label" onClick={() => b && choose(b.nodeId)} disabled={!b} title={b?.label}>
             <b>{b?.label ?? (side ? "输出预览" : "输入预览")}</b></button>
-          <small title={b?.ref?.attemptId}>{b?.ref ? shortId(b.ref.attemptId) : b?.sample !== undefined ? "输入参数" : ""}</small>
+          <small title={b?.ref?.attemptId}>{b?.ref ? shortId(b.ref.attemptId) : b?.sampleImage ? "内置样图" : b?.sample !== undefined ? "输入参数" : ""}</small>
           <div className="fg-space"/>
           {side === 1 && images && <button aria-label="图片对比" title="图片对比" onClick={() => setCompare(true)}><SquareSplitHorizontal/>对比</button>}
           {side === 0 && full === undefined && <button title="交换双屏 · X" onClick={swap}><ArrowLeftRight/></button>}
@@ -109,10 +119,11 @@ export function ViewerDock({ workflowId, bindings, pinned, toggle, swap, choose,
         </header>
         <div className="fg-view-body">
           {b?.ref ? <ArtifactBody workflowId={workflowId} artifact={b.ref}/> :
+            b?.sampleImage ? <div className="fg-result"><img className="fg-image" src={b.sampleImage} alt={b.label}/></div> :
             b?.sample !== undefined ? <div className="fg-result"><pre>{b.sample || "（空文本）"}</pre></div> :
             <div className="fg-placeholder"><FileText size={23}/><span>{b?.hint || "选择节点，按 " + (side + 1) + " 送入此屏"}</span></div>}
         </div>
-        <footer><span>{b?.ref ? b.ref.port + " · " + workflowTypeKey(b.ref.type) : b?.sample !== undefined ? "参数预览 · 尚未执行" : "暂无产物"}</span>
+        <footer><span>{b?.ref ? b.ref.port + " · " + workflowTypeKey(b.ref.type) : b?.sampleImage ? "内置样图 · 尚未执行" : b?.sample !== undefined ? "参数预览 · 尚未执行" : "暂无产物"}</span>
           {side === 1 && left && right && workflowTypeKey(left.type) === workflowTypeKey(right.type) &&
             <small>{same ? "内容相同" : "内容不同"}</small>}
           <small>{pinned[side] ? "已固定" : b?.sample !== undefined ? "源文本" : side ? "跟随选中" : "跟随输入"}</small></footer>

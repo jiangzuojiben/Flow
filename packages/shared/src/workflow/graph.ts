@@ -1,5 +1,5 @@
 import type { WorkflowNodeDef } from "../domain.js";
-import { nodeSpec, workflowDefaults, workflowTypeKey, WORKFLOW_CATALOG } from "./catalog.ts";
+import { nodeSpec, workflowDefaults, workflowFormats, workflowTypeKey, WORKFLOW_CATALOG } from "./catalog.ts";
 import type { WorkflowEdge, WorkflowGraph, WorkflowGraphNode, WorkflowNodeSpec, WorkflowPatch } from "./types.js";
 
 function check(ok: unknown, message: string): asserts ok {
@@ -19,7 +19,8 @@ function params(value: unknown) {
   check(Object.keys(value).length <= 64, "节点参数过多。");
   for (const [key, v] of Object.entries(value)) {
     id(key);
-    check(typeof v === "boolean" || typeof v === "string" && v.length <= 32000 || Number.isSafeInteger(v), "节点参数只支持文本、布尔或整数。");
+    check(typeof v === "boolean" || typeof v === "string" && v.length <= 32000 ||
+      typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= Number.MAX_SAFE_INTEGER, "节点参数只支持文本、布尔或有限数字。");
   }
 }
 function validateNode(node: unknown) {
@@ -90,8 +91,15 @@ function validateParams(spec: WorkflowNodeSpec, node: WorkflowGraphNode): string
     const ok = field.type === "string" ? typeof v === "string" && v.length <= field.maxLength && v.trim().length >= (field.minLength ?? 0)
       && (!field.enum || field.enum.includes(v))
       : field.type === "boolean" ? typeof v === "boolean"
-      : typeof v === "number" && Number.isSafeInteger(v) && v >= field.minimum && v <= field.maximum;
+      : typeof v === "number" && (field.type === "number" ? Number.isFinite(v) : Number.isSafeInteger(v)) &&
+        v >= field.minimum && v <= field.maximum;
     if (!ok) return "参数「" + field.title + "」的类型、长度或取值无效。";
+    if (field.type === "string" && field.format) {
+      const parse = workflowFormats.get(field.format);
+      if (!parse) return "缺少参数格式 " + field.format;
+      try { parse(v as string); }
+      catch (e) { return e instanceof Error ? e.message : "参数格式无效。"; }
+    }
   }
 }
 

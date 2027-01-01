@@ -57,7 +57,7 @@ import { PlanService } from "./plans/planService.js";
 import { WorkflowEngine } from "./workflow/workflowEngine.js";
 import { WorkflowGraphService } from "./workflow/graph/service.js";
 import { WorkflowAgentTools } from "./workflow/graph/agentTools.js";
-import { createReviewGraph } from "@flow/shared";
+import { workflowExamples } from "@flow/shared";
 import { ProjectSpaceService } from "./projectSpace/projectSpaceService.js";
 import { TeamWorkEngine } from "./teamwork/teamworkEngine.js";
 import { TaskDispatcher } from "./teamwork/taskDispatcher.js";
@@ -1232,7 +1232,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return { workflow: workflows.saveWorkflow(cmd) } as FlowCommandResultMap[C["type"]];
       }
       case "workflow.catalog.list":
-        return { nodes: workflows.registry.catalog(), example: createReviewGraph() } as FlowCommandResultMap[C["type"]];
+        return { nodes: workflows.registry.catalog(), ...workflowExamples() } as FlowCommandResultMap[C["type"]];
       case "workflow.graph.get":
         return { ...workflowGraphs.get(cmd), access: cmd.runId ? [] : graphTools.access(cmd.workflowId) } as FlowCommandResultMap[C["type"]];
       case "workflow.graph.access":
@@ -1248,7 +1248,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
       case "workflow.artifact.read":
         return store.graphs.read(cmd.workflowId, cmd.artifactId) as FlowCommandResultMap[C["type"]];
       case "workflow.run.plan":
-        return { plan: workflows.planner.preview(cmd) } as FlowCommandResultMap[C["type"]];
+        return { plan: await workflows.planner.preview(cmd, signal) } as FlowCommandResultMap[C["type"]];
       case "workflow.branch.create":
         return { branch: workflows.planner.createBranch(cmd) } as FlowCommandResultMap[C["type"]];
       case "workflow.graph.propose":

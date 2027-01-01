@@ -6,7 +6,7 @@ import {
   type WorkflowProposal, type WorkflowRunPlan,
 } from "@flow/shared";
 import { useFlowStore } from "../../../store/useFlowStore";
-import { effectLabel, nodeIcon, shortId } from "./presentation";
+import { effectLabel, nodeIcon, shortId, visualRule } from "./presentation";
 
 export function Palette({ graph, close, select, add, readOnly }: {
   graph: WorkflowGraph; close: () => void; select: (id: string) => void;
@@ -57,12 +57,15 @@ function Panel({ title, close, children, footer }: {
 
 export interface Preview { plan: WorkflowRunPlan; request: WorkflowPlanRequest }
 const scopeName = { all: "运行整图", only: "仅此节点", through: "运行到这里", downstream: "更新下游" };
-export function RunReview({ graph, preview: { plan, request }, close, confirm, busy, stale }: {
+export function RunReview({ graph, preview: { plan, request }, close, confirm, busy, stale, replan, planning }: {
   graph: WorkflowGraph; preview: Preview; close: () => void; confirm: () => void; busy: boolean;
+  replan: (request: WorkflowPlanRequest) => void;
+  planning?: WorkflowPlanRequest;
   stale: boolean;
 }) {
   if (stale) return <Panel title="预演已过期" close={close}><p>图已更新，请关闭后重新预演。</p></Panel>;
   const fork = request.fork;
+  const snapshots = graph.nodes.filter(node => nodeSpec(node.type)?.reuse === "snapshot");
   const title = fork ? (fork.mode === "after" ? "从此结果继续" : "回到执行前") : scopeName[request.range.scope];
   const sections: [string, string[]][] = [[fork ? "待更新" : "将执行", plan.execute], ["沿用结果", Object.keys(plan.reuse)], ["范围外", plan.excluded]];
   return <Panel title={fork ? "分支预演" : "运行预演"} close={close} footer={<>
@@ -74,6 +77,14 @@ export function RunReview({ graph, preview: { plan, request }, close, confirm, b
     <h3>{title}</h3>
     <p>图 v{plan.workflowVersion} · {fork ? "起点 " + shortId(fork.attemptId) : plan.sourceRunId ? "基于运行 " + shortId(plan.sourceRunId) : "全新运行"}</p>
     {fork && <div className="fg-note">仅记录图与结果的分支。原记录保留，工作区文件不变，不会自动执行。</div>}
+    {request.sourceRunId && snapshots.length > 0 && <div>
+      <label className="fg-checkbox"><input type="checkbox" checked={!!(planning ?? request).useArchivedInputs} disabled={busy}
+        onChange={e => replan({ ...request, useArchivedInputs: e.target.checked })}/>复用归档截图</label>
+      <small>{planning ? "正在重新预演，请稍候…" :
+        request.useArchivedInputs ? "沿用所选运行的归档截图，不读取当前文件。" : "默认按当前工作区文件重新测量。切换后将重新预演。"}</small>
+    </div>}
+    {!request.sourceRunId && snapshots.some(n => plan.reuse[n.id]) && <p className="warn">分支沿用已归档的上游截图。需要读取最新文件时，请使用全新运行。</p>}
+    {Array.from(new Set(Object.values(plan.environments ?? {})), env => <p key={env} className="ok">环境就绪 · {env}</p>)}
     {plan.blocked.map(reason => <p key={reason} className="danger">{reason}</p>)}
     {!fork && !plan.execute.length && <p>已复用所有节点。可返回选择「全新运行」或指定重跑范围。</p>}
     {plan.effects.length > 0 && <div className="fg-note"><strong>{fork ? "后续运行可能涉及" : "本次权限"}</strong>
@@ -85,10 +96,12 @@ export function RunReview({ graph, preview: { plan, request }, close, confirm, b
       {ids.map(id => {
         const node = graph.nodes.find(n => n.id === id)!;
         const spec = nodeSpec(node.type);
+        const rule = visualRule(node, spec);
         return <div className="fg-action" key={id}><b>{nodeLabel(graph, node)}</b>
           <small>{plan.reuse[id] ? shortId(plan.reuse[id]) : spec?.title}</small>
           {spec?.effects.includes("model") && !plan.reuse[id] && <pre>{String(node.params.provider ?? "mock")} · {String(node.params.prompt ?? workflowDefaults(spec).prompt)}</pre>}
-          {typeof node.params.path === "string" && !plan.reuse[id] && <pre>{node.params.path}</pre>}
+          {typeof node.params.path === "string" && <pre>{node.params.path}</pre>}
+          {rule && <pre>{rule}</pre>}
         </div>;
       })}
     </div>)}
@@ -96,6 +109,11 @@ export function RunReview({ graph, preview: { plan, request }, close, confirm, b
 }
 
 function sample(graph: WorkflowGraph) {
+  const visual = graph.nodes.find(n => n.type.id === "flow.visual-check");
+  if (visual && visual.params.maxChangedPercent !== 0) return {
+    summary: "将变化占比上限收紧为 0%，沿用通道容差和忽略区域",
+    patches: [{ op: "set", nodeId: visual.id, params: { maxChangedPercent: 0 } }] satisfies WorkflowPatch[],
+  };
   const check = graph.nodes.find(n => n.type.id === "flow.check");
   if (check) {
     const ignoreCase = check.params.ignoreCase === false;

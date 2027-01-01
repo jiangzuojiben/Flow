@@ -44,6 +44,12 @@ description: 在用户要求操作 Flow 桌面工作台、Flow CLI、开单/拆�
 
 - `kind` 支持 `"feature"`（需求单，默认）或 `"bug"`（Bug 单）；`priority` 支持 `"P0"` / `"P1"` / `"P2"` / `"P3"`；`dependsOn` 填同母单前置 `tempKey`（如 `["T1"]`）。
 
+## 可视化工作流
+
+- `flow rpc workflow.catalog.list --json` 的 `result.templates` 提供可编辑的图。`opencv-workspace` 用于项目验收，需要核对基准与候选截图路径。`opencv-acceptance` 使用内置样图，默认会未达标，适合演示。
+- 读取现有图使用 `workflow.graph.get`。修改规则可以通过 `workflow.graph.propose` 交给用户审阅。执行前用 `workflow.run.plan` 核对范围、权限、依赖和阻塞项，确认后使用同一请求及其 `digest` 调用 `workflow.run.start`。
+- 按本次 `runId` 读取 `workflow.graph.get`。视觉模板要同时核对运行完成和 `check` 节点的 `verdict`，可从 `measure` 节点的 `metrics`、`diff`、`mask` 及 `check` 的 `report` 读取归档证据。默认重新读取工作区，仅在明确复判历史截图时使用 `sourceRunId` 和 `useArchivedInputs`。
+
 ## 插件与 Meshy
 
 - `flow plugin list --json` 检查总开关、站点和智能体授权。`flow plugin tools meshy --json` 显示当前账号开放的工具和参数。首次使用在桌面「设置 → 插件」登录，密钥不要放入消息、命令行或清单。

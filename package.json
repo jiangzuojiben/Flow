@@ -36,6 +36,7 @@
     "test:package": "node scripts/package-check.mjs",
     "test:desktop": "npm run build && node scripts/desktop-check.mjs",
     "test:workflow": "npm run build && node scripts/workflow-studio-check.mjs",
+    "test:opencv": "npm run build && node scripts/workflow-opencv-check.mjs",
     "test:agents": "npm run build && node scripts/agent-check.mjs",
     "test:plugins": "npm run build && vitest run apps/server/src/plugins apps/server/src/system/desktopBridge.test.ts apps/desktop/src/workbench/plugins && node scripts/plugin-check.mjs",
     "test:cli": "npm run build && node scripts/flow-cli-runtime-check.mjs && node scripts/flow-cli-check.mjs && node scripts/flow-cli-desktop-check.mjs",

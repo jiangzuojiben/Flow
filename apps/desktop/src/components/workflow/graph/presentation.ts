@@ -1,4 +1,4 @@
-import { AlignLeft, Bot, ChartColumn, ClipboardCheck, FileInput, FileText, GitMerge, Image, Info, ListChecks, ListTree, type LucideIcon } from "lucide-react";
+import { AlignLeft, Bot, ChartColumn, CheckCheck, ClipboardCheck, FileInput, FileText, GitMerge, Image, Images, Info, ListChecks, ListTree, ScanSearch, type LucideIcon } from "lucide-react";
 import { nodeSpec, workflowTypeKey, type WorkflowAttempt, type WorkflowArtifactRef, type WorkflowEffect,
   type WorkflowGraphNode, type WorkflowNodeRunState, type WorkflowRunStatus } from "@flow/shared";
 
@@ -38,19 +38,33 @@ const icons: Record<string, LucideIcon> = {
   "flow.report@1": FileText, "flow.count@1": ChartColumn, "flow.join@1": GitMerge,
   "flow.agent@1": Bot, "flow.review@1": ClipboardCheck,
   "flow.workspace-image@1": Image, "flow.image-info@1": Info,
+  "flow.sample-image@1": Images, "flow.opencv-measure@1": ScanSearch, "flow.visual-check@1": CheckCheck,
 };
 export function nodeIcon(node: WorkflowGraphNode) { return icons[workflowTypeKey(node.type)] ?? AlignLeft; }
 export function portTone(type?: string) {
   return ({ "flow.items": "teal", "flow.text": "blue", "flow.report": "gold", "flow.decision": "violet",
-    "flow.image": "teal" } as Record<string, string>)[type ?? ""] ?? "neutral";
+    "flow.image": "teal", "flow.visual-metrics": "blue" } as Record<string, string>)[type ?? ""] ?? "neutral";
 }
 export function nodeTone(node: WorkflowGraphNode) {
   const spec = nodeSpec(node.type);
   return spec?.effects.includes("model") ? "violet" : spec?.effects.includes("human") ? "gold" : portTone(spec?.outputs[0]?.type.id);
 }
+export function visualRule(node: WorkflowGraphNode, spec = nodeSpec(node.type)) {
+  if (!spec) return;
+  const schema = spec.paramsSchema.properties;
+  if (node.type.id === "flow.opencv-measure") {
+    const count = String(node.params.ignoreRegions ?? "").split("\n").filter(line => line.trim()).length;
+    return "通道容差 " + (node.params.tolerance ?? schema.tolerance.default) +
+      (count ? " · 忽略 " + count + " 个区域" : " · 原始尺寸");
+  }
+  if (node.type.id === "flow.visual-check") return "占比 ≤ " + (node.params.maxChangedPercent ?? schema.maxChangedPercent.default) + "%" +
+    (node.params.maxChangedPixels ? " · ≤ " + node.params.maxChangedPixels + " px" : "");
+}
 export function nodeSummary(node: WorkflowGraphNode) {
   const spec = nodeSpec(node.type);
   if (!spec) return "未安装 · " + workflowTypeKey(node.type);
+  const rule = visualRule(node, spec);
+  if (rule) return rule;
   const param = Object.values(node.params).find(v => typeof v === "string" && v.length > 0);
   return typeof param === "string" ? param.split("\n")[0] : spec.purpose;
 }
@@ -61,6 +75,7 @@ export interface ViewerBinding {
   ref?: WorkflowArtifactRef;
   hint?: string;
   sample?: string;
+  sampleImage?: string;
 }
 export type Side = 0 | 1;
 export type InspectorTab = "output" | "settings" | "history";

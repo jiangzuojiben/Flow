@@ -26,6 +26,7 @@ import {
   Terminal,
   Bot,
   ShieldQuestion,
+  ScanSearch,
   CheckCircle2,
   XCircle,
   Loader2,
@@ -39,6 +40,7 @@ import type {
   AgentProviderId,
   DecisionGateRecord,
   WorkflowDefinitionRecord,
+  WorkflowGraph,
   WorkflowNodeDef,
   WorkflowNodeKind,
   WorkflowNodeRunState,
@@ -53,6 +55,7 @@ import { matchShortcut, shortcutLabel } from "../../workbench/keybindings";
 import { clearWorkflow, editWorkflow, useWorkflowDrafts } from "../../workbench/workflowDrafts";
 import { createReviewGraph } from "@flow/shared";
 import { GraphStudio } from "./graph/GraphStudio";
+import { OpenCvTemplate } from "./graph/OpenCvTemplate";
 
 interface DagNodeCardData extends Record<string, unknown> {
   label: string;
@@ -299,18 +302,19 @@ export function WorkflowStudio({
   };
   const [saving, setSaving] = useState(false);
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [openCv, setOpenCv] = useState(false);
   const visual = activeWorkflow?.kind === "graph_v2" && Boolean(activeWorkflow.graph) &&
     (!activeRun || activeRun.workflowId === activeWorkflow.id);
-  const createGraph = async (example: boolean) => {
+  const createGraph = async (graph: WorkflowGraph, name: string) => {
     const { workflow } = await dispatchCommand({
-      type: "workflow.save", projectId: worktree.projectId, kind: "graph_v2",
-      name: example ? "变更验收" : "节点工作流 " + (projectWorkflows.length + 1),
-      graph: example ? createReviewGraph() : { schemaVersion: 2, nodes: [], edges: [] },
+      type: "workflow.save", projectId: worktree.projectId, kind: "graph_v2", name, graph,
     });
     setSelectedWorkflowId(workflow.id);
     setSelectedRunId(null);
     setLibraryOpen(false);
   };
+  const blankGraph = () => report(createGraph({ schemaVersion: 2, nodes: [], edges: [] }, "节点工作流 " + (projectWorkflows.length + 1)));
+  const reviewExample = () => report(createGraph(createReviewGraph(), "变更验收"));
 
   // Build React Flow graph either from live activeRun OR from activeWorkflow definition
   const graphData = useMemo(() => {
@@ -508,6 +512,7 @@ export function WorkflowStudio({
 
   return (
     <div className={visual ? "fg-host" : "flex flex-1 overflow-hidden bg-[var(--canvas)]"}>
+      {openCv && <OpenCvTemplate key={worktree.id} worktreeId={worktree.id} close={() => setOpenCv(false)} create={createGraph}/>}
       {/* Left Rail: Definitions + Runs */}
       {visual && libraryOpen && <button className="fg-dismiss" aria-label="关闭工作流列表" onClick={() => setLibraryOpen(false)}/>}
       {(!visual || libraryOpen) && <aside className="flex w-56 shrink-0 flex-col border-r border-slate-800/80 bg-slate-950/80">
@@ -537,8 +542,9 @@ export function WorkflowStudio({
           </div>
 
           <div className="fg-new">
-            <button onClick={() => report(createGraph(false))}><Plus size={13}/>新建节点图</button>
-            <button onClick={() => report(createGraph(true))}>验收示例</button>
+            <button onClick={blankGraph}><Plus size={13}/>新建节点图</button>
+            <button onClick={reviewExample}>验收示例</button>
+            <button className="fg-new-cv" onClick={() => setOpenCv(true)}><ScanSearch size={14}/>OpenCV 自动验收</button>
           </div>
         </div>
 
@@ -1180,8 +1186,9 @@ export function WorkflowStudio({
               从节点图开始，连接输入、检查、报告与人工复核。验收示例可在本机运行，无需配置模型。
             </p>
             <div className="fg-new">
-              <button onClick={() => report(createGraph(true))}><Workflow size={14}/>打开变更验收示例</button>
-              <button onClick={() => report(createGraph(false))}>空白节点图</button>
+              <button onClick={reviewExample}><Workflow size={14}/>打开变更验收示例</button>
+              <button onClick={() => setOpenCv(true)}><ScanSearch size={14}/>使用 OpenCV 自动验收模板</button>
+              <button onClick={blankGraph}>空白节点图</button>
             </div>
             <button
               type="button"

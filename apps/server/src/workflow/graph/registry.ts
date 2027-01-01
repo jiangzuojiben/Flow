@@ -1,9 +1,13 @@
-import { WORKFLOW_CATALOG, workflowTypeKey, type ChatImage, type WorkflowNodeSpec, type WorkflowTypeRef } from "@flow/shared";
+import { WORKFLOW_CATALOG, workflowTypeKey, type ChatImage, type WorkflowArtifactRef, type WorkflowNodeSpec, type WorkflowTypeRef } from "@flow/shared";
 import { validateImages } from "../../sessions/chatImages.js";
+import { openCvExecutors, openCvProbes, validateVisualMetrics } from "./opencv.js";
 
 export interface GraphExecutionContext {
   signal: AbortSignal;
+  environment?: string;
   inputs: Readonly<Record<string, readonly unknown[]>>;
+  /** Verified archive references in the same port order as inputs. */
+  inputRefs: Readonly<Record<string, readonly Readonly<WorkflowArtifactRef>[]>>;
   /** Injected only for a descriptor declaring model access. */
   ask?: (provider: string, prompt: string) => Promise<string>;
   readImage?: (relativePath: string) => Promise<ChatImage>;
@@ -14,6 +18,7 @@ export type GraphOutcome =
 
 export type GraphExecutor = (ctx: GraphExecutionContext, params: Readonly<Record<string, unknown>>) => GraphOutcome | Promise<GraphOutcome>;
 export type ArtifactValidator = (value: unknown) => string; // validate, then return a preview
+export type EnvironmentProbe = (signal: AbortSignal) => Promise<string>;
 
 function asText(value: unknown) {
   if (typeof value !== "string") throw new Error("预期文本产物。");
@@ -39,7 +44,7 @@ function asDecision(value: unknown) {
 
 /** Only compiled-in modules can register executors. Repository files cannot supply a handler or grant. */
 export class GraphRegistry {
-  private readonly executors = new Map<string, { spec: WorkflowNodeSpec; execute: GraphExecutor }>();
+  private readonly executors = new Map<string, { spec: WorkflowNodeSpec; execute: GraphExecutor; probe?: EnvironmentProbe }>();
   private readonly artifacts = new Map<string, ArtifactValidator>();
   private readonly binary = new Set<string>();
 
@@ -51,15 +56,18 @@ export class GraphRegistry {
     return this;
   }
 
-  register(spec: WorkflowNodeSpec, execute: GraphExecutor) {
+  register(spec: WorkflowNodeSpec, execute: GraphExecutor, probe?: EnvironmentProbe) {
     const key = workflowTypeKey(spec.type);
     if (this.executors.has(key)) throw new Error("重复的节点类型 " + key);
     if (spec.effects.length && spec.reuse === "deterministic") throw new Error("有副作用的节点禁止自动复用。");
+    if (spec.reuse === "snapshot" && (spec.effects.length !== 1 || spec.effects[0] !== "workspace.read" || spec.inputs.length))
+      throw new Error("仅允许归档只读工作区输入。");
+    if (spec.previewPort && !spec.outputs.some(p => p.key === spec.previewPort)) throw new Error("无效的预览端口 " + key);
     for (const ports of [spec.inputs, spec.outputs]) {
       if (new Set(ports.map(p => p.key)).size !== ports.length) throw new Error("端口重复 " + key);
       for (const port of ports) if (!this.artifacts.has(workflowTypeKey(port.type))) throw new Error("缺少产物校验器 " + port.type.id);
     }
-    this.executors.set(key, { spec, execute });
+    this.executors.set(key, { spec, execute, probe });
     return this;
   }
 
@@ -93,6 +101,7 @@ export class GraphRegistry {
 }
 
 const executors: Record<string, GraphExecutor> = {
+  ...openCvExecutors,
   "flow.text@1": (_, p) => ({ outputs: { text: p.text } }),
   "flow.workspace-image@1": async ({ readImage }, p) => {
     if (!readImage) throw new Error("工作区读取权限不可用。");
@@ -149,7 +158,9 @@ const executors: Record<string, GraphExecutor> = {
 };
 
 export function createGraphRegistry() {
+  const probes = new Map(openCvProbes);
   const registry = new GraphRegistry()
+    .registerArtifact({ id: "flow.visual-metrics", major: 1 }, validateVisualMetrics)
     .registerArtifact({ id: "flow.text", major: 1 }, asText)
     .registerArtifact({ id: "flow.image", major: 1 }, value => {
       const picture = value as ChatImage;
@@ -165,7 +176,7 @@ export function createGraphRegistry() {
   for (const spec of WORKFLOW_CATALOG) {
     const execute = executors[workflowTypeKey(spec.type)];
     if (!execute) throw new Error("缺少内置节点实现 " + spec.type.id);
-    registry.register(spec, execute);
+    registry.register(spec, execute, probes.get(workflowTypeKey(spec.type)));
   }
   return registry;
 }

@@ -91,7 +91,7 @@ export class WorkflowGraphRuntime {
       this.store.graphs.update(attempt);
       const stepSignal = AbortSignal.any([signal, AbortSignal.timeout(300000)]);
       const result = await abortable(stepSignal, () => execute({
-        inputs, signal: stepSignal,
+        inputs, inputRefs: attempt.inputs, signal: stepSignal, environment: def.executionPlan?.environments?.[nodeId],
         readImage: spec.effects.includes("workspace.read") ? async path => {
           stepSignal.throwIfAborted();
           const wt = this.store.getWorktree(run.worktreeId);

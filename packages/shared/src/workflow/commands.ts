@@ -21,7 +21,7 @@ export type GraphCommand =
   | ({ type: "workflow.graph.decide"; proposalId: string; decision: "apply" | "reject" } & Version);
 
 export interface GraphResults {
-  "workflow.catalog.list": { nodes: WorkflowNodeSpec[]; example: WorkflowGraph };
+  "workflow.catalog.list": { nodes: WorkflowNodeSpec[]; example: WorkflowGraph; templates: { id: string; title: string; graph: WorkflowGraph }[] };
   "workflow.graph.get": { workflow: WorkflowDefinitionRecord; run?: WorkflowRunRecord; branches: WorkflowBranch[];
     proposals: WorkflowProposal[]; access: GraphAccess[] };
   "workflow.graph.access": { access: GraphAccess[] };

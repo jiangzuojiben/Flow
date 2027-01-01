@@ -140,7 +140,7 @@ export const methodSummary: Record<Method, string> = {
   "plan.race.start": "启动多方案并行执行",
   "plan.delete": "删除计划",
   "workflow.save": "保存工作流定义",
-  "workflow.catalog.list": "列出节点类型、权限、参数与示例图",
+  "workflow.catalog.list": "列出节点类型、权限、参数与工作流模板",
   "workflow.graph.get": "读取节点图、分支与待审阅提案",
   "workflow.graph.access": "临时授权或撤销指定聊天会话访问本版节点图",
   "workflow.history.list": "分页查看节点执行记录",
