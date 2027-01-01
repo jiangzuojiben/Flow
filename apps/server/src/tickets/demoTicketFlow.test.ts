@@ -615,6 +615,7 @@ describe("E-17 Demo ticket model, local attachments, sequential spawnFormal, and
     expect(formalPrompt).toContain("关联 Demo 单：DEMO-03 · 表格虚拟滚动 Demo");
     expect(formalPrompt).toContain("关联 Demo 分支：flow/demo-03-abc");
     expect(formalPrompt).toContain("关联 Demo 说明：验证 5000 行滚动帧率达标");
+    expect(formalPrompt).toContain("另开正式单入池");
     expect(formalPrompt).toContain("本地 Demo 单");
     expect(formalPrompt).not.toContain("临时单");
     expect(formalPrompt).not.toContain("详细说明：验证 5000 行滚动帧率达标");
@@ -627,6 +628,7 @@ describe("E-17 Demo ticket model, local attachments, sequential spawnFormal, and
     expect(formalAcpPrompt).toContain("关联 Demo 单：DEMO-03");
     expect(formalAcpPrompt).toContain("flow/demo-03-abc");
     expect(formalAcpPrompt).toContain("验证 5000 行滚动帧率达标");
+    expect(formalAcpPrompt).toContain("另开正式单入池");
     expect(formalAcpPrompt).not.toContain("临时单");
 
     // 3. Live AgentSessionService.sendMessage injects Demo branch & summary for a claimed formal ticket

@@ -137,7 +137,7 @@ export function TeamHubDialog() {
               <Avatar index={i}/>{avatarIndex === i && <Check size={13}/>}
             </button>)}</div>
         </div>
-        <p className="modal-sub">加入后正式单使用团队服务器。本机临时单始终只保存在本地。</p>
+        <p className="modal-sub">加入后正式单使用团队服务器。本机 Demo 单始终只保存在本地。</p>
       </>}
       {error && <span className="error-text" role="alert">{error}</span>}
       <footer>
