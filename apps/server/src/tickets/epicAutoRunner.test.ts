@@ -1211,12 +1211,17 @@ describe("visual review prompt injection, git exclusion, and auto-mounting", () 
         'import { mkdirSync, writeFileSync } from "node:fs";',
         'import { join } from "node:path";',
         `const png = Buffer.from(${JSON.stringify(TINY_PNG.toString("base64"))}, "base64");`,
+        `const webp = Buffer.from(${JSON.stringify(TINY_WEBP.toString("base64"))}, "base64");`,
         'const dir = process.env.FLOW_VISUAL_DIR;',
         'const ticketId = process.env.FLOW_TICKET_ID;',
+        'const phase = process.env.FLOW_VISUAL_PHASE || "";',
         'mkdirSync(dir, { recursive: true });',
-        'writeFileSync(join(dir, `${ticketId}-before.png`), png);',
-        'writeFileSync(join(dir, `${ticketId}-after.png`), png);',
-        'writeFileSync(join(dir, "gallery.png"), png);',
+        'if (phase === "before") {',
+        '  writeFileSync(join(dir, `${ticketId}-before.png`), png);',
+        '} else {',
+        '  writeFileSync(join(dir, `${ticketId}-after.webp`), webp);',
+        '  writeFileSync(join(dir, "gallery.png"), png);',
+        '}',
       ].join("\n"),
       "utf8",
     );
@@ -1279,7 +1284,9 @@ describe("visual review prompt injection, git exclusion, and auto-mounting", () 
     };
 
     const promptsByTicket = new Map<string, string>();
-    const visualCmdInvocations: Array<{ ticketId?: string; visualDir?: string; command: string }> = [];
+    const visualCmdInvocations: Array<{ ticketId?: string; visualDir?: string; phase?: string; command: string }> = [];
+    let beforeFileExistedAtDispatch = false;
+    let reviewCountAtDispatch = -1;
     let sessionSeq = 0;
     const sessions = {
       createSession: async (input: { worktreeId: string; title: string }) => {
@@ -1318,6 +1325,10 @@ describe("visual review prompt injection, git exclusion, and auto-mounting", () 
         });
         mkdirSync(join(wt.path, "src"), { recursive: true });
         if (ticketId === "E-01-T1") {
+          beforeFileExistedAtDispatch = existsSync(
+            join(wt.path, ".flow", "visual-review", ticketId, `${ticketId}-before.png`),
+          );
+          reviewCountAtDispatch = store.getSnapshot().uiReviewItems.filter(item => item.ticketId === ticketId).length;
           writeFileSync(join(wt.path, "src", "Banner.tsx"), "export const Banner = () => <header/>;\n");
         } else {
           writeFileSync(join(wt.path, "src", "worker.ts"), "export const runWorker = () => 1;\n");
@@ -1356,6 +1367,7 @@ describe("visual review prompt injection, git exclusion, and auto-mounting", () 
           visualCmdInvocations.push({
             ticketId: options?.env?.FLOW_TICKET_ID,
             visualDir: options?.env?.FLOW_VISUAL_DIR,
+            phase: options?.env?.FLOW_VISUAL_PHASE,
             command,
           });
           return await runCommand(cwd, command, signal, timeoutMs, options);
@@ -1418,19 +1430,29 @@ describe("visual review prompt injection, git exclusion, and auto-mounting", () 
       expect(promptsByTicket.get("E-01-T1")).toContain("node visual-shot.mjs");
       expect(promptsByTicket.get("E-01-T2")).not.toContain("node visual-shot.mjs");
 
-      // Only the visual ticket invoked visualVerifyCommand
-      expect(visualCmdInvocations).toHaveLength(1);
-      expect(visualCmdInvocations[0].ticketId).toBe("E-01-T1");
-      expect(visualCmdInvocations[0].command).toBe("node visual-shot.mjs");
-      expect(visualCmdInvocations[0].visualDir?.replaceAll("\\", "/")).toMatch(/\/\.flow\/visual-review\/E-01-T1$/);
+      // Before baseline was captured before AI dispatch without creating a premature gallery
+      expect(beforeFileExistedAtDispatch).toBe(true);
+      expect(reviewCountAtDispatch).toBe(0);
 
-      // Generated screenshots are mounted into UI Review and excluded from Git commits
+      // Only the visual ticket invoked visualVerifyCommand (once for before, once for after)
+      expect(visualCmdInvocations).toHaveLength(2);
+      expect(visualCmdInvocations.map(v => ({ ticketId: v.ticketId, phase: v.phase, command: v.command }))).toEqual([
+        { ticketId: "E-01-T1", phase: "before", command: "node visual-shot.mjs" },
+        { ticketId: "E-01-T1", phase: "after", command: "node visual-shot.mjs" },
+      ]);
+      expect(visualCmdInvocations[0].visualDir?.replaceAll("\\", "/")).toMatch(/\/\.flow\/visual-review\/E-01-T1$/);
+      expect(visualCmdInvocations[1].visualDir?.replaceAll("\\", "/")).toMatch(/\/\.flow\/visual-review\/E-01-T1$/);
+
+      // Generated screenshots are mounted into UI Review (before+after paired into compare) and excluded from Git commits
       const snap = store.getSnapshot();
       const t1Reviews = snap.uiReviewItems.filter(item => item.ticketId === "E-01-T1");
       expect(t1Reviews).toHaveLength(2);
-      expect(t1Reviews.find(r => r.kind === "compare")?.frames.map(f => f.sourcePath)).toEqual([
-        ".flow/visual-review/E-01-T1/E-01-T1-before.png",
-        ".flow/visual-review/E-01-T1/E-01-T1-after.png",
+      const compareItem = t1Reviews.find(r => r.kind === "compare");
+      expect(compareItem?.before?.name).toBe("E-01-T1-before.png");
+      expect(compareItem?.after?.name).toBe("E-01-T1-after.webp");
+      expect(compareItem?.frames.map(f => ({ label: f.label, sourcePath: f.sourcePath }))).toEqual([
+        { label: "Before", sourcePath: ".flow/visual-review/E-01-T1/E-01-T1-before.png" },
+        { label: "After", sourcePath: ".flow/visual-review/E-01-T1/E-01-T1-after.webp" },
       ]);
       expect(t1Reviews.find(r => r.kind === "gallery")?.frames.map(f => f.sourcePath)).toEqual([
         ".flow/visual-review/E-01-T1/gallery.png",
@@ -1444,6 +1466,269 @@ describe("visual review prompt injection, git exclusion, and auto-mounting", () 
       expect(committedFiles.some(f => f.includes(".flow/visual-review"))).toBe(false);
       expect(gitExec(epicWt.path, "status", "--porcelain")).toBe("");
     } finally {
+      await runner.close();
+      store.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    }
+  }, 45_000);
+
+  it("degrades gracefully when phase=before fails and idempotently skips phase=before when *-before.* already exists", async () => {
+    const root = mkdtempSync(join(tmpdir(), "flow-visual-before-edge-"));
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    gitExec(repoDir, "init", "-b", "main");
+    writeFileSync(join(repoDir, "README.md"), "# demo\n");
+    writeFileSync(
+      join(repoDir, "phase-shot.mjs"),
+      [
+        'import { mkdirSync, writeFileSync } from "node:fs";',
+        'import { join } from "node:path";',
+        `const png = Buffer.from(${JSON.stringify(TINY_PNG.toString("base64"))}, "base64");`,
+        `const webp = Buffer.from(${JSON.stringify(TINY_WEBP.toString("base64"))}, "base64");`,
+        'const dir = process.env.FLOW_VISUAL_DIR;',
+        'const ticketId = process.env.FLOW_TICKET_ID;',
+        'const phase = process.env.FLOW_VISUAL_PHASE || "";',
+        'if (ticketId === "E-01-T1" && phase === "before") {',
+        '  console.error("simulated before capture crash");',
+        '  process.exit(2);',
+        '}',
+        'mkdirSync(dir, { recursive: true });',
+        'if (phase === "before") {',
+        '  writeFileSync(join(dir, "card-before.png"), png);',
+        '} else if (phase === "after") {',
+        '  writeFileSync(join(dir, "card-after.webp"), webp);',
+        '}',
+      ].join("\n"),
+      "utf8",
+    );
+    gitExec(repoDir, "add", "-A");
+    gitExec(
+      repoDir,
+      "-c", "user.name=Flow Test",
+      "-c", "user.email=test@flow.local",
+      "-c", "commit.gpgSign=false",
+      "-c", "core.hooksPath=" + join(root, "no-hooks"),
+      "commit", "-m", "initial",
+    );
+    gitExec(repoDir, "config", "user.name", "Flow Test");
+    gitExec(repoDir, "config", "user.email", "test@flow.local");
+    gitExec(repoDir, "config", "commit.gpgSign", "false");
+    const head = gitExec(repoDir, "rev-parse", "HEAD");
+
+    const store = new FlowSqliteStore(":memory:");
+    const worktrees = new GitWorktreeManager(join(root, "trees"));
+    const now = new Date().toISOString();
+    const projectId = "proj-visual-before-edge";
+    const project: ProjectRecord = {
+      id: projectId,
+      name: "VisualBeforeEdge",
+      repoPath: repoDir,
+      defaultBranch: "main",
+      isGitRepo: true,
+      visualVerifyCommand: "node phase-shot.mjs",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const mainWt: WorktreeRecord = {
+      id: "wt-main",
+      projectId,
+      name: "main",
+      branch: "main",
+      path: repoDir,
+      baseRef: "main",
+      baseCommit: head,
+      isMainCheckout: true,
+      status: "ready",
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.upsertProjectWithMainWorktree(project, mainWt);
+    store.teamHub = {
+      paired: false,
+      connected: false,
+      self: { id: "local", name: "local", handle: "local", online: true, lastSeenAt: now },
+      members: [],
+    };
+
+    let memData: TicketData = { epics: [], tickets: [] };
+    const memRepo: TicketRepository = {
+      load: async () => structuredClone(memData),
+      save: async (_project, _before, after) => {
+        memData = structuredClone(after);
+      },
+      sync: async () => ({ data: structuredClone(memData), remoteSynced: false, note: "mem" }),
+    };
+
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const visualCmdInvocations: Array<{ ticketId?: string; phase?: string }> = [];
+    let sessionSeq = 0;
+    const sessions = {
+      createSession: async (input: { worktreeId: string; title: string }) => {
+        const id = `sess-${++sessionSeq}`;
+        const ts = new Date().toISOString();
+        store.insertAgentSession({
+          id,
+          projectId,
+          worktreeId: input.worktreeId,
+          title: input.title,
+          providerId: "mock",
+          surface: "chat",
+          policy: "worktree_write",
+          status: "idle",
+          createdAt: ts,
+          updatedAt: ts,
+        });
+        return { session: store.getAgentSession(id)! };
+      },
+      sendMessage: async (sessionId: string, prompt: string) => {
+        const sess = store.getAgentSession(sessionId)!;
+        const wt = store.getWorktree(sess.worktreeId)!;
+        const match = /^\[(E-\d+-T\d+)/.exec(prompt);
+        const ticketId = match?.[1] ?? "unknown";
+        const ts = new Date().toISOString();
+        store.insertSessionMessage({
+          id: `user-${sessionId}`,
+          sessionId,
+          role: "user",
+          source: "chat",
+          content: prompt,
+          toolEvents: [],
+          status: "completed",
+          createdAt: ts,
+        });
+        mkdirSync(join(wt.path, "src"), { recursive: true });
+        if (ticketId === "E-01-T1") {
+          writeFileSync(join(wt.path, "src", "Hero.tsx"), "export const Hero = () => <section/>;\n");
+          // Seed E-01-T2's before baseline in advance to verify idempotent skip on T2
+          const t2Dir = join(wt.path, ".flow", "visual-review", "E-01-T2");
+          mkdirSync(t2Dir, { recursive: true });
+          writeFileSync(join(t2Dir, "card-before.png"), TINY_PNG);
+        } else {
+          writeFileSync(join(wt.path, "src", "Card.tsx"), "export const Card = () => <article/>;\n");
+        }
+        store.insertSessionMessage({
+          id: `assistant-${sessionId}`,
+          sessionId,
+          role: "assistant",
+          source: "chat",
+          content: `已完成 ${ticketId}`,
+          toolEvents: [],
+          status: "completed",
+          createdAt: ts,
+        });
+      },
+      waitForTurnIdle: async (sessionId: string) => store.getAgentSession(sessionId),
+      listMessages: (sessionId: string) => store.listSessionMessages(sessionId),
+      abortTurn: () => false,
+      isTurnRunning: () => false,
+    } as unknown as AgentSessionService;
+
+    const adapters = {
+      settings: { settings: DEFAULT_AGENTS, agents: [] },
+    } as unknown as AgentAdapterRegistry;
+    const tickets = new TicketService(store, memRepo, worktrees, sessions, adapters);
+    const runner = new EpicAutoRunner(
+      store,
+      tickets,
+      worktrees,
+      sessions,
+      adapters,
+      { onStateChanged: () => {} },
+      {
+        maxVerifyRetries: 0,
+        runVerifyCommand: async (cwd, command, signal, timeoutMs, options) => {
+          visualCmdInvocations.push({
+            ticketId: options?.env?.FLOW_TICKET_ID,
+            phase: options?.env?.FLOW_VISUAL_PHASE,
+          });
+          return await runCommand(cwd, command, signal, timeoutMs, options);
+        },
+        delivery: {
+          getPolicy: () => ({ autoLand: false, mode: "squash", cleanupWorktree: false }),
+          finishAutoRun: async ({ run, policy }) => ({
+            projectId: run.projectId,
+            epicId: run.epicId,
+            policy,
+            status: "ready",
+            conflictFiles: [],
+          }),
+        },
+      },
+    );
+
+    try {
+      const published = await tickets.publishSplit({
+        type: "ticket.split.publish",
+        projectId,
+        epicTitle: "Before 降级与幂等跳过验证",
+        epicSummary: "验证改前采集失败不阻塞、已有 before 时幂等跳过",
+        tickets: [
+          {
+            tempKey: "T1",
+            title: "调整首屏 Hero 卡片布局",
+            priority: "P0",
+            useCase: "Before 采图失败时仍正常完成单子",
+            targetPaths: ["src/Hero.tsx"],
+            dependsOn: [],
+            acceptance: ["正常交单"],
+          },
+          {
+            tempKey: "T2",
+            title: "优化卡片阴影样式",
+            priority: "P1",
+            useCase: "已有 *-before.png 时幂等跳过 before 阶段并配对 compare",
+            targetPaths: ["src/Card.tsx"],
+            dependsOn: ["T1"],
+            acceptance: ["自动配对 compare"],
+          },
+        ],
+      });
+
+      runner.start({ projectId, epicId: published.epic.id });
+      await vi.waitFor(
+        () => {
+          const current = runner.list().find(r => r.epicId === published.epic.id);
+          expect(current?.status).not.toBe("running");
+        },
+        { timeout: 30_000, interval: 20 },
+      );
+
+      const finalRun = runner.list().find(r => r.epicId === published.epic.id);
+      expect(finalRun?.status).toBe("completed");
+      expect(finalRun?.completedTicketIds).toEqual(["E-01-T1", "E-01-T2"]);
+
+      // T1 attempted before (failed) + after; T2 skipped before idempotently and ran only after
+      expect(visualCmdInvocations).toEqual([
+        { ticketId: "E-01-T1", phase: "before" },
+        { ticketId: "E-01-T1", phase: "after" },
+        { ticketId: "E-01-T2", phase: "after" },
+      ]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining("E-01-T1 改前 Before 视觉基线采集失败"),
+        expect.stringContaining("simulated before capture crash"),
+      );
+
+      const snap = store.getSnapshot();
+      // T1 degraded gracefully to gallery containing only after screenshot
+      const t1Reviews = snap.uiReviewItems.filter(item => item.ticketId === "E-01-T1");
+      expect(t1Reviews).toHaveLength(1);
+      expect(t1Reviews[0].kind).toBe("gallery");
+      expect(t1Reviews[0].frames.map(f => f.sourcePath)).toEqual([
+        ".flow/visual-review/E-01-T1/card-after.webp",
+      ]);
+
+      // T2 paired pre-existing card-before.png with card-after.webp into a single compare item (no isolated gallery)
+      const t2Reviews = snap.uiReviewItems.filter(item => item.ticketId === "E-01-T2");
+      expect(t2Reviews).toHaveLength(1);
+      expect(t2Reviews[0].kind).toBe("compare");
+      expect(t2Reviews[0].before?.name).toBe("card-before.png");
+      expect(t2Reviews[0].after?.name).toBe("card-after.webp");
+      expect(t2Reviews[0].frames.map(f => ({ label: f.label, sourcePath: f.sourcePath }))).toEqual([
+        { label: "Before", sourcePath: ".flow/visual-review/E-01-T2/card-before.png" },
+        { label: "After", sourcePath: ".flow/visual-review/E-01-T2/card-after.webp" },
+      ]);
+    } finally {
+      warnSpy.mockRestore();
       await runner.close();
       store.close();
       rmSync(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });

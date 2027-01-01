@@ -33,7 +33,10 @@ import {
   VISUAL_REVIEW_ROOT_DIR,
   visualReviewDirForTicket,
 } from "../uiReview/artifacts.js";
-import { runProjectVisualVerify } from "../uiReview/visualVerify.js";
+import {
+  hasTicketBeforeVisualSnapshot,
+  runProjectVisualVerify,
+} from "../uiReview/visualVerify.js";
 
 export { cleanVerifyOutput, formatVerifyFailureLog, summarizeVerifyFailure };
 
@@ -85,7 +88,7 @@ export function buildVisualReviewPromptBlock(ticketId: string, visualVerifyComma
   ];
   if (visualVerifyCommand?.trim()) {
     lines.push(
-      `- 本项目已配置视觉采集命令 \`${visualVerifyCommand.trim()}\`（交单前 Flow 会自动注入 \`FLOW_TICKET_ID\` 与 \`FLOW_VISUAL_DIR\` 执行并采集入库；你也可在自检阶段先运行该命令生成快照）。`,
+      `- 本项目已配置视觉采集命令 \`${visualVerifyCommand.trim()}\`（Flow 会在改前/改后自动注入 \`FLOW_TICKET_ID\`、\`FLOW_VISUAL_DIR\` 与 \`FLOW_VISUAL_PHASE\`（before/after）执行基线与改后采图并配对入库；你也可在自检阶段先运行该命令生成快照）。`,
     );
   }
   lines.push("- 保存截图后请务必自行看图核对，确认布局、文字、控件与渲染内容无重叠、无裁切、无错位或异常空白后再结束本轮。");
@@ -1043,6 +1046,50 @@ export class EpicAutoRunner {
             return;
           }
 
+          const hasPriorTurn = priorMessages.some(m => m.role === "user" || m.role === "assistant");
+          const shouldCaptureBefore = Boolean(
+            !hasPriorTurn &&
+            !(resumingInProgress && checkout?.dirty) &&
+            project.visualVerifyCommand?.trim() &&
+            isVisualReviewTicket(claimedTicket, changedPaths) &&
+            !hasTicketBeforeVisualSnapshot(epicWt.path, claimedTicket.id),
+          );
+          if (shouldCaptureBefore) {
+            try {
+              const beforeRes = await runProjectVisualVerify(
+                this.store,
+                {
+                  type: "uiReview.visualVerify.run",
+                  projectId,
+                  ticketId: claimedTicket.id,
+                  worktreeId: epicWt.id,
+                },
+                {
+                  signal,
+                  sessionId: session.id,
+                  phase: "before",
+                  skipMount: true,
+                  runner: this.runVerifyCommand,
+                  onWorktreeChanged: this.events.onWorktreeChanged,
+                },
+              );
+              if (!beforeRes.ok) {
+                console.warn(
+                  `自动执行 ${claimedTicket.id} 改前 Before 视觉基线采集失败 (exit ${beforeRes.exitCode})，已忽略并继续执行单子`,
+                  beforeRes.stderr || beforeRes.stdout,
+                );
+              }
+            } catch (err) {
+              if (signal.aborted || this.closing) throw err;
+              console.warn(`自动执行 ${claimedTicket.id} 改前 Before 视觉基线采集异常，已忽略并继续执行单子`, err);
+            }
+          }
+
+          if (signal.aborted || this.closing) {
+            this.patchRun(key, controller, { status: "paused", lastError: this.interruptedError() });
+            return;
+          }
+
           await this.sessions.sendMessage(session.id, prompt);
           finishedSession = await this.sessions.waitForTurnIdle(session.id, signal);
         }
@@ -1177,6 +1224,7 @@ export class EpicAutoRunner {
                 signal,
                 sessionId: session.id,
                 priorMessageIds,
+                phase: "after",
                 runner: this.runVerifyCommand,
                 onWorktreeChanged: this.events.onWorktreeChanged,
               },
