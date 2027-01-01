@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type {
   FlowCommand,
@@ -24,6 +24,52 @@ export const VISUAL_VERIFY_MAX_OUTPUT_CHARS = 16_000;
 
 type VisualVerifyCommand = Extract<FlowCommand, { type: "uiReview.visualVerify.run" }>;
 
+export type VisualVerifyPhase = "before" | "after";
+
+const BEFORE_VISUAL_FILE_RE = /^(?:.+-)?before\.(?:png|jpe?g|webp)$/i;
+
+export function hasTicketBeforeVisualSnapshot(worktreePath: string, ticketId: string): boolean {
+  let visualDirRel: string;
+  try {
+    visualDirRel = visualReviewDirForTicket(ticketId);
+  } catch {
+    return false;
+  }
+  const rootDir = join(worktreePath, visualDirRel);
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
+  let visited = 0;
+  while (stack.length > 0 && visited < 2_000) {
+    const current = stack.pop()!;
+    let entries;
+    try {
+      entries = readdirSync(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      visited += 1;
+      if (visited > 2_000) return false;
+      if (entry.isSymbolicLink() || /^\.git$/i.test(entry.name)) continue;
+      const fullPath = join(current.dir, entry.name);
+      if (entry.isDirectory()) {
+        if (current.depth < 8) {
+          stack.push({ dir: fullPath, depth: current.depth + 1 });
+        }
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (!BEFORE_VISUAL_FILE_RE.test(entry.name)) continue;
+      try {
+        const stat = lstatSync(fullPath);
+        if (stat.isFile() && stat.size > 0) return true;
+      } catch {
+        // Ignore transient or unreadable files
+      }
+    }
+  }
+  return false;
+}
+
 export interface BuildVisualVerifyEnvParams {
   project: Pick<ProjectRecord, "id" | "name" | "repoPath">;
   ticket: Pick<TeamTicketRecord, "id" | "title" | "epicId">;
@@ -31,12 +77,14 @@ export interface BuildVisualVerifyEnvParams {
   visualDirRel: string;
   visualDirAbs: string;
   routes?: string[];
+  phase?: VisualVerifyPhase;
   baseEnv?: NodeJS.ProcessEnv;
 }
 
 export function buildVisualVerifyEnv(params: BuildVisualVerifyEnvParams): NodeJS.ProcessEnv {
   const routes = (params.routes ?? []).map(r => r.trim()).filter(Boolean);
-  return {
+  const phase = params.phase === "before" || params.phase === "after" ? params.phase : undefined;
+  const env: NodeJS.ProcessEnv = {
     ...(params.baseEnv ?? process.env),
     FLOW_PROJECT_ID: params.project.id,
     FLOW_PROJECT_NAME: params.project.name,
@@ -50,6 +98,12 @@ export function buildVisualVerifyEnv(params: BuildVisualVerifyEnvParams): NodeJS
     FLOW_VISUAL_REL_DIR: params.visualDirRel,
     ...(routes.length ? { FLOW_VISUAL_ROUTES: routes.join(",") } : {}),
   };
+  if (phase) {
+    env.FLOW_VISUAL_PHASE = phase;
+  } else if (params.baseEnv === undefined) {
+    delete env.FLOW_VISUAL_PHASE;
+  }
+  return env;
 }
 
 function resolveVisualVerifyTimeoutMs(raw?: number): number {
@@ -130,6 +184,8 @@ export interface RunProjectVisualVerifyOptions {
   priorMessageIds?: ReadonlySet<string>;
   runner?: typeof runCommand;
   onWorktreeChanged?: (worktreeId: string) => void;
+  phase?: VisualVerifyPhase;
+  skipMount?: boolean;
 }
 
 /**
@@ -189,6 +245,7 @@ export async function runProjectVisualVerify(
     visualDirRel,
     visualDirAbs,
     routes: cmd.routes,
+    phase: options?.phase,
   });
 
   const controller = new AbortController();
@@ -222,6 +279,7 @@ export async function runProjectVisualVerify(
   const durationMs = Math.max(0, Date.now() - startedMs);
   externalSignal?.throwIfAborted();
 
+  const skipMount = options?.skipMount ?? options?.phase === "before";
   let capture: AutoCaptureTicketVisualReviewResult = {
     worktreeId: worktree.id,
     createdItems: [],
@@ -229,16 +287,18 @@ export async function runProjectVisualVerify(
     capturedCount: 0,
     skippedCount: 0,
   };
-  try {
-    capture = await autoCaptureTicketVisualReview(store, {
-      projectId: project.id,
-      ticketId: ticket.id,
-      worktreeId: worktree.id,
-      sessionId: activeSession?.id,
-      priorMessageIds: options?.priorMessageIds,
-    });
-  } catch (err) {
-    if (cmdResult.ok) throw err;
+  if (!skipMount) {
+    try {
+      capture = await autoCaptureTicketVisualReview(store, {
+        projectId: project.id,
+        ticketId: ticket.id,
+        worktreeId: worktree.id,
+        sessionId: activeSession?.id,
+        priorMessageIds: options?.priorMessageIds,
+      });
+    } catch (err) {
+      if (cmdResult.ok) throw err;
+    }
   }
 
   return {
