@@ -1070,7 +1070,11 @@ export class EpicDeliveryService {
         target = targetCheckout;
         state.baseCommit = target.head;
         if (targetCheckout.dirty) {
-          return { ...state, status: "base_dirty", reason: `基准工作区 ${base.branch} 有未提交的更改，请先处理。` };
+          return {
+            ...state,
+            status: "base_dirty",
+            reason: `基准工作区 ${base.branch}（${base.path}）有未提交的更改，请先提交、暂存或还原后再合入。`,
+          };
         }
       } else if (typeof this.worktrees.deliveryRef === "function") {
         target = await this.worktrees.deliveryRef(project.repoPath, baseBranch);
