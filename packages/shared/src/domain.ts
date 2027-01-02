@@ -627,14 +627,64 @@ export interface TeamMemberRecord {
   lastSeenAt: string;
 }
 
+/** Minimum Team Hub ticket schema protocol version required by this Flow client. */
+export const EXPECTED_HUB_SCHEMA_VERSION = 2;
+
+export const HUB_VERSION_AFFECTED_FIELDS =
+  "缺陷类别（feature/bug/polish/task）、评论、标签、提单人/验收人及详细描述";
+
 export interface TeamHubStatus {
   paired: boolean;
   connected: boolean;
   serverUrl?: string;
   hubName?: string;
+  hubVersion?: string;
+  hubSchemaVersion?: number;
+  expectedSchemaVersion?: number;
+  versionWarning?: string;
   self?: TeamMemberRecord;
   members: TeamMemberRecord[];
   lastError?: string;
+}
+
+export function formatHubVersionLabel(hubVersion?: string): string {
+  const trimmed = hubVersion?.trim();
+  if (!trimmed) return "未知版本（旧版 Hub）";
+  return /^v/i.test(trimmed) ? trimmed : `v${trimmed}`;
+}
+
+export function evaluateTeamHubVersionWarning(
+  hubVersion: string | undefined,
+  hubSchemaVersion: number | undefined,
+  expectedSchemaVersion: number = EXPECTED_HUB_SCHEMA_VERSION,
+): string | undefined {
+  if (
+    typeof hubSchemaVersion === "number" &&
+    Number.isInteger(hubSchemaVersion) &&
+    hubSchemaVersion >= expectedSchemaVersion
+  ) {
+    return undefined;
+  }
+  const versionLabel = formatHubVersionLabel(hubVersion);
+  if (typeof hubSchemaVersion !== "number" || !Number.isInteger(hubSchemaVersion) || hubSchemaVersion < 1) {
+    return `远端 Team Hub 为 ${versionLabel}（未返回协议版本号，当前客户端要求 schema v${expectedSchemaVersion}），继续写入可能静默丢弃${HUB_VERSION_AFFECTED_FIELDS}等新字段，请升级远端 Hub。`;
+  }
+  return `远端 Team Hub（${versionLabel}，协议 schema v${hubSchemaVersion}）低于当前客户端要求（schema v${expectedSchemaVersion}），继续写入可能静默丢弃${HUB_VERSION_AFFECTED_FIELDS}等新字段，请升级远端 Hub。`;
+}
+
+export function resolveTeamHubVersionWarning(hub: TeamHubStatus): string | undefined {
+  if (!hub.paired) return undefined;
+  if (typeof hub.versionWarning === "string" && hub.versionWarning.trim()) {
+    return hub.versionWarning.trim();
+  }
+  const expected = hub.expectedSchemaVersion ?? EXPECTED_HUB_SCHEMA_VERSION;
+  if (typeof hub.hubSchemaVersion === "number") {
+    return evaluateTeamHubVersionWarning(hub.hubVersion, hub.hubSchemaVersion, expected);
+  }
+  if (hub.connected && hub.expectedSchemaVersion !== undefined) {
+    return evaluateTeamHubVersionWarning(hub.hubVersion, hub.hubSchemaVersion, expected);
+  }
+  return undefined;
 }
 
 export interface TicketAttachmentMeta {

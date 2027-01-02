@@ -7,6 +7,7 @@ import { botChat, createRoom, deleteRoom, desk, newTerminal, notice, openIntegra
 import { Avatar, IconButton, relativeTime } from "../../workbench/ui";
 import { providerNames } from "../../workbench/tabs";
 import { TicketBoard } from "./TicketBoard";
+import { HubVersionBanner } from "./TeamHubDialog";
 import { useNoticeEditor } from "../../workbench/notifications";
 import { useTicketReview } from "./TicketReview";
 import { ProjectBadge, useProjectVerifyCommand, worktreeForProject } from "./ticketShared";
@@ -183,6 +184,8 @@ export function TeamWorkHub({
           Bots ({roleBots.length})
         </button>
       </div>
+
+      <HubVersionBanner hub={snapshot.teamHub} variant="topbar"/>
 
       {subTab === "dispatch" && <DispatchHub key={worktree.projectId} worktree={worktree}/>}
       {subTab === "tickets" && <TicketBoard wt={worktree} scope={ticketScope} tickets={scopedTickets}

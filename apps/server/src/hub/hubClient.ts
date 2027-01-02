@@ -1,12 +1,36 @@
 import { userInfo } from "node:os";
 import { WebSocket } from "ws";
-import type { FlowCommand, TeamHubStatus, TeamMemberRecord } from "@flow/shared";
+import {
+  evaluateTeamHubVersionWarning,
+  EXPECTED_HUB_SCHEMA_VERSION,
+  type FlowCommand,
+  type TeamHubStatus,
+  type TeamMemberRecord,
+} from "@flow/shared";
 import type { FlowSqliteStore, HubConfig } from "../db/sqliteStore.js";
 import { runGit } from "../git/runGit.js";
 import type { TicketService } from "../tickets/ticketService.js";
 import { HttpTicketRepository, requestHub } from "./httpTicketRepository.js";
 
 type PairCommand = Extract<FlowCommand, { type: "team.hub.pair" }>;
+
+interface RemoteHubMeta {
+  hubName?: string;
+  hubVersion?: string;
+  hubSchemaVersion?: number;
+}
+
+function parseRemoteHubMeta(raw: unknown): RemoteHubMeta {
+  if (!raw || typeof raw !== "object") return {};
+  const obj = raw as Record<string, unknown>;
+  const hubName = typeof obj.hubName === "string" && obj.hubName.trim() ? obj.hubName.trim() : undefined;
+  const hubVersion = typeof obj.version === "string" && obj.version.trim() ? obj.version.trim() : undefined;
+  const hubSchemaVersion =
+    typeof obj.schemaVersion === "number" && Number.isInteger(obj.schemaVersion) && obj.schemaVersion > 0
+      ? obj.schemaVersion
+      : undefined;
+  return { hubName, hubVersion, hubSchemaVersion };
+}
 
 function pairing(cmd: PairCommand) {
   const input = cmd.pairInput?.trim() ?? "";
@@ -37,6 +61,23 @@ export class HubClient {
     this.notify();
   }
 
+  private async probeHubMeta(config: HubConfig): Promise<RemoteHubMeta> {
+    const health = await requestHub<Record<string, unknown>>(config.serverUrl, "/health")
+      .then(parseRemoteHubMeta)
+      .catch(() => ({} as RemoteHubMeta));
+    if (health.hubSchemaVersion !== undefined && health.hubVersion !== undefined) {
+      return health;
+    }
+    const roster = await requestHub<Record<string, unknown>>(config.serverUrl, "/roster", config.token)
+      .then(parseRemoteHubMeta)
+      .catch(() => ({} as RemoteHubMeta));
+    return {
+      hubName: roster.hubName ?? health.hubName,
+      hubVersion: roster.hubVersion ?? health.hubVersion,
+      hubSchemaVersion: roster.hubSchemaVersion ?? health.hubSchemaVersion,
+    };
+  }
+
   private async refresh(key?: string, revision?: string) {
     const projects = this.store.getSnapshot().projects.filter(p => !key || this.repo?.keys.get(p.id) === key);
     await Promise.all(projects.map(p => {
@@ -58,13 +99,18 @@ export class HubClient {
     return this.change(async () => {
       const { serverUrl, code } = pairing(cmd);
       const memberName = cmd.memberName?.trim() || this.local.name;
-      const result = await requestHub<HubConfig & { members: TeamMemberRecord[] }>(
+      const result = await requestHub<HubConfig & {
+        members: TeamMemberRecord[];
+        version?: string;
+        schemaVersion?: number;
+      }>(
         serverUrl, "/pair", undefined,
         { code, memberName, memberKey: this.store.hubMemberKey(serverUrl, memberName), avatarIndex: cmd.avatarIndex },
       );
       if (!result.token || !result.self?.id || !Array.isArray(result.members)) throw new Error("服务器返回的配对信息无效");
       const { token, hubName, self } = result;
-      await this.activate({ serverUrl, token, hubName, self }, result.members, true);
+      const pairMeta = parseRemoteHubMeta(result);
+      await this.activate({ serverUrl, token, hubName, self }, result.members, true, pairMeta);
     });
   }
 
@@ -81,7 +127,12 @@ export class HubClient {
     } finally { this.changing = false; }
   }
 
-  private async activate(config: HubConfig | undefined, members: TeamMemberRecord[], save: boolean) {
+  private async activate(
+    config: HubConfig | undefined,
+    members: TeamMemberRecord[],
+    save: boolean,
+    initialMeta?: RemoteHubMeta,
+  ) {
     if (this.stopped) throw new Error("Flow 服务已关闭");
     this.stopSocket();
     await this.startupTask?.catch(() => {});
@@ -90,9 +141,30 @@ export class HubClient {
     await this.tickets.switchRepository(repo, () => {
       if (save) this.store.setHubConfig(config);
       this.repo = repo;
+      if (!config) {
+        this.status({
+          paired: false,
+          connected: false,
+          members: [],
+          self: this.local,
+        });
+        return;
+      }
+      const expectedSchemaVersion = EXPECTED_HUB_SCHEMA_VERSION;
+      const versionWarning = initialMeta
+        ? evaluateTeamHubVersionWarning(initialMeta.hubVersion, initialMeta.hubSchemaVersion, expectedSchemaVersion)
+        : undefined;
       this.status({
-        paired: !!config, connected: false, members, self: config?.self ?? this.local,
-        hubName: config?.hubName, serverUrl: config?.serverUrl,
+        paired: true,
+        connected: false,
+        members,
+        self: config.self,
+        hubName: initialMeta?.hubName ?? config.hubName,
+        serverUrl: config.serverUrl,
+        hubVersion: initialMeta?.hubVersion,
+        hubSchemaVersion: initialMeta?.hubSchemaVersion,
+        expectedSchemaVersion,
+        versionWarning,
       });
     });
     if (this.stopped) return;
@@ -123,6 +195,7 @@ export class HubClient {
       });
       this.socket = ws;
       let error = "团队服务器连接中断，正在重连";
+      let probeTask: Promise<RemoteHubMeta> | undefined;
       const heartbeat = () => {
         if (ws !== this.socket) return;
         clearTimeout(this.watchdog);
@@ -139,16 +212,52 @@ export class HubClient {
           if (msg.kind === "hub.roster" && Array.isArray(msg.members)) {
             heartbeat();
             const members: TeamMemberRecord[] = msg.members;
-            const self = members.find(m => m.id === config.self.id) ?? config.self;
-            this.status({ ...this.store.teamHub, connected: true, lastError: undefined, members, self });
-            const flushed = this.tickets.flushDirtyProjects();
-            if (retry) {
-              void flushed.finally(() => {
-                if (!this.stopped && ws === this.socket) void this.refresh();
+            const fromWs = parseRemoteHubMeta(msg);
+            const applyRoster = (meta: RemoteHubMeta) => {
+              if (ws !== this.socket || this.stopped || ws.readyState !== WebSocket.OPEN) {
+                resolve();
+                return;
+              }
+              const self = members.find(m => m.id === config.self.id) ?? config.self;
+              const expectedSchemaVersion = EXPECTED_HUB_SCHEMA_VERSION;
+              const versionWarning = evaluateTeamHubVersionWarning(
+                meta.hubVersion,
+                meta.hubSchemaVersion,
+                expectedSchemaVersion,
+              );
+              this.status({
+                ...this.store.teamHub,
+                connected: true,
+                hubName: meta.hubName ?? this.store.teamHub.hubName ?? config.hubName,
+                hubVersion: meta.hubVersion,
+                hubSchemaVersion: meta.hubSchemaVersion,
+                expectedSchemaVersion,
+                versionWarning,
+                lastError: undefined,
+                members,
+                self,
               });
+              const flushed = this.tickets.flushDirtyProjects();
+              if (retry) {
+                void flushed.finally(() => {
+                  if (!this.stopped && ws === this.socket) void this.refresh();
+                });
+              }
+              retry = 0;
+              resolve();
+            };
+            if (fromWs.hubSchemaVersion !== undefined && fromWs.hubVersion !== undefined) {
+              applyRoster(fromWs);
+            } else {
+              probeTask ??= this.probeHubMeta(config);
+              void probeTask.then(probed =>
+                applyRoster({
+                  hubName: fromWs.hubName ?? probed.hubName,
+                  hubVersion: fromWs.hubVersion ?? probed.hubVersion,
+                  hubSchemaVersion: fromWs.hubSchemaVersion ?? probed.hubSchemaVersion,
+                }),
+              );
             }
-            retry = 0;
-            resolve();
           } else if (msg.kind === "hub.project.updated" && typeof msg.projectKey === "string") {
             const rev = typeof msg.revision === "string" ? msg.revision : undefined;
             void this.refresh(msg.projectKey, rev);
