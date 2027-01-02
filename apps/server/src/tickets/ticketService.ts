@@ -434,7 +434,7 @@ export class TicketService {
     try {
       if (session) this.sessions.deleteSession(session.id);
       if (worktree) {
-        await discardTicketWorktree(this.worktrees, project, worktree);
+        await this.store.composition.whileRemoving(worktree.id, () => discardTicketWorktree(this.worktrees, project, worktree));
         this.store.deleteWorktree(worktree.id);
       }
     } catch (err) { console.warn("回滚新建单子工作区失败", err); }
@@ -794,6 +794,8 @@ export class TicketService {
         }
       }
 
+      // Check before closing any sessions. The Git lock blocks new bindings during cleanup.
+      if (wt) this.store.composition.assertTreeFree(wt.id);
       const releaseLock = wt ? this.epicHooks.acquireWorktreeGitLock?.(wt.id) : undefined;
       try {
         let liveBranch = current.branch?.trim() || wt?.branch?.trim() || current.pushedBranch?.trim();

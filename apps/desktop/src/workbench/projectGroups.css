@@ -1,0 +1,25 @@
+.composition-form fieldset {
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  border: 1px solid var(--line); border-radius: 10px; padding: 10px;
+}
+.composition-form legend { padding: 0 5px; font-weight: 540; }
+.composition-form p, .composition-form small, .member-branch small {
+  font-size: 12px; color: var(--secondary); line-height: 1.55; overflow-wrap: anywhere;
+}
+.composition-form label.composition-option { flex-direction: row; align-items: center; gap: 8px; }
+.composition-option span { color: var(--text); flex: none; max-width: 44%; overflow-wrap: anywhere; }
+.composition-option select { flex: 1; }
+.composition-choice { display: grid; gap: 4px; padding: 7px 9px; text-align: left; border-radius: 6px; min-width: 0; }
+.composition-choice b { font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.composition-choice:hover:not(:disabled), .member-branch button:hover { background: var(--button); }
+.composition-card { cursor: default; padding: 5px 9px; }
+.composition-card > .row > button:first-child { flex: 1; text-align: left; font-size: 13px; font-weight: 550; }
+.composition-card .icon-btn { height: 22px; width: 22px; }
+.composition-card .icon-btn svg { width: 13px; }
+.member-branch { display: flex; align-items: center; gap: 6px; }
+.member-branch button { border-radius: 5px; padding: 4px 3px; font-size: 12px; }
+.member-branch > button:first-child { flex: 1; text-align: left; }
+.member-branch [aria-current=true] { color: var(--accent); font-weight: 600; }
+.member-picker { display: flex; align-items: center; gap: 4px; max-width: 53%; color: var(--secondary); }
+.member-picker svg { flex: none; }
+.embedded-groups { margin: 3px 0 8px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }

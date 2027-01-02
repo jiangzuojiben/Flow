@@ -35,7 +35,7 @@ export function validateCommand(command: unknown, method: Method): asserts comma
 // A destructive path has the same guard whether invoked by alias, direct verb or RPC.
 const confirmed = new Set<Method>([
   "plugin.uninstall", "plugin.disconnect", "plugin.catalog.remove",
-  "project.remove", "project.flow.apply", "worktree.remove", "session.delete", "session.rewind", "terminal.close",
+  "project.composition.remove", "project.remove", "project.flow.apply", "worktree.remove", "session.delete", "session.rewind", "terminal.close",
   "plan.delete", "workflow.delete", "bot.delete", "team.room.delete", "team.hub.disconnect",
   "workflow.graph.decide", "workflow.graph.assist", "workflow.graph.access",
   "ticket.split.publish", "ticket.create",

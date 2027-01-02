@@ -538,6 +538,10 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return approvals.respond(cmd.id, cmd.optionId) as FlowCommandResultMap[C["type"]];
       case "agents.answer":
         return approvals.answer(cmd.id, cmd.answers) as FlowCommandResultMap[C["type"]];
+      case "project.composition.save":
+        return store.composition.save(cmd.project, ensureGitIdle) as FlowCommandResultMap[C["type"]];
+      case "project.composition.remove":
+        return store.composition.remove(cmd.id, cmd.revision) as FlowCommandResultMap[C["type"]];
       case "project.import": {
         const info = await worktrees.inspectWorkspace(cmd.repoPath);
         const existing = store.getProjectByPath(info.normalizedPath);
@@ -596,6 +600,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         return projectSpace.updateProject(cmd) as FlowCommandResultMap[C["type"]];
 
       case "project.remove": {
+        store.composition.assertRootFree(cmd.projectId);
         const wts = store.listWorktreesForProject(cmd.projectId);
         for (const wt of wts) ensureIdle(wt.id);
         for (const wt of wts) {
@@ -648,6 +653,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           throw new Error(`Parent project not found: ${wt.projectId}`);
         }
         if (wt.isMainCheckout) throw new Error("无法删除主工作区");
+        store.composition.assertTreeFree(wt.id);
         ensureIdle(wt.id);
         gitOperations.add(wt.id);
         try {
@@ -655,7 +661,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
           await pendingDiffs.get(wt.id);
           // Windows keeps the shell's working directory locked until the PTY exits.
           ptys.closeForWorktree(wt.id);
-          await worktrees.removeIsolatedWorktree(project, wt, cmd.force ?? false);
+          await store.composition.whileRemoving(wt.id, () => worktrees.removeIsolatedWorktree(project, wt, cmd.force ?? false));
           store.deleteWorktree(wt.id);
           return { removedId: wt.id } as FlowCommandResultMap[C["type"]];
         } finally {
@@ -681,6 +687,7 @@ async function startFlowServer(options: FlowServerOptions, runtime: CliRuntime):
         if (!wt) throw new Error("找不到这个工作区");
         const activePreview = wt.isMainCheckout ? store.getMainPreview(wt.projectId) : undefined;
         assertMainNotInPreview(wt, "切换分支");
+        store.composition.assertSwitchConfirmed(wt.id, cmd.sharedProjectRevisions);
         ensureIdle(wt.id);
         if (ptys.listSessions().some(t => t.worktreeId === wt.id && t.status === "running" && t.linkedAgentSessionId)) {
           throw new Error("请先将此工作区的智能体从 CLI 切回聊天。");

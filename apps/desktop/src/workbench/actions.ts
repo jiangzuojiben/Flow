@@ -184,8 +184,9 @@ export function removeWorktree(wt: WorktreeRecord) {
   });
 }
 
-export function openFile(wtId: string, path: string, line?: number, selection?: FileSelection) {
-  flow().selectWorktree(wtId);
+export function openFile(wtId: string, path: string, line?: number, selection?: FileSelection, groupId?: string) {
+  if (groupId) flow().selectWorktree(wtId, false, false, groupId);
+  else flow().selectWorktree(wtId);
   desk().open(wtId, { kind: "file", id: "file:" + path, path, line, selection });
 }
 

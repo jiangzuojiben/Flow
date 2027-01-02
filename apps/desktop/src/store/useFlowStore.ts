@@ -48,10 +48,12 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let diffRequest = 0;
 
 // A full or read-only profile must not discard a snapshot before its drafts render.
-function rememberSelection(id: string | null) {
+function rememberSelection(id: string | null, groupId?: string) {
   try {
     if (id) localStorage.setItem("flow.selected", id);
     else localStorage.removeItem("flow.selected");
+    if (groupId) localStorage.setItem("flow.selectedGroup", groupId);
+    else localStorage.removeItem("flow.selectedGroup");
   } catch { /* The current selection is still available in memory. */ }
 }
 
@@ -105,6 +107,7 @@ export interface FlowUiState {
   socketSnapshot?: AppStateSnapshot;
   activeNav: NavSection;
   selectedProjectId: string | null;
+  selectedGroupId?: string;
   selectedWorktreeId: string | null;
   back: string[];
   forward: string[];
@@ -121,7 +124,7 @@ export interface FlowUiState {
 
   initialize: () => Promise<void>;
   setActiveNav: (nav: NavSection) => void;
-  selectWorktree: (worktreeId: string, navigating?: boolean, keepNav?: boolean) => void;
+  selectWorktree: (worktreeId: string, navigating?: boolean, keepNav?: boolean, groupId?: string) => void;
   navigate: (direction: "back" | "forward") => void;
   clearError: () => void;
   setSessionNotice: (notice: string | null) => void;
@@ -234,7 +237,11 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
             }
             const prevWtId = get().selectedWorktreeId;
             let preferred = prevWtId;
-            try { preferred ??= localStorage.getItem("flow.selected"); } catch { /* Storage unavailable. */ }
+            let groupId = get().selectedGroupId;
+            try {
+              if (!preferred) groupId = localStorage.getItem("flow.selectedGroup") ?? undefined;
+              preferred ??= localStorage.getItem("flow.selected");
+            } catch { /* Storage unavailable. */ }
             const exists = (id: string | null) => snap.worktrees.some(w => w.id === id);
             const nextWt = exists(preferred) ? preferred : snap.worktrees[0]?.id ?? null;
             const nextProj =
@@ -244,7 +251,9 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
 
             const cleanup = msg.kind === "state.snapshot" || /\.(removed|deleted)$/.test(msg.event.type);
             reconcileRemoved(snap, cleanup);
-            if (cleanup) rememberSelection(nextWt);
+            if (groupId && !snap.flowProjects?.some(p => p.revision && p.groups.some(g => g.id === groupId &&
+                g.bindings.some(b => b.worktreeId === nextWt)))) groupId = undefined;
+            if (cleanup || groupId !== get().selectedGroupId) rememberSelection(nextWt, groupId);
             if (nextWt) useDesk.getState().sync(nextWt, snap);
             set({
               snapshot: snap,
@@ -258,6 +267,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
               } : {}),
               ready: true,
               selectedProjectId: nextProj,
+              selectedGroupId: groupId,
               selectedWorktreeId: nextWt,
               back: get().back.filter(exists),
               forward: get().forward.filter(exists),
@@ -340,14 +350,14 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
 
   setActiveNav: (nav) => set({ activeNav: nav }),
 
-  selectWorktree: (worktreeId, navigating = false, keepNav = false) => {
+  selectWorktree: (worktreeId, navigating = false, keepNav = false, groupId) => {
     const { snapshot, selectedWorktreeId, back, activeNav } = get();
     const wt = snapshot.worktrees.find((w) => w.id === worktreeId);
-    rememberSelection(worktreeId);
+    rememberSelection(worktreeId, groupId);
     if (wt) useDesk.getState().sync(worktreeId, snapshot);
     const nextNav = keepNav ? activeNav : "workspace";
     if (selectedWorktreeId === worktreeId) {
-      set({ activeNav: nextNav });
+      set({ activeNav: nextNav, selectedGroupId: groupId });
       return;
     }
     set({
@@ -355,6 +365,7 @@ export const useFlowStore = create<FlowUiState>((set, get) => ({
       activeDiff: null,
       ...(!navigating && selectedWorktreeId ? { back: [...back.slice(-79), selectedWorktreeId], forward: [] } : {}),
       selectedWorktreeId: worktreeId,
+      selectedGroupId: groupId,
       selectedProjectId: wt?.projectId ?? get().selectedProjectId,
       sessionNotice: null,
     });

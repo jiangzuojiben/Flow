@@ -2167,40 +2167,42 @@ export class EpicDeliveryService {
         ? "工作树不是 flow/(feature|bug)-e-* 或 flow/epic-* 临时工作树或仍有子工作树。"
         : "工作树不是临时工作树或仍有子工作树。");
     }
-    await this.hooks.beforeCleanup?.(source.id);
+    await this.store.composition.whileRemoving(source.id, async () => {
+      await this.hooks.beforeCleanup?.(source.id);
 
-    let dangling = false;
-    if (head) {
-      let latest: Checkout | undefined;
-      try {
-        latest = await this.worktrees.deliveryCheckout(source);
-      } catch (error) {
-        if (options?.allowMissingWorktree && await this.isMissingOrInvalidGitWorktree(source)) {
-          dangling = true;
-        } else {
-          throw error;
+      let dangling = false;
+      if (head) {
+        let latest: Checkout | undefined;
+        try {
+          latest = await this.worktrees.deliveryCheckout(source);
+        } catch (error) {
+          if (options?.allowMissingWorktree && await this.isMissingOrInvalidGitWorktree(source)) {
+            dangling = true;
+          } else {
+            throw error;
+          }
         }
+        if (latest) {
+          if (latest.dirty || latest.head !== head) throw new Error("隔离工作树已有新改动，已保留。");
+          await this.worktrees.removeIsolatedWorktree(project, source);
+          options?.onBeforeDeleteWorktree?.();
+          this.store.deleteWorktree(source.id);
+          await this.worktrees.deleteLandedBranch(project, source, head);
+          return;
+        }
+      } else if (options?.allowMissingWorktree) {
+        dangling = true;
+      } else {
+        throw new Error("隔离工作树提交信息缺失，已保留。");
       }
-      if (latest) {
-        if (latest.dirty || latest.head !== head) throw new Error("隔离工作树已有新改动，已保留。");
-        await this.worktrees.removeIsolatedWorktree(project, source);
+
+      if (dangling) {
+        await runGit(project.repoPath, ["worktree", "prune"]).catch(() => {});
         options?.onBeforeDeleteWorktree?.();
         this.store.deleteWorktree(source.id);
-        await this.worktrees.deleteLandedBranch(project, source, head);
-        return;
+        await this.deleteDanglingManagedBranch(project, source);
       }
-    } else if (options?.allowMissingWorktree) {
-      dangling = true;
-    } else {
-      throw new Error("隔离工作树提交信息缺失，已保留。");
-    }
-
-    if (dangling) {
-      await runGit(project.repoPath, ["worktree", "prune"]).catch(() => {});
-      options?.onBeforeDeleteWorktree?.();
-      this.store.deleteWorktree(source.id);
-      await this.deleteDanglingManagedBranch(project, source);
-    }
+    });
   }
 
   async inspectGitPush(options: InspectEpicGitOptions): Promise<EpicGitStatusSnapshot> {

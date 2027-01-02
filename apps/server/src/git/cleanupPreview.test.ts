@@ -11,14 +11,18 @@ vi.mock("./mergePreview.js", async original => ({
   containingRemote: git.remote, verifyCheckoutPaths: git.paths,
 }));
 
-it("only checks included idle trees, and invalidates retirement on remote or session changes", async () => {
-  const trees = ["main", "one", "two", "busy", "ahead"].map(id => ({
+it("blocks shared checkouts, only inspects included idle trees and invalidates stale retirement previews", async () => {
+  const trees = ["main", "one", "two", "shared", "busy", "ahead"].map(id => ({
     id, branch: id, path: "/" + id, projectId: "test", isMainCheckout: id === "main",
   }));
   const states = trees.map(t => ({ worktreeId: t.id, head: t.id, dirty: 0, ahead: t.id === "ahead" ? 1 : 0,
     busy: t.id === "busy" ? "执行中" : undefined }));
   const sessions: string[] = [];
+  const assertTreeFree = vi.fn((id: string) => {
+    if (id === "shared") throw new Error("工作树仍被项目组合引用");
+  });
   const store = { getWorktree: () => trees[0], getProject: () => ({ id: "test", isGitRepo: true }),
+    composition: { assertTreeFree },
     listWorktreesForProject: () => trees, db: { exec: vi.fn(), prepare: () => ({ all: () => sessions, get: () => undefined }) } };
   const manager = { assertManagedPath: vi.fn(), removeIsolatedWorktree: vi.fn() };
   const service = new WorktreeIntegration(store as never, manager as never, {
@@ -28,7 +32,8 @@ it("only checks included idle trees, and invalidates retirement on remote or ses
   git.remote.mockImplementation((_, head) => head === "one" ? "origin/main" : undefined);
   const list = await service.execute({ type: "worktree.catalog", worktreeId: "main", cleanup: true }) as IntegrationCatalog;
   expect(list.trees.map(t => t.cleanup)).toEqual([undefined, { remote: "origin/main" },
-    { blocker: expect.stringContaining("未推送") }, undefined, undefined]);
+    { blocker: expect.stringContaining("未推送") }, { blocker: "工作树仍被项目组合引用" }, undefined, undefined]);
+  expect(assertTreeFree.mock.calls).toEqual([["one"], ["two"], ["shared"]]);
   expect(git.paths).toHaveBeenCalledTimes(2);
   expect(git.compare).not.toHaveBeenCalled();
   git.compare.mockImplementation(() => ({ preview: { relation: "included", sourceId: "one", sourceHead: "one",

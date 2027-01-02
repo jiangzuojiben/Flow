@@ -26,6 +26,7 @@ import { worktreeName, type DraftTab } from "./tabs";
 import { formatRunningSummary, revealWorkspace, workspaceGroups, type WorkspaceGroup, type WorkspaceItem } from "./workspaceList";
 import { FilterSummary, HiddenProjects, setProjectHidden, WorkspaceControls } from "./WorkspaceControls";
 import { useWorkspaceSessions, WorkspaceSessionList, type SidebarSessions } from "./WorkspaceSessions";
+import { ProjectEditor, ProjectGroups } from "./ProjectGroups";
 import { StageMenu } from "./StageMenu";
 import { Action, Avatar, IconButton, Popup, relativeTime, ResizeHandle } from "./ui";
 
@@ -274,7 +275,7 @@ function BotRow({ bot }: { bot: RoleBotRecord }) {
 function WorkspaceRow({ row, showProject, sessions }: { row: WorkspaceItem; showProject: boolean; sessions: SidebarSessions }) {
   const { wt, terminals, pinned } = row;
   const mute = useMuteLabel(wt.id);
-  const selected = useFlowStore(s => s.selectedWorktreeId === wt.id);
+  const selected = useFlowStore(s => !s.selectedGroupId && s.selectedWorktreeId === wt.id);
   const highlighted = useRevealHighlight(s => s.worktreeId === wt.id);
   const chats = sessions.byWorktree.get(wt.id);
   const expanded = !!chats && sessions.expanded.includes(wt.id);
@@ -464,6 +465,8 @@ function WorkspaceRow({ row, showProject, sessions }: { row: WorkspaceItem; show
 
 function ProjectHeading({ project, expanded }: { project: ProjectRecord; expanded: boolean }) {
   const worktrees = () => flow().snapshot.worktrees.filter(w => w.projectId === project.id);
+  const logical = useFlowStore(s => s.snapshot.flowProjects?.find(p => p.id === project.id));
+  const [editing, setEditing] = useState(false);
   const toggle = () => desk().toggleCollapsed(project.id);
   const ref = useRef<HTMLDivElement>(null);
   const tint = [...project.name].reduce((n, c) => n + c.charCodeAt(0), 0) % 6;
@@ -479,6 +482,7 @@ function ProjectHeading({ project, expanded }: { project: ProjectRecord; expande
       </button>
       <div className="row-tools">
         <Popup className="icon-btn row-menu" label={project.name + " 的项目操作"} trigger={<Ellipsis/>} align="end">
+          {logical && <Action icon={<Layers/>} onClick={() => setEditing(true)}>管理项目成员</Action>}
           <Action icon={<BookOpen/>} onClick={() => show({ type: "projectMemory", projectId: project.id })}>
             项目共享记忆{project.memoryRules?.length ? ` (${project.memoryRules.length})` : ""}
           </Action>
@@ -510,12 +514,14 @@ function ProjectHeading({ project, expanded }: { project: ProjectRecord; expande
             if (first) { flow().selectWorktree(first.id); newChat(); }
           }}><Plus/></IconButton>
       </div>
+      {editing && logical && <ProjectEditor initial={logical} close={() => setEditing(false)}/>}
     </div>
   );
 }
 
 function WorkspaceSection({ group, sessions }: { group: WorkspaceGroup; sessions: SidebarSessions }) {
   const { id, project, expanded, rows } = group;
+  const logical = useFlowStore(s => s.snapshot.flowProjects?.find(p => p.id === project?.id && p.revision > 0));
   return <section className="project">
     {project ? <ProjectHeading project={project} expanded={expanded}/> : id !== "projects" &&
       <button className="project-head project-title workspace-status-heading hover-row" aria-expanded={expanded}
@@ -523,6 +529,7 @@ function WorkspaceSection({ group, sessions }: { group: WorkspaceGroup; sessions
         {expanded ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}
         {group.label} · {rows.length}
       </button>}
+    {expanded && logical && <ProjectGroups project={logical} embedded/>}
     {expanded && <div className="worktrees">{rows.map(row =>
       <WorkspaceRow key={row.wt.id} row={row} showProject={!project} sessions={sessions}/>)}</div>}
   </section>;
@@ -536,7 +543,9 @@ export function Sidebar() {
   const active = layout?.groups[layout.focused]?.active;
   const { collapsed, botsHeight, pinned, workspaceView, shortcuts, followUp, hiddenProjectIds, sidebarBody } = useDesk(s => s.prefs);
   const searchKeys = shortcutLabel("search", shortcuts, true);
+  const [creating, setCreating] = useState(false);
   const visibleProjects = snap.projects.filter(p => !hiddenProjectIds.includes(p.id));
+  const joint = snap.flowProjects?.filter(p => !snap.projects.some(root => root.id === p.id)) ?? [];
   const groups = useMemo(() => workspaceGroups(snap, { collapsed, pinned, workspaceView, followUp, hiddenProjectIds }, unread),
     [snap, collapsed, pinned, workspaceView, followUp, hiddenProjectIds, unread]);
   const sessions = useWorkspaceSessions(snap, unread, sidebarBody === "workspaces" && groups.some(group => group.expanded));
@@ -625,6 +634,8 @@ export function Sidebar() {
           {snap.projects.length > 0 && <WorkspaceControls projects={visibleProjects} view={workspaceView} clear={clear}/>}
           <Popup label="添加项目或工作区" trigger={<Plus/>} align="end">
             <Action icon={<FolderOpen/>} onClick={() => report(addProject())}>添加本地项目</Action>
+            {snap.flowProjects && <Action icon={<Layers/>} disabled={snap.projects.length < 2}
+              onClick={() => setCreating(true)}>新建联合项目</Action>}
             <Action icon={<Pencil/>} onClick={() => show({ type: "import" })}>输入文件夹路径</Action>
             {window.flowDesktop?.setupProject && <Action icon={<FolderPlus/>} onClick={() => show({ type: "projectSetup" })}>新建或克隆项目</Action>}
             {window.flowDesktop?.listOrcaProjects && <Action icon={<FolderClosed/>} onClick={() => show({ type: "orcaProjects" })}>从 Orca 添加项目</Action>}
@@ -632,12 +643,14 @@ export function Sidebar() {
               <Action key={p.id} icon={<GitBranch/>} onClick={() => createWorktree(p)}>为 {p.name} 新建工作区</Action>)}</>}
           </Popup>
         </div>
+        {creating && <ProjectEditor close={() => setCreating(false)}/>}
         {!!hiddenProjectIds.length && <HiddenProjects snapshot={snap} ids={hiddenProjectIds}/>}
         {projectsOpen && snap.projects.length > 0 && <FilterSummary projects={visibleProjects} view={workspaceView} clear={clear}
           hidden={!!wtId && !groups.some(group => group.rows.some(row => row.wt.id === wtId))}/>}
         {projectsOpen && <div className="side-scroll project-list">
+          {joint.map(project => <ProjectGroups key={project.id} project={project}/>)}
           {groups.map(group => <WorkspaceSection key={group.id} group={group} sessions={sessions}/>)}
-          {!!snap.projects.length && !groups.length && <p className="empty-note" role="status">
+          {!!snap.projects.length && !groups.length && !joint.length && <p className="empty-note" role="status">
             {visibleProjects.length ? "没有匹配的工作区" : "项目均已隐藏，可在上方恢复"}
           </p>}
           {!snap.projects.length && <button className="import-link" onClick={() => report(addProject())}><Plus size={14}/>添加项目</button>}
@@ -651,6 +664,9 @@ export function toggleProjects() {
   const { prefs } = desk();
   if (prefs.workspaceView.groupBy === "none") return desk().toggleCollapsed("projects");
   const ids = workspaceGroups(flow().snapshot, prefs, useActivity.getState().unread).map(g => g.id);
+  for (const p of flow().snapshot.flowProjects ?? []) {
+    if (p.revision && !flow().snapshot.projects.some(root => root.id === p.id)) ids.push(p.id);
+  }
   const { collapsed } = prefs;
   const other = collapsed.filter(id => !ids.includes(id) && id !== "projects");
   desk().configure({ collapsed: collapsed.includes("projects") || ids.every(id => collapsed.includes(id)) ? other : [...other, ...ids] });
