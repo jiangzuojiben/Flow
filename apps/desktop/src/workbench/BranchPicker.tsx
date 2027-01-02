@@ -26,12 +26,18 @@ function BranchList({ wt }: { wt: WorktreeRecord }) {
       show({ type: "newWorktree", project, baseRef: branch });
       return;
     }
+    const shared = (flow().snapshot.flowProjects ?? []).filter(p => p.revision &&
+      p.groups.some(g => g.bindings.some(b => b.worktreeId === wt.id)));
+    const affected = shared.flatMap(p => p.groups.filter(g => g.bindings.some(b => b.worktreeId === wt.id))
+      .map(g => p.name + " / " + g.name));
     show({
       type: "confirm", title: "切换分支？", accept: "切换分支", neutral: true,
-      message: `将在 ${wt.path} 中从 ${wt.branch} 切换至 ${branch}。请确认终端中的任务已经结束。`,
+      message: `将在 ${wt.path} 中从 ${wt.branch} 切换至 ${branch}。请确认终端中的任务已经结束。` +
+        (affected.length ? "\n以下组合也会切换分支\n" + affected.join("\n") : ""),
       run: async () => {
         assertSaved([wt.id]);
-        await flow().dispatchCommand({ type: "worktree.switchBranch", worktreeId: wt.id, branch });
+        await flow().dispatchCommand({ type: "worktree.switchBranch", worktreeId: wt.id, branch,
+          sharedProjectRevisions: shared.map(p => p.revision) });
         await flow().refreshDiff(wt.id);
         notice("已切换到 " + branch);
       },

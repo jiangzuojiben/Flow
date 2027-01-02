@@ -1223,7 +1223,27 @@ export interface TicketVerificationRecord {
   truncated?: boolean;
 }
 
+/** A binding refers to one physical checkout, never to a branch name alone. */
+export interface GroupBinding {
+  rootId: string;
+  worktreeId: string;
+}
+export interface WorktreeGroup {
+  id: string;
+  name: string;
+  bindings: GroupBinding[];
+}
+export interface FlowProject {
+  id: string;
+  name: string;
+  defaultRootId: string;
+  revision: number;
+  groups: WorktreeGroup[];
+}
+
 export interface AppStateSnapshot {
+  /** Absent on older servers. Single-root projects are projected from the legacy rows. */
+  flowProjects?: FlowProject[];
   projects: ProjectRecord[];
   worktrees: WorktreeRecord[];
   mainPreviews?: MainPreviewRecord[];

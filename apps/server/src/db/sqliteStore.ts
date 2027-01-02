@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { ProjectComposition } from "./projectComposition.js";
 import { WorkflowGraphStore } from "./workflowGraphStore.js";
 import {
   botsForProject,
@@ -138,6 +139,7 @@ export interface HubConfig {
 
 export class FlowSqliteStore {
   readonly db: DatabaseSync;
+  readonly composition: ProjectComposition;
   readonly graphs: WorkflowGraphStore;
   private listeners = new Set<StoreListener>();
   private pendingEvents?: DomainEventRecord[];
@@ -155,6 +157,7 @@ export class FlowSqliteStore {
     mkdirSync(dirname(dbPath), { recursive: true });
     this.db = new DatabaseSync(dbPath);
     this.initSchema();
+    this.composition = new ProjectComposition(this);
     this.graphs = new WorkflowGraphStore(this.db);
   }
 
@@ -1038,6 +1041,7 @@ export class FlowSqliteStore {
   }
 
   removeProject(projectId: string): void {
+    this.composition.assertRootFree(projectId);
     // After the cascade a reconnecting client cannot otherwise distinguish
     // these worktrees from ones temporarily absent from its snapshot.
     const worktreeIds = this.listWorktreesForProject(projectId).map(w => w.id);
@@ -1158,6 +1162,7 @@ export class FlowSqliteStore {
   }
 
   deleteWorktree(worktreeId: string): void {
+    this.composition.assertTreeFree(worktreeId);
     this.appendEvent("worktree.removed", worktreeId, { worktreeId }, () => {
       this.db.prepare("DELETE FROM worktrees WHERE id = ?").run(worktreeId);
       this.cancelOrphanedGates();
@@ -3581,9 +3586,11 @@ export class FlowSqliteStore {
     const mergeTrains = this.mergeTrainsProvider();
     const dispatches = this.dispatchesProvider();
     const networkProxy = this.networkProxyProvider();
+    const projects = projectRows.map((r) => this.mapProject(r));
+    const worktrees = worktreeRows.map((r) => this.mapWorktree(r));
     return {
-      projects: projectRows.map((r) => this.mapProject(r)),
-      worktrees: worktreeRows.map((r) => this.mapWorktree(r)),
+      projects, worktrees,
+      flowProjects: this.composition.list(projects, worktrees),
       mainPreviews: this.listMainPreviews(),
       terminals: this.liveTerminalsProvider(),
       agentSessions: sessionRows.map((r) => ({

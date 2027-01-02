@@ -241,6 +241,7 @@ export class WorktreeIntegration {
   }
 
   private checkRetirement(project: ProjectRecord, origin: WorktreeRecord) {
+    this.store.composition.assertTreeFree(origin.id);
     this.manager.assertManagedPath(origin);
     if (this.host.terminalOpen(origin.id)) throw new Error("请先关闭来源工作树中的终端和 CLI。");
     if (this.store.listWorktreesForProject(project.id).some(w => w.parentWorktreeId === origin.id))
@@ -264,7 +265,7 @@ export class WorktreeIntegration {
     await localGit(wt, ["merge-base", "--is-ancestor", preview.sourceHead, preview.targetHead]);
     await assertHeads(wt, preview, origin);
     this.checkRetirement(project, origin);
-    await this.manager.removeIsolatedWorktree(project, origin, false);
+    await this.store.composition.whileRemoving(origin.id, () => this.manager.removeIsolatedWorktree(project, origin, false));
     this.store.deleteWorktree(origin.id);
     return { action: "retire", removedId: origin.id, head: preview.targetHead };
   }

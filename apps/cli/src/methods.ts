@@ -30,6 +30,8 @@ export const methodSummary: Record<Method, string> = {
   "network.proxy.update": "更新全局网络代理配置",
   "network.proxy.test": "测试当前或草稿网络代理的连通性",
   "services.list": "扫描工作区中的本地服务",
+  "project.composition.save": "保存项目成员和工作树组合",
+  "project.composition.remove": "移除项目组合配置并保留原始工作树",
   "project.import": "导入项目目录",
   "project.flow.scan": "扫描项目 .flow 目录中的共享配置预览",
   "project.flow.apply": "按预览哈希与信任授权导入 .flow 项目配置",

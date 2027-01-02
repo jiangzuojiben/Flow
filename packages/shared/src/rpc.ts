@@ -229,6 +229,8 @@ export interface SessionReceipt {
 
 // Client -> Server Commands (HTTP POST /api/command or WS frame)
 export type FlowCommand =
+  | { type: "project.composition.save"; project: import("./domain.js").FlowProject }
+  | { type: "project.composition.remove"; id: string; revision: number }
   | { type: "desktop.request"; worktreeId: string; request: DesktopRequest }
   | IntegrationCommand
   | DeliveryCommand
@@ -300,6 +302,7 @@ export type FlowCommand =
     }
   | {
       type: "worktree.switchBranch";
+      sharedProjectRevisions?: number[];
       worktreeId: string;
       branch: string;
     }
@@ -1210,6 +1213,8 @@ export type FlowCommandResultMap = IntegrationResults & DeliveryResults & Plugin
   "agents.version": { version: string };
   "agents.respond": { resolved: boolean };
   "agents.answer": { resolved: boolean };
+  "project.composition.save": { project: import("./domain.js").FlowProject };
+  "project.composition.remove": { id: string };
   "project.import": { project: ProjectRecord; mainWorktree: WorktreeRecord; preview: ProjectFlowPreview };
   "project.flow.scan": { preview: ProjectFlowPreview };
   "project.flow.apply": { project: ProjectRecord; applied: string[]; skippedExecution: string[] };

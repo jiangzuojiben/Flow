@@ -1,0 +1,46 @@
+// Run after npm run build. The desktop harness owns both temporary repositories.
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { writeFileSync } from "node:fs";
+import { withDesktopHarness } from "./desktop-check-harness.mjs";
+
+await withDesktopHarness({ failureName: "project-groups-failure" }, async ctx => {
+  const { page, button, item, server, project, notes, git, dialog, snapshot, count, shot, resize } = ctx;
+  const engine = (...args) => git("-C", notes, ...args).toString().trim();
+  engine("init", "-b", "master");
+  writeFileSync(join(notes, "README.md"), "# Flow engine\n");
+  engine("add", "README.md");
+  engine("-c", "user.name=Flow", "-c", "user.email=test@flow.local", "-c", "commit.gpgSign=false", "commit", "-m", "base");
+  engine("branch", "feat/physics");
+  writeFileSync(join(notes, "draft.txt"), "local only");
+  await server.executeCommand({ type: "project.import", repoPath: project, name: "Game" });
+  await server.executeCommand({ type: "project.import", repoPath: notes, name: "Engine" });
+  await resize(1200, 800);
+  await button("添加项目或工作区").click();
+  await item("新建联合项目").click();
+  await dialog.getByLabel("项目名称").fill("游戏联调");
+  for (const box of await dialog.getByRole("checkbox").all()) await box.check();
+  await button("创建项目", dialog).click();
+  await dialog.waitFor({ state: "hidden" });
+  const card = page.locator(".composition-card");
+  await button("Engine", card).click();
+  await button("切换 Engine 的分支，当前 master", card).click();
+  await dialog.getByText("＋ feat/physics").click();
+  await dialog.waitFor({ state: "hidden", timeout: 20000 });
+  await button("切换 Engine 的分支，当前 feat/physics", card).waitFor();
+  assert.equal(engine("branch", "--show-current"), "master");
+  assert.match(engine("status", "--porcelain"), /draft.txt/);
+  assert.equal(snapshot().flowProjects.length, 3);
+  await page.reload();
+  await page.locator(".composition-card.selected").waitFor();
+  await button("切换 Engine 的分支，当前 feat/physics", card).waitFor();
+  await shot("project-groups");
+  await button("搜索组合 默认", card).click();
+  await dialog.getByPlaceholder("在所有成员中搜索文本").fill("Flow");
+  await button("搜索", dialog).click();
+  await count(dialog.getByText("README.md · 1", { exact: true }), 2);
+  await dialog.getByText("README.md · 1", { exact: true }).last().click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByRole("tab", { name: /README.md/ }).first().waitFor();
+  console.log("Project groups: create, mount, reload and cross-root search passed.");
+});
