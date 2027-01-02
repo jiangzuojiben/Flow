@@ -1340,3 +1340,129 @@ it("offers confirmed remote-PR force archive cleanup for conflicted managed epic
   expect(await screen.findByRole("button", { name: /PR #99 · 已合并/ })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /^合入主分支$/ })).toBeNull();
 });
+
+it("preserves base_dirty land failure when merge train exits instead of letting auto-inspect overwrite it back to ready", async () => {
+  const epic = {
+    ...dates,
+    id: "E-10",
+    projectId: "project",
+    title: "修复双视口卡牌虚浮与3D场景视差不一致",
+    summary: "验证合入列车返回 base_dirty 时不被自动预检吞掉报错",
+    createdBy: "local",
+  };
+  const baseWt = makeWorktree({ id: "base", name: "CF02 (main)", branch: "main", path: "/repo", isMainCheckout: true });
+  const epicWt = makeWorktree({ id: "isolated", name: "bug/E-10", branch: "flow/bug-e-10-3d-1a-cdf781", baseRef: "main" });
+  const ticket = makeTicket({ id: "E-10-T1", epicId: "E-10", status: "done", worktreeId: epicWt.id, branch: epicWt.branch });
+
+  const readyDelivery: EpicDeliveryState = {
+    projectId: epic.projectId,
+    epicId: epic.id,
+    status: "ready",
+    conflictFiles: [],
+    policy: { autoLand: false, mode: "merge", cleanupWorktree: true, autoResolveConflicts: true },
+    worktreeId: epicWt.id,
+    branch: epicWt.branch,
+    baseBranch: "main",
+    baseWorktreeId: baseWt.id,
+    baseCommit: "base1111",
+    headCommit: "head2222",
+    hasUncommittedChanges: false,
+  };
+  const dirtyDelivery: EpicDeliveryState = {
+    ...readyDelivery,
+    status: "base_dirty",
+    reason: "基准工作区 main（/repo）有未提交的更改，请先提交、暂存或还原后再合入。",
+  };
+
+  let inspectCalls = 0;
+  const selectWorktree = vi.fn();
+  const dispatchCommand = vi.fn().mockImplementation(async (cmd: { type: string }) => {
+    if (cmd.type === "ticket.epic.delivery.inspect") {
+      inspectCalls += 1;
+      return { delivery: readyDelivery };
+    }
+    if (cmd.type === "ticket.epic.land") {
+      // Simulate server merge train entering preflight and immediately exiting with base_dirty
+      useFlowStore.setState(state => ({
+        snapshot: {
+          ...state.snapshot,
+          mergeTrains: [{
+            projectId: epic.projectId,
+            epicId: epic.id,
+            worktreeId: epicWt.id,
+            branch: epicWt.branch,
+            baseBranch: "main",
+            phase: "preflight",
+            position: 1,
+            autoResolveConflicts: true,
+            enqueuedAt: dates.createdAt,
+            updatedAt: dates.updatedAt,
+          }],
+        },
+      }));
+      await Promise.resolve();
+      useFlowStore.setState(state => ({
+        snapshot: {
+          ...state.snapshot,
+          mergeTrains: [],
+        },
+      }));
+      return { delivery: dirtyDelivery };
+    }
+    throw new Error(`Unexpected command: ${cmd.type}`);
+  });
+
+  vi.spyOn(globalThis, "fetch").mockResolvedValue({
+    json: async () => ({
+      ok: true,
+      diff: {
+        worktreeId: epicWt.id,
+        branch: epicWt.branch,
+        baseCommit: "base1111",
+        headCommit: "head2222",
+        changedFiles: [{ path: "Godot/ModelView/Views/TabletopScene3D.cs", status: "M", additions: 10, deletions: 4 }],
+      },
+    }),
+  } as Response);
+
+  useFlowStore.setState({
+    dispatchCommand,
+    selectWorktree,
+    snapshot: {
+      ...useFlowStore.getState().snapshot,
+      projects: [{ ...dates, id: "project", name: "CF02", repoPath: "/repo", defaultBranch: "main", isGitRepo: true }],
+      worktrees: [baseWt, epicWt],
+      ticketEpics: [epic],
+      teamTickets: [ticket],
+      mergeTrains: [],
+    },
+  });
+
+  render(createElement(EpicDeliveryControls, {
+    epic,
+    siblings: [ticket],
+    syncing: false,
+  }));
+
+  const openBtn = await screen.findByRole("button", { name: /^合入主分支$/ });
+  fireEvent.click(openBtn);
+
+  const confirmBtn = await screen.findByRole("button", { name: "确认合入" });
+  await waitFor(() => expect(confirmBtn.hasAttribute("disabled")).toBe(false));
+  const inspectCallsBeforeLand = inspectCalls;
+
+  fireEvent.click(confirmBtn);
+
+  // Dialog & board chip must both keep base_dirty error visible (not overwritten back to "预检通过")
+  expect(await screen.findByText(/基准工作区 main（\/repo）有未提交的更改/)).toBeTruthy();
+  expect(screen.getAllByText("主干有未提交改动")).toHaveLength(2);
+  // Summary changed file list must remain visible alongside the error
+  expect(screen.getByText("Godot/ModelView/Views/TabletopScene3D.cs")).toBeTruthy();
+  // Only the pre-submit guard inspect inside submit() should have run — no extra train-exit auto-inspect
+  expect(inspectCalls).toBe(inspectCallsBeforeLand + 1);
+
+  // Quick action jumps to dirty base worktree
+  const jumpBtn = screen.getByRole("button", { name: /切换到基准工作区查看改动/ });
+  fireEvent.click(jumpBtn);
+  expect(selectWorktree).toHaveBeenCalledWith(baseWt.id);
+});

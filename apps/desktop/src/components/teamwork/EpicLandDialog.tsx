@@ -227,6 +227,10 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing, onDeliv
   const landed = autoRun?.delivery?.landedCommit;
   const previousLand = useRef(landed);
   const wasInTrain = useRef(Boolean(liveTrain));
+  const inspectSeqRef = useRef(0);
+  const activeDialogLandRef = useRef(false);
+  const suppressTrainInspectRef = useRef(false);
+  const lastDialogLandEndAtRef = useRef(0);
 
   useEffect(() => {
     if (landed && previousLand.current !== landed && autoRun?.delivery?.status === "landed") {
@@ -241,7 +245,17 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing, onDeliv
 
   useEffect(() => {
     if (wasInTrain.current && !liveTrain) {
-      setRevision(n => n + 1);
+      const recentDialogLand =
+        activeDialogLandRef.current ||
+        suppressTrainInspectRef.current ||
+        Date.now() - lastDialogLandEndAtRef.current < 1500;
+      if (recentDialogLand) {
+        if (!activeDialogLandRef.current) {
+          suppressTrainInspectRef.current = false;
+        }
+      } else {
+        setRevision(n => n + 1);
+      }
     }
     wasInTrain.current = Boolean(liveTrain);
   }, [liveTrain]);
@@ -250,24 +264,25 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing, onDeliv
     if (syncing) return;
     const controller = new AbortController();
     const { signal } = controller;
+    const seq = ++inspectSeqRef.current;
     async function inspect() {
       setChecking(true);
       setError("");
       setSummary(undefined);
       try {
         const { delivery: next } = await flow().dispatchCommand({ type: "ticket.epic.delivery.inspect", projectId, epicId });
-        if (signal.aborted) return;
+        if (signal.aborted || seq !== inspectSeqRef.current) return;
         setDelivery(next);
         onDeliveryChangeRef.current?.(next);
         if ((showStatus || open) && next.worktreeId &&
             (next.status === "ready" || next.status === "conflict" || next.status === "base_dirty")) {
           const changes = await readSummary(next, signal);
-          if (!signal.aborted) setSummary(changes);
+          if (!signal.aborted && seq === inspectSeqRef.current) setSummary(changes);
         }
       } catch (err) {
-        if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
+        if (!signal.aborted && seq === inspectSeqRef.current) setError(err instanceof Error ? err.message : String(err));
       } finally {
-        if (!signal.aborted) setChecking(false);
+        if (!signal.aborted && seq === inspectSeqRef.current) setChecking(false);
       }
     }
     void inspect();
@@ -482,11 +497,27 @@ export function EpicDeliveryControls({ epic, siblings, autoRun, syncing, onDeliv
       pr={pr} checking={busy} error={error} canSubmit={allDone && !running} train={liveTrain} refresh={refresh}
       close={() => setOpen(false)}
       onPolicyChange={policy => setDelivery(prev => prev && { ...prev, policy })}
+      onLandStart={() => {
+        inspectSeqRef.current += 1;
+        activeDialogLandRef.current = true;
+        suppressTrainInspectRef.current = true;
+      }}
+      onLandEnd={() => {
+        activeDialogLandRef.current = false;
+        lastDialogLandEndAtRef.current = Date.now();
+        if (!wasInTrain.current) {
+          suppressTrainInspectRef.current = false;
+        }
+      }}
       onResult={next => {
+        inspectSeqRef.current += 1;
         const wasLanded = delivery?.status === "landed";
+        const keepSummary = next.status !== "landed" &&
+          next.worktreeId === delivery?.worktreeId &&
+          next.headCommit === delivery?.headCommit;
         setDelivery(next);
         onDeliveryChangeRef.current?.(next);
-        setSummary(undefined);
+        if (!keepSummary) setSummary(undefined);
         if (next.status === "landed" && !wasLanded) {
           if (isRemotePrConfirmedLanded(next)) {
             setOpen(false);
@@ -630,7 +661,7 @@ async function resolveConflict(state: EpicDeliveryState) {
 
 export function EpicLandDialog({
   epic, siblings, delivery, summary, action, status, pr, checking, error, canSubmit, train,
-  refresh, close, onResult, onPolicyChange,
+  refresh, close, onResult, onPolicyChange, onLandStart, onLandEnd,
 }: {
   epic: TicketEpicRecord;
   siblings: TeamTicketRecord[];
@@ -647,6 +678,8 @@ export function EpicLandDialog({
   close: () => void;
   onResult: (delivery: EpicDeliveryState) => void;
   onPolicyChange?: (policy: EpicLandPolicy) => void;
+  onLandStart?: () => void;
+  onLandEnd?: () => void;
 }) {
   const worktrees = useFlowStore(s => s.snapshot.worktrees);
   const project = useFlowStore(s => s.snapshot.projects.find(p => p.id === epic.projectId));
@@ -921,6 +954,8 @@ export function EpicLandDialog({
   const submit = async () => {
     if (disabled || !delivery) return;
     setSubmitting(true);
+    setFailure("");
+    let landStarted = false;
     try {
       const target = { projectId: epic.projectId, epicId: epic.id };
       const { delivery: latest } = await flow().dispatchCommand({ type: "ticket.epic.delivery.inspect", ...target });
@@ -946,6 +981,8 @@ export function EpicLandDialog({
         setFailure("预检结果已变化，请重新预检并核对改动。");
         return;
       }
+      landStarted = true;
+      onLandStart?.();
       const result = await flow().dispatchCommand({
         type: "ticket.epic.land",
         ...target,
@@ -957,6 +994,7 @@ export function EpicLandDialog({
     } catch (err) {
       setFailure(err instanceof Error ? err.message : String(err));
     } finally {
+      if (landStarted) onLandEnd?.();
       setSubmitting(false);
     }
   };
@@ -1103,8 +1141,14 @@ export function EpicLandDialog({
           {delivery.conflictFiles.length > 0 && <ul className="epic-land-list">
             {delivery.conflictFiles.map(path => <li key={path}><code>{path}</code></li>)}
           </ul>}
-          {(delivery.status === "conflict" || delivery.aiConflictSessionId || delivery.gateId || canForceArchive) && (
+          {(delivery.status === "base_dirty" || delivery.status === "conflict" || delivery.aiConflictSessionId || delivery.gateId || canForceArchive) && (
             <div className="epic-land-inline-actions">
+              {delivery.status === "base_dirty" && delivery.baseWorktreeId && (
+                <button type="button" className="epic-autorun-btn" disabled={busy} onClick={() => {
+                  flow().selectWorktree(delivery.baseWorktreeId!);
+                  close();
+                }}><GitBranch size={13}/>切换到基准工作区查看改动</button>
+              )}
               {delivery.status === "conflict" && delivery.baseCommit && delivery.worktreeId && (
                 <button type="button" className="epic-autorun-btn" disabled={busy} onClick={async () => {
                   setSubmitting(true);
